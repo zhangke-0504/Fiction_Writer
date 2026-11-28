@@ -40,3 +40,13 @@ Thanks to the maintainers and contributors of these open-source projects:
 - [OpenAI Codex](https://github.com/openai/codex): Harness took cues from how Codex distinguishes incomplete model responses from transport retries, budgets tool results separately, and waits for delegated tasks when needed.
 - [CC Switch](https://github.com/farion1231/cc-switch): Its provider grouping and two-step flow informed how we add model profiles: choose a preset or the custom option, then fill in the settings.
 - [VS Code](https://github.com/microsoft/vscode): Writer took cues from its side-by-side Markdown preview, source-line mapping for synchronized scrolling, and draggable dividers for resizing sidebars.
+- [Inter](https://github.com/rsms/inter): The bundled Latin interface font, distributed under the SIL Open Font License 1.1.
+- [Noto Sans SC](https://github.com/notofonts/noto-cjk): The bundled Simplified Chinese interface font, distributed under the SIL Open Font License 1.1.
+
+## Buy me a coffee
+
+If you think Fiction_Writer is pretty good and would like to buy its developer a cup of coffee, I’d be very grateful.
+
+<p align="center">
+  <img src="docs/assets/wechat-pay.png" alt="WeChat Pay QR code to buy me a coffee" width="360" />
+</p>

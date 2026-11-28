@@ -47,12 +47,6 @@
   max-inline-size: 680px;
   line-height: 1.65;
 }
-.settings-about-qr {
-  display: block;
-  max-inline-size: min(100%, 320px);
-  max-block-size: 80vh;
-  margin: 24px auto 0;
-}
 .settings-content .dialog-actions {
   flex-wrap: wrap;
 }

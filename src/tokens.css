@@ -1,0 +1,143 @@
+/* Shared visual tokens. Components reference these roles only; the two themes differ in material alone. */
+@font-face {
+  font-family: 'Inter';
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('./assets/fonts/inter-latin-wght-normal.woff2') format('woff2');
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  /* The same file for Chinese context. Double quotes, dashes and the ellipsis are left out so they
+     take the Chinese font's full-width forms; apostrophes stay, so English names keep their narrow form. */
+  font-family: 'Inter Han';
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('./assets/fonts/inter-latin-wght-normal.woff2') format('woff2');
+  unicode-range:
+    U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329,
+    U+2000-2013, U+2016-201B, U+2020-2025, U+2027-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215,
+    U+FEFF, U+FFFD;
+}
+@font-face {
+  /* The system color-emoji font, restricted to emoji ranges. The installed emoji font also carries a
+     few stray CJK ideographs; without the range they would override the Chinese font. */
+  font-family: 'Interface Emoji';
+  src: local('Segoe UI Emoji'), local('Apple Color Emoji'), local('Noto Color Emoji');
+  unicode-range:
+    U+231A-231B, U+23E9-23F3, U+23F8-23FA, U+25FD-25FE, U+2600-26FF, U+2700-27BF, U+2B00-2BFF,
+    U+1F000-1F0FF, U+1F100-1F2FF, U+1F300-1F5FF, U+1F600-1F64F, U+1F680-1F6FF, U+1F7E0-1F7EB, U+1F7F0,
+    U+1F900-1F9FF, U+1FA00-1FAFF;
+}
+:root {
+  color-scheme: light;
+  font-family: var(--font-sans);
+  font-size: var(--text-md);
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  background: var(--bg);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+
+  /* Type scale: six interface sizes. The source editor keeps its own size. */
+  /* `--latin` resolves per element: `:lang(zh)` switches to the face that defers to the Chinese font. */
+  --latin: Inter;
+  --font-sans:
+    var(--latin), 'Interface Emoji', 'Noto Sans SC Variable', 'PingFang SC', 'Microsoft YaHei UI',
+    sans-serif;
+  --font-mono: 'Cascadia Mono', Consolas, 'Noto Sans SC Variable', 'Microsoft YaHei UI', monospace;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 20px;
+  --text-2xl: 28px;
+  --text-editor: 15px;
+  --radius-control: 2px;
+  --radius-overlay: 6px;
+
+  /* Day material: white paper, black ink, signal red. */
+  --paper: #ffffff;
+  --bg: var(--paper);
+  --soft: #f2f2f2;
+  --raise: #ffffff;
+  --hover: rgb(0 0 0 / 4%);
+  --selected: rgb(0 0 0 / 6%);
+  --ink: #111111;
+  --muted: #6b6b6b;
+  --border: rgb(0 0 0 / 12%);
+  --border-subtle: rgb(0 0 0 / 7%);
+  --control-border: rgb(0 0 0 / 24%);
+  --accent: #da291c;
+  --accent-dark: #b8211a;
+  --accent-hover: #a51c15;
+  --accent-ink: #ffffff;
+  --accent-soft: rgb(218 41 28 / 8%);
+  --accent-border: rgb(218 41 28 / 40%);
+  --focus: var(--accent);
+  --action-bg: #111111;
+  --action-hover: #000000;
+  --action-ink: #ffffff;
+  --brand-bg: var(--accent);
+  --brand-ink: var(--accent-ink);
+  --profile-mark: var(--soft);
+  --danger: #b3261e;
+  --danger-bg: #fbecea;
+  --danger-border: #efc2bd;
+  --notice-bg: #faf3e0;
+  --notice-border: #e6d3ad;
+  --success: #1b7a55;
+  --overlay-shadow: 0 0 0 1px rgb(0 0 0 / 6%), 0 24px 70px rgb(0 0 0 / 20%);
+  --menu-shadow: 0 0 0 1px rgb(0 0 0 / 10%), 0 6px 22px rgb(0 0 0 / 14%);
+  --backdrop: rgb(17 17 17 / 36%);
+  --editor-bg: var(--paper);
+  --editor-selection: rgb(218 41 28 / 16%);
+  --editor-search-match: rgb(218 41 28 / 10%);
+  --editor-search-current: rgb(218 41 28 / 26%);
+  --scrollbar-thumb: #bdbdbd;
+  --scrollbar-track: var(--paper);
+}
+/* Chinese context: double quotes, dashes and the ellipsis take the Chinese font's full-width forms. */
+:lang(zh) {
+  --latin: 'Inter Han';
+}
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  /* Night material: OLED black, warm white ink, champagne. */
+  --paper: #000000;
+  --soft: #0e0e0e;
+  --raise: #161616;
+  --hover: rgb(255 255 255 / 6%);
+  --selected: rgb(255 255 255 / 10%);
+  --ink: #edebe6;
+  --muted: #8e8e8a;
+  --border: rgb(255 255 255 / 10%);
+  --border-subtle: rgb(255 255 255 / 6%);
+  --control-border: rgb(255 255 255 / 30%);
+  --accent: #d2b676;
+  --accent-dark: #dcc48c;
+  --accent-hover: #e2cf9d;
+  --accent-ink: #111111;
+  --accent-soft: rgb(210 182 118 / 14%);
+  --accent-border: rgb(210 182 118 / 45%);
+  --action-bg: var(--accent);
+  --action-hover: var(--accent-hover);
+  --action-ink: var(--accent-ink);
+  --danger: #ff8a7a;
+  --danger-bg: #2a1714;
+  --danger-border: #6e3a32;
+  --notice-bg: #241e12;
+  --notice-border: #5c4a26;
+  --success: #8fd3a8;
+  --overlay-shadow: 0 0 0 1px rgb(255 255 255 / 10%), 0 24px 70px rgb(0 0 0 / 80%);
+  --menu-shadow: 0 0 0 1px rgb(255 255 255 / 12%), 0 6px 22px rgb(0 0 0 / 70%);
+  --backdrop: rgb(0 0 0 / 64%);
+  --editor-selection: rgb(210 182 118 / 22%);
+  --editor-search-match: rgb(210 182 118 / 12%);
+  --editor-search-current: rgb(210 182 118 / 28%);
+  --scrollbar-thumb: #3a3a3a;
+}

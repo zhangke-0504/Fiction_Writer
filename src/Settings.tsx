@@ -1,7 +1,6 @@
 import { useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import type { CheckResult, ModelProfile, ProviderId } from '../shared/contracts';
 import { providerPresets, requiresProviderKey, type PresetProviderId } from '../shared/model-providers';
-import wechatPayQr from './assets/about/wechat-pay.png';
 import claudeLogo from './assets/providers/claude.svg?no-inline';
 import deepseekLogo from './assets/providers/deepseek.svg?no-inline';
 import geminiLogo from './assets/providers/gemini.png';
@@ -131,7 +130,6 @@ export function Settings({
             {shell.aboutParagraphs.map((paragraph) => (
               <p key={paragraph}>{paragraph}</p>
             ))}
-            <img className="settings-about-qr" src={wechatPayQr} alt={shell.aboutPaymentQrAlt} />
           </div>
         )}
       </section>
@@ -254,7 +252,6 @@ function ModelSettings({ profiles, refresh }: { profiles: ModelProfile[]; refres
     <div className="settings-page page-container">
       <div className="page-heading">
         <div>
-          <p className="eyebrow">FICTION WRITER / {actions.settings}</p>
           <h1>{actions.modelConfiguration}</h1>
           <p className="muted">{shell.modelsDescription}</p>
         </div>

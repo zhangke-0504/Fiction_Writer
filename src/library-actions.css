@@ -10,7 +10,7 @@
 
 .book-actions-trigger {
   flex: none;
-  font-size: 20px;
+  font-size: var(--text-lg);
   line-height: 1;
 }
 
@@ -28,10 +28,10 @@
   margin-block: 4px;
   padding: 4px;
   color: var(--ink);
-  background: var(--paper);
+  background: var(--raise);
   border: 1px solid var(--border);
-  border-radius: 8px;
-  box-shadow: 0 6px 22px var(--overlay-shadow);
+  border-radius: var(--radius-overlay);
+  box-shadow: var(--menu-shadow);
 }
 
 .book-actions-menu:popover-open {

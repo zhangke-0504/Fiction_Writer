@@ -6,6 +6,7 @@ import remarkGfm from 'remark-gfm';
 import { useLanguage } from './i18n';
 import { MarkdownEditor } from './MarkdownEditor';
 import { connectMarkdownScroll } from './markdown-scroll';
+import { textLang } from './script-language';
 import type { MarkdownMode } from './workspace-layout';
 import './markdown-workspace.css';
 
@@ -106,7 +107,7 @@ export function MarkdownWorkspace({
         aria-label={workspace.markdownPreview}
         tabIndex={0}
       >
-        <div className="markdown-preview-body">
+        <div className="markdown-preview-body" lang={textLang(previewValue)}>
           {mode !== 'source' && <MarkdownContent value={previewValue} />}
         </div>
       </div>
