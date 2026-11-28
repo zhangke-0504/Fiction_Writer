@@ -1,10 +1,11 @@
 import { noDiagnostic } from '../../shared/diagnostics.js';
 import { classified, elapsed, safeReporter } from '../diagnostics/trace.js';
+import { FeedbackError } from '../feedback.js';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 
-export class CommandStopError extends Error {
+export class CommandStopError extends FeedbackError {
   override name = 'CommandStopError';
 }
 const shellEnvNames =
@@ -78,11 +79,13 @@ export async function runCommand(
           process.kill(-pid, 'SIGKILL');
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ESRCH')
-            throw new CommandStopError('无法停止命令进程组');
+            throw new CommandStopError('无法停止命令进程组', { id: 'commandGroupStopFailed' });
         }
       } else {
         if (child.exitCode !== null || child.signalCode !== null)
-          throw new CommandStopError('命令主进程已退出，无法确认其子进程已停止');
+          throw new CommandStopError('命令主进程已退出，无法确认其子进程已停止', {
+            id: 'commandMainExited',
+          });
         await new Promise<void>((resolve, reject) => {
           const kill = spawn(
             join(env.SystemRoot ?? env.SYSTEMROOT ?? 'C:\\Windows', 'System32', 'taskkill.exe'),
@@ -91,16 +94,19 @@ export async function runCommand(
           );
           const timer = setTimeout(() => {
             kill.kill();
-            reject(new CommandStopError('停止命令进程树超时'));
+            reject(new CommandStopError('停止命令进程树超时', { id: 'commandTreeStopTimeout' }));
           }, 5000);
           kill.once('error', () => {
             clearTimeout(timer);
-            reject(new CommandStopError('无法执行命令进程树清理'));
+            reject(new CommandStopError('无法执行命令进程树清理', { id: 'commandTreeCleanupFailed' }));
           });
           kill.once('exit', (code) => {
             clearTimeout(timer);
             if (code === 0) resolve();
-            else reject(new CommandStopError('无法确认命令进程树已停止'));
+            else
+              reject(
+                new CommandStopError('无法确认命令进程树已停止', { id: 'commandTreeStopUnverified' }),
+              );
           });
         });
       }
@@ -113,7 +119,10 @@ export async function runCommand(
     rejectStop = reject;
   });
   const stop = () => {
-    drainTimer ??= setTimeout(() => rejectStop(new CommandStopError('进程终止后输出未关闭')), 8000);
+    drainTimer ??= setTimeout(
+      () => rejectStop(new CommandStopError('进程终止后输出未关闭', { id: 'commandOutputOpen' })),
+      8000,
+    );
     void terminate().catch(rejectStop);
   };
   const timer = setTimeout(() => {

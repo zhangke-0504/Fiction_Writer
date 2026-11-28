@@ -160,7 +160,7 @@ test('new editor sessions isolate book memory and diagnostics match actual reque
     const { books } = await rpc<LibraryView>(page, 'library.list');
     const panel = page.getByRole('complementary', { name: 'AI 面板' });
     const open = async (id: string) => {
-      const buttons = page.getByRole('button', { name: `编辑 ${bookTitle}`, exact: true });
+      const buttons = page.getByRole('button', { name: `${bookTitle}`, exact: true });
       await expect(buttons).toHaveCount(2);
       await buttons.nth(books.findIndex((book) => book.id === id)).click();
       await page.keyboard.press('Control+Alt+i');

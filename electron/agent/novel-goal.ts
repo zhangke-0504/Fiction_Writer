@@ -1,4 +1,5 @@
 import type { ChatLine, DocRef, Manuscript } from '../../shared/contracts.js';
+import type { DiagnosticFeedback, FeedbackDetail, GoalAssetKind } from '../../shared/feedback.js';
 import { docKey, isId } from '../documents.js';
 import { chapterAssetRequirements } from './chapter-context.js';
 import { clueAnchors, hasStoryDescription } from './story-notes.js';
@@ -75,7 +76,15 @@ export function readNovelTask(input: unknown, messages: ChatLine[]): NovelTaskSt
 }
 
 export function inspectNovelGoal(
-  { documents, diagnostics }: { documents: Manuscript[]; diagnostics: string[] },
+  {
+    documents,
+    diagnostics,
+    diagnosticFeedback,
+  }: {
+    documents: Manuscript[];
+    diagnostics: string[];
+    diagnosticFeedback?: (DiagnosticFeedback | null)[];
+  },
   chapterIds: readonly string[],
   rejectedReferences: readonly string[] = [],
   knownCatalog: readonly string[] = [],
@@ -97,7 +106,8 @@ export function inspectNovelGoal(
     new Set(chapters.map((doc) => doc.fields.order)).size !== chapters.length;
   const firstUnwritten = chapterIds.find((id) => !byId.get(id)?.body.trim());
   const unwritten = chapterIds.filter((id) => !byId.get(id)?.body.trim());
-  const missingAssets: string[] = [];
+  const missingAssets: string[] = [],
+    essentials: GoalAssetKind[] = [];
   const documentMap = new Map(documents.map((doc) => [docKey(doc), doc]));
   const targeted = new Map<string, DocRef>(requiredAssets.map((row) => [docKey(row), row]));
   const requirements = chapterAssetRequirements(documents);
@@ -128,19 +138,25 @@ export function inspectNovelGoal(
     const doc = documentMap.get(docKey(ref));
     return !doc || (ref.type === 'clue' ? !validClue(doc) : !hasStoryDescription(doc.body));
   });
-  if (!documents.some((doc) => doc.type === 'outline' && doc.body.trim()))
+  if (!documents.some((doc) => doc.type === 'outline' && doc.body.trim())) {
     missingAssets.push('全书大纲');
-  if (!documents.some((doc) => doc.type === 'subject' && hasStoryDescription(doc.body)))
+    essentials.push('outline');
+  }
+  if (!documents.some((doc) => doc.type === 'subject' && hasStoryDescription(doc.body))) {
     missingAssets.push('带说明的主体');
-  if (!documents.some((doc) => doc.type === 'clue' && validClue(doc)))
+    essentials.push('subjectDescription');
+  }
+  if (!documents.some((doc) => doc.type === 'clue' && validClue(doc))) {
     missingAssets.push('有说明且关联埋设与回收章节的伏笔');
+    essentials.push('cluePlacement');
+  }
   if (missingAssetRefs.length)
     missingAssets.push(
       `需补说明或有效关联：${missingAssetRefs.slice(0, 12).map(docKey).join('、')}${missingAssetRefs.length > 12 ? ` 等 ${missingAssetRefs.length} 项` : ''}`,
     );
   const catalogReady = !catalogConflict && !missingChapters.length && !diagnostics.length;
   const ready = catalogReady && !missingAssets.length && !rejectedReferences.length;
-  return {
+  const result = {
     chapterIds,
     done: chapterIds.length - unwritten.length,
     total: chapterIds.length,
@@ -158,16 +174,82 @@ export function inspectNovelGoal(
     ready,
     complete: ready && !unwritten.length,
   };
+  const feedback = {
+    firstDiagnostic: diagnosticFeedback?.[0],
+    essentials,
+    references: missingAssetRefs.slice(0, 12).map(docKey),
+    count: missingAssetRefs.length,
+  };
+  // Keep the model-facing goal result unchanged. This metadata is only used for UI feedback.
+  return Object.defineProperty(result, 'feedback', { value: feedback }) as typeof result & {
+    feedback?: typeof feedback;
+  };
 }
 export type NovelCheck = ReturnType<typeof inspectNovelGoal>;
 export function goalProblem(check: NovelCheck) {
-  if (check.removedFromCatalog.length)
-    return `原目录中的章节已缺失或无法读取：${check.removedFromCatalog.slice(0, 4).join('、')}，请先核对现稿。`;
-  if (check.catalogConflict) return '现有章节顺序、数量或 ID 与目标不一致，请先核对目录。';
-  if (check.diagnostics.length) return `请先修正作品：${check.diagnostics[0]}`;
-  if (check.rejectedReferences.length)
-    return `这些资料的引用仍待修正：${check.rejectedReferences.slice(0, 4).join('、')}`;
-  if (check.missingChapters.length) return '目录中缺少：' + check.missingChapters.slice(0, 4).join('、');
-  if (check.missingAssets.length) return `缺少：${check.missingAssets.join('、')}`;
-  return check.firstUnwritten ? `下一空白章：${check.firstUnwritten}` : undefined;
+  return goalProblemDetail(check)?.text;
+}
+
+export function goalProblemDetail(check: NovelCheck): FeedbackDetail | undefined {
+  if (check.removedFromCatalog.length) {
+    const chapters = check.removedFromCatalog.slice(0, 4);
+    return {
+      text: `原目录中的章节已缺失或无法读取：${chapters.join('、')}，请先核对现稿。`,
+      feedback: { id: 'goalCatalogChaptersMissing', params: { chapters } },
+    };
+  }
+  if (check.catalogConflict)
+    return {
+      text: '现有章节顺序、数量或 ID 与目标不一致，请先核对目录。',
+      feedback: { id: 'goalCatalogConflict' },
+    };
+  if (check.diagnostics.length)
+    return {
+      text: `请先修正作品：${check.diagnostics[0]}`,
+      feedback: {
+        id: 'goalRepairNovel',
+        params: {
+          diagnostic: {
+            text: check.diagnostics[0],
+            feedback: check.feedback?.firstDiagnostic?.feedback,
+          },
+          scope: check.feedback?.firstDiagnostic?.scope,
+        },
+      },
+    };
+  if (check.rejectedReferences.length) {
+    const references = check.rejectedReferences.slice(0, 4);
+    return {
+      text: `这些资料的引用仍待修正：${references.join('、')}`,
+      feedback: { id: 'goalRepairReferences', params: { references } },
+    };
+  }
+  if (check.missingChapters.length) {
+    const chapters = check.missingChapters.slice(0, 4);
+    return {
+      text: '目录中缺少：' + chapters.join('、'),
+      feedback: { id: 'goalChaptersMissing', params: { chapters } },
+    };
+  }
+  if (check.missingAssets.length) {
+    const details = check.feedback;
+    return {
+      text: `缺少：${check.missingAssets.join('、')}`,
+      feedback: details
+        ? {
+            id: 'goalAssetsMissing',
+            params: {
+              essentials: details.essentials,
+              references: details.references,
+              count: details.count,
+            },
+          }
+        : undefined,
+    };
+  }
+  if (check.firstUnwritten)
+    return {
+      text: `下一空白章：${check.firstUnwritten}`,
+      feedback: { id: 'goalNextBlankChapter', params: { chapter: check.firstUnwritten } },
+    };
 }

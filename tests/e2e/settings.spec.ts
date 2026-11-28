@@ -112,7 +112,7 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     });
     const unrelated = await request<Session>('session.create', { cwd: dir });
     const enter = async (title: string) => {
-      await page.getByRole('button', { name: `编辑 ${title}`, exact: true }).click();
+      await page.getByRole('button', { name: `${title}`, exact: true }).click();
       await page.getByRole('button', { name: 'AI', exact: true }).click();
       return page.getByRole('complementary', { name: 'AI 面板' });
     };

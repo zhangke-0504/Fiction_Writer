@@ -1,3 +1,5 @@
+import type { DiagnosticFeedback, FeedbackMessage } from './feedback.js';
+
 export type DocType = 'book' | 'outline' | 'subject' | 'clue' | 'chapter';
 export type SubjectKind = 'character' | 'item' | 'scene';
 export interface Fields {
@@ -39,10 +41,12 @@ export interface BookSummary {
 export interface BookView {
   documents: DocSummary[];
   diagnostics: string[];
+  diagnosticFeedback?: (DiagnosticFeedback | null)[];
 }
 export interface LibraryView {
   books: BookSummary[];
   diagnostics: string[];
+  diagnosticFeedback?: (DiagnosticFeedback | null)[];
 }
 export type Change =
   | (DocRef & { expect: string | null; fields: Fields; body: string })
@@ -66,6 +70,7 @@ export interface WriteReport {
   invalidReferences?: InvalidReference[];
   reason?: string;
   error?: string;
+  errorFeedback?: FeedbackMessage;
 }
 export type Protocol = 'chat' | 'responses' | 'messages';
 export type Effort = 'low' | 'medium' | 'high';
@@ -88,6 +93,13 @@ export interface ModelProfile {
   protocol: Protocol;
   providerId?: ProviderId;
   capabilities?: ModelCapabilities;
+}
+export interface CheckResult {
+  connection: boolean;
+  tools: boolean;
+  issue?: string;
+  issueFeedback?: FeedbackMessage;
+  kind?: 'auth' | 'network' | 'protocol' | 'timeout';
 }
 export interface Target {
   cwd: string;
@@ -117,7 +129,12 @@ export interface LocalWritingProgress {
   omitted: number;
 }
 export interface WorkProgress {
-  whole?: { chapters?: { done: number; total: number }; complete: boolean; message?: string };
+  whole?: {
+    chapters?: { done: number; total: number };
+    complete: boolean;
+    message?: string;
+    messageFeedback?: FeedbackMessage;
+  };
   local?: LocalWritingProgress;
   step: string;
   done: number;
@@ -131,6 +148,7 @@ export interface RunInfo {
   id: string;
   status: RunStatus;
   error?: string;
+  errorFeedback?: FeedbackMessage;
   effort?: Effort | 'default';
   taskOutcome?: TaskOutcome;
   preview?: ChapterPreview;

@@ -94,17 +94,37 @@ test('library pages fit the window and preserve search and navigation through da
     }
     expect(pages.flat()).toEqual(expected);
     expect(pages.length).toBeGreaterThan(1);
-    await expect(button(page, `编辑 ${longTitle}`)).toBeInViewport({ ratio: 1 });
+    const lastActions = button(page, `${longTitle} 的操作`);
+    const menu = page.getByRole('menu', { name: `${longTitle} 的操作`, exact: true });
+    const items = menu.getByRole('menuitem');
+    await expect(lastActions).toBeInViewport({ ratio: 1 });
+    await lastActions.press('Enter');
+    await expect(menu).toBeInViewport({ ratio: 1 });
+    await expect(items).toHaveText(['编辑', '删除', '打开本地目录']);
+    await expect(items.first()).toBeFocused();
+    await page.keyboard.press('ArrowUp');
+    await expect(items.last()).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(menu).toBeHidden();
+    await expect(lastActions).toBeFocused();
+
+    await lastActions.click();
+    await expect(menu).toBeVisible();
+    await query.click();
+    await expect(menu).toBeHidden();
 
     const pageNumber = pagination.locator('[aria-live]');
     const lastPage = await pageNumber.innerText();
-    await button(page, `编辑 ${longTitle}`).click();
+    await lastActions.click();
+    await items.first().click();
     await button(page, '返回书库').click();
     await expect(query).toHaveValue('Paged');
     await expect(pageNumber).toHaveText(lastPage);
-    await expect(button(page, `编辑 ${longTitle}`)).toBeInViewport({ ratio: 1 });
+    await expect(lastActions).toBeInViewport({ ratio: 1 });
 
+    await lastActions.click();
     await query.fill('Paged 01');
+    await expect(menu).toBeHidden();
     await expect(titles).toHaveText(['Paged 01']);
     await expect(pagination).toHaveCount(0);
     await query.fill('仅出现在题材');
@@ -117,18 +137,80 @@ test('library pages fit the window and preserve search and navigation through da
     await page.getByLabel('简介').fill('定位到新作品的页面。');
     await button(page, '创建小说').click();
     await expect(query).toHaveValue('');
-    await expect(button(page, `编辑 ${createdTitle}`)).toBeInViewport({ ratio: 1 });
+    await expect(button(page, `${createdTitle} 的操作`)).toBeInViewport({ ratio: 1 });
 
     await expect(next).toBeDisabled();
     const lastPageTitles = await currentTitles();
     const previousFirstTitle = expected[expected.length + 1 - lastPageTitles.length - pages[0].length];
     for (const title of lastPageTitles) {
-      const remove = button(page, `删除 ${title}`);
-      await remove.click();
-      await expect(remove).toHaveCount(0);
+      const actions = button(page, `${title} 的操作`);
+      await actions.click();
+      await page.getByRole('menuitem', { name: '删除', exact: true }).click();
+      await expect(actions).toHaveCount(0);
     }
     await expect(next).toBeDisabled();
     await expect(titles.first()).toHaveText(previousFirstTitle);
+    await expectRowsToFit(page);
+  } finally {
+    await app.close();
+  }
+});
+
+test('the list uses the footer height when the last complete row fits without pagination', async ({}, info) => {
+  const app = await electron.launch({
+    args: ['.'],
+    env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: info.outputPath('app'), FW_E2E_SHOW_WINDOW: '0' },
+  });
+  try {
+    const page = await app.firstWindow();
+    const win = await app.browserWindow(page);
+    await expect(page.getByRole('heading', { name: '还没有小说' })).toBeVisible();
+    const { capacity, height } = await page.locator('.library-list').evaluate((list) => {
+      const style = getComputedStyle(list);
+      const row = Number.parseFloat(style.getPropertyValue('--book-row-height'));
+      const available =
+        list.getBoundingClientRect().height -
+        Number.parseFloat(style.borderTopWidth) -
+        Number.parseFloat(style.borderBottomWidth);
+      const capacity = Math.floor(available / row);
+      return { capacity, height: Math.ceil(innerHeight - available + capacity * row + 4) };
+    });
+    expect(capacity).toBeGreaterThan(1);
+    await win.evaluate(
+      (window, height) => window.setContentSize(window.getContentSize()[0], height),
+      height,
+    );
+    await expect.poll(() => page.evaluate(() => innerHeight)).toBe(height);
+
+    const add = (titles: string[]) =>
+      page.evaluate(async (titles) => {
+        for (const title of titles)
+          await window.fw.request('book.create', { title, summary: '分页边界' });
+      }, titles);
+    const titles = page.locator('.book-title');
+    const footer = page.locator('.library-foot');
+    await add(Array.from({ length: capacity }, (_, index) => `Threshold ${index + 1}`));
+    await page.reload();
+    await expect(titles).toHaveCount(capacity);
+    await expect(footer).toHaveCount(0);
+    await expect(page.getByText('作品以 Markdown 保存在本机')).toHaveCount(0);
+    await expectRowsToFit(page);
+    const lastActions = page.locator('.book-actions-trigger').last();
+    await lastActions.click();
+    const menu = page.getByRole('menu');
+    await expect(menu).toBeInViewport({ ratio: 1 });
+    const menuBounds = (await menu.boundingBox())!;
+    expect(menuBounds.y + menuBounds.height).toBeLessThan((await lastActions.boundingBox())!.y);
+    await page.keyboard.press('Escape');
+
+    await add(['Zeta overflow']);
+    await page.reload();
+    await expect(button(page, '下一页')).toBeEnabled();
+    await expect(titles).toHaveCount(capacity - 1);
+    await expectRowsToFit(page);
+    await page.getByRole('textbox', { name: '搜索书库' }).fill('Threshold');
+    await expect(titles).toHaveCount(capacity);
+    await expect(footer).toHaveCount(0);
     await expectRowsToFit(page);
   } finally {
     await app.close();

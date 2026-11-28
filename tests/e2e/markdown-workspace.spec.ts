@@ -67,7 +67,7 @@ async function seedBook(page: Page, outlineBody = '# 原始大纲') {
   const report = await rpc<WriteReport>(page, 'book.changes.write', { bookId, changes });
   expect(report.error).toBeUndefined();
   expect(report.committed).toHaveLength(changes.length);
-  await button(page, `编辑 ${bookTitle}`).click();
+  await button(page, `${bookTitle}`).click();
   return bookId;
 }
 
@@ -81,6 +81,85 @@ async function openDocument(page: Page, doc: DocRef) {
   if (doc.type === 'clue') await page.getByRole('button', { name: new RegExp(`^${clueName}`) }).click();
   await expect(mode(page, '源码')).toBeVisible();
 }
+
+test('the writing interface changes language while manuscript and linked names stay intact', async ({}, info) => {
+  const root = info.outputPath('app');
+  const { app, page } = await launchWide(root);
+  try {
+    const bookId = await seedBook(page);
+    const directory = join(root, 'library', bookId);
+    const files = [
+      'book.md',
+      'outline.md',
+      join('chapters', `${chapter.id}.md`),
+      join('subjects', `${subject.id}.md`),
+      join('foreshadowing', `${clue.id}.md`),
+    ];
+    const manuscriptFiles = () => Promise.all(files.map((file) => readFile(join(directory, file))));
+    const before = await manuscriptFiles();
+
+    await button(page, '设置').click();
+    await button(page, '语言').click();
+    await button(page, 'English').click();
+    await button(page, 'Library').click();
+    await button(page, bookTitle).click();
+    const novelTitle = page.getByLabel('Novel title');
+    await expect(novelTitle).toHaveValue(bookTitle);
+    await expect(page.getByLabel('Synopsis')).toHaveValue('测试稿件的简介。');
+    await expect(page.getByLabel('Search chapters')).toBeVisible();
+    await novelTitle.fill(' ');
+    await button(page, 'Save Book Details').click();
+    await expect(page.getByRole('alert')).toHaveText('Enter a novel title and synopsis.');
+    await novelTitle.fill(bookTitle);
+
+    await button(page, 'Subjects').click();
+    await expect(page.getByRole('heading', { name: 'Items', exact: true })).toBeVisible();
+    await expect(button(page, subjectName)).toBeVisible();
+    await button(page, 'New Subject').click();
+    const form = page.getByRole('dialog', { name: 'New Subject' });
+    await expect(form.getByLabel('Subject type')).toBeVisible();
+    await expect(form.getByRole('option', { name: 'Item', exact: true })).toBeAttached();
+    await form.getByRole('button', { name: 'Cancel', exact: true }).click();
+
+    await button(page, 'Clues').click();
+    const clueCard = page.getByRole('button', { name: new RegExp(`^${clueName}\\s*Payoff set$`) });
+    await clueCard.click();
+    const relations = page.getByRole('region', { name: 'Clue relationships' });
+    await expect(relations).toContainText('Related subjects');
+    await expect(relations).toContainText(subjectName);
+    await expect(relations).toContainText(chapterTitle);
+    await expect(relations).toContainText(nextChapterTitle);
+
+    await button(page, chapterTitle).click();
+    const editor = page.getByLabel('Markdown editor', { exact: true });
+    const rendered = page.getByRole('region', { name: 'Markdown preview' });
+    await expect(rendered.getByRole('heading', { name: '原稿标题' })).toBeVisible();
+    await expect(editor).toContainText('海雾尚未散去。');
+    await expect(page.getByText(`${Array.from(chapterBody).length} characters`)).toBeVisible();
+    await expect(page.getByText('Saved', { exact: true })).toBeVisible();
+    await expect(page.locator('.cm-foldGutter span[title="Fold line"]').first()).toBeVisible();
+    await editor.focus();
+    await editor.press('Control+f');
+    await expect(page.getByRole('textbox', { name: 'Find', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'next', exact: true })).toBeVisible();
+
+    await button(page, 'Settings').click();
+    await button(page, 'Language').click();
+    await button(page, '简体中文').click();
+    await button(page, '书库').click();
+    await button(page, bookTitle).click();
+    await openDocument(page, chapter);
+    await expect(previewHeading(page, '原稿标题')).toBeVisible();
+    await expect(page.locator('.cm-foldGutter span[title="折叠行"]').first()).toBeVisible();
+    await source(page).focus();
+    await source(page).press('Control+f');
+    await expect(page.getByRole('textbox', { name: '查找', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: '下一个', exact: true })).toBeVisible();
+    expect(await manuscriptFiles()).toEqual(before);
+  } finally {
+    await app.close();
+  }
+});
 
 test('all four documents share modes and live drafts while restart restores only the mode', async ({}, info) => {
   test.setTimeout(90_000);
@@ -136,7 +215,7 @@ test('all four documents share modes and live drafts while restart restores only
 
     await mode(page, '预览').click();
     await button(page, '返回书库').click();
-    await button(page, `编辑 ${bookTitle}`).click();
+    await button(page, `${bookTitle}`).click();
     for (const { ref, heading } of documents) {
       await openDocument(page, ref);
       await expect(previewHeading(page, heading)).toBeVisible();
@@ -148,7 +227,7 @@ test('all four documents share modes and live drafts while restart restores only
 
   const reopened = await launchWide(root);
   try {
-    await button(reopened.page, `编辑 ${bookTitle}`).click();
+    await button(reopened.page, `${bookTitle}`).click();
     await openDocument(reopened.page, chapter);
     await expect(source(reopened.page)).toBeHidden();
     await expect(previewHeading(reopened.page, '原稿标题')).toBeVisible();

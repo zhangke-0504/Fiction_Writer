@@ -3,14 +3,14 @@ import type { RuntimeView } from '../shared/contracts';
 import { api } from './bridge';
 import type { UiRefreshContext } from '../shared/diagnostics';
 import { startReload } from './diagnostics';
-import { errorMessage } from './ui';
+import { errorDetails, type DisplayFeedback } from './ui';
 
 /** Sequence gaps invalidate both the workspace projection and the run snapshot. */
 const emptyView: RuntimeView = { cursor: 0, sessions: [] };
 export function useRuntime(bookId: string | undefined) {
   const [loaded, setLoaded] = useState<{ bookId: string | undefined; view: RuntimeView }>();
   const [refresh, setRefresh] = useState<UiRefreshContext>({ reason: 'load' });
-  const [failure, setFailure] = useState<{ bookId: string | undefined; message: string }>();
+  const [failure, setFailure] = useState<{ bookId: string | undefined; error: DisplayFeedback }>();
   useEffect(() => {
     setLoaded(undefined);
     setFailure(undefined);
@@ -67,7 +67,7 @@ export function useRuntime(bookId: string | undefined) {
         } else reload?.finish('superseded');
       } catch (e) {
         reload?.finish(disposed || current !== epoch ? 'superseded' : 'failed');
-        if (!disposed && current === epoch) setFailure({ bookId, message: errorMessage(e) });
+        if (!disposed && current === epoch) setFailure({ bookId, error: errorDetails(e) });
       } finally {
         loading = false;
         if (needed) schedule();
@@ -135,6 +135,6 @@ export function useRuntime(bookId: string | undefined) {
     view: snapshot?.view ?? emptyView,
     ready: !!snapshot,
     refresh,
-    error: failure?.bookId === bookId ? failure?.message : undefined,
+    error: failure?.bookId === bookId ? failure?.error : undefined,
   };
 }

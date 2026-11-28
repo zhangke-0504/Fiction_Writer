@@ -1,0 +1,91 @@
+# Desktop Interface Preferences Specification
+
+## Purpose
+
+规范 Fiction Writer 的设置布局、主题和界面语言偏好。界面翻译随应用设置更新，作品内容与会话原文保留。
+
+## Requirements
+
+### Requirement: Settings categories and default page
+
+设置页 SHALL 左侧显示「模型配置」「语言」「主题」三个分类，右侧显示当前分类的内容。通过顶栏「设置」或 AI 侧栏的「前往设置」进入时 SHALL 选中「模型配置」。已在其他设置分类时再次点击顶栏「设置」也 SHALL 回到「模型配置」。
+
+模型配置页 SHALL 提供现有的已保存配置列表、供应商选择、配置编辑、保存和连接与工具测试。本次访问设置期间，分类切换 SHALL 保留模型表单中的未提交输入。内容超出视口时，右侧内容区 SHALL 独立滚动，左侧分类入口 SHALL 保持可达。
+
+#### Scenario: Open the default settings category from either entry
+
+- **WHEN** 用户通过顶栏「设置」或 AI 侧栏的「前往设置」进入设置，或在「语言」或「主题」页再次点击顶栏「设置」
+- **THEN** 左侧显示三个设置分类并选中「模型配置」，右侧显示模型配置内容
+
+#### Scenario: Retain a model form during category changes
+
+- **WHEN** 用户在模型配置表单中填入尚未保存的内容，切换到「语言」或「主题」，再回到「模型配置」
+- **THEN** 表单显示此前的未提交输入，用户仍可按原流程完成保存或测试已保存的配置
+
+#### Scenario: Reach a long settings form at the minimum window size
+
+- **WHEN** 用户在 760 × 540 的最小窗口中打开较长的模型配置表单
+- **THEN** 用户可在右侧内容区滚动到最后的字段和操作，左侧分类入口保持可达，窗口根文档保持固定
+
+### Requirement: Persistent light and dark themes
+
+「主题」页 SHALL 提供日间和夜间两种选择，且无本机偏好时 SHALL 默认日间。选中的主题 SHALL 即时应用于 Writer 窗口内的顶栏、书库、设置、写作区、对话框和 AI 侧栏，并覆盖 Markdown 源码编辑器的语法高亮、光标和选区，以及稿件和 AI 回复的 Markdown 预览。应用 SHALL 在本机保存主题选择，并在重启时恢复。Windows 原生界面 SHALL 沿用系统外观。
+
+#### Scenario: Apply the selected theme across Writer
+
+- **WHEN** 用户首次打开应用，再在「主题」页切换到夜间并访问书库、写作区和 AI 侧栏
+- **THEN** 应用最初显示日间主题，选中夜间后当前页面立即更新，后续页面、弹窗、编辑器高亮及预览均采用该主题，Windows 原生界面按系统外观显示
+
+#### Scenario: Restore the last theme on restart
+
+- **WHEN** 用户选中夜间、关闭并重新启动应用，再切回日间并重启
+- **THEN** 每次启动均恢复最近一次选中的主题，打开「主题」页可看到对应的选择
+
+### Requirement: Persistent and extensible interface language
+
+「语言」页 SHALL 从统一的语言注册表列出已支持语种，并使用各语种的自称。本次提供简体中文（`zh-CN`）和 English（`en`）。应用 SHALL 即时应用所选语言，包括窗口的语言和文字方向，保存到本机并在重启时恢复。缺少可识别的偏好时 SHALL 使用简体中文。
+
+Writer SHALL 通过新增注册项和完整的文案资源接入语种。设置选项、偏好校验和各业务界面 SHALL 使用同一语言来源。各语种 SHALL 覆盖共同的消息键及参数，并按其数字和单复数规则显示数量。
+
+#### Scenario: Apply the selected interface language
+
+- **WHEN** 用户首次打开应用并在「语言」页选择 English，再进入书库、写作区、模型配置及 AI 侧栏
+- **THEN** Writer 界面初始使用简体中文，切换后标题、操作、表单、提示和状态即时使用英文，读屏语言与当前界面一致
+
+#### Scenario: Restore the last interface language on restart
+
+- **WHEN** 用户选择 English、关闭并重新启动应用，再选择简体中文并重启
+- **THEN** 每次启动均恢复最近一次选中的界面语言，打开「语言」页可看到对应的选择
+
+#### Scenario: Recover from an unknown saved locale
+
+- **WHEN** 应用读到缺失或无法识别的已存语言代码
+- **THEN** 应用使用简体中文启动，并可在「语言」页选择任一已登记的语种
+
+#### Scenario: Register an additional language through resources
+
+- **WHEN** 开发者添加一个语种的注册信息和完整的文案资源
+- **THEN** 设置页自动列出该语种，现有的切换、偏好恢复和业务界面通过共同的消息键使用它
+
+### Requirement: Localize Writer interface messages by source
+
+Writer 窗口内由应用定义的文案 SHALL 随界面语言切换，覆盖标题、导航、按钮、菜单、表单标签和提示、弹窗、加载与空状态、错误与读取诊断，以及无障碍名称和提示。范围包括写作区的素材类型、伏笔回收状态、保存与编辑状态、字符计数、编辑器内建查找和折叠控件，以及 AI 侧栏的会话历史、角色标签、输入提示、运行和工具活动状态。Windows 原生界面的语言由操作系统管理。
+
+作品、章节、主体、伏笔、配置和作者会话标题，以及稿件、作者输入、模型回复和生成素材 SHALL 直接使用来源数据。Markdown 预览 SHALL 渲染原始稿件或回复。组合文案 SHALL 将这些值、工具名、路径和诊断编号作为参数呈现。确认由 Writer 提供的默认会话名称 SHALL 本地化。
+
+可识别的 Writer 后台消息和历史工具状态 SHALL 在显示时按当前语言呈现。外部系统和供应商详情、无法识别的历史记录 SHALL 原样显示。切换偏好时，保存的稿件和会话记录 SHALL 保留原始数据。
+
+#### Scenario: Localize fixed copy around Chinese story content
+
+- **WHEN** 用户在英文界面中查看一部带中文书名、章节、主体、伏笔、稿件和 AI 回复的小说
+- **THEN** 固定分组、伏笔回收标记、编辑状态、数量、搜索及输入提示和消息角色使用英文，名称、正文及回复按来源原文显示
+
+#### Scenario: Distinguish a default session title from author input
+
+- **WHEN** 英文会话历史同时有一个由 Writer 命名的默认空会话和一个首条作者消息为「新会话」的会话
+- **THEN** 默认标题显示英文，源自作者消息的标题显示「新会话」，搜索和操作提示使用各自的显示名称
+
+#### Scenario: Localize known history and errors with their original details
+
+- **WHEN** 用户切换语言并查看含已识别工具状态和旧版文本的会话，再遇到一条 Writer 提供的读取或连接错误
+- **THEN** 已知状态、计数及本地错误提示使用当前语言，工具名、来历不明的历史文本、外部错误详情及诊断编号按来源显示，原会话记录保留

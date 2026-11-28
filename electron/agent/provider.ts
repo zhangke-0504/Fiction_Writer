@@ -1,50 +1,64 @@
 import { randomUUID } from 'node:crypto';
 import { diagnosticScope, noDiagnostic, type ReportDiagnostic } from '../../shared/diagnostics.js';
 import { classified, elapsed, safeReporter } from '../diagnostics/trace.js';
-import type { Effort, ModelProfile } from '../../shared/contracts.js';
+import type { CheckResult, Effort, ModelProfile } from '../../shared/contracts.js';
+import type { FeedbackMessage } from '../../shared/feedback.js';
+import { FeedbackError } from '../feedback.js';
 import type { AssistantTurn, ModelProvider, ModelRequest, ToolCall, ToolSpec } from './model.js';
 import { contextOverflow, inputEstimate, planModelBudget } from './context-budget.js';
 import { isOfficialDeepSeek, savedCapabilities } from './provider-capabilities.js';
 import { ModelStreamReadError, sse } from './sse.js';
 
 const operation = { chat: '/chat/completions', responses: '/responses', messages: '/messages' } as const;
-export class ProviderError extends Error {
+export class ProviderError extends FeedbackError {
   constructor(
     message: string,
     readonly kind: 'auth' | 'network' | 'protocol' | 'timeout' = 'protocol',
     readonly detail?:
       'http_error' | 'malformed_stream' | 'incomplete_stream' | 'output_limit' | 'provider_error',
+    feedback?: FeedbackMessage,
   ) {
-    super(message);
+    super(message, feedback);
   }
 }
 /** The provider never exposes this batch to a tool executor. Only the outer loop can retry it. */
 export class MalformedMessagesArguments extends ProviderError {
   constructor() {
-    super('Messages 工具参数不是完整 JSON', 'protocol', 'malformed_stream');
+    super('Messages 工具参数不是完整 JSON', 'protocol', 'malformed_stream', {
+      id: 'messagesArgumentsMalformed',
+    });
   }
 }
 /** A closed Messages response whose provider explicitly ran out of output tokens. */
 export class MessagesOutputLimit extends ProviderError {
   constructor() {
-    super('Messages 输出达到模型长度上限，未取得完整结果', 'protocol', 'output_limit');
+    super('Messages 输出达到模型长度上限，未取得完整结果', 'protocol', 'output_limit', {
+      id: 'messagesOutputLimit',
+    });
   }
 }
 // A diagnostic distinction only: Chat deliberately keeps its existing failure/recovery behavior.
 export class ChatOutputLimit extends ProviderError {
   constructor() {
-    super('模型达到输出上限，未提交响应', 'protocol', 'incomplete_stream');
+    super('模型达到输出上限，未提交响应', 'protocol', 'incomplete_stream', { id: 'chatOutputLimit' });
   }
 }
-const error = (message: string, detail?: ProviderError['detail']) =>
-  new ProviderError(message, 'protocol', detail);
+const error = (message: string, feedback: FeedbackMessage, detail?: ProviderError['detail']) =>
+  new ProviderError(message, 'protocol', detail, feedback);
 function reply(text: string, calls: ToolCall[], native?: unknown): AssistantTurn {
   return { role: 'assistant', text, calls, native };
 }
 function failStatus(status: number) {
   if (status === 401 || status === 403)
-    return new ProviderError(`HTTP ${status}：鉴权失败，请核对 API Key 与访问权限`, 'auth');
-  return error(`HTTP ${status}：接口未接受请求，请核对地址、模型 ID 与协议`, 'http_error');
+    return new ProviderError(`HTTP ${status}：鉴权失败，请核对 API Key 与访问权限`, 'auth', undefined, {
+      id: 'providerHttpAuth',
+      params: { status },
+    });
+  return error(
+    `HTTP ${status}：接口未接受请求，请核对地址、模型 ID 与协议`,
+    { id: 'providerHttpFailed', params: { status } },
+    'http_error',
+  );
 }
 function rejectCalls(
   calls: readonly Pick<ToolCall, 'name'>[],
@@ -95,7 +109,11 @@ function assertCalls(calls: ToolCall[], request: ModelRequest, report: ReportDia
     )
   ) {
     rejectCalls(calls, request, report, 'invalid_call');
-    throw error('模型返回了无效或不完整的工具调用', 'malformed_stream');
+    throw error(
+      '模型返回了无效或不完整的工具调用',
+      { id: 'providerInvalidToolCall' },
+      'malformed_stream',
+    );
   }
 }
 function settings(profile: ModelProfile, effort: Effort) {
@@ -220,11 +238,12 @@ async function* stream(
     try {
       value = JSON.parse(frame.data);
     } catch {
-      throw error('模型返回无法解析的流式数据', 'malformed_stream');
+      throw error('模型返回无法解析的流式数据', { id: 'providerStreamUnparseable' }, 'malformed_stream');
     }
     if (value?.error || value?.type === 'error' || frame.type === 'error')
-      throw error('模型在流式响应中报告错误', 'provider_error');
-    if (!value || typeof value !== 'object') throw error('模型返回无效流式事件', 'malformed_stream');
+      throw error('模型在流式响应中报告错误', { id: 'providerStreamError' }, 'provider_error');
+    if (!value || typeof value !== 'object')
+      throw error('模型返回无效流式事件', { id: 'providerStreamEventInvalid' }, 'malformed_stream');
     yield { label: value.type ?? frame.type, value };
   }
 }
@@ -250,7 +269,7 @@ async function parseChat(
       if (typeof delta.reasoning_content === 'string') reasoning += delta.reasoning_content;
       for (const call of delta.tool_calls ?? []) {
         if (!Number.isInteger(call.index) || call.index < 0 || call.index >= 32)
-          throw error('工具调用索引无效');
+          throw error('工具调用索引无效', { id: 'providerToolIndexInvalid' });
         const current = calls.get(call.index) ?? { id: '', name: '', args: '' };
         if (call.id) current.id = call.id;
         if (call.function?.name) current.name += call.function.name;
@@ -266,9 +285,10 @@ async function parseChat(
   if (!['stop', 'tool_calls'].includes(stop)) {
     rejectCalls(ordered, request, report, 'incomplete_stream');
     if (stop === 'length') throw new ChatOutputLimit();
-    throw error('流式回复中断或未正常结束', 'incomplete_stream');
+    throw error('流式回复中断或未正常结束', { id: 'providerStreamInterrupted' }, 'incomplete_stream');
   }
-  if (stop === 'tool_calls' && !ordered.length) throw error('模型未传回工具调用', 'incomplete_stream');
+  if (stop === 'tool_calls' && !ordered.length)
+    throw error('模型未传回工具调用', { id: 'providerToolCallsMissing' }, 'incomplete_stream');
   assertCalls(ordered, request, report);
   return reply(text, ordered, reasoning || undefined);
 }
@@ -295,7 +315,11 @@ async function parseResponses(
         label === 'response.incomplete' ||
         label === 'response.cancelled'
       )
-        throw error('Responses 输出中断或未完成', 'incomplete_stream');
+        throw error(
+          'Responses 输出中断或未完成',
+          { id: 'responsesOutputIncomplete' },
+          'incomplete_stream',
+        );
       if (label === 'response.completed') {
         ended = true;
         output = Array.isArray(value.response?.output)
@@ -304,7 +328,8 @@ async function parseResponses(
         break;
       }
     }
-    if (!ended) throw error('Responses 流缺少完成事件', 'incomplete_stream');
+    if (!ended)
+      throw error('Responses 流缺少完成事件', { id: 'responsesCompletionMissing' }, 'incomplete_stream');
   } catch (cause) {
     const completedCalls = [...interim.values()].filter((item) => item?.type === 'function_call');
     rejectObservedCalls(cause, completedCalls, request, report);
@@ -349,7 +374,7 @@ async function parseMessages(
       }
       if (label === 'content_block_delta') {
         const block = blocks.get(value.index);
-        if (!block) throw error('Messages 内容块顺序无效');
+        if (!block) throw error('Messages 内容块顺序无效', { id: 'messagesBlockOrderInvalid' });
         const datum = value.delta ?? {};
         if (datum.type === 'text_delta' && typeof datum.text === 'string') {
           block.text = (block.text ?? '') + datum.text;
@@ -376,7 +401,11 @@ async function parseMessages(
     }
     if (closed && finish === 'max_tokens') throw new MessagesOutputLimit();
     if (!closed || !['end_turn', 'tool_use', 'stop_sequence'].includes(finish))
-      throw error('Messages 输出中断或缺少有效的结束状态', 'incomplete_stream');
+      throw error(
+        'Messages 输出中断或缺少有效的结束状态',
+        { id: 'messagesOutputIncomplete' },
+        'incomplete_stream',
+      );
   } catch (cause) {
     const completedCalls = [...completedToolBlocks]
       .map((index) => blocks.get(index))
@@ -527,6 +556,8 @@ export function createProvider(
           throw new ProviderError(
             signal.aborted ? '模型请求超时' : '连接模型失败（网络、证书或重定向）',
             signal.aborted ? 'timeout' : 'network',
+            undefined,
+            { id: signal.aborted ? 'providerRequestTimeout' : 'providerConnectionFailed' },
           );
         }
         httpStatus = response.status;
@@ -540,7 +571,7 @@ export function createProvider(
           !response.headers.get('content-type')?.toLowerCase().includes('text/event-stream')
         ) {
           await response.body?.cancel().catch(() => {});
-          throw error('接口没有返回 SSE 流，请核对协议');
+          throw error('接口没有返回 SSE 流，请核对协议', { id: 'providerStreamMissing' });
         }
         let pending = '';
         const display = (delta: string, final = false) => {
@@ -569,7 +600,7 @@ export function createProvider(
           request.signal.throwIfAborted();
           display('', true);
           if (JSON.stringify(result).includes(key))
-            throw error('模型返回了受保护的凭据信息，已拒绝写入');
+            throw error('模型返回了受保护的凭据信息，已拒绝写入', { id: 'providerCredentialExposed' });
           report('model.finished', {
             outcome: 'ok',
             httpStatus,
@@ -580,11 +611,20 @@ export function createProvider(
           return result;
         } catch (cause) {
           request.signal.throwIfAborted();
-          if (signal.aborted) throw new ProviderError('模型流超时', 'timeout');
+          if (signal.aborted)
+            throw new ProviderError('模型流超时', 'timeout', undefined, { id: 'providerStreamTimeout' });
           if (cause instanceof ProviderError) throw cause;
           if (cause instanceof ModelStreamReadError)
-            throw error('模型流读取失败或不符合所选协议', 'incomplete_stream');
-          throw error('模型流读取失败或不符合所选协议', 'malformed_stream');
+            throw error(
+              '模型流读取失败或不符合所选协议',
+              { id: 'providerStreamReadFailed' },
+              'incomplete_stream',
+            );
+          throw error(
+            '模型流读取失败或不符合所选协议',
+            { id: 'providerStreamReadFailed' },
+            'malformed_stream',
+          );
         }
       } catch (cause) {
         const reason = classified(cause, request.signal);
@@ -606,7 +646,7 @@ export async function checkProvider(
   key: string,
   signal: AbortSignal,
   diagnostic = noDiagnostic,
-) {
+): Promise<CheckResult> {
   const report = diagnosticScope(safeReporter(diagnostic), { lane: 'probe', profileRef: profile.id });
   const provider = createProvider(profile, key, 'high', 18_000);
   const system = 'You are a connectivity fixture. Follow the request using only fixture values.';
@@ -621,12 +661,21 @@ export async function checkProvider(
   };
   try {
     const initial = await provider.turn(request);
-    if (!initial.text.trim()) throw error('模型未返回文本');
+    if (!initial.text.trim()) throw error('模型未返回文本', { id: 'providerNoText' });
     report('probe.finished', { step: 'connection', outcome: 'ok' });
   } catch (cause) {
-    const e = cause instanceof ProviderError ? cause : error('连接测试未完成');
+    const e =
+      cause instanceof ProviderError
+        ? cause
+        : error('连接测试未完成', { id: 'providerProbeIncomplete' });
     report('probe.finished', { step: 'connection', outcome: 'failed', reason: classified(e, signal) });
-    return { connection: false, tools: false, issue: e.message, kind: e.kind };
+    return {
+      connection: false,
+      tools: false,
+      issue: e.message,
+      kind: e.kind,
+      ...(e.feedback && { issueFeedback: e.feedback }),
+    };
   }
   try {
     const tool: ToolSpec = {
@@ -645,22 +694,25 @@ export async function checkProvider(
       call?.name !== tool.name ||
       Object.keys(JSON.parse(call.args)).length !== 0
     )
-      throw error('模型未正确调用测试工具');
+      throw error('模型未正确调用测试工具', { id: 'providerProbeToolInvalid' });
     const result = await provider.turn({
       ...request,
       tools: [tool],
       history: [user, first, { role: 'tool', id: call.id, result: { ok: true, value: 'FW_TOOL_OK' } }],
     });
     if (!result.text.includes('FW_TOOL_OK') || result.calls.length)
-      throw error('模型未返回测试工具结果');
+      throw error('模型未返回测试工具结果', { id: 'providerProbeToolResultMissing' });
     report('probe.finished', { step: 'tools', outcome: 'ok' });
     return { connection: true, tools: true };
   } catch (cause) {
     report('probe.finished', { step: 'tools', outcome: 'failed', reason: classified(cause, signal) });
+    const feedback =
+      cause instanceof ProviderError ? cause.feedback : ({ id: 'providerProbeToolFailed' } as const);
     return {
       connection: true,
       tools: false,
       issue: cause instanceof ProviderError ? cause.message : '工具往返未通过',
+      ...(feedback && { issueFeedback: feedback }),
     };
   }
 }

@@ -349,7 +349,7 @@ for (const { label, request, approval, object } of variants)
       const book = (await rpc<BookView>(page, 'book.read', { bookId: id })).documents;
       const files = await Promise.all(scenes.map((n) => read(`chapters/${ch(n)}.md`)));
       await page.reload();
-      await page.getByRole('button', { name: '编辑 暗线确认', exact: true }).click();
+      await page.getByRole('button', { name: '暗线确认', exact: true }).click();
       await page.getByRole('button', { name: 'AI', exact: true }).click();
       const panel = page.getByRole('complementary', { name: 'AI 面板' });
       const send = async (s: string) => {

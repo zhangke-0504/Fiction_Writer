@@ -14,6 +14,8 @@ import type {
   ToolResult,
   WorkProgress,
 } from '../../shared/contracts.js';
+import type { FeedbackMessage } from '../../shared/feedback.js';
+import { FeedbackError, feedbackOf } from '../feedback.js';
 import { Journal } from '../journal.js';
 import { diagnosticScope, noDiagnostic, type ReportDiagnostic } from '../../shared/diagnostics.js';
 import { classified, DiagnosticFailure, elapsed, safeReporter } from '../diagnostics/trace.js';
@@ -52,7 +54,7 @@ export interface RunContext {
   text: (delta: string) => void;
   resetText?: () => void;
   line: (line: ChatLine) => Promise<void>;
-  uncertainStop?: (reason: string) => void;
+  uncertainStop?: (reason: string, feedback?: FeedbackMessage) => void;
   preview: (value?: ChapterPreview) => void;
   progress: (value: WorkProgress) => void;
   taskOutcome?: (value: NonNullable<RunInfo['taskOutcome']>) => void;
@@ -91,7 +93,7 @@ export class RunManager {
   private readonly active = new Map<string, Active>();
   private readonly reserved = new Set<string>();
   private readonly deleting = new Set<string>();
-  private readonly uncertain = new Map<string, string>();
+  private readonly uncertain = new Map<string, { reason: string; feedback?: FeedbackMessage }>();
   private readonly unavailable = new Set<string>();
   private readonly historyUpdates = new Map<string, Promise<void>>();
   private readonly creating = new Map<string, Set<Promise<Session>>>();
@@ -154,6 +156,7 @@ export class RunManager {
             preview: undefined,
             status: 'interrupted',
             error: '应用已退出或后台曾中断',
+            errorFeedback: { id: 'runRecoveredInterrupted' },
           };
           this.sessionTrace(state.session)('run.recovered', {
             runId: state.run.id,
@@ -206,7 +209,10 @@ export class RunManager {
   }
   async create(target: Target, label: string, report = this.diagnostic): Promise<Session> {
     const key = directoryKey(target.cwd);
-    if (this.unavailable.has(key)) throw new DiagnosticFailure('unavailable', '工作区不可用');
+    if (this.unavailable.has(key))
+      throw new DiagnosticFailure('unavailable', '工作区不可用', {
+        feedback: { id: 'runWorkspaceUnavailable' },
+      });
     const session: Session = { ...target, id: randomUUID(), label, updated: new Date().toISOString() };
     const view: SessionView = { session, messages: [], streaming: '' };
     const creation = (async () => {
@@ -242,7 +248,10 @@ export class RunManager {
   }
   get(id: string): SessionView {
     const view = this.states.get(id);
-    if (!view || this.deleting.has(id)) throw new DiagnosticFailure('missing', '会话不存在或正在删除');
+    if (!view || this.deleting.has(id))
+      throw new DiagnosticFailure('missing', '会话不存在或正在删除', {
+        feedback: { id: 'runSessionMissing' },
+      });
     return structuredClone(view);
   }
   start(
@@ -253,12 +262,21 @@ export class RunManager {
     report = this.diagnostic,
   ) {
     const view = this.states.get(id);
-    if (!view || this.deleting.has(id)) throw new DiagnosticFailure('missing', '会话不存在或正在删除');
+    if (!view || this.deleting.has(id))
+      throw new DiagnosticFailure('missing', '会话不存在或正在删除', {
+        feedback: { id: 'runSessionMissing' },
+      });
     const key = directoryKey(view.session.cwd);
     if (view.session.missing || this.unavailable.has(key))
-      throw new DiagnosticFailure('unavailable', '工作区不可用');
-    if (this.uncertain.has(id)) throw new Error(this.uncertain.get(id));
-    if (this.reserved.has(key)) throw new DiagnosticFailure('busy', '该工作区已有任务在运行');
+      throw new DiagnosticFailure('unavailable', '工作区不可用', {
+        feedback: { id: 'runWorkspaceUnavailable' },
+      });
+    const uncertain = this.uncertain.get(id);
+    if (uncertain) throw new FeedbackError(uncertain.reason, uncertain.feedback);
+    if (this.reserved.has(key))
+      throw new DiagnosticFailure('busy', '该工作区已有任务在运行', {
+        feedback: { id: 'runWorkspaceBusy' },
+      });
     const saved = this.novelTasks.get(id);
     const continuation: NovelContinuation | undefined = saved && {
       task: structuredClone(saved),
@@ -319,7 +337,9 @@ export class RunManager {
             const draft = readEditPlan(value);
             const basis = draft && readEditBasis(proposedBasis, draft);
             if (!draft || !basis || !view.session.bookId || authorLine === undefined)
-              throw new DiagnosticFailure('invalid_options', '无法记录不完整或未绑定作品的方案');
+              throw new DiagnosticFailure('invalid_options', '无法记录不完整或未绑定作品的方案', {
+                feedback: { id: 'runPlanInvalid' },
+              });
             stagedEdit = structuredClone({ plan: draft, basis });
           },
           recordEditCommit: async (proposalId, value) => {
@@ -327,7 +347,9 @@ export class RunManager {
             const commit =
               edit && proposalId === edit.proposal.id && readEditCommit(value, edit.proposal.plan);
             if (!commit || !edit)
-              throw new DiagnosticFailure('io_failure', '无法保存此方案的实际提交回执');
+              throw new DiagnosticFailure('io_failure', '无法保存此方案的实际提交回执', {
+                feedback: { id: 'runPlanReceiptSaveFailed' },
+              });
             await this.append(view, { editCommit: { proposalId, commit } });
             edit.commits.push(commit);
           },
@@ -340,7 +362,9 @@ export class RunManager {
               const old = this.checkpoints.get(id)?.through ?? 0;
               const checkpoint = readCheckpoint(value, view.messages.length - Number(!!prompt));
               if (!checkpoint || checkpoint.through <= old)
-                throw new DiagnosticFailure('context_limit', '无法保存会话压缩检查点');
+                throw new DiagnosticFailure('context_limit', '无法保存会话压缩检查点', {
+                  feedback: { id: 'runCompactionSaveFailed' },
+                });
               await this.append(view, { compaction: checkpoint });
               this.checkpoints.set(id, checkpoint);
             },
@@ -348,7 +372,9 @@ export class RunManager {
           recordTool: async (value) => {
             const receipt = readReceipt(value);
             if (!receipt || receipt.runId !== run.id)
-              throw new DiagnosticFailure('io_failure', '无法保存工具执行回执');
+              throw new DiagnosticFailure('io_failure', '无法保存工具执行回执', {
+                feedback: { id: 'runToolReceiptSaveFailed' },
+              });
             await this.append(view, { toolReceipt: receipt });
             this.rememberReceipt(id, receipt);
           },
@@ -356,14 +382,16 @@ export class RunManager {
             cancel.signal.throwIfAborted();
             const saved = value && readNovelTask(value, view.messages);
             if (!view.session.bookId || (value && !saved))
-              throw new DiagnosticFailure('novel_goal_conflict', '无法保存当前小说的续接信息');
+              throw new DiagnosticFailure('novel_goal_conflict', '无法保存当前小说的续接信息', {
+                feedback: { id: 'runNovelGoalSaveFailed' },
+              });
             await this.append(view, { novelTask: saved || null, run: { ...run, preview: undefined } });
             if (saved) this.novelTasks.set(id, saved);
             else this.novelTasks.delete(id);
           },
           line: pushLine,
-          uncertainStop: (reason) => {
-            this.uncertain.set(id, reason);
+          uncertainStop: (reason, feedback) => {
+            this.uncertain.set(id, { reason, feedback });
             cancel.abort();
           },
           text: (delta) => {
@@ -395,19 +423,24 @@ export class RunManager {
       } catch (e) {
         run.status = cancel.signal.aborted ? 'cancelled' : 'failed';
         reason = classified(e, cancel.signal);
-        if (!cancel.signal.aborted) run.error = e instanceof Error ? e.message : String(e);
+        if (!cancel.signal.aborted) {
+          run.error = e instanceof Error ? e.message : String(e);
+          run.errorFeedback = feedbackOf(e);
+        }
       } finally {
         if (run.status === 'cancelled') reason = 'cancelled';
         if (active.exiting) {
           reason = 'application_exit';
           run.status = 'interrupted';
           run.error = '应用退出，本轮未完成';
+          run.errorFeedback = { id: 'runExitedIncomplete' };
         }
         const uncertain = this.uncertain.get(id);
         if (uncertain) {
           reason = 'termination_uncertain';
           run.status = 'failed';
-          run.error = uncertain;
+          run.error = uncertain.reason;
+          run.errorFeedback = uncertain.feedback;
         }
         if (run.taskOutcome && (run.status === 'cancelled' || run.status === 'interrupted'))
           run.taskOutcome = run.status;
@@ -437,6 +470,7 @@ export class RunManager {
         } catch {
           run.status = 'failed';
           run.error = '无法保存会话状态';
+          run.errorFeedback = { id: 'runStateSaveFailed' };
           reason = 'io_failure';
         }
         trace('run.finished', {
@@ -473,10 +507,13 @@ export class RunManager {
       reason: uncertain ? 'termination_uncertain' : stopReason,
       elapsedMs: elapsed(started),
     });
-    if (uncertain) throw new DiagnosticFailure('termination_uncertain', uncertain);
+    if (uncertain)
+      throw new DiagnosticFailure('termination_uncertain', uncertain.reason, {
+        feedback: uncertain.feedback,
+      });
   }
   async remove(id: string, report = this.diagnostic) {
-    if (this.deleting.has(id)) throw new Error('会话正在删除');
+    if (this.deleting.has(id)) throw new FeedbackError('会话正在删除', { id: 'runSessionDeleting' });
     if (!this.states.has(id)) return;
     this.deleting.add(id);
     try {
@@ -501,7 +538,8 @@ export class RunManager {
   }
   async removeTarget(path: string, remove: () => Promise<void>, report = this.diagnostic) {
     const key = directoryKey(path);
-    if (this.unavailable.has(key)) throw new Error('工作区正在删除');
+    if (this.unavailable.has(key))
+      throw new FeedbackError('工作区正在删除', { id: 'runWorkspaceDeleting' });
     this.unavailable.add(key);
     try {
       await Promise.allSettled(this.creating.get(key) ?? []);

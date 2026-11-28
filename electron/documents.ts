@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { parser } from '@lezer/markdown';
 import { parse as yaml, stringify } from 'yaml';
 import type { DocRef, DocType, Fields, InvalidReference, Manuscript } from '../shared/contracts.js';
+import type { FeedbackDocumentField, FeedbackMessage } from '../shared/feedback.js';
+import { FeedbackError } from './feedback.js';
 
 export const itemFolders = { subject: 'subjects', clue: 'foreshadowing', chapter: 'chapters' } as const;
 export const kinds = ['character', 'item', 'scene'];
@@ -24,82 +26,122 @@ export function chapterPlacementFingerprint(documents: Manuscript[]) {
   );
 }
 
-export class WorkspaceError extends Error {
+export class WorkspaceError extends FeedbackError {
   constructor(
     message: string,
     public readonly code = 'workspace_error',
+    feedback?: FeedbackMessage,
   ) {
-    super(message);
+    super(message, feedback);
   }
 }
+const fieldName: Record<FeedbackDocumentField, string> = {
+  bookTitle: '小说名',
+  author: '作者',
+  genre: '题材',
+  style: '文风',
+  subjectName: '主体名称',
+  chapterTitle: '章节名',
+  beats: '情节点',
+  clueTitle: '伏笔名称',
+  relatedSubjects: '关联主体',
+};
 export function validateFields(type: DocType, fields: Fields, body: string) {
   if (!fields || typeof fields !== 'object' || Array.isArray(fields) || typeof body !== 'string')
-    throw new WorkspaceError('文档格式无效', 'validation');
-  if (Buffer.byteLength(body) > maxDocBytes) throw new WorkspaceError('文档超过 2 MB', 'validation');
-  const required = (value: unknown, name: string) => {
+    throw new WorkspaceError('文档格式无效', 'validation', { id: 'documentInvalidFormat' });
+  if (Buffer.byteLength(body) > maxDocBytes)
+    throw new WorkspaceError('文档超过 2 MB', 'validation', { id: 'documentTooLarge' });
+  const required = (value: unknown, field: FeedbackDocumentField) => {
     if (typeof value !== 'string' || !value.trim() || value.length > 500)
-      throw new WorkspaceError(`${name}必须是有效的非空文本`, 'validation');
+      throw new WorkspaceError(`${fieldName[field]}必须是有效的非空文本`, 'validation', {
+        id: 'documentFieldRequired',
+        params: { field },
+      });
   };
-  const optional = (value: unknown, name: string) => {
+  const optional = (value: unknown, field: FeedbackDocumentField) => {
     if (value !== undefined && typeof value !== 'string')
-      throw new WorkspaceError(`${name}必须是文本`, 'validation');
+      throw new WorkspaceError(`${fieldName[field]}必须是文本`, 'validation', {
+        id: 'documentFieldText',
+        params: { field },
+      });
   };
-  const ids = (value: unknown, name: string) => {
+  const ids = (value: unknown, field: FeedbackDocumentField) => {
     if (value !== undefined && (!Array.isArray(value) || value.length > 5000 || !value.every(isId)))
-      throw new WorkspaceError(`${name}必须是有效 ID 列表`, 'validation');
+      throw new WorkspaceError(`${fieldName[field]}必须是有效 ID 列表`, 'validation', {
+        id: 'documentFieldIdList',
+        params: { field },
+      });
   };
   if (type === 'book') {
-    required(fields.title, '小说名');
-    if (!body.trim()) throw new WorkspaceError('简介不能为空', 'validation');
-    optional(fields.author, '作者');
-    optional(fields.genre, '题材');
-    optional(fields.style, '文风');
+    required(fields.title, 'bookTitle');
+    if (!body.trim())
+      throw new WorkspaceError('简介不能为空', 'validation', { id: 'documentSummaryRequired' });
+    optional(fields.author, 'author');
+    optional(fields.genre, 'genre');
+    optional(fields.style, 'style');
   }
   if (type === 'subject') {
-    required(fields.name, '主体名称');
+    required(fields.name, 'subjectName');
     if (!kinds.includes(fields.kind ?? ''))
-      throw new WorkspaceError('主体类型须为人物、物品或场景', 'validation');
+      throw new WorkspaceError('主体类型须为人物、物品或场景', 'validation', {
+        id: 'documentSubjectKindInvalid',
+      });
   }
   if (type === 'chapter') {
-    required(fields.title, '章节名');
+    required(fields.title, 'chapterTitle');
     if (!Number.isSafeInteger(fields.order) || fields.order! < 1)
-      throw new WorkspaceError('章节顺序必须是正整数', 'validation');
-    ids(fields.beatIds, '情节点');
+      throw new WorkspaceError('章节顺序必须是正整数', 'validation', {
+        id: 'documentChapterOrderInvalid',
+      });
+    ids(fields.beatIds, 'beats');
   }
   if (type === 'clue') {
-    required(fields.title, '伏笔名称');
-    ids(fields.subjectIds, '关联主体');
+    required(fields.title, 'clueTitle');
+    ids(fields.subjectIds, 'relatedSubjects');
     for (const key of ['setupChapterId', 'payoffChapterId', 'setupBeatId', 'payoffBeatId'] as const)
       if (fields[key] !== undefined && !isId(fields[key]))
-        throw new WorkspaceError(`无效关联：${key}`, 'validation');
+        throw new WorkspaceError(`无效关联：${key}`, 'validation', {
+          id: 'documentInvalidLink',
+          params: { name: key },
+        });
     if ((fields.setupChapterId && fields.setupBeatId) || (fields.payoffChapterId && fields.payoffBeatId))
-      throw new WorkspaceError('埋设或回收点不能同时关联章节和待绑定情节点', 'validation');
+      throw new WorkspaceError('埋设或回收点不能同时关联章节和待绑定情节点', 'validation', {
+        id: 'documentCluePlacementConflict',
+      });
   }
 }
 export function parseDocument(ref: DocRef, bytes: Uint8Array): Manuscript {
-  if (bytes.byteLength > maxDocBytes + 24_000) throw new WorkspaceError('文档超过大小限制');
+  if (bytes.byteLength > maxDocBytes + 24_000)
+    throw new WorkspaceError('文档超过大小限制', undefined, { id: 'markdownTooLarge' });
   const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes),
     revision = digest(bytes);
   if (ref.type === 'outline') return { ...ref, fields: {}, body: text, revision };
   const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)([\s\S]*)$/.exec(text);
-  if (!match) throw new WorkspaceError('缺少或未闭合的 YAML frontmatter', 'invalid_frontmatter');
+  if (!match)
+    throw new WorkspaceError('缺少或未闭合的 YAML frontmatter', 'invalid_frontmatter', {
+      id: 'documentFrontmatterMissing',
+    });
   let fields: Fields;
   try {
     fields = yaml(match[1]) as Fields;
   } catch {
-    throw new WorkspaceError('无法解析 YAML frontmatter', 'invalid_frontmatter');
+    throw new WorkspaceError('无法解析 YAML frontmatter', 'invalid_frontmatter', {
+      id: 'documentFrontmatterInvalid',
+    });
   }
   const body = match[2];
   validateFields(ref.type, fields, body);
   if (fields.id !== undefined && fields.id !== ref.id)
-    throw new WorkspaceError('元数据 ID 与文件身份不同', 'invalid_frontmatter');
+    throw new WorkspaceError('元数据 ID 与文件身份不同', 'invalid_frontmatter', {
+      id: 'documentIdMismatch',
+    });
   return { ...ref, fields: { ...fields, id: ref.id }, body, revision };
 }
 export function renderDocument(ref: DocRef, fields: Fields, body: string) {
   validateFields(ref.type, fields, body);
   if (ref.type === 'outline') return body;
   if (fields.id !== undefined && fields.id !== ref.id)
-    throw new WorkspaceError('不能通过写入改变文档身份');
+    throw new WorkspaceError('不能通过写入改变文档身份', undefined, { id: 'documentIdImmutable' });
   return `---\n${stringify({ ...fields, id: ref.id }).trimEnd()}\n---\n${body}`;
 }
 

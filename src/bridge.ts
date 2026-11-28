@@ -1,7 +1,26 @@
 import type { DesktopBridge } from '../shared/rpc';
+import type { FeedbackMessage } from '../shared/feedback';
 declare global {
   interface Window {
     fw: DesktopBridge;
   }
 }
-export const api = window.fw;
+export class DesktopRequestError extends Error {
+  constructor(
+    message: string,
+    readonly requestId?: string,
+    readonly feedback?: FeedbackMessage,
+  ) {
+    super(message);
+  }
+}
+
+export const api = {
+  async request<T>(method: string, args?: unknown): Promise<T> {
+    const reply = await window.fw.requestReply<T>(method, args);
+    if ('error' in reply) throw new DesktopRequestError(reply.error, reply.requestId, reply.feedback);
+    return reply.result;
+  },
+  subscribe: window.fw.subscribe,
+  diagnostic: window.fw.diagnostic,
+};

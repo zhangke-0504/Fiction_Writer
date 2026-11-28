@@ -1,17 +1,14 @@
 import { diagnosticFailure } from '../shared/diagnostics';
+import type { FeedbackMessage } from '../shared/feedback';
 import { useEffect, useId, useRef, type ReactNode } from 'react';
-export const labels = {
-  book: '基本信息',
-  outline: '大纲',
-  subject: '主体',
-  clue: '伏笔',
-  chapter: '章节',
-};
-export const kinds = { character: '人物', item: '物品', scene: '场景' };
+import { DesktopRequestError } from './bridge';
+import { useLanguage } from './i18n';
 const icons = {
   logo: 'M4 5.5C7 4 9.7 4.1 12 6v14c-2.3-1.9-5-2-8-.5V5.5ZM20 5.5C17 4 14.3 4.1 12 6m0 14c2.3-1.9 5-2 8-.5V5.5M16 3v6m-3-3h6',
   book: 'M4 5.5c3-1.5 5.7-1.4 8 .5 2.3-1.9 5-2 8-.5v13c-3-1.5-5.7-1.4-8 .5-2.3-1.9-5-2-8-.5v-13ZM12 6v13',
   sliders: 'M4 6h16M4 12h16M4 18h16M8 4v4m8 2v4m-6 2v4',
+  language: 'M3 6h12m-6-3v3m3 0C11 11 8 14 4 16m2-7c1.5 3 3.6 5.3 6 7m1 4 4-9 4 9m-6.7-3h5.4',
+  moon: 'M20 15.5A8.5 8.5 0 0 1 8.5 4 8.5 8.5 0 1 0 20 15.5Z',
   chat: 'M20 11.5a7.8 7.8 0 0 1-8 7.5c-1.1 0-2.2-.2-3.1-.6L4 20l1.2-4A7 7 0 0 1 4 11.5a8 8 0 0 1 16 0Z',
   plus: 'M12 5v14M5 12h14',
   search: 'M20 20l-4-4m2-5a7 7 0 1 1-14 0 7 7 0 0 1 14 0Z',
@@ -59,6 +56,7 @@ export function Dialog({
   close: () => void;
   children: ReactNode;
 }) {
+  const { actions } = useLanguage();
   const ref = useRef<HTMLDialogElement>(null),
     id = useId();
   useEffect(() => {
@@ -84,7 +82,13 @@ export function Dialog({
             <p className="eyebrow">{kicker}</p>
             <h2 id={id}>{title}</h2>
           </div>
-          <button type="button" className="icon-button" aria-label="关闭" onClick={close}>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label={actions.close}
+            title={actions.close}
+            onClick={close}
+          >
             <Icon name="close" />
           </button>
         </header>
@@ -93,22 +97,25 @@ export function Dialog({
     </dialog>
   );
 }
-export function ErrorText({ text }: { text?: string }) {
-  return text ? (
+export type DisplayFeedback = { message: string; requestId?: string; feedback?: FeedbackMessage };
+
+export function ErrorText({ text }: { text?: string | DisplayFeedback }) {
+  const { feedback } = useLanguage();
+  const message = typeof text === 'string' ? text : feedback(text?.feedback, text?.message);
+  return message ? (
     <p className="error" role="alert">
-      {text}
+      {message}
     </p>
   ) : null;
 }
-export function errorDetails(error: unknown) {
+export function errorDetails(error: unknown): DisplayFeedback {
+  if (error instanceof DesktopRequestError)
+    return { message: error.message, requestId: error.requestId, feedback: error.feedback };
   return diagnosticFailure(
     (error instanceof Error ? error.message : String(error)).replace(
       /^Error invoking remote method '[^']+': Error: /,
       '',
     ),
   );
-}
-export function errorMessage(error: unknown) {
-  return errorDetails(error).message;
 }
 export const norm = (text: string) => text.normalize('NFKC').trim().toLocaleLowerCase();

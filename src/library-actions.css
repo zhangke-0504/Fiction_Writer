@@ -1,0 +1,48 @@
+.library-results {
+  --library-footer-height: 34px;
+  --library-footer-gap: 12px;
+
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.book-actions-trigger {
+  flex: none;
+  font-size: 20px;
+  line-height: 1;
+}
+
+.book-actions-trigger span {
+  transform: translateY(-2px);
+}
+
+.book-actions-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  position-area: bottom span-left;
+  position-try-fallbacks: flip-block;
+  justify-self: end;
+  margin-block: 4px;
+  padding: 4px;
+  color: var(--ink);
+  background: var(--paper);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 6px 22px var(--overlay-shadow);
+}
+
+.book-actions-menu:popover-open {
+  display: grid;
+}
+
+.book-actions-menu button {
+  justify-content: flex-start;
+  border-color: transparent;
+}
+
+.book-actions-menu button:focus-visible {
+  outline-offset: -2px;
+}

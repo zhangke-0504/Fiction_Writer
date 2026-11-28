@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, safeStorage, utilityProcess } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell, utilityProcess } from 'electron';
 import type { IpcMainEvent, IpcMainInvokeEvent, UtilityProcess } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
@@ -12,6 +12,7 @@ import {
 } from '../shared/diagnostics.js';
 import { DailyDiagnosticWriter } from './diagnostics/daily.js';
 import { DiagnosticFailure, classified, elapsed, responseDiagnostic } from './diagnostics/trace.js';
+import { feedbackOf } from './feedback.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const isTest = !app.isPackaged && process.env.FW_E2E === '1';
@@ -102,6 +103,7 @@ function startNode() {
               child.postMessage({
                 secretTicket: message.secretTicket,
                 error: '无法解密 API Key，请在设置中重新填写',
+                feedback: { id: 'credentialReenter' },
               });
           },
         );
@@ -126,7 +128,11 @@ function startNode() {
       clearTimeout(current.timeout);
       pending.delete(message.id);
       if ('error' in message)
-        current.reject(new DiagnosticFailure(message.reason ?? 'unknown', message.error));
+        current.reject(
+          new DiagnosticFailure(message.reason ?? 'unknown', message.error, {
+            feedback: message.feedback,
+          }),
+        );
       else current.resolve(message.result);
     },
   );
@@ -142,7 +148,9 @@ function startNode() {
     node = undefined;
     for (const current of pending.values()) {
       clearTimeout(current.timeout);
-      current.reject(new DiagnosticFailure('backend_exit', '后台进程已退出'));
+      current.reject(
+        new DiagnosticFailure('backend_exit', '后台进程已退出', { feedback: { id: 'backendExited' } }),
+      );
     }
     pending.clear();
     if (!quitting) {
@@ -157,12 +165,14 @@ function request(method: string, args: unknown, requestId?: string) {
   return new Promise<unknown>((resolve, reject) => {
     const id = ++serial;
     if (!node) {
-      reject(new DiagnosticFailure('unavailable', '后台不可用'));
+      reject(
+        new DiagnosticFailure('unavailable', '后台不可用', { feedback: { id: 'backendUnavailable' } }),
+      );
       return;
     }
     const timeout = setTimeout(() => {
       pending.delete(id);
-      reject(new DiagnosticFailure('timeout', '后台请求超时'));
+      reject(new DiagnosticFailure('timeout', '后台请求超时', { feedback: { id: 'backendTimeout' } }));
     }, 90_000);
     pending.set(id, { resolve, reject, timeout });
     try {
@@ -238,20 +248,44 @@ async function invoke(method: string, args: unknown, requestId?: string) {
       })
       .then((result) => (result.canceled ? [] : result.filePaths));
   }
-  if (method === 'shutdown') throw new DiagnosticFailure('invalid_request', '无效请求');
+  if (method === 'shutdown' || method === 'internal.bookDirectory')
+    throw new DiagnosticFailure('invalid_request', '无效请求', { feedback: { id: 'requestInvalid' } });
+  if (method === 'book.openDirectory') {
+    const path = await request('internal.bookDirectory', args).catch(() => undefined);
+    if (typeof path !== 'string')
+      throw new DiagnosticFailure('unavailable', '作品目录不可用', {
+        feedback: { id: 'bookDirectoryUnavailable' },
+      });
+    const opened = await shell.openPath(path).then(
+      (error) => !error,
+      () => false,
+    );
+    if (!opened)
+      throw new DiagnosticFailure('unavailable', '无法打开作品目录', {
+        feedback: { id: 'bookDirectoryOpenFailed' },
+      });
+    return;
+  }
   if (method === 'profiles.save') {
-    const { id, name, model, baseUrl, protocol, providerId, apiKey } = args as Record<string, string | undefined>;
+    const { id, name, model, baseUrl, protocol, providerId, apiKey } = args as Record<
+      string,
+      string | undefined
+    >;
     const key = apiKey?.trim();
     let cipher: string | undefined;
     if (key) {
       if (key.length > 8192 || /[\r\n]/.test(key))
-        throw new DiagnosticFailure('input_validation', 'API Key 格式无效');
+        throw new DiagnosticFailure('input_validation', 'API Key 格式无效', {
+          feedback: { id: 'credentialInvalid' },
+        });
       try {
         if (
           !(await safeStorage.isAsyncEncryptionAvailable()) ||
           (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text')
         )
-          throw new DiagnosticFailure('credential_unavailable', '当前系统安全存储不可用');
+          throw new DiagnosticFailure('credential_unavailable', '当前系统安全存储不可用', {
+            feedback: { id: 'credentialStorageUnavailable' },
+          });
         cipher = (await safeStorage.encryptStringAsync(key)).toString('base64');
         report('credential.finished', { requestId, operation: 'encrypt', outcome: 'ok' });
       } catch (error) {
@@ -262,7 +296,9 @@ async function invoke(method: string, args: unknown, requestId?: string) {
           reason: 'credential_unavailable',
         });
         if (error instanceof DiagnosticFailure) throw error;
-        throw new DiagnosticFailure('credential_unavailable', '无法加密 API Key');
+        throw new DiagnosticFailure('credential_unavailable', '无法加密 API Key', {
+          feedback: { id: 'credentialEncryptionFailed' },
+        });
       }
     }
     return request(method, { id, name, model, baseUrl, protocol, providerId, cipher }, requestId);
@@ -315,7 +351,8 @@ else {
       logger?.accept('renderer', input, true, rendererId);
     });
     ipcMain.handle('fw:request', async (event, method: string, args: unknown): Promise<DesktopReply> => {
-      if (!validSender(event) || typeof method !== 'string') return { error: '无效请求' };
+      if (!validSender(event) || typeof method !== 'string')
+        return { error: '无效请求', feedback: { id: 'requestInvalid' } };
       const tracked = isDiagnosticMethod(method),
         requestId = tracked ? randomUUID() : undefined;
       const t0 = performance.now(),
@@ -334,7 +371,12 @@ else {
       } catch (error) {
         reason = classified(error);
         outcome = reason === 'timeout' ? 'timeout' : 'failed';
-        return { error: error instanceof Error ? error.message : '后台请求失败', requestId };
+        const feedback = error instanceof Error ? feedbackOf(error) : ({ id: 'backendFailed' } as const);
+        return {
+          error: error instanceof Error ? error.message : '后台请求失败',
+          requestId,
+          ...(feedback && { feedback }),
+        };
       } finally {
         if (tracked) {
           const end = { ...fields, outcome, reason, ...responseFields, elapsedMs: elapsed(t0) };

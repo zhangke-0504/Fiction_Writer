@@ -35,7 +35,7 @@ test('create, edit and reopen a novel without configuring a model', async ({}, t
     await page.getByLabel('小说名').fill('潮汐之后');
     await page.getByLabel('简介').fill('一个发生在潮间带的故事。');
     await page.getByRole('button', { name: '创建小说' }).click();
-    await page.getByRole('button', { name: '编辑 潮汐之后' }).click();
+    await page.getByRole('button', { name: '潮汐之后', exact: true }).click();
     await expect(page.getByLabel('简介')).toHaveValue('一个发生在潮间带的故事。');
     await page.getByRole('button', { name: '新建章节' }).click();
     await page.getByLabel('章节名').fill('涨潮');
@@ -43,13 +43,13 @@ test('create, edit and reopen a novel without configuring a model', async ({}, t
     const editor = page.getByLabel('Markdown 编辑器');
     await editor.fill('## 海水上涨');
     await page.getByRole('button', { name: '返回书库' }).click();
-    await page.getByRole('button', { name: '编辑 潮汐之后' }).click();
+    await page.getByRole('button', { name: '潮汐之后', exact: true }).click();
     await page.getByRole('button', { name: '涨潮', exact: true }).click();
     await expect(editor).toHaveText('## 海水上涨');
     await editor.press('Control+s');
     await expect(page.getByText('已保存', { exact: true })).toBeVisible();
     await page.reload();
-    await page.getByRole('button', { name: '编辑 潮汐之后' }).click();
+    await page.getByRole('button', { name: '潮汐之后', exact: true }).click();
     await page.getByRole('button', { name: '涨潮', exact: true }).click();
     await expect(editor).toHaveText('## 海水上涨');
   } finally {
@@ -61,7 +61,7 @@ async function createNovel(page: import('playwright').Page, title: string) {
   await page.getByLabel('小说名').fill(title);
   await page.getByLabel('简介').fill('潮间带的故事');
   await page.getByRole('button', { name: '创建小说' }).click();
-  await expect(page.getByRole('button', { name: `编辑 ${title}` })).toBeVisible();
+  await expect(page.getByRole('button', { name: `${title}`, exact: true })).toBeVisible();
 }
 
 test('the same run stays live across books and a page reload; buffers stay separate', async ({}, testInfo) => {
@@ -74,7 +74,7 @@ test('the same run stays live across books and a page reload; buffers stay separ
     const call = <T>(method: string, args?: unknown) =>
       page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
     await createNovel(page, '小说 A');
-    await page.getByRole('button', { name: '编辑 小说 A' }).click();
+    await page.getByRole('button', { name: '小说 A', exact: true }).click();
     await page.getByRole('button', { name: '新建章节' }).click();
     await page.getByLabel('章节名').fill('归潮');
     await page.getByRole('button', { name: '创建', exact: true }).click();
@@ -107,7 +107,7 @@ test('the same run stays live across books and a page reload; buffers stay separ
     await createNovel(page, '小说 B');
     await release(sessionId, 'next');
     await page.reload();
-    await page.getByRole('button', { name: '编辑 小说 A' }).click();
+    await page.getByRole('button', { name: '小说 A', exact: true }).click();
     await page.getByRole('button', { name: '归潮', exact: true }).click();
     await expect(editor).toContainText('潮水开始退却。');
     expect((await snapshot()).sessions.find((s) => s.session.id === sessionId)?.run?.id).toBe(runId);
@@ -190,7 +190,7 @@ test('the AI sidebar opens a draft for an empty history and searches only the cu
     const other = await call<{ id: string }>('book.create', { title: '另一本书', summary: '其他历史' });
     const otherSession = await call<Session>('session.create', { bookId: other.id });
 
-    await page.getByRole('button', { name: '编辑 会话作品' }).click();
+    await page.getByRole('button', { name: '会话作品', exact: true }).click();
     await toggle.click();
     await expect(composer).toBeVisible();
     await expect(panel.getByRole('heading', { name: /Harness|本地协作/ })).toHaveCount(0);
@@ -210,7 +210,7 @@ test('the AI sidebar opens a draft for an empty history and searches only the cu
     await page.getByRole('button', { name: '书库', exact: true }).click();
     await outsideEditor();
     const saved = await call<Session>('session.create', { bookId });
-    await page.getByRole('button', { name: '编辑 会话作品' }).click();
+    await page.getByRole('button', { name: '会话作品', exact: true }).click();
     await expect(panel).toBeHidden();
     await toggle.click();
     await expect(search).toHaveAttribute('placeholder', '按会话名称查找');

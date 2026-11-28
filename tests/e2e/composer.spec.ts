@@ -66,7 +66,7 @@ test('Harness keyboard and button share submission, protect IME and trace a Mess
     const field = panel.getByLabel('给 Agent 的消息');
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     const open = async () => {
-      await button('编辑 快捷键夹具').click();
+      await button('快捷键夹具').click();
       await button('AI').click();
       await expect(field).toBeVisible();
     };

@@ -713,7 +713,7 @@ async function setup(page: Page, baseUrl: string) {
   return book.id;
 }
 async function openBook(page: Page) {
-  await button(page, '编辑 奥德赛').click();
+  await button(page, '奥德赛').click();
 }
 async function openComposer(page: Page, resume: boolean | string = false) {
   await button(page, 'AI').click();

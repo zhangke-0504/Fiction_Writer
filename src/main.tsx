@@ -1,9 +1,16 @@
 import { createRoot } from 'react-dom/client';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ModelProfile } from '../shared/contracts';
+import { InterfaceLanguageContext, languageRegistry, useLanguage } from './i18n';
 import { useRuntime } from './runtime';
 import { api } from './bridge';
-import { Settings } from './Settings';
+import { Settings, type SettingsCategory } from './Settings';
+import {
+  readInterfacePreferences,
+  saveInterfacePreferences,
+  ThemeContext,
+  type InterfacePreferences,
+} from './interface-preferences';
 import { Library, type LibraryPosition } from './Library';
 import { Workspace, type ActiveChapter, type Drafts } from './Workspace';
 import { Harness } from './Harness';
@@ -16,10 +23,17 @@ import {
   type Sidebar,
 } from './workspace-layout';
 import './styles.css';
-function App() {
+function App({
+  display,
+  setDisplay,
+}: {
+  display: InterfacePreferences;
+  setDisplay: (preferences: InterfacePreferences) => void;
+}) {
+  const { actions, shell } = useLanguage();
   const [bookId, setBook] = useState<string>(),
     [open, setOpen] = useState(false),
-    [settings, setSettings] = useState(false);
+    [settings, setSettings] = useState<SettingsCategory>();
   const [chapter, setChapter] = useState<ActiveChapter>(),
     [profiles, setProfiles] = useState<ModelProfile[]>([]);
   const [libraryPosition, setLibraryPosition] = useState<LibraryPosition>({
@@ -38,6 +52,7 @@ function App() {
   const aiWidth = Math.min(bounds.ai.max, sizing?.side === 'ai' ? sizing.width : preferences.ai);
   const { view, ready, refresh, error } = useRuntime(editorBook);
   const drafts = useRef<Drafts>(new Map());
+  const settingsOpen = settings !== undefined;
   useLayoutEffect(() => {
     const node = desktop.current!;
     const measure = () => setDesktopWidth(node.clientWidth);
@@ -73,10 +88,10 @@ function App() {
   }, []);
   useEffect(() => {
     api.diagnostic('ui.section', {
-      section: settings ? 'settings' : bookId ? 'book' : 'library',
-      workspaceRef: settings ? undefined : bookId,
+      section: settingsOpen ? 'settings' : bookId ? 'book' : 'library',
+      workspaceRef: settingsOpen ? undefined : bookId,
     });
-  }, [settings, bookId]);
+  }, [settingsOpen, bookId]);
   useEffect(() => {
     if (open && editorBook)
       api.diagnostic('ui.section', { section: 'harness', workspaceRef: editorBook });
@@ -94,11 +109,11 @@ function App() {
   const back = () => {
     setOpen(false);
     setBook(undefined);
-    setSettings(false);
+    setSettings(undefined);
   };
   const showSettings = () => {
     setOpen(false);
-    setSettings(true);
+    setSettings('models');
   };
   useEffect(() => {
     if (!editorBook) return;
@@ -120,14 +135,22 @@ function App() {
           </span>
           <strong>Fiction Writer</strong>
         </button>
-        <nav aria-label="主导航">
-          <button className={!settings && !bookId ? 'active' : ''} onClick={back}>
+        <nav aria-label={shell.mainNavigation}>
+          <button
+            className={!settingsOpen && !bookId ? 'active' : ''}
+            lang={display.language}
+            onClick={back}
+          >
             <Icon name="book" />
-            书库
+            {actions.library}
           </button>
-          <button className={settings ? 'active' : ''} onClick={showSettings}>
+          <button
+            className={settingsOpen ? 'active' : ''}
+            lang={display.language}
+            onClick={showSettings}
+          >
             <Icon name="sliders" />
-            设置
+            {actions.settings}
           </button>
         </nav>
         <div className="topbar-end">
@@ -149,13 +172,16 @@ function App() {
         ref={desktop}
         style={aiOpen ? { gridTemplateColumns: `minmax(0, 1fr) 1px ${aiWidth}px` } : undefined}
       >
-        <main
-          className={settings ? 'scroll-region' : undefined}
-          aria-label={settings ? '设置内容' : undefined}
-          tabIndex={settings ? 0 : undefined}
-        >
+        <main aria-label={settingsOpen ? shell.settingsContent : undefined}>
           {settings ? (
-            <Settings profiles={profiles} refresh={loadProfiles} />
+            <Settings
+              category={settings}
+              setCategory={setSettings}
+              profiles={profiles}
+              refresh={loadProfiles}
+              display={display}
+              setDisplay={setDisplay}
+            />
           ) : bookId ? (
             <Workspace
               key={bookId}
@@ -188,7 +214,7 @@ function App() {
         </main>
         {aiOpen && (
           <PaneSeparator
-            label="调整 AI 面板宽度"
+            label={shell.resizeAi}
             controls="harness-sidebar"
             edge="left"
             width={aiWidth}
@@ -216,8 +242,35 @@ function App() {
     </div>
   );
 }
+
+const initialDisplay = readInterfacePreferences();
+applyDisplay(initialDisplay);
+
+function applyDisplay(display: InterfacePreferences) {
+  const root = document.documentElement;
+  const locale = languageRegistry.get(display.language);
+  root.dataset.theme = display.theme;
+  root.lang = locale.code;
+  root.dir = locale.dir;
+}
+
+function Desktop() {
+  const [display, setDisplay] = useState(initialDisplay);
+  useLayoutEffect(() => {
+    applyDisplay(display);
+    saveInterfacePreferences(display);
+  }, [display]);
+  return (
+    <ThemeContext.Provider value={display.theme}>
+      <InterfaceLanguageContext.Provider value={display.language}>
+        <App display={display} setDisplay={setDisplay} />
+      </InterfaceLanguageContext.Provider>
+    </ThemeContext.Provider>
+  );
+}
+
 createRoot(document.getElementById('root')!, {
   onCaughtError: () => api.diagnostic('ui.error', { reason: 'react_error' }),
   onUncaughtError: () => api.diagnostic('ui.error', { reason: 'react_error' }),
   onRecoverableError: () => api.diagnostic('ui.error', { reason: 'react_error' }),
-}).render(<App />);
+}).render(<Desktop />);

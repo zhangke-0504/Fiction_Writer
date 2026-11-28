@@ -1,0 +1,122 @@
+import type { ChatLine, Effort, RunStatus, TaskOutcome } from '../../shared/contracts';
+import type { formatMessages } from './format';
+
+type Formatting = ReturnType<typeof formatMessages>;
+
+export const harnessZh = {
+  panel: 'AI 面板',
+  sessionList: '会话列表',
+  loadingSessions: '正在加载会话…',
+  searchSessions: '查找会话',
+  searchPlaceholder: '按会话名称查找',
+  noSessionMatches: '没有匹配的会话',
+  noSessions: '这本小说还没有会话。',
+  newSessionTitle: '新会话',
+  unavailableWorkspace: '工作区不可用',
+  unavailableWorkspaceHistory: '工作区已删除或不可用，历史仍可查看。',
+  transcript: '对话消息',
+  welcome: '和作品一起思考',
+  welcomeHint: '直接说你想做什么：讨论故事、维护资料、写一章或写整本。',
+  noProfile: '尚未配置模型。',
+  diagnosticsId: '诊断编号',
+  composer: '给 Agent 的消息',
+  composerPlaceholder: '和 Agent 讨论当前作品…',
+  composerHint: 'Enter 发送 · Shift+Enter 换行',
+  model: '模型',
+  noModel: '无模型',
+  thinkingLevel: '思考等级',
+  efforts: { low: '低', medium: '中', high: '高' } satisfies Record<Effort, string>,
+  roles: { user: '你', assistant: 'Agent', tool: '工具', status: '状态' } satisfies Record<
+    ChatLine['role'],
+    string
+  >,
+  runStatuses: {
+    running: '运行中',
+    completed: '已完成',
+    failed: '失败',
+    cancelled: '已停止',
+    interrupted: '已中断',
+  } satisfies Record<RunStatus, string>,
+  taskOutcomes: {
+    fulfilled: '已完成',
+    no_write_needed: '已满足，无需写入',
+    partial: '部分完成',
+    incomplete: '未完成',
+    cancelled: '已停止',
+    interrupted: '已中断',
+  } satisfies Record<TaskOutcome, string>,
+  defaultEffort: '使用模型默认思考设置',
+  entireBookComplete: '整书已齐',
+  localWorkComplete: '局部事项已满足',
+  runError: (status: string, detail: string) => `${status}：${detail}`,
+  delivery: (outcome: string) => `本轮交付${outcome}`,
+  checkOrSubmit: (items: string[]) => `待核对或提交：${items.join('、')}`,
+  omittedItems: (count: number, format: Formatting) => `另有 ${format.number(count)} 项`,
+  toolCalls: (count: number, format: Formatting) => `${format.number(count)} 次调用`,
+  otherToolRows: (count: number, format: Formatting) => `${format.number(count)} 条记录`,
+  unsuccessfulTools: (count: number, format: Formatting) => `${format.number(count)} 项未完成`,
+  unresolvedTools: (count: number, format: Formatting) => `${format.number(count)} 项无结果`,
+  toolStarted: (toolName: string) => `运行 ${toolName}`,
+  toolFinished: (toolName: string, successful: boolean) =>
+    `${toolName} · ${successful ? '已完成' : '未完成'}`,
+};
+
+export type HarnessMessages = typeof harnessZh;
+
+export const harnessEn: HarnessMessages = {
+  panel: 'AI Panel',
+  sessionList: 'Session List',
+  loadingSessions: 'Loading sessions…',
+  searchSessions: 'Search sessions',
+  searchPlaceholder: 'Search by session name',
+  noSessionMatches: 'No matching sessions',
+  noSessions: 'This novel has no sessions yet.',
+  newSessionTitle: 'New Session',
+  unavailableWorkspace: 'Workspace unavailable',
+  unavailableWorkspaceHistory:
+    'The workspace was deleted or is unavailable. You can still view its history.',
+  transcript: 'Conversation Messages',
+  welcome: 'Think through your story',
+  welcomeHint: 'Discuss your story, organize its details, or write a chapter or an entire book.',
+  noProfile: 'No model configured.',
+  diagnosticsId: 'Diagnostic ID',
+  composer: 'Message to Agent',
+  composerPlaceholder: 'Discuss this novel with Agent…',
+  composerHint: 'Enter to send · Shift+Enter for a new line',
+  model: 'Model',
+  noModel: 'No model',
+  thinkingLevel: 'Reasoning level',
+  efforts: { low: 'Low', medium: 'Medium', high: 'High' },
+  roles: { user: 'You', assistant: 'Agent', tool: 'Tool', status: 'Status' },
+  runStatuses: {
+    running: 'Running',
+    completed: 'Completed',
+    failed: 'Failed',
+    cancelled: 'Stopped',
+    interrupted: 'Interrupted',
+  },
+  taskOutcomes: {
+    fulfilled: 'Completed',
+    no_write_needed: 'Satisfied without changes',
+    partial: 'Partially complete',
+    incomplete: 'Incomplete',
+    cancelled: 'Stopped',
+    interrupted: 'Interrupted',
+  },
+  defaultEffort: 'Using the model’s default reasoning level',
+  entireBookComplete: 'Entire book complete',
+  localWorkComplete: 'Scoped changes complete',
+  runError: (status, detail) => `${status}: ${detail}`,
+  delivery: (outcome) => `Run result: ${outcome}`,
+  checkOrSubmit: (items) => `To verify or save: ${items.join(', ')}`,
+  omittedItems: (count, format) =>
+    `${format.number(count)} more ${format.plural(count, { one: 'item', other: 'items' })}`,
+  toolCalls: (count, format) =>
+    `${format.number(count)} ${format.plural(count, { one: 'call', other: 'calls' })}`,
+  otherToolRows: (count, format) =>
+    `${format.number(count)} ${format.plural(count, { one: 'record', other: 'records' })}`,
+  unsuccessfulTools: (count, format) => `${format.number(count)} unsuccessful`,
+  unresolvedTools: (count, format) => `${format.number(count)} without a result`,
+  toolStarted: (toolName) => `Running ${toolName}`,
+  toolFinished: (toolName, successful) => `${toolName} · ${successful ? 'Completed' : 'Unsuccessful'}`,
+};

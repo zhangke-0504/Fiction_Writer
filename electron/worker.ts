@@ -2,8 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { net } from 'electron';
 import type { RpcRequest } from '../shared/rpc.js';
-import type { Change, DocRef, Manuscript, StartRun } from '../shared/contracts.js';
+import type { Change, DocRef, Manuscript, StartRun, WriteReport } from '../shared/contracts.js';
+import type { FeedbackMessage } from '../shared/feedback.js';
 import { WorkspaceService } from './workspace.js';
+import { FeedbackError, feedbackOf } from './feedback.js';
 import { Journal } from './journal.js';
 import { RunManager } from './agent/runs.js';
 import { Gate, ScriptedProvider } from './agent/scripted.js';
@@ -66,7 +68,11 @@ function decrypt(cipher: string, requestId?: string) {
   return new Promise<string>((resolve, reject) => {
     const timer = setTimeout(() => {
       pendingSecrets.delete(ticket);
-      reject(new DiagnosticFailure('credential_unavailable', '无法读取系统凭据'));
+      reject(
+        new DiagnosticFailure('credential_unavailable', '无法读取系统凭据', {
+          feedback: { id: 'credentialReadFailed' },
+        }),
+      );
     }, 6000);
     pendingSecrets.set(ticket, { resolve, reject, timer });
     post({ secretTicket: ticket, cipher, requestId });
@@ -98,22 +104,34 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
   const { id, profileId, chapterId, attachments, effort = 'high' } = args;
   const view = runs.get(id);
   await ensureProfiles();
-  if (!profileId) throw new DiagnosticFailure('profile_missing', '请选择已保存的模型配置');
+  if (!profileId)
+    throw new DiagnosticFailure('profile_missing', '请选择已保存的模型配置', {
+      feedback: { id: 'profileRequired' },
+    });
   if (!['low', 'medium', 'high'].includes(effort))
-    throw new DiagnosticFailure('invalid_options', '运行选项无效');
+    throw new DiagnosticFailure('invalid_options', '运行选项无效', {
+      feedback: { id: 'runOptionsInvalid' },
+    });
   if (view.session.missing || !(await stat(view.session.cwd).catch(() => undefined))?.isDirectory())
-    throw new DiagnosticFailure('unavailable', '工作区已不存在');
+    throw new DiagnosticFailure('unavailable', '工作区已不存在', {
+      feedback: { id: 'runWorkspaceMissing' },
+    });
   if (view.session.bookId)
     await workspace.readDocument(view.session.bookId, { type: 'book', id: view.session.bookId });
   const prompt = args.prompt?.trim() ?? '';
   if (!prompt || prompt.length > 24_000)
-    throw new DiagnosticFailure('input_validation', '请输入任务，且不超过 24,000 字符');
+    throw new DiagnosticFailure('input_validation', '请输入任务，且不超过 24,000 字符', {
+      feedback: { id: 'runPromptInvalid' },
+    });
   const [{ profile, key }, references] = await Promise.all([
     profiles.resolve(profileId, requestId),
     files.attachments(attachments).catch((error) => {
       throw new DiagnosticFailure(
         'attachment_invalid',
         error instanceof Error ? error.message : '无法读取附件',
+        {
+          feedback: error instanceof Error ? feedbackOf(error) : { id: 'runAttachmentReadFailed' },
+        },
       );
     }),
   ]);
@@ -232,13 +250,19 @@ async function createSession(bookId?: string, cwd?: string, report = diagnostic)
     await workspace.readDocument(bookId, { type: 'book', id: bookId });
     return runs.create({ cwd: await realpath(workspace.bookRoot(bookId)), bookId }, '新会话', report);
   }
-  if (!cwd || !(await stat(cwd)).isDirectory()) throw new Error('请选择工作目录');
+  if (!cwd || !(await stat(cwd)).isDirectory())
+    throw new FeedbackError('请选择工作目录', { id: 'runSelectWorkspace' });
   return runs.create(
     { cwd: await realpath(cwd) },
     cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? cwd,
     report,
   );
 }
+async function writeReply(pending: Promise<WriteReport>): Promise<WriteReport> {
+  const report = await pending;
+  return report.errorFeedback ? { ...report, errorFeedback: report.errorFeedback } : report;
+}
+
 async function handle(
   method: string,
   args: any,
@@ -255,14 +279,18 @@ async function handle(
       return workspace.createBook(args, report);
     case 'book.read':
       return workspace.readBook(args.bookId);
+    case 'internal.bookDirectory':
+      return workspace.checkedRoot(args?.bookId);
     case 'book.doc.read':
       return workspace.readDocument(args.bookId, args.doc as DocRef);
     case 'book.doc.write':
-      return workspace.writeDocument(args.bookId, args.doc as Manuscript, undefined, report);
+      return writeReply(workspace.writeDocument(args.bookId, args.doc as Manuscript, undefined, report));
     case 'book.changes.write':
-      return workspace.writeChanges(args.bookId, args.changes as Change[], undefined, [], report);
+      return writeReply(
+        workspace.writeChanges(args.bookId, args.changes as Change[], undefined, [], report),
+      );
     case 'book.doc.delete':
-      return workspace.deleteDocument(args.bookId, args.doc as DocRef, undefined, report);
+      return writeReply(workspace.deleteDocument(args.bookId, args.doc as DocRef, undefined, report));
     case 'book.delete': {
       await runs.removeTarget(
         await realpath(workspace.bookRoot(args.bookId)),
@@ -371,7 +399,12 @@ async function handle(
 }
 port.on(
   'message',
-  async ({ data }: { data: RpcRequest | { secretTicket: number; key?: string; error?: string } }) => {
+  async ({
+    data,
+  }: {
+    data:
+      RpcRequest | { secretTicket: number; key?: string; error?: string; feedback?: FeedbackMessage };
+  }) => {
     if ('secretTicket' in data) {
       const pending = pendingSecrets.get(data.secretTicket);
       if (!pending) return;
@@ -380,7 +413,9 @@ port.on(
       if (data.key) pending.resolve(data.key);
       else
         pending.reject(
-          new DiagnosticFailure('credential_unavailable', data.error || '无法解密 API Key'),
+          new DiagnosticFailure('credential_unavailable', data.error || '无法解密 API Key', {
+            feedback: data.feedback ?? (!data.error ? { id: 'credentialDecryptionFailed' } : undefined),
+          }),
         );
       return;
     }
@@ -398,7 +433,13 @@ port.on(
     } catch (error) {
       outcome = 'failed';
       reason = classified(error);
-      post({ id: data.id, error: error instanceof Error ? error.message : '后台请求失败', reason });
+      const feedback = error instanceof Error ? feedbackOf(error) : ({ id: 'backendFailed' } as const);
+      post({
+        id: data.id,
+        error: error instanceof Error ? error.message : '后台请求失败',
+        reason,
+        ...(feedback && { feedback }),
+      });
     } finally {
       if (tracked)
         report('ipc.worker.finished', {

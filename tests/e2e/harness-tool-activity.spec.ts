@@ -1,10 +1,10 @@
 import { test, expect, _electron as electron } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
-import { appendFile } from 'node:fs/promises';
+import { appendFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ChatLine, RunInfo, RuntimeView, Session } from '../../shared/contracts';
 
-test('Harness reopens Markdown replies and legacy tool groups without a progress card', async ({}, info) => {
+test('Harness localizes restored interface messages while preserving conversation records', async ({}, info) => {
   const root = info.outputPath('app');
   const launch = () =>
     electron.launch({ args: ['.'], env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root } });
@@ -26,15 +26,16 @@ test('Harness reopens Markdown replies and legacy tool groups without a progress
   const status = '**已记录检查结果**';
   const failure = '整书未完成（已保存 1/2 章）：读取设定失败';
   const initial = await launch();
-  let session: Session;
+  let session: Session, defaultSession: Session, authoredSession: Session;
   try {
     const page = await initial.firstWindow();
-    session = await page.evaluate(async () => {
+    [session, defaultSession, authoredSession] = await page.evaluate(async () => {
       const book = await window.fw.request<{ id: string }>('book.create', {
         title: '活动折叠',
         summary: '测试小说。',
       });
-      return window.fw.request<Session>('session.create', { bookId: book.id });
+      const createSession = () => window.fw.request<Session>('session.create', { bookId: book.id });
+      return [await createSession(), await createSession(), await createSession()] as const;
     });
   } finally {
     await initial.close();
@@ -64,11 +65,36 @@ test('Harness reopens Markdown replies and legacy tool groups without a progress
     progress: { step: '核对设定', done: 1, total: 2 },
   };
   const entries = [...messages.map((line) => ({ session, line })), { session, run }];
+  const historyFile = (session: Session) => join(root, 'state', 'sessions', `${session.id}.jsonl`);
   await appendFile(
-    join(root, 'state', 'sessions', `${session.id}.jsonl`),
+    historyFile(session),
     entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n',
     'utf8',
   );
+  const interrupted: RunInfo = {
+    id: randomUUID(),
+    status: 'interrupted',
+    error: '应用已退出或后台曾中断',
+    errorFeedback: { id: 'runRecoveredInterrupted' },
+  };
+  await appendFile(
+    historyFile(defaultSession),
+    JSON.stringify({ session: defaultSession, run: interrupted }) + '\n',
+    'utf8',
+  );
+  const authoredRun: RunInfo = { id: randomUUID(), status: 'completed', effort: 'default' };
+  await appendFile(
+    historyFile(authoredSession),
+    [
+      { session: authoredSession, line: { role: 'user', text: '新会话' } },
+      { session: authoredSession, run: authoredRun },
+    ]
+      .map((entry) => JSON.stringify(entry))
+      .join('\n') + '\n',
+    'utf8',
+  );
+  const historyFiles = [session, defaultSession, authoredSession].map(historyFile);
+  const originalHistory = await Promise.all(historyFiles.map((path) => readFile(path)));
 
   const app = await launch();
   try {
@@ -80,7 +106,7 @@ test('Harness reopens Markdown replies and legacy tool groups without a progress
     expect(restored?.run).toEqual(run);
     expect(restored?.messages).toEqual(messages);
 
-    await page.getByRole('button', { name: '编辑 活动折叠', exact: true }).click();
+    await page.getByRole('button', { name: '活动折叠', exact: true }).click();
     await page.getByRole('button', { name: 'AI', exact: true }).click();
     const panel = page.getByRole('complementary', { name: 'AI 面板' });
     await panel.getByRole('button', { name: new RegExp(`^${prompt}`) }).click();
@@ -139,6 +165,65 @@ test('Harness reopens Markdown replies and legacy tool groups without a progress
     await second.locator('summary').click();
     await expect(second.locator('article > .chat-body')).toHaveText(secondTools);
     await expect(second.getByText(secondTools[0], { exact: true })).toBeVisible();
+
+    await page.getByRole('button', { name: '设置', exact: true }).click();
+    await page.getByRole('button', { name: '语言', exact: true }).click();
+    await page.getByRole('button', { name: 'English', exact: true }).click();
+    await page.getByRole('button', { name: 'Library', exact: true }).click();
+    await page.getByRole('button', { name: '活动折叠', exact: true }).click();
+    await page.getByRole('button', { name: 'AI', exact: true }).click();
+
+    const englishPanel = page.getByRole('complementary', { name: 'AI Panel' });
+    await expect(englishPanel.getByRole('heading', { name: 'Session History' })).toBeVisible();
+    const search = englishPanel.getByPlaceholder('Search by session name');
+    const rows = englishPanel.locator('.session-row');
+    const deleteByTitle = (title: string) =>
+      englishPanel.getByRole('button', { name: `Delete Session ${title}`, exact: true });
+    await search.fill('New Session');
+    await expect(rows).toHaveCount(1);
+    await expect(rows.locator('.session-link strong')).toHaveText('New Session');
+    await expect(deleteByTitle('New Session')).toBeVisible();
+    await rows.locator('.session-link').click();
+    await expect(englishPanel.locator('.run-status')).toHaveText(
+      'Interrupted: The app closed or the background process was interrupted.',
+    );
+    await expect(englishPanel.getByLabel('Diagnostic ID')).toHaveText(interrupted.id);
+    await englishPanel.getByRole('button', { name: 'Session History', exact: true }).click();
+    await search.fill('新会话');
+    await expect(rows).toHaveCount(1);
+    await expect(rows.locator('.session-link strong')).toHaveText('新会话');
+    await expect(deleteByTitle('新会话')).toBeVisible();
+    await rows.locator('.session-link').click();
+    await expect(englishPanel.locator('.session-context strong')).toHaveText('新会话');
+    await expect(deleteByTitle('新会话')).toBeVisible();
+    await expect(englishPanel.locator('.run-status')).toHaveText(
+      'Completed · Using the model’s default reasoning level',
+    );
+    await expect(englishPanel.getByPlaceholder('Discuss this novel with Agent…')).toBeVisible();
+    await expect(englishPanel.getByText('Enter to send · Shift+Enter for a new line')).toBeVisible();
+
+    await englishPanel.getByRole('button', { name: 'Session History', exact: true }).click();
+    await search.fill('');
+    await englishPanel.getByRole('button', { name: new RegExp(`^${prompt}`) }).click();
+    const englishFeed = englishPanel.getByLabel('Conversation Messages');
+    const englishTools = englishFeed.locator('details').first();
+    const englishSummary = englishTools.locator('summary');
+    await expect(englishSummary).toHaveText('Tool Activity · 2 calls · 1 record · 1 unsuccessful');
+    await englishSummary.click();
+    await expect(englishTools.locator('article > .chat-body')).toHaveText([
+      'Running book_get_context',
+      'book_get_context · Completed',
+      'Running book_get_context',
+      'book_get_context · Unsuccessful',
+      firstTools[4],
+    ]);
+    await expect(englishFeed.locator('.chat-line.user > strong')).toHaveText('You');
+    await expect(englishFeed.locator('.chat-line.user > .chat-body')).toHaveText(authorMessage);
+    await expect(englishFeed.locator('.chat-line.status > .chat-body')).toHaveText(status);
+    await expect(englishFeed.getByRole('heading', { name: replyTitle })).toBeVisible();
+    await expect(englishFeed.locator('.run-status')).toHaveText(`Failed: ${failure}`);
+    await expect(englishPanel.getByLabel('Diagnostic ID')).toHaveText(run.id);
+    expect(await Promise.all(historyFiles.map((path) => readFile(path)))).toEqual(originalHistory);
   } finally {
     await app.close();
   }

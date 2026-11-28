@@ -79,6 +79,7 @@ export const contextOverflow = () =>
   new DiagnosticFailure(
     'context_limit',
     '本轮上下文仍超过模型输入预算。请缩短附件或指令，或用工具分段读取；已提交的内容仍然保留。',
+    { feedback: { id: 'runContextOverflow' } },
   );
 
 const summarizeSystem =

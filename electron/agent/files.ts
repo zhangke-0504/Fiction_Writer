@@ -1,4 +1,5 @@
 import { DiagnosticFailure } from '../diagnostics/trace.js';
+import { FeedbackError } from '../feedback.js';
 import { noDiagnostic, type ReportDiagnostic } from '../../shared/diagnostics.js';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -123,7 +124,8 @@ export class FileTools {
     }
   }
   async attachments(paths: string[] = []) {
-    if (paths.length > 8) throw new Error('最多添加 8 个参考文件');
+    if (paths.length > 8)
+      throw new FeedbackError('最多添加 8 个参考文件', { id: 'runTooManyAttachments' });
     let budget = 96_000;
     const refs: { path: string; text: string }[] = [];
     for (const selection of paths) {
@@ -135,7 +137,10 @@ export class FileTools {
         budget -= Buffer.byteLength(text);
         refs.push({ path, text });
       } catch {
-        throw new Error(`无法附加文件（文件缺失、不为 UTF-8 文本或超限）：${selection}`);
+        throw new FeedbackError(`无法附加文件（文件缺失、不为 UTF-8 文本或超限）：${selection}`, {
+          id: 'runAttachmentInvalid',
+          params: { path: selection },
+        });
       }
     }
     return refs;
@@ -364,7 +369,7 @@ export class FileTools {
               ctx.diagnostic ?? noDiagnostic,
             );
           } catch (error) {
-            if (error instanceof CommandStopError) ctx.uncertainStop?.(error.message);
+            if (error instanceof CommandStopError) ctx.uncertainStop?.(error.message, error.feedback);
             throw error;
           } finally {
             this.rescan(ctx.diagnostic);

@@ -53,6 +53,11 @@ test('stable ids survive edits and revision conflicts refuse writes', async () =
   ]);
   assert.equal(conflict.committed.length, 0);
   assert.match(conflict.error ?? '', /已变化/);
+  assert.deepEqual(conflict.errorFeedback, {
+    id: 'documentFileChanged',
+    params: { document: 'subject/hero' },
+  });
+  assert.equal(Object.hasOwn(JSON.parse(JSON.stringify(conflict)), 'errorFeedback'), false);
   assert.equal((await service.readDocument(id, subject)).fields.name, '新主角');
 });
 test('deleting a chapter clears explicit references but keeps the clue', async () => {
@@ -96,12 +101,20 @@ test('malformed metadata is diagnosed locally', async () => {
   await mkdir(join(root, 'library', id, 'subjects'), { recursive: true });
   await writeFile(join(root, 'library', id, 'subjects', 'bad.md'), '---\nname: [\n---\nbody');
   const view = await service.readBook(id);
-  assert.ok(view.diagnostics.some((d) => d.includes('bad')));
+  assert.deepEqual(view.diagnostics, ['subject/bad: 无法解析 YAML frontmatter']);
+  assert.deepEqual(view.diagnosticFeedback, [
+    { scope: 'subject/bad', feedback: { id: 'documentFrontmatterInvalid' } },
+  ]);
   assert.ok(view.documents.some((d) => d.type === 'book'));
 });
 test('rejects invalid required fields', async () => {
   const { service } = await setup();
-  await assert.rejects(service.createBook({ title: ' ', summary: 'x' }), WorkspaceError);
+  await assert.rejects(service.createBook({ title: ' ', summary: 'x' }), (error: unknown) => {
+    assert.ok(error instanceof WorkspaceError);
+    assert.equal(error.message, '小说名必须是有效的非空文本');
+    assert.deepEqual(error.feedback, { id: 'documentFieldRequired', params: { field: 'bookTitle' } });
+    return true;
+  });
   await assert.rejects(service.createBook({ title: 'x', summary: '' }), WorkspaceError);
 });
 

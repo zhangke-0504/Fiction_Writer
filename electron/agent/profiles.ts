@@ -1,4 +1,5 @@
 import { DiagnosticFailure } from '../diagnostics/trace.js';
+import { FeedbackError } from '../feedback.js';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -18,7 +19,7 @@ export function baseAddress(value: string) {
   try {
     url = new URL(value.trim());
   } catch {
-    throw new Error('请输入有效的 API 请求地址');
+    throw new FeedbackError('请输入有效的 API 请求地址', { id: 'profileAddressInvalid' });
   }
   if (
     !['http:', 'https:'].includes(url.protocol) ||
@@ -27,7 +28,9 @@ export function baseAddress(value: string) {
     url.search ||
     url.hash
   )
-    throw new Error('API 请求地址必须是无凭据、查询或片段的 HTTP(S) 基地址');
+    throw new FeedbackError('API 请求地址必须是无凭据、查询或片段的 HTTP(S) 基地址', {
+      id: 'profileAddressBase',
+    });
   url.pathname = url.pathname.replace(/\/+$/, '');
   return url.toString().replace(/\/$/, '');
 }
@@ -69,7 +72,8 @@ export class ProfileStore {
         throw new Error();
       this.stored = items;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('模型配置文件无法读取');
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+        throw new FeedbackError('模型配置文件无法读取', { id: 'profileFileUnreadable' });
     }
   }
   list() {
@@ -77,7 +81,10 @@ export class ProfileStore {
   }
   async resolve(id: string, requestId?: string) {
     const record = this.stored.find((profile) => profile.id === id);
-    if (!record) throw new DiagnosticFailure('profile_missing', '请先选择一个已保存的模型配置');
+    if (!record)
+      throw new DiagnosticFailure('profile_missing', '请先选择一个已保存的模型配置', {
+        feedback: { id: 'profileSelectSaved' },
+      });
     return { profile: view(record), key: await this.decrypt(record.cipher, requestId) };
   }
   save(input: Settings, requestId?: string): Promise<ModelProfile> {
@@ -86,15 +93,16 @@ export class ProfileStore {
         name = input.name?.trim(),
         model = input.model?.trim();
       if (!name || name.length > 100 || !model || model.length > 200)
-        throw new Error('请填写有效的配置名称和模型 ID');
+        throw new FeedbackError('请填写有效的配置名称和模型 ID', { id: 'profileFieldsInvalid' });
       const protocol = input.protocol;
       if (!(['chat', 'responses', 'messages'] satisfies Protocol[]).includes(protocol))
-        throw new Error('请选择 API 协议');
-      if (input.id && !prior) throw new Error('模型配置已不存在');
+        throw new FeedbackError('请选择 API 协议', { id: 'profileProtocolRequired' });
+      if (input.id && !prior) throw new FeedbackError('模型配置已不存在', { id: 'profileMissing' });
       const cipher = input.cipher || prior?.cipher;
-      if (!cipher) throw new Error('请输入 API Key');
+      if (!cipher) throw new FeedbackError('请输入 API Key', { id: 'profileKeyRequired' });
       const providerId = input.providerId ?? (prior ? view(prior).providerId : 'custom');
-      if (providerId !== 'custom' && providerId !== 'deepseek') throw new Error('请选择有效的供应商');
+      if (providerId !== 'custom' && providerId !== 'deepseek')
+        throw new FeedbackError('请选择有效的供应商', { id: 'profileProviderInvalid' });
       const profile: ModelProfile = {
         id: prior?.id ?? randomUUID(),
         name,
@@ -105,7 +113,9 @@ export class ProfileStore {
       };
       if (canDiscover(profile)) {
         if (!input.cipher && prior && new URL(prior.baseUrl).origin !== new URL(profile.baseUrl).origin)
-          throw new Error('请求地址已切换到不同来源，请重新填写 API Key');
+          throw new FeedbackError('请求地址已切换到不同来源，请重新填写 API Key', {
+            id: 'profileOriginChanged',
+          });
         const key = await this.decrypt(cipher, requestId);
         profile.capabilities = await this.discover(profile, key);
       } else {

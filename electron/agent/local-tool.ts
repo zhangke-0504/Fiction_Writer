@@ -1,5 +1,6 @@
 import type { Session, ToolResult } from '../../shared/contracts.js';
 import type { ReportDiagnostic } from '../../shared/diagnostics.js';
+import type { FeedbackMessage } from '../../shared/feedback.js';
 import { DiagnosticFailure } from '../diagnostics/trace.js';
 import type { ToolSpec } from './model.js';
 import type { RunContext } from './runs.js';
@@ -23,8 +24,9 @@ export class ToolFailure extends DiagnosticFailure {
     reason: string,
     message: string,
     readonly value?: unknown,
+    feedback?: FeedbackMessage,
   ) {
-    super(reason, message);
+    super(reason, message, { feedback });
   }
 }
 

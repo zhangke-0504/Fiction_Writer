@@ -16,6 +16,8 @@ import type {
   Manuscript,
   WriteReport,
 } from '../shared/contracts.js';
+import type { DiagnosticFeedback, FeedbackMessage } from '../shared/feedback.js';
+import { feedbackOf } from './feedback.js';
 import {
   chapterPlacementFingerprint,
   digest,
@@ -46,17 +48,32 @@ const compare = (a: DocSummary, b: DocSummary) =>
   a.type === 'chapter' && b.type === 'chapter'
     ? a.fields.order! - b.fields.order! || a.id.localeCompare(b.id)
     : docKey(a).localeCompare(docKey(b));
+
+function readDiagnostic(scope: string, message: string, feedback?: FeedbackMessage) {
+  return { text: `${scope}: ${message}`, scope, feedback };
+}
+
+function diagnosticView(entries: ReturnType<typeof readDiagnostic>[]) {
+  const diagnosticFeedback: (DiagnosticFeedback | null)[] = entries.map(({ scope, feedback }) =>
+    feedback ? { scope, feedback } : null,
+  );
+  return {
+    diagnostics: entries.map((entry) => entry.text),
+    ...(entries.length && { diagnosticFeedback }),
+  };
+}
 function beneath(root: string, path: string) {
   const rel = relative(root, path);
   return !!rel && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 function docPath(root: string, bookId: string, ref: DocRef) {
-  if (!ref || !isId(ref.id)) throw new WorkspaceError('无效文档 ID');
+  if (!ref || !isId(ref.id))
+    throw new WorkspaceError('无效文档 ID', undefined, { id: 'documentInvalidId' });
   if (ref.type === 'book' && ref.id === bookId) return join(root, 'book.md');
   if (ref.type === 'outline' && ref.id === 'outline') return join(root, 'outline.md');
   if (itemTypes.includes(ref.type as keyof typeof itemFolders))
     return join(root, itemFolders[ref.type as keyof typeof itemFolders], `${ref.id}.md`);
-  throw new WorkspaceError('未知文档类型或身份');
+  throw new WorkspaceError('未知文档类型或身份', undefined, { id: 'documentInvalidType' });
 }
 
 const traceDocument = (ref: DocRef) => ({ documentRef: docKey(ref), docType: ref.type });
@@ -98,18 +115,20 @@ export class WorkspaceService {
     this.canonicalRoot = await fs.realpath(this.libraryRoot);
   }
   bookRoot(bookId: string) {
-    if (!isId(bookId)) throw new WorkspaceError('无效作品 ID', 'invalid_id');
+    if (!isId(bookId)) throw new WorkspaceError('无效作品 ID', 'invalid_id', { id: 'bookInvalidId' });
     const path = join(this.canonicalRoot, bookId);
-    if (!beneath(this.canonicalRoot, path)) throw new WorkspaceError('路径不在作品库内');
+    if (!beneath(this.canonicalRoot, path))
+      throw new WorkspaceError('路径不在作品库内', undefined, { id: 'bookPathOutsideLibrary' });
     return path;
   }
-  private async checkedRoot(bookId: string) {
+  async checkedRoot(bookId: string) {
     const path = this.bookRoot(bookId);
     const info = await fs.lstat(path);
-    if (!info.isDirectory() || info.isSymbolicLink()) throw new WorkspaceError('作品目录不可用');
+    if (!info.isDirectory() || info.isSymbolicLink())
+      throw new WorkspaceError('作品目录不可用', undefined, { id: 'bookDirectoryUnavailable' });
     const canonical = await fs.realpath(path);
     if (!beneath(this.canonicalRoot, canonical) || relative(path, canonical))
-      throw new WorkspaceError('作品目录不在作品库内');
+      throw new WorkspaceError('作品目录不在作品库内', undefined, { id: 'bookDirectoryOutsideLibrary' });
     return canonical;
   }
   private async checkFileParent(root: string, path: string, create = false) {
@@ -117,19 +136,23 @@ export class WorkspaceService {
     if (dir === root) return;
     try {
       const info = await fs.lstat(dir);
-      if (!info.isDirectory() || info.isSymbolicLink()) throw new WorkspaceError('资产目录不是普通目录');
+      if (!info.isDirectory() || info.isSymbolicLink())
+        throw new WorkspaceError('资产目录不是普通目录', undefined, { id: 'assetDirectoryNotRegular' });
     } catch (e) {
       if (create && absent(e)) await fs.mkdir(dir);
       else throw e;
     }
-    if (!beneath(root, await fs.realpath(dir))) throw new WorkspaceError('资产目录不在作品内');
+    if (!beneath(root, await fs.realpath(dir)))
+      throw new WorkspaceError('资产目录不在作品内', undefined, { id: 'assetDirectoryOutsideBook' });
   }
   private async readBytes(root: string, path: string, signal?: AbortSignal) {
     signal?.throwIfAborted();
     await this.checkFileParent(root, path);
     const info = await fs.lstat(path);
-    if (!info.isFile() || info.isSymbolicLink()) throw new WorkspaceError('不是普通 Markdown 文件');
-    if (info.size > maxDocBytes + 24_000) throw new WorkspaceError('文档超过大小限制');
+    if (!info.isFile() || info.isSymbolicLink())
+      throw new WorkspaceError('不是普通 Markdown 文件', undefined, { id: 'documentNotRegularFile' });
+    if (info.size > maxDocBytes + 24_000)
+      throw new WorkspaceError('文档超过大小限制', undefined, { id: 'markdownTooLarge' });
     return fs.readFile(path, { signal });
   }
   private async readAt(
@@ -164,7 +187,7 @@ export class WorkspaceService {
   }
   private async load(root: string, bookId: string, signal?: AbortSignal) {
     const documents: Manuscript[] = [],
-      diagnostics: string[] = [];
+      diagnostics: ReturnType<typeof readDiagnostic>[] = [];
     const refs: DocRef[] = [
       { type: 'book', id: bookId },
       { type: 'outline', id: 'outline' },
@@ -180,7 +203,10 @@ export class WorkspaceService {
             refs.push({ type, id: entry.name.slice(0, -3) });
       } catch (e) {
         signal?.throwIfAborted();
-        if (!absent(e)) diagnostics.push(`${itemFolders[type]}: 无法读取目录`);
+        if (!absent(e))
+          diagnostics.push(
+            readDiagnostic(itemFolders[type], '无法读取目录', { id: 'assetDirectoryUnreadable' }),
+          );
       }
     }
     for (const ref of refs) {
@@ -190,7 +216,11 @@ export class WorkspaceService {
       } catch (e) {
         signal?.throwIfAborted();
         diagnostics.push(
-          `${docKey(ref)}: ${e instanceof WorkspaceError ? e.message : '无法读取 Markdown 文件'}`,
+          readDiagnostic(
+            docKey(ref),
+            e instanceof WorkspaceError ? e.message : '无法读取 Markdown 文件',
+            e instanceof WorkspaceError ? e.feedback : { id: 'markdownUnreadable' },
+          ),
         );
       }
     }
@@ -205,20 +235,29 @@ export class WorkspaceService {
     const keys = new Set(documents.map(docKey)),
       beats = storyBeats(documents.find((d) => d.type === 'outline')?.body ?? '');
     const beatIds = new Set(beats);
-    if (beatIds.size !== beats.length) diagnostics.push('outline/outline: 大纲情节点 ID 重复');
+    if (beatIds.size !== beats.length)
+      diagnostics.push(
+        readDiagnostic('outline/outline', '大纲情节点 ID 重复', { id: 'outlineDuplicateBeatIds' }),
+      );
     for (const doc of documents) {
       const broken = referenceErrors(doc, keys, beatIds);
-      if (broken.length) diagnostics.push(`${docKey(doc)}: 断开的引用 ${broken.join('、')}`);
+      if (broken.length)
+        diagnostics.push(
+          readDiagnostic(docKey(doc), `断开的引用 ${broken.join('、')}`, {
+            id: 'documentBrokenReferences',
+            params: { references: broken },
+          }),
+        );
     }
-    return { documents, diagnostics };
+    return { documents, ...diagnosticView(diagnostics) };
   }
   async readBook(bookId: string): Promise<BookView> {
-    const { documents, diagnostics } = await this.readAll(bookId);
-    return { documents: documents.map(({ body: _, ...summary }) => summary), diagnostics };
+    const { documents, ...diagnostics } = await this.readAll(bookId);
+    return { documents: documents.map(({ body: _, ...summary }) => summary), ...diagnostics };
   }
   async listBooks(): Promise<LibraryView> {
     const books: BookSummary[] = [],
-      diagnostics: string[] = [];
+      diagnostics: ReturnType<typeof readDiagnostic>[] = [];
     for (const dir of await fs.readdir(this.canonicalRoot, { withFileTypes: true })) {
       if (!dir.isDirectory() || dir.isSymbolicLink() || !isId(dir.name)) continue;
       try {
@@ -232,11 +271,17 @@ export class WorkspaceService {
           summary: doc.body.trim().split(/\r?\n\s*\r?\n/)[0] ?? '',
         });
       } catch (e) {
-        diagnostics.push(`${dir.name}: ${e instanceof WorkspaceError ? e.message : '无法读取作品'}`);
+        diagnostics.push(
+          readDiagnostic(
+            dir.name,
+            e instanceof WorkspaceError ? e.message : '无法读取作品',
+            e instanceof WorkspaceError ? e.feedback : { id: 'bookUnreadable' },
+          ),
+        );
       }
     }
     books.sort((a, b) => a.title.localeCompare(b.title, 'zh-CN'));
-    return { books, diagnostics };
+    return { books, ...diagnosticView(diagnostics) };
   }
   async createBook(
     input: { title: string; summary: string; genre?: string; style?: string },
@@ -332,16 +377,18 @@ export class WorkspaceService {
         await this.checkFileParent(root, path);
         const file = await fs.lstat(path);
         if (!file.isFile() || file.isSymbolicLink() || file.size > limit)
-          throw new WorkspaceError('作品记忆文件不可用');
+          throw new WorkspaceError('作品记忆文件不可用', undefined, { id: 'memoryFileUnavailable' });
         source = await fs.readFile(path, { encoding: 'utf8', signal: options.signal });
-        if (Buffer.byteLength(source) > limit) throw new WorkspaceError('作品记忆超过限制');
+        if (Buffer.byteLength(source) > limit)
+          throw new WorkspaceError('作品记忆超过限制', undefined, { id: 'memoryTooLarge' });
       } catch (error) {
         if (!absent(error)) throw error;
       }
       const { value, replacement } = edit(source);
       if (replacement !== undefined && replacement !== source) {
         try {
-          if (Buffer.byteLength(replacement) > limit) throw new WorkspaceError('作品记忆超过限制');
+          if (Buffer.byteLength(replacement) > limit)
+            throw new WorkspaceError('作品记忆超过限制', undefined, { id: 'memoryTooLarge' });
           await this.checkFileParent(root, path, true);
           await this.replace(path, replacement, options.signal);
           return { value, storage: source === undefined ? 'created' : 'updated' };
@@ -434,10 +481,15 @@ export class WorkspaceService {
         new Set(paths.map((path) => (process.platform === 'win32' ? path.toLowerCase() : path))).size !==
         changes.length
       )
-        throw new WorkspaceError('同一次批量操作不能重复修改同一文档');
+        throw new WorkspaceError('同一次批量操作不能重复修改同一文档', undefined, {
+          id: 'writeDuplicateDocument',
+        });
       for (const guard of guards)
         if (!(await matchesRevision(root, guard, guard.revision, 'guard')))
-          throw new WorkspaceError(`${docKey(guard)} 已变化，请重新读取`, 'conflict');
+          throw new WorkspaceError(`${docKey(guard)} 已变化，请重新读取`, 'conflict', {
+            id: 'documentChanged',
+            params: { document: docKey(guard) },
+          });
       const { documents } = await this.load(root, bookId);
       if (expectedChapterPlacement !== undefined) {
         const actualRevision = chapterPlacementFingerprint(documents);
@@ -449,7 +501,9 @@ export class WorkspaceService {
             expectedRevision: expectedChapterPlacement,
             actualRevision,
           });
-          throw new WorkspaceError('章节顺序或前后已写状态已变化，请重新核对衔接。', 'conflict');
+          throw new WorkspaceError('章节顺序或前后已写状态已变化，请重新核对衔接。', 'conflict', {
+            id: 'writeChapterOrderChanged',
+          });
         }
       }
       const original = new Map(documents.map((doc) => [docKey(doc), doc])),
@@ -461,26 +515,32 @@ export class WorkspaceService {
           path = docPath(root, bookId, ref),
           key = docKey(ref);
         if (!(await matchesRevision(root, ref, change.expect, 'plan')))
-          throw new WorkspaceError(`${key} 的文件已变化，请重新读取`, 'conflict');
+          throw new WorkspaceError(`${key} 的文件已变化，请重新读取`, 'conflict', {
+            id: 'documentFileChanged',
+            params: { document: key },
+          });
         if ('delete' in change) {
           if (ref.type === 'book' || ref.type === 'outline')
-            throw new WorkspaceError('不能通过资产删除操作删除基本信息或大纲');
+            throw new WorkspaceError('不能通过资产删除操作删除基本信息或大纲', undefined, {
+              id: 'writeProtectedDocument',
+            });
           projected.delete(key);
           removed.add(key);
           planned.set(key, { ref, expect: change.expect });
         } else {
           if (ref.type === 'book' && change.expect === null)
-            throw new WorkspaceError('请通过书库新建小说');
+            throw new WorkspaceError('请通过书库新建小说', undefined, { id: 'writeCreateFromLibrary' });
           const text = renderDocument(ref, change.fields, change.body);
           projected.set(key, parseDocument(ref, Buffer.from(text)));
           planned.set(key, { ref, expect: change.expect, text });
-          if (!beneath(root, path)) throw new WorkspaceError('无效文件路径');
+          if (!beneath(root, path))
+            throw new WorkspaceError('无效文件路径', undefined, { id: 'writeInvalidPath' });
         }
       }
       const priorBeats = storyBeats(original.get('outline/outline')?.body ?? '');
       const nextBeats = storyBeats(projected.get('outline/outline')?.body ?? '');
       if (planned.has('outline/outline') && new Set(nextBeats).size !== nextBeats.length)
-        throw new WorkspaceError('大纲里存在重复的情节点 ID');
+        throw new WorkspaceError('大纲里存在重复的情节点 ID', undefined, { id: 'writeDuplicateBeats' });
       const removedBeats = new Set(priorBeats.filter((id) => !nextBeats.includes(id)));
       if (removed.size || removedBeats.size)
         for (const [key, doc] of projected) {
@@ -514,11 +574,13 @@ export class WorkspaceService {
           if (invalid.length) {
             // Send a bounded set of concrete repairs; the next attempt is validated again.
             invalidReferences = invalid.slice(0, 64);
-            const targets = new Set(invalidReferences.map((issue) => referenceKey(issue.target)));
-            throw new WorkspaceError(
-              `${key}：无效引用 ${[...targets].slice(0, 6).join('、')}`,
-              'invalid_references',
-            );
+            const targets = [
+              ...new Set(invalidReferences.map((issue) => referenceKey(issue.target))),
+            ].slice(0, 6);
+            throw new WorkspaceError(`${key}：无效引用 ${targets.join('、')}`, 'invalid_references', {
+              id: 'documentInvalidReferences',
+              params: { document: key, references: targets },
+            });
           }
         }
       if (bindNewClues)
@@ -532,6 +594,7 @@ export class WorkspaceService {
             throw new WorkspaceError(
               `${docKey(item.ref)}：新增伏笔须用现有章节设置埋设和回收点（setupChapterId、payoffChapterId）`,
               'unbound_foreshadowing',
+              { id: 'documentClueNeedsChapters', params: { document: docKey(item.ref) } },
             );
         }
       preconditionsPassed = true;
@@ -544,7 +607,10 @@ export class WorkspaceService {
         signal?.throwIfAborted();
         const path = docPath(root, bookId, item.ref);
         if (!(await matchesRevision(root, item.ref, item.expect, 'replace')))
-          throw new WorkspaceError(`${docKey(item.ref)} 的文件已变化，请重新读取`, 'conflict');
+          throw new WorkspaceError(`${docKey(item.ref)} 的文件已变化，请重新读取`, 'conflict', {
+            id: 'documentFileChanged',
+            params: { document: docKey(item.ref) },
+          });
         if (item.text === undefined) await fs.unlink(path);
         else {
           await this.checkFileParent(root, path, true);
@@ -571,13 +637,16 @@ export class WorkspaceService {
         });
       for (const ref of pending.slice(0, 64))
         operation.trace('workspace.document.pending', traceDocument(ref));
-      return {
+      const report: WriteReport = {
         committed,
         pending,
         ...(invalidReferences && { invalidReferences }),
         reason: failure,
         error: e instanceof Error ? e.message : '写入失败',
       };
+      const feedback = e instanceof Error ? feedbackOf(e) : { id: 'writeFailed' };
+      // The desktop RPC copies this property onto its reply. Tool receipts keep their original JSON.
+      return feedback ? Object.defineProperty(report, 'errorFeedback', { value: feedback }) : report;
     } finally {
       const outcome = !failure
         ? 'ok'
@@ -596,7 +665,7 @@ export class WorkspaceService {
       await this.writes.get(bookId);
       const root = await this.checkedRoot(bookId),
         current = await this.revision(root, bookId, ref);
-      if (!current) throw new WorkspaceError('文档不存在', 'ENOENT');
+      if (!current) throw new WorkspaceError('文档不存在', 'ENOENT', { id: 'documentMissing' });
       expect = current;
     } catch (error) {
       const operation = beginCommit(bookId, diagnostic, 'delete', 1),
@@ -647,7 +716,7 @@ export class WorkspaceService {
     try {
       current = await this.revision(await this.checkedRoot(bookId), bookId, doc);
       if (expect !== undefined && current !== expect)
-        throw new WorkspaceError('文件已变化，请重新读取', 'conflict');
+        throw new WorkspaceError('文件已变化，请重新读取', 'conflict', { id: 'fileChanged' });
       parsed = parseDocument(doc, Buffer.from(content));
     } catch (error) {
       const operation = beginCommit(bookId, diagnostic, 'write', 1),
@@ -676,7 +745,8 @@ export class WorkspaceService {
       [],
       diagnostic,
     );
-    if (report.error) throw new WorkspaceError(JSON.stringify(report), report.reason);
+    if (report.error)
+      throw new WorkspaceError(JSON.stringify(report), report.reason, report.errorFeedback);
     return report;
   }
   watchExternal(invalidate: (bookId?: string) => void) {

@@ -62,7 +62,7 @@ test('Harness formats a streaming reply and saves the original Markdown once', a
         return view.sessions.find(({ run }) => run);
       }, bookId);
 
-    await page.getByRole('button', { name: '编辑 流式排版', exact: true }).click();
+    await page.getByRole('button', { name: '流式排版', exact: true }).click();
     await page.getByRole('button', { name: 'AI', exact: true }).click();
     const panel = page.getByRole('complementary', { name: 'AI 面板' });
     await panel.getByLabel('模型').selectOption(profileId);

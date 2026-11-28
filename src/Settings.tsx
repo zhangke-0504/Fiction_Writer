@@ -1,7 +1,102 @@
 import { useState, type FormEvent } from 'react';
-import type { ModelProfile, Protocol, ProviderId } from '../shared/contracts';
+import type { CheckResult, ModelProfile, Protocol, ProviderId } from '../shared/contracts';
+import { languageRegistry, useLanguage } from './i18n';
 import { api } from './bridge';
-import { ErrorText, Icon, errorMessage } from './ui';
+import type { InterfacePreferences } from './interface-preferences';
+import { ErrorText, Icon, errorDetails, type DisplayFeedback } from './ui';
+import './settings-navigation.css';
+
+const categories = [
+  { id: 'models', icon: 'sliders', label: 'modelConfiguration' },
+  { id: 'language', icon: 'language', label: 'language' },
+  { id: 'theme', icon: 'moon', label: 'theme' },
+] as const;
+
+export type SettingsCategory = (typeof categories)[number]['id'];
+
+export function Settings({
+  category,
+  setCategory,
+  profiles,
+  refresh,
+  display,
+  setDisplay,
+}: {
+  category: SettingsCategory;
+  setCategory: (category: SettingsCategory) => void;
+  profiles: ModelProfile[];
+  refresh: () => void;
+  display: InterfacePreferences;
+  setDisplay: (preferences: InterfacePreferences) => void;
+}) {
+  const { actions, shell } = useLanguage();
+  return (
+    <div className="settings-shell">
+      <nav className="settings-categories" aria-label={shell.settingsCategories}>
+        {categories.map(({ id, icon, label }) => (
+          <button
+            key={id}
+            type="button"
+            aria-current={category === id ? 'page' : undefined}
+            onClick={() => setCategory(id)}
+          >
+            <Icon name={icon} />
+            {actions[label]}
+          </button>
+        ))}
+      </nav>
+      <section
+        className="settings-content scroll-region"
+        aria-label={shell.settingsDetails}
+        tabIndex={0}
+      >
+        <div hidden={category !== 'models'}>
+          <ModelSettings profiles={profiles} refresh={refresh} />
+        </div>
+        {category === 'language' && (
+          <div className="settings-page page-container">
+            <div className="page-heading">
+              <h1>{actions.language}</h1>
+            </div>
+            <div className="settings-options" role="group" aria-label={shell.interfaceLanguage}>
+              {languageRegistry.choices.map(({ code, name }) => (
+                <button
+                  key={code}
+                  type="button"
+                  lang={code}
+                  aria-pressed={display.language === code}
+                  onClick={() => setDisplay({ ...display, language: code })}
+                >
+                  {name}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        {category === 'theme' && (
+          <div className="settings-page page-container">
+            <div className="page-heading">
+              <h1>{actions.theme}</h1>
+            </div>
+            <div className="settings-options" role="group" aria-label={shell.interfaceTheme}>
+              {(['light', 'dark'] as const).map((theme) => (
+                <button
+                  key={theme}
+                  type="button"
+                  aria-pressed={display.theme === theme}
+                  onClick={() => setDisplay({ ...display, theme })}
+                >
+                  {theme === 'light' ? actions.lightTheme : actions.darkTheme}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
 export const protocols = {
   chat: 'OpenAI Chat Completions',
   responses: 'OpenAI Responses',
@@ -15,13 +110,11 @@ const presets: { id: ProviderId; name: string; baseUrl: string; protocol: Protoc
     protocol: 'messages',
   },
 ];
-const tokenNumber = new Intl.NumberFormat('zh-CN');
-
-type CheckResult = { connection: boolean; tools: boolean; issue?: string };
-export function Settings({ profiles, refresh }: { profiles: ModelProfile[]; refresh: () => void }) {
+function ModelSettings({ profiles, refresh }: { profiles: ModelProfile[]; refresh: () => void }) {
+  const { actions, shell, feedback } = useLanguage();
   const [active, setActive] = useState<string | null>(profiles[0]?.id ?? null),
-    [status, setStatus] = useState('');
-  const [error, setError] = useState(''),
+    [status, setStatus] = useState(false);
+  const [error, setError] = useState<string | DisplayFeedback>(),
     [result, setResult] = useState<CheckResult>(),
     [checking, setChecking] = useState(false),
     [saving, setSaving] = useState(false);
@@ -35,22 +128,39 @@ export function Settings({ profiles, refresh }: { profiles: ModelProfile[]; refr
   const preset = presets.find((entry) => entry.id === current);
   const capabilities = edited?.capabilities;
   const disabled = checking || saving;
+  const issue = feedback(result?.issueFeedback, result?.issue);
   function select(id: string | null, next?: 'pick' | ProviderId) {
     setActive(id);
     setAdding(next);
     setJustSaved(undefined);
-    setStatus('');
-    setError('');
+    setStatus(false);
+    setError(undefined);
     setResult(undefined);
     setReveal(false);
   }
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (disabled) return;
+    const invalid = Array.from(e.currentTarget.elements).find(
+      (field): field is HTMLInputElement => field instanceof HTMLInputElement && !field.validity.valid,
+    );
+    if (invalid) {
+      const fields: Record<string, string> = {
+        name: shell.profileName,
+        model: shell.modelId,
+        apiKey: shell.apiKey,
+        baseUrl: shell.apiUrl,
+      };
+      setError(
+        invalid.validity.typeMismatch ? shell.invalidApiUrl : shell.requiredField(fields[invalid.name]),
+      );
+      invalid.focus();
+      return;
+    }
     const values = new FormData(e.currentTarget);
     setSaving(true);
-    setError('');
-    setStatus('');
+    setError(undefined);
+    setStatus(false);
     setResult(undefined);
     try {
       const saved = await api.request<ModelProfile>('profiles.save', {
@@ -61,10 +171,10 @@ export function Settings({ profiles, refresh }: { profiles: ModelProfile[]; refr
       select(saved.id);
       setJustSaved(saved);
       setFormRevision((revision) => revision + 1);
-      setStatus('配置已保存');
+      setStatus(true);
       refresh();
     } catch (e) {
-      setError(errorMessage(e));
+      setError(errorDetails(e));
     } finally {
       setSaving(false);
     }
@@ -72,12 +182,12 @@ export function Settings({ profiles, refresh }: { profiles: ModelProfile[]; refr
   async function check() {
     if (!edited || disabled) return;
     setChecking(true);
-    setError('');
+    setError(undefined);
     setResult(undefined);
     try {
       setResult(await api.request<CheckResult>('profiles.check', { id: edited.id }));
     } catch (e) {
-      setError(errorMessage(e));
+      setError(errorDetails(e));
     } finally {
       setChecking(false);
     }
@@ -86,18 +196,18 @@ export function Settings({ profiles, refresh }: { profiles: ModelProfile[]; refr
     <div className="settings-page page-container">
       <div className="page-heading">
         <div>
-          <p className="eyebrow">FICTION WRITER / 设置</p>
-          <h1>模型配置</h1>
-          <p className="muted">连接你常用的模型，在 AI 侧栏中随时切换。</p>
+          <p className="eyebrow">FICTION WRITER / {actions.settings}</p>
+          <h1>{actions.modelConfiguration}</h1>
+          <p className="muted">{shell.modelsDescription}</p>
         </div>
-        <button className="primary" disabled={checking || saving} onClick={() => select(null, 'pick')}>
+        <button className="primary" disabled={disabled} onClick={() => select(null, 'pick')}>
           <Icon name="plus" />
-          新建配置
+          {actions.newProfile}
         </button>
       </div>
       <div className="settings-layout surface">
-        <aside aria-label="供应商配置" className="settings-nav">
-          <p className="eyebrow">已保存配置</p>
+        <aside aria-label={shell.providerProfiles} className="settings-nav">
+          <p className="eyebrow">{shell.savedProfiles}</p>
           {profiles.map((p) => (
             <button
               key={p.id}
@@ -112,23 +222,23 @@ export function Settings({ profiles, refresh }: { profiles: ModelProfile[]; refr
               </span>
             </button>
           ))}
-          {!profiles.length && <p className="empty-mini">还没有模型配置</p>}
+          {!profiles.length && <p className="empty-mini">{shell.noProfiles}</p>}
         </aside>
         <div className="settings-body">
           {current === 'pick' ? (
             <section aria-labelledby="provider-picker-heading">
-              <h2 id="provider-picker-heading">选择供应商</h2>
+              <h2 id="provider-picker-heading">{shell.chooseProvider}</h2>
               <button type="button" className="provider-choice" onClick={() => select(null, 'custom')}>
                 <span className="profile-icon">
                   <Icon name="sliders" />
                 </span>
                 <span>
-                  <strong>自定义配置</strong>
-                  <small>手动填写请求地址和 API Key</small>
+                  <strong>{actions.customProfile}</strong>
+                  <small>{shell.customProfileHelp}</small>
                 </span>
                 <Icon name="right" />
               </button>
-              <h3 className="eyebrow provider-heading">模型厂商</h3>
+              <h3 className="eyebrow provider-heading">{shell.modelProviders}</h3>
               {presets.map((entry) => (
                 <button
                   key={entry.id}
@@ -156,73 +266,71 @@ export function Settings({ profiles, refresh }: { profiles: ModelProfile[]; refr
                   disabled={disabled}
                   onClick={() => select(null, 'pick')}
                 >
-                  <Icon name="back" /> 返回供应商列表
+                  <Icon name="back" /> {actions.backToProviders}
                 </button>
               )}
-              <h2>{edited?.name ?? (preset ? `新建 ${preset.name} 配置` : '新建模型配置')}</h2>
+              <h2>
+                {edited?.name ??
+                  (preset ? shell.newProviderProfile(preset.name) : shell.newModelProfile)}
+              </h2>
               {capabilities && (
-                <div className="profile-capabilities" aria-label="模型额度">
+                <div className="profile-capabilities" aria-label={shell.modelLimits}>
                   <span>
-                    上下文窗口 <strong>{tokenNumber.format(capabilities.contextWindow)}</strong>
+                    {shell.contextWindow} <strong>{shell.number(capabilities.contextWindow)}</strong>
                   </span>
                   <span>
-                    单次最大输出 <strong>{tokenNumber.format(capabilities.maxOutputTokens)}</strong>
+                    {shell.maxOutput} <strong>{shell.number(capabilities.maxOutputTokens)}</strong>
                   </span>
-                  <small>
-                    {capabilities.source === 'provider'
-                      ? '来源：供应商声明'
-                      : capabilities.source === 'provider-fallback'
-                        ? '额度未识别，使用 DeepSeek 兜底值'
-                        : '额度未识别，使用通用兜底值'}
-                  </small>
+                  <small>{shell.limitSources[capabilities.source]}</small>
                 </div>
               )}
               <form
                 className="form-grid"
                 key={`${edited?.id ?? current}:${formRevision}`}
                 onSubmit={submit}
+                noValidate
               >
                 <label>
-                  名称 <span className="required">*</span>
+                  {shell.profileName} <span className="required">*</span>
                   <input
                     name="name"
                     required
                     maxLength={100}
                     defaultValue={edited?.name ?? preset?.name}
-                    placeholder="例如：DeepSeek"
+                    placeholder={shell.profileNamePlaceholder}
                   />
                 </label>
                 <label>
-                  模型 ID <span className="required">*</span>
+                  {shell.modelId} <span className="required">*</span>
                   <input
                     name="model"
                     required
                     maxLength={200}
                     defaultValue={edited?.model}
-                    placeholder="使用供应商提供的 ID"
+                    placeholder={shell.modelIdPlaceholder}
                   />
                 </label>
                 <div className="wide">
                   <label>
-                    API Key {edited ? null : <span className="required">*</span>}
+                    {shell.apiKey} {edited ? null : <span className="required">*</span>}
                     <div className="key-field">
                       <input
-                        aria-label="API Key"
+                        aria-label={shell.apiKey}
                         name="apiKey"
                         type={reveal ? 'text' : 'password'}
                         required={!edited}
                         autoComplete="off"
                         maxLength={8192}
-                        placeholder={edited ? '留空保留已保存的 Key' : '输入供应商 API Key'}
+                        placeholder={edited ? shell.apiKeyKeep : shell.apiKeyPlaceholder}
                       />
                       <button type="button" className="text-button" onClick={() => setReveal(!reveal)}>
-                        {reveal ? '隐藏' : '显示'}
+                        {reveal ? actions.hide : actions.show}
                       </button>
                     </div>
                   </label>
                 </div>
                 <label className="wide">
-                  API 请求地址 <span className="required">*</span>
+                  {shell.apiUrl} <span className="required">*</span>
                   <input
                     type="url"
                     name="baseUrl"
@@ -230,12 +338,12 @@ export function Settings({ profiles, refresh }: { profiles: ModelProfile[]; refr
                     defaultValue={edited?.baseUrl ?? preset?.baseUrl}
                     placeholder="https://api.example.com/v1"
                   />
-                  <small>填写基地址；会按协议追加请求路径，不要包含具体操作名。</small>
+                  <small>{shell.apiUrlHelp}</small>
                 </label>
                 <details className="wide advanced">
-                  <summary>高级选项</summary>
+                  <summary>{actions.advancedOptions}</summary>
                   <label>
-                    上游协议
+                    {shell.upstreamProtocol}
                     <select
                       name="protocol"
                       defaultValue={edited?.protocol ?? preset?.protocol ?? 'chat'}
@@ -253,24 +361,24 @@ export function Settings({ profiles, refresh }: { profiles: ModelProfile[]; refr
                   {status && (
                     <p className="saved" role="status">
                       <Icon name="check" size={15} />
-                      {status}
+                      {shell.profileSaved}
                     </p>
                   )}
                   {result && (
                     <p className={result.tools ? 'saved' : 'notice'} role="status">
-                      {result.connection ? '已连接' : '连接未通过'} ·{' '}
-                      {result.tools ? '流式工具往返通过' : '工具往返未通过'}
-                      {result.issue ? ` · ${result.issue}` : ''}
+                      {result.connection ? shell.connected : shell.connectionFailed} ·{' '}
+                      {result.tools ? shell.toolsPassed : shell.toolsFailed}
+                      {issue ? ` · ${issue}` : ''}
                     </p>
                   )}
                 </div>
                 <div className="wide dialog-actions">
                   <button type="button" disabled={!edited || disabled} onClick={() => void check()}>
-                    {checking ? '正在测试…' : '测试连接与工具'}
+                    {checking ? actions.testingConnection : actions.testConnectionAndTools}
                   </button>
-                  <button className="primary" disabled={checking || saving}>
+                  <button className="primary" disabled={disabled}>
                     <Icon name="check" size={15} />
-                    {saving ? '正在保存配置…' : '保存配置'}
+                    {saving ? actions.savingProfile : actions.saveProfile}
                   </button>
                 </div>
               </form>

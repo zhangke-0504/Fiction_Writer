@@ -238,6 +238,7 @@ test('auth diagnostics never include provider response body and ordinary chat ca
   const trace = collectDiagnostics();
   const result = await checkProvider(auth.profile, key, AbortSignal.timeout(3000), trace.report);
   assert.equal('kind' in result && result.kind, 'auth');
+  assert.deepEqual(result.issueFeedback, { id: 'providerHttpAuth', params: { status: 401 } });
   assert.ok(!JSON.stringify(result).includes(key));
   assert.deepEqual(trace.rejected, []);
   assert.deepEqual(
@@ -255,6 +256,7 @@ test('auth diagnostics never include provider response body and ordinary chat ca
     connection: true,
     tools: false,
     issue: '模型未正确调用测试工具',
+    issueFeedback: { id: 'providerProbeToolInvalid' },
   });
 });
 

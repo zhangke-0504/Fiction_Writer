@@ -1,0 +1,57 @@
+.settings-shell {
+  display: grid;
+  grid-template-columns: clamp(164px, 19vw, 232px) minmax(0, 1fr);
+  height: 100%;
+  min-height: 0;
+}
+.settings-categories {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 24px 12px;
+  border-inline-end: 1px solid var(--border);
+  background: var(--bg);
+}
+.settings-categories button {
+  justify-content: flex-start;
+  min-height: 38px;
+  border-color: transparent;
+  background: transparent;
+  text-align: start;
+  white-space: normal;
+}
+.settings-categories button:hover {
+  background: var(--soft);
+}
+.settings-categories button[aria-current='page'],
+.settings-options button[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--ink);
+  border-color: var(--border);
+  font-weight: 600;
+}
+.settings-content {
+  min-width: 0;
+  min-height: 0;
+  background: var(--paper);
+}
+.settings-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.settings-options button {
+  min-width: 94px;
+}
+.settings-content .dialog-actions {
+  flex-wrap: wrap;
+}
+@media (max-width: 940px) {
+  .settings-content .settings-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .settings-content .settings-nav {
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+}

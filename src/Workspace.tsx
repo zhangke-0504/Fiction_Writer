@@ -10,10 +10,11 @@ import {
 } from 'react';
 import { api } from './bridge';
 import { startReload } from './diagnostics';
+import { useLanguage } from './i18n';
 import { PaneSeparator } from './PaneSeparator';
-import type { MarkdownMode, WorkspaceLayout } from './workspace-layout';
+import type { WorkspaceLayout } from './workspace-layout';
 import type { UiRefreshContext } from '../shared/diagnostics';
-import { Dialog, ErrorText, Icon, errorMessage, kinds, labels, norm } from './ui';
+import { Dialog, ErrorText, Icon, errorDetails, norm, type DisplayFeedback } from './ui';
 import type {
   BookView,
   ChapterPreview,
@@ -28,7 +29,8 @@ import type {
 const MarkdownWorkspace = lazy(() =>
   import('./MarkdownWorkspace').then((m) => ({ default: m.MarkdownWorkspace })),
 );
-const modes: Record<MarkdownMode, string> = { source: '源码', split: '分屏', preview: '预览' };
+const modes = ['source', 'split', 'preview'] as const;
+const subjectKinds = ['character', 'item', 'scene'] as const satisfies readonly SubjectKind[];
 const splitWidth = 600;
 type BookInfo = { title: string; summary: string; genre: string; style: string };
 type Draft = { base: string; text: string; info?: BookInfo };
@@ -41,13 +43,18 @@ const icons = {
   clue: 'spark',
   chapter: 'book',
 } as const;
-const title = (doc?: DocSummary) => doc?.fields.title ?? doc?.fields.name ?? '未命名';
 const matches = (doc: DocRef, ref: DocRef) => doc.type === ref.type && doc.id === ref.id;
+const documentReference = ({ type, id }: DocRef) => `${type}/${id}`;
+class DocumentWriteFailure extends Error {
+  constructor(readonly report: WriteReport) {
+    super(report.error);
+  }
+}
 function check(report: WriteReport) {
-  if (report.error)
-    throw new Error(
-      `${report.error}${report.committed.length ? `（已提交：${report.committed.map((d) => `${d.type}/${d.id}`).join('、')}；未提交：${report.pending.map((d) => `${d.type}/${d.id}`).join('、')}）` : ''}`,
-    );
+  if (report.error) throw new DocumentWriteFailure(report);
+}
+function workspaceError(error: unknown) {
+  return error instanceof DocumentWriteFailure ? error.report : errorDetails(error);
 }
 
 export function Workspace({
@@ -67,13 +74,17 @@ export function Workspace({
   back: () => void;
   onChapter?: (chapter: ActiveChapter | undefined) => void;
 }) {
+  const { actions, workspace, feedback } = useLanguage();
+  const title = (doc?: DocSummary) => doc?.fields.title ?? doc?.fields.name ?? workspace.untitled;
   const [view, setView] = useState<BookView>(),
     [loaded, setLoaded] = useState<{
       doc: Manuscript;
       origin?: ReturnType<typeof startReload>['origin'];
     }>(),
     [selection, setSelection] = useState<DocRef>({ type: 'book', id: bookId });
-  const [error, setError] = useState(''),
+  const [error, setError] = useState<
+      ReturnType<typeof workspaceError> | 'missingBookInfo' | 'missingAssetName'
+    >(),
     [tick, setTick] = useState(0),
     [saving, setSaving] = useState(false);
   const [query, setQuery] = useState(''),
@@ -141,9 +152,21 @@ export function Workspace({
       : undefined;
   const conflict = !!draft && !!current && draft.base !== current.revision;
   const manuscriptText = live?.content ?? draft?.text ?? manuscript?.body ?? '';
+  let displayError: string | DisplayFeedback | undefined;
+  if (typeof error === 'string') displayError = workspace[error];
+  else if (error && 'committed' in error) {
+    const message = error.error ?? '';
+    displayError = error.committed.length
+      ? workspace.partialWrite(
+          error.errorFeedback ? feedback(error.errorFeedback, message) : message,
+          error.committed.map(documentReference),
+          error.pending.map(documentReference),
+        )
+      : { message, feedback: error.errorFeedback };
+  } else displayError = error;
   const select = (ref: DocRef) => {
     if (listType && content.current) assetListScroll.current[listType] = content.current.scrollTop;
-    setError('');
+    setError(undefined);
     setSelection({ type: ref.type, id: ref.id });
   };
   const refreshLocal = () => setTick((n) => n + 1);
@@ -163,7 +186,7 @@ export function Workspace({
         });
       },
       (e) => {
-        if (active) setError(errorMessage(e));
+        if (active) setError(workspaceError(e));
         reload.finish(active ? 'failed' : 'superseded');
       },
     );
@@ -201,7 +224,7 @@ export function Workspace({
       (e) => {
         if (active) {
           setLoaded(undefined);
-          if (selected) setError(errorMessage(e));
+          if (selected) setError(workspaceError(e));
         }
         reload.finish(active ? 'failed' : 'superseded');
       },
@@ -295,7 +318,7 @@ export function Workspace({
       return;
     writingDraftKey.current = draftKey;
     setSaving(true);
-    setError('');
+    setError(undefined);
     try {
       check(
         await api.request<WriteReport>('book.doc.write', {
@@ -313,7 +336,7 @@ export function Workspace({
       setLoaded((old) => (old && matches(old.doc, manuscript) ? { doc: latest } : old));
       refreshLocal();
     } catch (e) {
-      setError(errorMessage(e));
+      setError(workspaceError(e));
       refreshLocal();
     } finally {
       writingDraftKey.current = undefined;
@@ -357,11 +380,11 @@ export function Workspace({
     const name = title.trim(),
       body = summary.trim();
     if (!name || !body) {
-      setError('小说名和简介不能为空');
+      setError('missingBookInfo');
       return;
     }
     setSaving(true);
-    setError('');
+    setError(undefined);
     try {
       check(
         await api.request<WriteReport>('book.doc.write', {
@@ -383,18 +406,18 @@ export function Workspace({
       if (drafts.get(draftKey) === draft) drafts.delete(draftKey);
       setLoaded((old) => (old && matches(old.doc, current) ? { doc: latest } : old));
     } catch (e) {
-      setError(errorMessage(e));
+      setError(workspaceError(e));
     } finally {
       refreshLocal();
       setSaving(false);
     }
   }
   async function remove(item: DocSummary) {
-    setError('');
+    setError(undefined);
     try {
       check(await api.request<WriteReport>('book.doc.delete', { bookId, doc: item }));
     } catch (e) {
-      setError(errorMessage(e));
+      setError(workspaceError(e));
     } finally {
       refreshLocal();
     }
@@ -403,7 +426,7 @@ export function Workspace({
     const a = chapters[index],
       b = chapters[index + offset];
     if (!a || !b) return;
-    setError('');
+    setError(undefined);
     try {
       const reordered = [...chapters];
       [reordered[index], reordered[index + offset]] = [b, a];
@@ -427,7 +450,7 @@ export function Workspace({
           drafts.set(draftKey, { ...previous, base: latest.revision });
       }
     } catch (e) {
-      setError(errorMessage(e));
+      setError(workspaceError(e));
     } finally {
       refreshLocal();
     }
@@ -441,7 +464,7 @@ export function Workspace({
       type = editing.type;
     const text = String(values.get('name') ?? '').trim();
     if (!text) {
-      setError('名称不能为空');
+      setError('missingAssetName');
       return;
     }
     const fields: Fields = { ...original?.fields };
@@ -459,7 +482,7 @@ export function Workspace({
       if (fields.payoffChapterId) delete fields.payoffBeatId;
     }
     setSaving(true);
-    setError('');
+    setError(undefined);
     const ref = { type, id };
     const body = original?.body ?? (type === 'chapter' ? '' : String(values.get('body') ?? ''));
     try {
@@ -486,7 +509,7 @@ export function Workspace({
         select(ref);
       }
     } catch (e) {
-      setError(errorMessage(e));
+      setError(workspaceError(e));
     } finally {
       refreshLocal();
       setSaving(false);
@@ -494,13 +517,13 @@ export function Workspace({
   }
   async function editAsset(item: DocSummary) {
     try {
-      setError('');
+      setError(undefined);
       setEditing({
         type: item.type as 'chapter' | 'subject' | 'clue',
         item: await api.request('book.doc.read', { bookId, doc: item }),
       });
     } catch (e) {
-      setError(errorMessage(e));
+      setError(workspaceError(e));
     }
   }
   const openSection = (type: DocType) =>
@@ -508,24 +531,30 @@ export function Workspace({
   const sectionTitle =
     current && ['chapter', 'subject', 'clue'].includes(current.type)
       ? title(current)
-      : labels[selection.type];
+      : selection.type === 'chapter'
+        ? workspace.chapters
+        : actions.workspaceNavigation[selection.type];
   const editingTitle =
     editing &&
     (editing.item
       ? editing.type === 'chapter'
-        ? '重命名章节'
-        : `编辑${labels[editing.type]}`
-      : `新建${labels[editing.type]}`);
+        ? actions.renameChapter
+        : workspace.editAssetTitle[editing.type]
+      : editing.type === 'chapter'
+        ? actions.newChapter
+        : actions.newAsset[editing.type]);
+  const editAction = current?.type === 'chapter' ? actions.renameChapter : actions.editAsset;
+  const deleteAction = current?.type === 'chapter' ? actions.deleteChapter : actions.deleteAsset;
   return (
     <div className="workspace page-container">
       <div className="breadcrumb">
         <button className="text-button" onClick={back}>
           <Icon name="back" size={16} />
-          返回书库
+          {actions.backToLibrary}
         </button>
         <Icon name="right" size={13} />
         <span className="breadcrumb-title" title={book ? title(book) : undefined}>
-          {book ? title(book) : '小说工作区'}
+          {book ? title(book) : workspace.workspaceTitle}
         </span>
       </div>
       <div
@@ -538,12 +567,14 @@ export function Workspace({
               <Icon name="book" size={22} />
             </span>
             <div className="workspace-brand-text">
-              <strong title={book ? title(book) : undefined}>{book ? title(book) : '小说工作区'}</strong>
-              <small>个人作品</small>
+              <strong title={book ? title(book) : undefined}>
+                {book ? title(book) : workspace.workspaceTitle}
+              </strong>
+              <small>{workspace.personalWork}</small>
             </div>
           </div>
           <div className="nav-block">
-            <p className="eyebrow">故事资产</p>
+            <p className="eyebrow">{workspace.storyAssets}</p>
             {(['book', 'subject', 'clue', 'outline'] as const).map((type) => (
               <button
                 key={type}
@@ -551,20 +582,21 @@ export function Workspace({
                 className={`nav-item ${selection.type === type ? 'selected' : ''}`}
               >
                 <Icon name={icons[type]} />
-                {labels[type]}
+                {actions.workspaceNavigation[type]}
               </button>
             ))}
           </div>
           <div className="nav-block chapters-nav">
             <div className="section-label">
               <span>
-                章节 <small>{chapters.length}</small>
+                {workspace.chapters} <small>{workspace.number(chapters.length)}</small>
               </span>
               <button
                 className="icon-button"
-                aria-label="新建章节"
+                aria-label={actions.newChapter}
+                title={actions.newChapter}
                 onClick={() => {
-                  setError('');
+                  setError(undefined);
                   setEditing({ type: 'chapter' });
                 }}
               >
@@ -574,8 +606,8 @@ export function Workspace({
             {!!chapters.length && (
               <input
                 className="chapter-search"
-                aria-label="查找章节"
-                placeholder="查找章节"
+                aria-label={workspace.chapterSearch}
+                placeholder={workspace.chapterSearch}
                 value={query}
                 onChange={(e) => {
                   setQuery(e.target.value);
@@ -585,7 +617,7 @@ export function Workspace({
             )}
             <section
               className="chapter-list scroll-region"
-              aria-label="章节列表"
+              aria-label={workspace.chapterList}
               tabIndex={0}
               ref={chapterList}
             >
@@ -594,19 +626,19 @@ export function Workspace({
                   <div className={`chapter-row ${matches(selection, c) ? 'selected' : ''}`} key={c.id}>
                     <button className="nav-item" onClick={() => select(c)}>
                       <span aria-hidden="true" className="chapter-number">
-                        {i + 1}
+                        {workspace.number(i + 1)}
                       </span>
                       {title(c)}
                     </button>
                   </div>
                 ) : null,
               )}
-              {!chapters.length && <p className="empty-mini">还没有章节</p>}
+              {!chapters.length && <p className="empty-mini">{workspace.noChapters}</p>}
             </section>
           </div>
         </aside>
         <PaneSeparator
-          label="调整小说导航宽度"
+          label={workspace.resizeNavigation}
           controls="workspace-nav"
           edge="right"
           width={layout.navWidth}
@@ -614,7 +646,7 @@ export function Workspace({
           max={layout.navMax}
           onResize={layout.resizeNav}
         />
-        <section className="workspace-main" aria-label="写作区域">
+        <section className="workspace-main" aria-label={workspace.writingArea}>
           <div className="workspace-heading">
             <div className="book-mark small">
               <Icon name={icons[selection.type]} />
@@ -622,30 +654,33 @@ export function Workspace({
             <div className="workspace-title">
               <p className="eyebrow">
                 {selection.type === 'chapter'
-                  ? `章节 ${Math.max(1, chapters.findIndex((c) => c.id === selection.id) + 1)}`
-                  : '小说工作区'}
+                  ? workspace.chapterNumber(
+                      Math.max(1, chapters.findIndex((c) => c.id === selection.id) + 1),
+                    )
+                  : workspace.workspaceTitle}
               </p>
               <h1 title={sectionTitle}>{sectionTitle}</h1>
             </div>
             <div className="workspace-toolbar">
               <div className="actions heading-actions">
-                {assetList && (
+                {listType && (
                   <button
                     className="primary"
                     onClick={() => {
-                      setError('');
-                      setEditing({ type: selection.type as 'subject' | 'clue' });
+                      setError(undefined);
+                      setEditing({ type: listType });
                     }}
                   >
                     <Icon name="plus" />
-                    新建{labels[selection.type]}
+                    {actions.newAsset[listType]}
                   </button>
                 )}
                 {current && ['subject', 'clue', 'chapter'].includes(current.type) && (
                   <>
                     <button
                       className="icon-button"
-                      aria-label={current.type === 'chapter' ? '重命名章节' : '编辑资料'}
+                      aria-label={editAction}
+                      title={editAction}
                       onClick={() => void editAsset(current)}
                     >
                       <Icon name="edit" />
@@ -654,7 +689,8 @@ export function Workspace({
                       <>
                         <button
                           className="icon-button"
-                          aria-label="上移章节"
+                          aria-label={actions.moveChapterUp}
+                          title={actions.moveChapterUp}
                           disabled={chapters[0]?.id === current.id}
                           onClick={() =>
                             void reorder(
@@ -667,7 +703,8 @@ export function Workspace({
                         </button>
                         <button
                           className="icon-button"
-                          aria-label="下移章节"
+                          aria-label={actions.moveChapterDown}
+                          title={actions.moveChapterDown}
                           disabled={chapters.at(-1)?.id === current.id}
                           onClick={() =>
                             void reorder(
@@ -682,7 +719,8 @@ export function Workspace({
                     )}
                     <button
                       className="icon-button destructive"
-                      aria-label={current.type === 'chapter' ? '删除章节' : '删除资料'}
+                      aria-label={deleteAction}
+                      title={deleteAction}
                       onClick={() => void remove(current)}
                     >
                       <Icon name="trash" />
@@ -691,15 +729,15 @@ export function Workspace({
                 )}
               </div>
               {markdown && (
-                <div className="markdown-modes" role="group" aria-label="Markdown 显示模式">
-                  {(Object.keys(modes) as MarkdownMode[]).map((item) => (
+                <div className="markdown-modes" role="group" aria-label={workspace.markdownModes}>
+                  {modes.map((item) => (
                     <button
                       key={item}
                       type="button"
                       aria-pressed={mode === item}
                       onClick={() => layout.setMode(item)}
                     >
-                      {modes[item]}
+                      {actions.markdownModes[item]}
                     </button>
                   ))}
                 </div>
@@ -710,7 +748,7 @@ export function Workspace({
             <div className="workspace-return">
               <button className="text-button muted" onClick={() => openSection(assetType)}>
                 <Icon name="back" />
-                返回{labels[assetType]}列表
+                {actions.backToAssets[assetType]}
               </button>
             </div>
           )}
@@ -719,33 +757,38 @@ export function Workspace({
             ref={content}
             role={markdown ? undefined : 'region'}
             aria-label={
-              markdown ? undefined : listType ? `${labels[listType]}列表` : `${sectionTitle}内容`
+              markdown
+                ? undefined
+                : listType
+                  ? workspace.assetList[listType]
+                  : workspace.contentRegion(sectionTitle)
             }
             tabIndex={markdown ? undefined : 0}
           >
             <div className={markdown ? 'workspace-alerts scroll-region' : undefined}>
-              {!editing && <ErrorText text={error} />}
+              {!editing && <ErrorText text={displayError} />}
               {orphan && (
                 <p className="notice">
-                  所选文档已移除。
+                  {workspace.documentRemoved}
                   <button
                     className="text-button"
                     onClick={() => void navigator.clipboard.writeText(orphan.text)}
                   >
-                    复制未保存文字
+                    {actions.copyUnsavedText}
                   </button>
                   <button className="text-button" onClick={() => setOrphan(undefined)}>
-                    关闭
+                    {actions.close}
                   </button>
                 </p>
               )}
               {conflict && (
                 <p className="notice">
-                  磁盘上的文档已变化，未保存的文字仍保留。
+                  {workspace.documentChanged}
                   <button
                     className="text-button"
                     onClick={() => {
                       const details = draft?.info;
+                      // Use the same clipboard format across interface languages.
                       void navigator.clipboard.writeText(
                         details
                           ? `小说名：${details.title}\n题材：${details.genre}\n文风：${details.style}\n\n${details.summary}`
@@ -753,18 +796,18 @@ export function Workspace({
                       );
                     }}
                   >
-                    复制草稿
+                    {actions.copyDraft}
                   </button>
                   <button
                     className="text-button"
                     onClick={() => {
                       drafts.delete(draftKey);
-                      setError('');
+                      setError(undefined);
                       redraw((n) => n + 1);
                       refreshLocal();
                     }}
                   >
-                    重载文件
+                    {actions.reloadFile}
                   </button>
                 </p>
               )}
@@ -778,7 +821,7 @@ export function Workspace({
                 }}
               >
                 <label className="wide">
-                  小说名
+                  {workspace.novelTitle}
                   <input
                     name="title"
                     value={info.title}
@@ -788,7 +831,7 @@ export function Workspace({
                   />
                 </label>
                 <label className="wide">
-                  简介
+                  {workspace.synopsis}
                   <textarea
                     name="summary"
                     rows={5}
@@ -799,7 +842,7 @@ export function Workspace({
                   />
                 </label>
                 <label>
-                  题材
+                  {workspace.genre}
                   <input
                     name="genre"
                     value={info.genre}
@@ -808,7 +851,7 @@ export function Workspace({
                   />
                 </label>
                 <label>
-                  文风
+                  {workspace.writingStyle}
                   <input
                     name="style"
                     value={info.style}
@@ -818,7 +861,7 @@ export function Workspace({
                 </label>
                 <div className="wide dialog-actions">
                   <button className="primary" disabled={!draft?.info || conflict || saving}>
-                    保存基本信息
+                    {actions.saveBookInfo}
                   </button>
                 </div>
               </form>
@@ -826,9 +869,9 @@ export function Workspace({
             {assetList &&
               (selection.type === 'subject' ? (
                 <div className="asset-groups">
-                  {(Object.keys(kinds) as SubjectKind[]).map((kind) => (
+                  {subjectKinds.map((kind) => (
                     <div key={kind}>
-                      <h2>{kinds[kind]}</h2>
+                      <h2>{workspace.subjectGroups[kind]}</h2>
                       {subjects
                         .filter((s) => s.fields.kind === kind)
                         .map((s) => (
@@ -843,7 +886,7 @@ export function Workspace({
                           </button>
                         ))}
                       {!subjects.some((s) => s.fields.kind === kind) && (
-                        <p className="empty-mini">尚无{kinds[kind]}资料</p>
+                        <p className="empty-mini">{workspace.emptySubjectGroup[kind]}</p>
                       )}
                     </div>
                   ))}
@@ -854,23 +897,29 @@ export function Workspace({
                     <button className="asset-card" key={c.id} onClick={() => select(c)}>
                       <Icon name="spark" />
                       <strong>{title(c)}</strong>
-                      <small>{c.fields.payoffChapterId ? '已有回收点' : '未设回收点'}</small>
+                      <small>
+                        {c.fields.payoffChapterId ? workspace.hasPayoff : workspace.noPayoff}
+                      </small>
                       <Icon name="right" />
                     </button>
                   ))}
-                  {!clues.length && <p className="empty-mini">还没有伏笔</p>}
+                  {!clues.length && <p className="empty-mini">{workspace.noClues}</p>}
                 </div>
               ))}
             {manuscript && (
               <div className="writing-area" ref={writingArea}>
                 <div className="editor-meta">
                   <span role="status">
-                    {live ? '生成中 · 未保存' : conflict ? '存在编辑冲突' : draft ? '未保存' : '已保存'}
+                    {
+                      workspace.editorStatus[
+                        live ? 'generating' : conflict ? 'conflict' : draft ? 'unsaved' : 'saved'
+                      ]
+                    }
                   </span>
-                  <span>{Array.from(manuscriptText).length} 字符</span>
+                  <span>{workspace.characterCount(Array.from(manuscriptText).length)}</span>
                 </div>
-                {narrowSplit && <p className="editor-layout-note">空间不足，暂以源码显示</p>}
-                <Suspense fallback={<p>正在打开 Markdown 编辑器…</p>}>
+                {narrowSplit && <p className="editor-layout-note">{workspace.narrowSplit}</p>}
+                <Suspense fallback={<p>{workspace.editorLoading}</p>}>
                   <MarkdownWorkspace
                     key={`${manuscript.type}/${manuscript.id}`}
                     mode={mode}
@@ -884,41 +933,43 @@ export function Workspace({
                   <div
                     className="workspace-references scroll-region"
                     role="region"
-                    aria-label="伏笔关系"
+                    aria-label={workspace.clueRelations}
                     tabIndex={0}
                   >
                     <dl className="references">
-                      <dt>关联主体</dt>
+                      <dt>{workspace.relatedSubjects}</dt>
                       <dd>
-                        {(manuscript.fields.subjectIds ?? [])
-                          .map((id) => title(subjects.find((s) => s.id === id)))
-                          .join('、') || '无'}
+                        {workspace.listNames(
+                          (manuscript.fields.subjectIds ?? []).map((id) =>
+                            title(subjects.find((s) => s.id === id)),
+                          ),
+                        ) || workspace.none}
                       </dd>
-                      <dt>埋设章节</dt>
+                      <dt>{workspace.setupChapter}</dt>
                       <dd>
                         {manuscript.fields.setupChapterId
                           ? title(chapters.find((c) => c.id === manuscript.fields.setupChapterId))
-                          : '未设置'}
+                          : workspace.unset}
                       </dd>
-                      <dt>回收章节</dt>
+                      <dt>{workspace.payoffChapter}</dt>
                       <dd>
                         {manuscript.fields.payoffChapterId
                           ? title(chapters.find((c) => c.id === manuscript.fields.payoffChapterId))
-                          : '未设置'}
+                          : workspace.unset}
                       </dd>
                     </dl>
                   </div>
                 )}
                 {mode !== 'preview' && (
                   <div className="editor-footer">
-                    <small>Ctrl+S 保存</small>
+                    <small>{workspace.saveShortcut}</small>
                     <button
                       className="primary"
                       disabled={saving || !draft || conflict || !!live}
                       onClick={() => void saveBody()}
                     >
                       <Icon name="check" />
-                      保存
+                      {actions.save}
                     </button>
                   </div>
                 )}
@@ -929,35 +980,47 @@ export function Workspace({
                 className="text-button muted workspace-diagnostics"
                 onClick={() => setShowDiagnostics(true)}
               >
-                文件读取提示 ({view.diagnostics.length})
+                {actions.fileDiagnostics} ({workspace.number(view.diagnostics.length)})
               </button>
             )}
           </div>
         </section>
       </div>
       {showDiagnostics && (
-        <Dialog title="文件读取提示" kicker="小说工作区" close={() => setShowDiagnostics(false)}>
+        <Dialog
+          title={actions.fileDiagnostics}
+          kicker={workspace.workspaceTitle}
+          close={() => setShowDiagnostics(false)}
+        >
           <div className="diagnostics">
-            {view?.diagnostics.map((message, index) => (
-              <p key={`${index}-${message}`}>{message}</p>
-            ))}
+            {view?.diagnostics.map((message, index) => {
+              const detail = view.diagnosticFeedback?.[index];
+              const translated = detail ? feedback(detail.feedback, message) : message;
+              return (
+                <p key={`${index}-${message}`}>
+                  {detail && translated !== message
+                    ? workspace.diagnosticLine(detail.scope, translated)
+                    : message}
+                </p>
+              );
+            })}
           </div>
         </Dialog>
       )}
       {editing && (
         <Dialog
           title={editingTitle!}
-          kicker={book ? title(book) : '小说工作区'}
+          kicker={book ? title(book) : workspace.workspaceTitle}
           close={() => {
             if (!saving) {
               setEditing(undefined);
-              setError('');
+              setError(undefined);
             }
           }}
         >
           <form className="form-grid" onSubmit={assetForm} ref={assetFormElement}>
             <label className="wide">
-              {editing.type === 'chapter' ? '章节名' : '名称'}
+              {editing.type === 'chapter' ? workspace.chapterTitle : workspace.assetName}
               <input
                 name="name"
                 required
@@ -967,11 +1030,11 @@ export function Workspace({
             </label>
             {editing.type === 'subject' && (
               <label className="wide">
-                主体类型
+                {workspace.subjectKind}
                 <select name="kind" defaultValue={editing.item?.fields.kind ?? 'character'}>
-                  {Object.entries(kinds).map(([key, name]) => (
-                    <option key={key} value={key}>
-                      {name}
+                  {subjectKinds.map((kind) => (
+                    <option key={kind} value={kind}>
+                      {workspace.subjectKinds[kind]}
                     </option>
                   ))}
                 </select>
@@ -979,14 +1042,14 @@ export function Workspace({
             )}
             {editing.type !== 'chapter' && !editing.item && (
               <label className="wide">
-                说明
+                {workspace.assetDescription}
                 <textarea name="body" rows={5} />
               </label>
             )}
             {editing.type === 'clue' && (
               <>
                 <fieldset className="wide">
-                  <legend>关联主体</legend>
+                  <legend>{workspace.relatedSubjects}</legend>
                   {subjects.map((s) => (
                     <label className="check-label" key={s.id}>
                       <input
@@ -1000,9 +1063,9 @@ export function Workspace({
                   ))}
                 </fieldset>
                 <label>
-                  埋设章节
+                  {workspace.setupChapter}
                   <select name="setup" defaultValue={editing.item?.fields.setupChapterId ?? ''}>
-                    <option value="">未设置</option>
+                    <option value="">{workspace.unset}</option>
                     {chapters.map((c) => (
                       <option key={c.id} value={c.id}>
                         {title(c)}
@@ -1011,9 +1074,9 @@ export function Workspace({
                   </select>
                 </label>
                 <label>
-                  回收章节
+                  {workspace.payoffChapter}
                   <select name="payoff" defaultValue={editing.item?.fields.payoffChapterId ?? ''}>
-                    <option value="">未设置</option>
+                    <option value="">{workspace.unset}</option>
                     {chapters.map((c) => (
                       <option key={c.id} value={c.id}>
                         {title(c)}
@@ -1024,7 +1087,7 @@ export function Workspace({
               </>
             )}
             <div className="wide">
-              <ErrorText text={error} />
+              <ErrorText text={displayError} />
             </div>
             <footer className="wide dialog-actions">
               <button
@@ -1032,13 +1095,13 @@ export function Workspace({
                 disabled={saving}
                 onClick={() => {
                   setEditing(undefined);
-                  setError('');
+                  setError(undefined);
                 }}
               >
-                取消
+                {actions.cancel}
               </button>
               <button className="primary" disabled={saving}>
-                {editing.item ? '保存' : '创建'}
+                {editing.item ? actions.save : actions.create}
               </button>
             </footer>
           </form>

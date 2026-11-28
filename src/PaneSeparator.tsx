@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { useLanguage } from './i18n';
 
 type Props = {
   label: string;
@@ -11,6 +12,7 @@ type Props = {
 };
 
 export function PaneSeparator({ label, controls, edge, width, min, max, onResize }: Props) {
+  const { shell } = useLanguage();
   const drag = useRef<{ pointer: number; x: number; width: number }>(null);
   const [dragging, setDragging] = useState(false);
   const sign = edge === 'right' ? 1 : -1;
@@ -34,7 +36,7 @@ export function PaneSeparator({ label, controls, edge, width, min, max, onResize
       aria-valuemin={min}
       aria-valuemax={max}
       aria-valuenow={width}
-      aria-valuetext={`${width} 像素`}
+      aria-valuetext={shell.pixels(width)}
       onPointerDown={(event) => {
         if (event.button !== 0 || !event.isPrimary || drag.current) return;
         event.preventDefault();

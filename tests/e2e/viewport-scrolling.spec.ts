@@ -90,7 +90,7 @@ async function seedBook(page: Page) {
   const result = await rpc<WriteReport>(page, 'book.changes.write', { bookId, changes });
   expect(result.error).toBeUndefined();
   expect(result.committed).toHaveLength(changes.length);
-  await button(page, `编辑 ${title}`).click();
+  await button(page, `${title}`).click();
   return bookId;
 }
 

@@ -193,7 +193,7 @@ async function harness(
         page = await app.firstWindow();
       },
       openHarness: async (prompt: string) => {
-        await page.getByRole('button', { name: '编辑 灯塔日志', exact: true }).click();
+        await page.getByRole('button', { name: '灯塔日志', exact: true }).click();
         await page.getByRole('button', { name: 'AI', exact: true }).click();
         const panel = page.getByRole('complementary', { name: 'AI 面板' });
         await panel.getByRole('button', { name: new RegExp('^' + prompt.slice(0, 16)) }).click();

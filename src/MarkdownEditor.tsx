@@ -1,9 +1,59 @@
-import { useLayoutEffect, useRef, type RefObject } from 'react';
+import { useContext, useLayoutEffect, useRef, type RefObject } from 'react';
 import { basicSetup, EditorView } from 'codemirror';
 import { markdown } from '@codemirror/lang-markdown';
+import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { Annotation, Compartment, EditorState, Transaction } from '@codemirror/state';
+import { tags } from '@lezer/highlight';
+import { useLanguage } from './i18n';
+import { ThemeContext } from './interface-preferences';
 
 const external = Annotation.define<boolean>();
+const appearance = new Compartment();
+const language = new Compartment();
+const darkTheme = [
+  EditorView.theme(
+    {
+      '&': { color: 'var(--ink)', backgroundColor: 'var(--editor-bg)' },
+      '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--ink)' },
+      '.cm-selectionBackground, &.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground':
+        { backgroundColor: 'var(--editor-selection)' },
+      '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'var(--soft)' },
+      '.cm-gutters': { backgroundColor: 'var(--panel)', color: 'var(--muted)' },
+      '.cm-gutters-before': { borderInlineEnd: '1px solid var(--border-subtle)' },
+      '.cm-panels': { backgroundColor: 'var(--panel)', color: 'var(--ink)' },
+      '.cm-button, .cm-button:active': { backgroundImage: 'none', borderColor: 'var(--control-border)' },
+      '.cm-textfield': { backgroundColor: 'var(--paper)', borderColor: 'var(--control-border)' },
+      '.cm-searchMatch, .cm-selectionMatch': { backgroundColor: 'var(--editor-search-match)' },
+      '.cm-searchMatch-selected': { backgroundColor: 'var(--editor-search-current)' },
+      '.cm-foldPlaceholder': {
+        backgroundColor: 'var(--soft)',
+        borderColor: 'var(--border)',
+        color: 'var(--muted)',
+      },
+    },
+    { dark: true },
+  ),
+  syntaxHighlighting(
+    HighlightStyle.define([
+      { tag: [tags.comment, tags.meta, tags.quote], color: 'var(--muted)' },
+      { tag: [tags.keyword, tags.processingInstruction], color: 'var(--accent)' },
+      { tag: [tags.string, tags.monospace, tags.literal], color: 'var(--success)' },
+      { tag: [tags.atom, tags.labelName, tags.escape, tags.contentSeparator], color: 'var(--teal)' },
+      { tag: [tags.link, tags.url], color: 'var(--teal)', textDecoration: 'underline' },
+      {
+        tag: tags.heading,
+        color: 'var(--accent-dark)',
+        fontWeight: 'bold',
+        textDecoration: 'underline',
+      },
+      { tag: tags.emphasis, fontStyle: 'italic' },
+      { tag: tags.strong, fontWeight: 'bold' },
+      { tag: tags.strikethrough, textDecoration: 'line-through' },
+      { tag: tags.invalid, color: 'var(--danger)' },
+    ]),
+  ),
+];
+
 export function MarkdownEditor({
   value,
   onChange,
@@ -19,6 +69,8 @@ export function MarkdownEditor({
   hidden?: boolean;
   viewRef?: RefObject<EditorView | null>;
 }) {
+  const theme = useContext(ThemeContext);
+  const { workspace } = useLanguage();
   const container = useRef<HTMLDivElement>(null);
   const ownView = useRef<EditorView | null>(null);
   const view = viewRef ?? ownView;
@@ -33,8 +85,9 @@ export function MarkdownEditor({
         basicSetup,
         markdown(),
         EditorView.lineWrapping,
+        appearance.of([]),
         mode.current.of([]),
-        EditorView.contentAttributes.of({ 'aria-label': 'Markdown 编辑器', spellcheck: 'false' }),
+        language.of([]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged && !update.transactions.some((t) => t.annotation(external)))
             callbacks.current.onChange(update.state.doc.toString());
@@ -47,6 +100,17 @@ export function MarkdownEditor({
       view.current = null;
     };
   }, [view]);
+  useLayoutEffect(() => {
+    view.current?.dispatch({ effects: appearance.reconfigure(theme === 'dark' ? darkTheme : []) });
+  }, [theme, view]);
+  useLayoutEffect(() => {
+    view.current?.dispatch({
+      effects: language.reconfigure([
+        EditorState.phrases.of(workspace.editorPhrases),
+        EditorView.contentAttributes.of({ 'aria-label': workspace.markdownEditor, spellcheck: 'false' }),
+      ]),
+    });
+  }, [view, workspace]);
   useLayoutEffect(() => {
     const editor = view.current;
     if (!editor) return;

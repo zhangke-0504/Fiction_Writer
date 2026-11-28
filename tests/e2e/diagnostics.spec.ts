@@ -125,7 +125,7 @@ test('book-change receipts cannot invent or borrow a different publication', asy
         off();
       }
     });
-    await expect(page.getByRole('button', { name: '编辑 通知关联夹具' })).toBeVisible();
+    await expect(page.getByRole('button', { name: '通知关联夹具', exact: true })).toBeVisible();
   } finally {
     await app.close();
   }
@@ -150,7 +150,7 @@ test('book-change receipts cannot invent or borrow a different publication', asy
   }
 });
 
-test('a rejected Harness submission displays an ID that correlates both files, without saving raw input', async ({}, info) => {
+test('a rejected Harness submission localizes its alert and keeps the diagnostic ID out of the translated text', async ({}, info) => {
   const root = info.outputPath('app'),
     app = await launch(root);
   try {
@@ -176,18 +176,26 @@ test('a rejected Harness submission displays an ID that correlates both files, w
         }),
       fixture.credential,
     );
-    await page.getByRole('button', { name: '编辑 日志夹具' }).click();
+    await page.getByRole('button', { name: '设置', exact: true }).click();
+    await page.getByRole('button', { name: '语言', exact: true }).click();
+    await page.getByRole('button', { name: 'English', exact: true }).click();
+    await page.getByRole('button', { name: 'Library', exact: true }).click();
+    await page.getByRole('button', { name: '日志夹具', exact: true }).click();
     await page.getByRole('button', { name: 'AI', exact: true }).click();
-    await expect(page.getByLabel('给 Agent 的消息')).toBeVisible();
+    await expect(page.getByLabel('Message to Agent')).toBeVisible();
     await app.evaluate(({ dialog }, path) => {
       dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] });
     }, fixture.attachment);
-    await page.getByRole('button', { name: '添加参考文件' }).click();
-    await page.getByLabel('给 Agent 的消息').fill(fixture.prompt);
-    await page.getByRole('button', { name: '发送', exact: true }).click();
-    const reference = page.getByLabel('诊断编号');
+    await page.getByRole('button', { name: 'Add Reference File' }).click();
+    await page.getByLabel('Message to Agent').fill(fixture.prompt);
+    await page.getByRole('button', { name: 'Send', exact: true }).click();
+    const alert = page.getByRole('alert');
+    await expect(alert).toContainText('Could not attach the file.');
+    await expect(alert).toContainText(fixture.attachment);
+    const reference = page.getByLabel('Diagnostic ID');
     await expect(reference).toHaveText(/^[a-f0-9-]{36}$/);
     const requestId = await reference.textContent();
+    await expect(alert).not.toContainText(requestId!);
     await page.evaluate(() => {
       window.fw.diagnostic('ui.ready', { runId: '00000000-0000-4000-8000-000000000000' } as never);
     });
@@ -367,7 +375,7 @@ test('local diaries reconstruct concurrent runs and actual tool decisions withou
       attachments: [reference],
     }));
     await expect.poll(() => sawAgentInput).toBe(true);
-    await page.getByRole('button', { name: '编辑 日志正文夹具' }).click();
+    await page.getByRole('button', { name: '日志正文夹具', exact: true }).click();
     await page.getByRole('button', { name: 'AI', exact: true }).click();
     await page.getByLabel('给 Agent 的消息').fill('fail only this Run');
     await page.getByRole('button', { name: '发送', exact: true }).click();

@@ -3,6 +3,7 @@ import type { ComponentPropsWithoutRef } from 'react';
 import type { EditorView } from 'codemirror';
 import Markdown, { type Components, type ExtraProps } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { useLanguage } from './i18n';
 import { MarkdownEditor } from './MarkdownEditor';
 import { connectMarkdownScroll } from './markdown-scroll';
 import type { MarkdownMode } from './workspace-layout';
@@ -66,6 +67,7 @@ export function MarkdownWorkspace({
   readOnly?: boolean;
   onApplied?: () => void;
 }) {
+  const { workspace } = useLanguage();
   const editor = useRef<EditorView | null>(null);
   const preview = useRef<HTMLDivElement>(null);
   const scroll = useRef<ReturnType<typeof connectMarkdownScroll> | null>(null);
@@ -101,7 +103,7 @@ export function MarkdownWorkspace({
         ref={preview}
         hidden={mode === 'source'}
         role="region"
-        aria-label="Markdown 预览"
+        aria-label={workspace.markdownPreview}
         tabIndex={0}
       >
         <div className="markdown-preview-body">

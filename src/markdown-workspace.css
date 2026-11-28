@@ -97,7 +97,7 @@
 .markdown-preview-body code {
   padding: 0.1em 0.3em;
   border-radius: 4px;
-  background: #f4f4ef;
+  background: var(--code-bg);
   font-family: 'Cascadia Mono', 'Microsoft YaHei UI', monospace;
   font-size: 0.88em;
 }
@@ -112,7 +112,7 @@
   padding: 8px 10px;
   border: 1px solid var(--border);
   border-radius: 5px;
-  background: #f4f4ef;
+  background: var(--code-bg);
   line-height: 1.5;
 }
 
@@ -132,7 +132,7 @@
 }
 
 .markdown-preview-body th {
-  background: #f4f4ef;
+  background: var(--code-bg);
 }
 
 .markdown-preview-body hr {

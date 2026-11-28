@@ -3,6 +3,8 @@ import {
   type DiagnosticFields,
   type ReportDiagnostic,
 } from '../../shared/diagnostics.js';
+import type { FeedbackMessage } from '../../shared/feedback.js';
+import { FeedbackError } from '../feedback.js';
 
 /** Classify without forwarding raw error text to a diagnostic record. */
 export function errorReason(error: unknown, signal?: AbortSignal) {
@@ -27,13 +29,13 @@ export function errorReason(error: unknown, signal?: AbortSignal) {
 export function elapsed(start: number) {
   return Math.max(0, performance.now() - start);
 }
-export class DiagnosticFailure extends Error {
+export class DiagnosticFailure extends FeedbackError {
   constructor(
     readonly diagnosticReason: string,
     message: string,
-    options?: ErrorOptions,
+    options?: ErrorOptions & { feedback?: FeedbackMessage },
   ) {
-    super(message, options);
+    super(message, options?.feedback, options);
   }
 }
 export function classified(error: unknown, signal?: AbortSignal) {

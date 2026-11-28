@@ -104,8 +104,11 @@ import {
 } from './story-sync.js';
 import { observedCommit } from './tool-receipts.js';
 import { diagnosticScope, noDiagnostic } from '../../shared/diagnostics.js';
+import type { FeedbackDetail } from '../../shared/feedback.js';
+import { feedbackOf } from '../feedback.js';
 import {
   goalProblem,
+  goalProblemDetail,
   inspectNovelGoal,
   maxGoalAssets,
   maxGoalChapters,
@@ -598,8 +601,9 @@ export class NovelTools {
         },
       );
     };
-    const plan = (status: string, complete = false): NarrowedWritingStep => ({
-      status,
+    const plan = (status: FeedbackDetail, complete = false): NarrowedWritingStep => ({
+      status: status.text,
+      statusFeedback: status.feedback,
       complete,
       canAdvance: options.length > 0,
       instructions: options
@@ -618,14 +622,20 @@ export class NovelTools {
         ({ key, operation }) => !scope.item(operation, key.split('/')[1]),
       );
       const bySyncKey = new Map(targets.map((target) => [target.key, target]));
-      const status = `本轮任务已核对 ${done}/${total + sync.length} 项；待做：${
-        [
-          ...remaining.map(({ operation, id, part }) => `${operation}/${id}${part ? '/' + part : ''}`),
-          ...sync.map(({ key }) => `同步 ${key}`),
-        ]
-          .slice(0, 6)
-          .join('、') || '无'
-      }`;
+      const pending = [
+        ...remaining.map(({ operation, id, part }) => ({
+          reference: `${operation}/${id}${part ? '/' + part : ''}`,
+          sync: false,
+        })),
+        ...sync.map(({ key }) => ({ reference: key, sync: true })),
+      ].slice(0, 6);
+      const status: FeedbackDetail = {
+        text: `本轮任务已核对 ${done}/${total + sync.length} 项；待做：${pending.map(({ reference, sync }) => (sync ? `同步 ${reference}` : reference)).join('、') || '无'}`,
+        feedback: {
+          id: 'runNarrowChecked',
+          params: { kind: 'run', done, total: total + sync.length, pending },
+        },
+      };
       if (!remaining.length && !sync.length) return plan(status, true);
 
       const unread = (doc: Manuscript) => reads.readSet.get(docKey(doc))?.revision !== doc.revision;
@@ -727,7 +737,14 @@ export class NovelTools {
       }
       const sync = this.syncStatus(this.syncTargets(docs), ctx);
       const { done, total } = this.editProgress(docs);
-      const status = `确认方案已核对 ${done}/${total} 项；待做：${[...remaining, ...sync.map(({ key }) => `同步 ${key}`)].slice(0, 6).join('、') || '无'}`;
+      const pending = [
+        ...[...remaining].map((reference) => ({ reference, sync: false })),
+        ...sync.map(({ key }) => ({ reference: key, sync: true })),
+      ].slice(0, 6);
+      const status: FeedbackDetail = {
+        text: `确认方案已核对 ${done}/${total} 项；待做：${pending.map(({ reference, sync }) => (sync ? `同步 ${reference}` : reference)).join('、') || '无'}`,
+        feedback: { id: 'runNarrowChecked', params: { kind: 'plan', done, total, pending } },
+      };
       if (!remaining.size && !sync.length) return plan(status, true);
       for (const a of edit.plan.assets) {
         const key = assetTarget(a);
@@ -797,17 +814,40 @@ export class NovelTools {
       readIndex('chapters');
       for (const doc of docs.filter((d) => d.type === 'book' || d.type === 'outline'))
         readDoc(docKey(doc));
-      return plan('本轮已登记整书范围，但目标尚未激活，无法判定具体卡在哪一章');
+      return plan({
+        text: '本轮已登记整书范围，但目标尚未激活，无法判定具体卡在哪一章',
+        feedback: { id: 'runNarrowGoalInactive' },
+      });
     }
     const check = this.check(view);
-    const status = `已保存正文 ${check.done}/${check.total} 章${goalProblem(check) ? `；${goalProblem(check)}` : ''}`;
+    const detail = goalProblemDetail(check);
+    const status: FeedbackDetail = {
+      text: `已保存正文 ${check.done}/${check.total} 章${detail ? `；${detail.text}` : ''}`,
+      feedback: {
+        id: 'runNarrowNovelChapters',
+        params: { done: check.done, total: check.total, detail },
+      },
+    };
     if (check.catalogConflict) return plan(status);
     if (check.complete) {
       const local = this.localProgress(docs);
       if (local && !local.complete)
-        return plan(
-          `${status}；局部核对 ${local.summary.done}/${local.summary.total} 项。${local.message}`,
-        );
+        return plan({
+          text: `${status.text}；局部核对 ${local.summary.done}/${local.summary.total} 项。${local.message}`,
+          feedback: {
+            id: 'runNarrowNovelChapters',
+            params: {
+              done: check.done,
+              total: check.total,
+              detail,
+              local: {
+                done: local.summary.done,
+                total: local.summary.total,
+                detail: { text: local.message ?? '', feedback: local.messageFeedback },
+              },
+            },
+          },
+        });
       return plan(status, true);
     }
     const outline = docs.find((d) => d.type === 'outline');
@@ -894,6 +934,8 @@ export class NovelTools {
       'novel_goal_required',
       `整书目标尚未激活。${this.wholeGuideDelivered ? '' : '先加载 generate-novel；'}` +
         `按本轮已登记的 novel.${action} 调用 book_get_context.novelGoal.${action}${goal}。`,
+      undefined,
+      { id: 'goalActivationRequired', params: { needsGuide: !this.wholeGuideDelivered, action } },
     );
   }
   private requireGoal() {
@@ -938,20 +980,33 @@ export class NovelTools {
       remaining: remaining.slice(0, limit),
       omitted: Math.max(0, remaining.length - limit),
     };
-    const labels = [
-      ...check.remaining.map(({ id, part, purpose }) => (part ? `${id}：${purpose}` : id)),
-      ...separate.map(({ key }) => `待同步 ${key}`),
-    ];
-    const message = labels.length
-      ? `仍需核对或提交：${labels.slice(0, limit).join('、')}${summary.omitted ? `（另有 ${summary.omitted} 项）` : ''}`
+    const items = [
+      ...check.remaining.map(({ id, part, purpose }) => ({
+        id,
+        purpose: part ? purpose : undefined,
+        sync: false,
+      })),
+      ...separate.map(({ key }) => ({ id: key, purpose: undefined, sync: true })),
+    ].slice(0, limit);
+    const message = items.length
+      ? `仍需核对或提交：${items.map(({ id, purpose, sync }) => (sync ? `待同步 ${id}` : purpose ? `${id}：${purpose}` : id)).join('、')}${summary.omitted ? `（另有 ${summary.omitted} 项）` : ''}`
       : undefined;
-    return { summary, complete: remaining.length === 0, noWrite: check.noWrite, message };
+    const messageFeedback: FeedbackDetail['feedback'] = message
+      ? { id: 'runLocalWritePending', params: { items, omitted: summary.omitted } }
+      : undefined;
+    return {
+      summary,
+      complete: remaining.length === 0,
+      noWrite: check.noWrite,
+      message,
+      messageFeedback,
+    };
   }
   private publish(
     documents: Manuscript[],
     ctx: RunContext,
     check?: NovelCheck,
-    goalMessage = check && goalProblem(check),
+    goalMessage = check && goalProblemDetail(check),
   ) {
     const local = this.localProgress(documents);
     const hasWhole = this.wholeWork;
@@ -966,7 +1021,8 @@ export class NovelTools {
         whole: {
           ...(check && { chapters: { done: check.done, total: check.total } }),
           complete: check?.complete ?? false,
-          message: check ? goalMessage : '整书目标尚未激活。',
+          message: check ? goalMessage?.text : '整书目标尚未激活。',
+          messageFeedback: check ? goalMessage?.feedback : { id: 'goalInactive' },
         },
         local: local.summary,
       });
@@ -976,7 +1032,7 @@ export class NovelTools {
         done: check?.done ?? 0,
         total: check?.total ?? 0,
         complete,
-        message: goalMessage,
+        message: goalMessage?.text,
       });
     } else if (local) {
       ctx.progress({
@@ -1075,11 +1131,11 @@ export class NovelTools {
       });
     if (args.action === 'resume' && check.catalogConflict) {
       report();
-      const failure = new ToolFailure(
-        'novel_goal_conflict',
-        goalProblem(check) ?? '请核对原目录。',
-        check,
-      );
+      const detail = goalProblemDetail(check) ?? {
+        text: '请核对原目录。',
+        feedback: { id: 'goalCheckOriginalCatalog' } as const,
+      };
+      const failure = new ToolFailure('novel_goal_conflict', detail.text, check, detail.feedback);
       if (!this.task) this.goalActivationFailure = failure;
       throw failure;
     }
@@ -1159,7 +1215,12 @@ export class NovelTools {
   private reportWritingResult(view: Awaited<ReturnType<WorkspaceService['readAll']>>, ctx: RunContext) {
     const check = this.target ? this.check(view) : undefined;
     const failure = check?.firstUnwritten ? this.chapterFailures.get(check.firstUnwritten) : undefined;
-    const result = this.publish(view.documents, ctx, check, failure?.message);
+    const result = this.publish(
+      view.documents,
+      ctx,
+      check,
+      failure && { text: failure.message, feedback: failure.feedback },
+    );
     if (result) {
       const { complete, local } = result;
       const anyDone = (check?.done ?? 0) > 0 || (local?.summary.done ?? 0) > 0;
@@ -1218,6 +1279,7 @@ export class NovelTools {
         throw new DiagnosticFailure(
           'book_edit_incomplete',
           `方案未全部提交：${remaining.join('、')}。已保存的内容保留，可在同一会话继续。`,
+          { feedback: { id: 'runPlanIncomplete', params: { items: remaining } } },
         );
       }
       return;
@@ -1227,11 +1289,19 @@ export class NovelTools {
     if (!this.wholeWork) return;
     if (!check) throw this.goalActivationFailure ?? this.missingGoal();
     if (check.complete) await ctx.saveNovelTask(null);
-    else
+    else {
+      const detail = failure
+        ? { text: failure.message, feedback: failure.feedback }
+        : (goalProblemDetail(check) ?? {
+            text: '请核对现稿',
+            feedback: { id: 'goalCheckDraft' } as const,
+          });
       throw new DiagnosticFailure(
         failure ? failure.diagnosticReason : 'novel_incomplete',
-        `整书未完成：${failure ? failure.message : (goalProblem(check) ?? '请核对现稿')}`,
+        `整书未完成：${detail.text}`,
+        { feedback: { id: 'goalIncomplete', params: { detail } } },
       );
+    }
   }
   private recordReferences(operations: Mutation[], report: WriteReport) {
     for (const doc of report.committed) this.referenceFailures.delete(docKey(doc));
@@ -1996,11 +2066,17 @@ export class NovelTools {
       if (!ctx.signal.aborted) {
         const view = await this.workspace.readAll(this.bookId);
         const check = this.check(view);
-        this.publish(view.documents, ctx, check, report.error);
+        this.publish(
+          view.documents,
+          ctx,
+          check,
+          report.error ? { text: report.error, feedback: report.errorFeedback } : undefined,
+        );
         await this.saveGoal(ctx, check);
       }
     }
-    if (report.error) throw new ToolFailure(report.reason ?? 'unknown', report.error, report);
+    if (report.error)
+      throw new ToolFailure(report.reason ?? 'unknown', report.error, report, report.errorFeedback);
     return report;
   }
   private writingIntent(
@@ -2582,17 +2658,24 @@ export class NovelTools {
           await this.publishEdit(ctx);
         }
       }
+      const detail: FeedbackDetail =
+        error instanceof Error
+          ? { text: error.message, feedback: feedbackOf(error) }
+          : { text: '写作失败', feedback: { id: 'runWritingFailed' } };
       const failure = new ToolFailure(
         reason,
         partial
           ? '增补仅部分提交，请查阅已提交和待处理项，不重复插入。'
-          : `章节 ${chapterId} 未保存：${error instanceof Error ? error.message : '写作失败'}`,
+          : `章节 ${chapterId} 未保存：${detail.text}`,
         {
           chapterId,
           ...(partial ?? {}),
           ...(error instanceof WritingContextFailure && writingIssueDetails(error)),
           ...(error instanceof InsertionQualityFailure && { issues: error.issues }),
         },
+        partial
+          ? { id: 'runInsertionPartiallySaved' }
+          : { id: 'runChapterNotSaved', params: { chapter: chapterId, detail } },
       );
       if (
         !(error instanceof WritingContextFailure) &&
@@ -2606,7 +2689,7 @@ export class NovelTools {
         this.task.failedChapterId = chapterId;
         const view = await this.workspace.readAll(this.bookId);
         const check = this.check(view);
-        this.publish(view.documents, ctx, check, failure.message);
+        this.publish(view.documents, ctx, check, { text: failure.message, feedback: failure.feedback });
         await this.saveGoal(ctx, check);
       }
       throw failure;

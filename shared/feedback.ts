@@ -1,0 +1,213 @@
+export type FeedbackDocumentField =
+  | 'bookTitle'
+  | 'author'
+  | 'genre'
+  | 'style'
+  | 'subjectName'
+  | 'chapterTitle'
+  | 'beats'
+  | 'clueTitle'
+  | 'relatedSubjects';
+
+export type NarrowStopReason =
+  | 'noSafeStep'
+  | 'repeatLimit'
+  | 'initialLimit'
+  | 'inputBlocked'
+  | 'retryLimit'
+  | 'retryFailed'
+  | 'invalidArgumentsLimit'
+  | 'invalidStep'
+  | 'noProgress';
+
+export type GoalAssetKind = 'outline' | 'subjectDescription' | 'cluePlacement';
+
+export interface FeedbackDetail {
+  text: string;
+  feedback?: FeedbackMessage;
+}
+
+interface FeedbackParams {
+  runNarrowChecked: {
+    kind: 'run' | 'plan';
+    done: number;
+    total: number;
+    pending: { reference: string; sync?: boolean }[];
+  };
+  runNarrowNovelChapters: {
+    done: number;
+    total: number;
+    detail?: FeedbackDetail;
+    local?: { done: number; total: number; detail: FeedbackDetail };
+  };
+  goalCatalogChaptersMissing: { chapters: string[] };
+  goalRepairNovel: { diagnostic: FeedbackDetail; scope?: string };
+  goalRepairReferences: { references: string[] };
+  goalChaptersMissing: { chapters: string[] };
+  goalAssetsMissing: { essentials: GoalAssetKind[]; references: string[]; count: number };
+  goalNextBlankChapter: { chapter: string };
+  goalIncomplete: { detail: FeedbackDetail };
+  goalActivationRequired: { needsGuide: boolean; action: 'resume' | 'register' };
+  runLocalWritePending: { items: { id: string; purpose?: string; sync?: boolean }[]; omitted: number };
+  runPlanIncomplete: { items: string[] };
+  draftSourceChanged: { document: string };
+  runNarrowStopped: { reason: NarrowStopReason; status?: FeedbackDetail };
+  runMessagesRetryFailed: { detail: FeedbackDetail };
+  runChapterNotSaved: { chapter: string; detail: FeedbackDetail };
+  documentFieldRequired: { field: FeedbackDocumentField };
+  documentFieldText: { field: FeedbackDocumentField };
+  documentFieldIdList: { field: FeedbackDocumentField };
+  documentInvalidLink: { name: string };
+  documentBrokenReferences: { references: string[] };
+  documentChanged: { document: string };
+  documentFileChanged: { document: string };
+  documentInvalidReferences: { document: string; references: string[] };
+  documentClueNeedsChapters: { document: string };
+  runAttachmentInvalid: { path: string };
+  providerHttpAuth: { status: number };
+  providerHttpFailed: { status: number };
+}
+
+type TextFeedbackId =
+  | 'runNarrowGoalInactive'
+  | 'draftCommitIncomplete'
+  | 'runInsertionPartiallySaved'
+  | 'runWritingFailed'
+  | 'goalCatalogConflict'
+  | 'goalCheckDraft'
+  | 'goalCheckOriginalCatalog'
+  | 'goalInactive'
+  | 'draftRequiresNovel'
+  | 'draftChapterUnavailable'
+  | 'draftAlreadyWritten'
+  | 'draftTooLarge'
+  | 'draftNoText'
+  | 'draftInsertionTooLarge'
+  | 'commandGroupStopFailed'
+  | 'commandMainExited'
+  | 'commandTreeStopTimeout'
+  | 'commandTreeCleanupFailed'
+  | 'commandTreeStopUnverified'
+  | 'commandOutputOpen'
+  | 'runContextOverflow'
+  | 'requestInvalid'
+  | 'backendExited'
+  | 'backendUnavailable'
+  | 'backendTimeout'
+  | 'backendFailed'
+  | 'bookDirectoryUnavailable'
+  | 'bookDirectoryOpenFailed'
+  | 'bookDirectoryOutsideLibrary'
+  | 'bookPathOutsideLibrary'
+  | 'bookInvalidId'
+  | 'credentialInvalid'
+  | 'credentialStorageUnavailable'
+  | 'credentialEncryptionFailed'
+  | 'credentialDecryptionFailed'
+  | 'credentialReenter'
+  | 'credentialReadFailed'
+  | 'profileAddressInvalid'
+  | 'profileAddressBase'
+  | 'profileFileUnreadable'
+  | 'profileSelectSaved'
+  | 'profileRequired'
+  | 'profileFieldsInvalid'
+  | 'profileProtocolRequired'
+  | 'profileMissing'
+  | 'profileKeyRequired'
+  | 'profileProviderInvalid'
+  | 'profileOriginChanged'
+  | 'documentInvalidId'
+  | 'documentInvalidType'
+  | 'documentInvalidFormat'
+  | 'documentTooLarge'
+  | 'markdownTooLarge'
+  | 'documentSummaryRequired'
+  | 'documentSubjectKindInvalid'
+  | 'documentChapterOrderInvalid'
+  | 'documentCluePlacementConflict'
+  | 'documentFrontmatterMissing'
+  | 'documentFrontmatterInvalid'
+  | 'documentIdMismatch'
+  | 'documentIdImmutable'
+  | 'documentNotRegularFile'
+  | 'assetDirectoryNotRegular'
+  | 'assetDirectoryOutsideBook'
+  | 'assetDirectoryUnreadable'
+  | 'markdownUnreadable'
+  | 'bookUnreadable'
+  | 'outlineDuplicateBeatIds'
+  | 'writeDuplicateDocument'
+  | 'writeChapterOrderChanged'
+  | 'writeProtectedDocument'
+  | 'writeCreateFromLibrary'
+  | 'writeInvalidPath'
+  | 'writeDuplicateBeats'
+  | 'writeFailed'
+  | 'documentMissing'
+  | 'fileChanged'
+  | 'memoryFileUnavailable'
+  | 'memoryTooLarge'
+  | 'runOptionsInvalid'
+  | 'runWorkspaceMissing'
+  | 'runWorkspaceUnavailable'
+  | 'runPromptInvalid'
+  | 'runAttachmentReadFailed'
+  | 'runTooManyAttachments'
+  | 'runSelectWorkspace'
+  | 'runSessionMissing'
+  | 'runWorkspaceBusy'
+  | 'runSessionDeleting'
+  | 'runWorkspaceDeleting'
+  | 'runRecoveredInterrupted'
+  | 'runExitedIncomplete'
+  | 'runStateSaveFailed'
+  | 'runPlanInvalid'
+  | 'runPlanReceiptSaveFailed'
+  | 'runCompactionSaveFailed'
+  | 'runToolReceiptSaveFailed'
+  | 'runNovelGoalSaveFailed'
+  | 'messagesArgumentsMalformed'
+  | 'messagesOutputLimit'
+  | 'chatOutputLimit'
+  | 'providerInvalidToolCall'
+  | 'providerStreamUnparseable'
+  | 'providerStreamError'
+  | 'providerStreamEventInvalid'
+  | 'providerToolIndexInvalid'
+  | 'providerStreamInterrupted'
+  | 'providerToolCallsMissing'
+  | 'responsesOutputIncomplete'
+  | 'responsesCompletionMissing'
+  | 'messagesBlockOrderInvalid'
+  | 'messagesOutputIncomplete'
+  | 'providerRequestTimeout'
+  | 'providerConnectionFailed'
+  | 'providerStreamMissing'
+  | 'providerCredentialExposed'
+  | 'providerStreamTimeout'
+  | 'providerStreamReadFailed'
+  | 'providerNoText'
+  | 'providerProbeIncomplete'
+  | 'providerProbeToolInvalid'
+  | 'providerProbeToolResultMissing'
+  | 'providerProbeToolFailed'
+  | 'providerRequestFailed'
+  | 'runToolBatchInvalid'
+  | 'runToolReceiptUncertain'
+  | 'runIterationLimit';
+
+export type FeedbackId = TextFeedbackId | keyof FeedbackParams;
+
+export type FeedbackMessage =
+  | { id: TextFeedbackId; params?: never }
+  | { [Id in keyof FeedbackParams]: { id: Id; params: FeedbackParams[Id] } }[keyof FeedbackParams];
+
+export type FeedbackResource = {
+  [Id in FeedbackId]: Id extends keyof FeedbackParams ? (params: FeedbackParams[Id]) => string : string;
+};
+
+export interface DiagnosticFeedback {
+  scope: string;
+  feedback: FeedbackMessage;
+}

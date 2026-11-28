@@ -1,11 +1,15 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { DesktopBridge, DesktopReply, Push } from '../shared/rpc.js';
+async function requestReply<T>(method: string, args?: unknown): Promise<DesktopReply<T>> {
+  return ipcRenderer.invoke('fw:request', method, args);
+}
 const bridge: DesktopBridge = {
+  requestReply,
   async request<T>(method: string, args?: unknown) {
-    const reply: DesktopReply = await ipcRenderer.invoke('fw:request', method, args);
+    const reply = await requestReply<T>(method, args);
     if ('error' in reply)
       throw new Error(reply.requestId ? `[fw-request:${reply.requestId}] ${reply.error}` : reply.error);
-    return reply.result as T;
+    return reply.result;
   },
   subscribe(listener) {
     const handler = (_event: Electron.IpcRendererEvent, data: Push) => listener(data);

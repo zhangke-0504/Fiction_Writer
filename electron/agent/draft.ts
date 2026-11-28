@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { diagnosticScope, noDiagnostic } from '../../shared/diagnostics.js';
 import { classified, DiagnosticFailure, elapsed, safeReporter } from '../diagnostics/trace.js';
+import { FeedbackError } from '../feedback.js';
 import { applySkill } from './skills.js';
 import type { InsertedScene } from './edit-proposal.js';
 import type { Change, Manuscript, WriteReport } from '../../shared/contracts.js';
@@ -40,7 +41,9 @@ export class DraftCommitFailure extends DiagnosticFailure {
     readonly report: WriteReport,
     readonly scene?: InsertedScene,
   ) {
-    super(report.reason ?? 'unknown', report.error ?? '写入未完整提交');
+    super(report.reason ?? 'unknown', report.error ?? '写入未完整提交', {
+      feedback: report.error ? report.errorFeedback : { id: 'draftCommitIncomplete' },
+    });
   }
 }
 
@@ -109,12 +112,20 @@ export async function draftChapter(
   };
   trace('chapter.generation.started', { action: mode });
   try {
-    if (!bookId) throw new DiagnosticFailure('invalid_options', '此操作需要小说会话');
+    if (!bookId)
+      throw new DiagnosticFailure('invalid_options', '此操作需要小说会话', {
+        feedback: { id: 'draftRequiresNovel' },
+      });
     const view = await workspace.readAll(bookId),
       doc = view.documents.find((d) => d.type === 'chapter' && d.id === chapterId);
-    if (!doc) throw new DiagnosticFailure('missing', '目标章节不存在或无法读取');
+    if (!doc)
+      throw new DiagnosticFailure('missing', '目标章节不存在或无法读取', {
+        feedback: { id: 'draftChapterUnavailable' },
+      });
     if (mode === 'draft' && doc.body.trim())
-      throw new DiagnosticFailure('conflict', '这章已有正文。可选择续写，或明确请求重写。');
+      throw new DiagnosticFailure('conflict', '这章已有正文。可选择续写，或明确请求重写。', {
+        feedback: { id: 'draftAlreadyWritten' },
+      });
     const prefix =
       mode === 'append'
         ? doc.body +
@@ -220,7 +231,8 @@ export async function draftChapter(
         onText(delta) {
           ctx.signal.throwIfAborted();
           streamed += delta;
-          if (streamed.length > 300_000) throw new Error('生成正文超过上限');
+          if (streamed.length > 300_000)
+            throw new FeedbackError('生成正文超过上限', { id: 'draftTooLarge' });
           ctx.preview({ bookId, chapterId, content: compose(streamed), base: doc.revision });
           if (!previewed) {
             previewed = true;
@@ -244,10 +256,14 @@ export async function draftChapter(
       for (const source of [doc, ...sources]) {
         ctx.signal.throwIfAborted();
         if (byKey.get(docKey(source))?.revision !== source.revision)
-          throw new DiagnosticFailure('conflict', `${docKey(source)} 已变化，请重新读取后再写作`);
+          throw new DiagnosticFailure('conflict', `${docKey(source)} 已变化，请重新读取后再写作`, {
+            feedback: { id: 'draftSourceChanged', params: { document: docKey(source) } },
+          });
       }
       if (chapterPlacementFingerprint(current.documents) !== placement)
-        throw new DiagnosticFailure('conflict', '章节顺序或前后已写状态已变化，请重新核对衔接。');
+        throw new DiagnosticFailure('conflict', '章节顺序或前后已写状态已变化，请重新核对衔接。', {
+          feedback: { id: 'writeChapterOrderChanged' },
+        });
       if (offset !== undefined) insertionPoint(byKey.get(docKey(doc))!, options.insertion);
       ctx.signal.throwIfAborted();
     };
@@ -265,10 +281,14 @@ export async function draftChapter(
     const inspect = (candidate: AssistantTurn, attempt: number) => {
       ctx.signal.throwIfAborted();
       if (candidate.calls.length || !candidate.text.trim())
-        throw new DiagnosticFailure('provider_error', '模型没有返回可提交的正文');
+        throw new DiagnosticFailure('provider_error', '模型没有返回可提交的正文', {
+          feedback: { id: 'draftNoText' },
+        });
       if (offset === undefined) return { text: candidate.text, issues: [] as InsertionQualityIssue[] };
       if (candidate.text.trim().length > 2200)
-        throw new DiagnosticFailure('output_limit', '返回内容超过局部增补范围，未写入。');
+        throw new DiagnosticFailure('output_limit', '返回内容超过局部增补范围，未写入。', {
+          feedback: { id: 'draftInsertionTooLarge' },
+        });
       const result = assessInsertion(doc.body, offset, candidate.text, intent.author);
       trace('chapter.insertion.checked', {
         outcome: result.issues.length ? 'rejected' : 'ok',

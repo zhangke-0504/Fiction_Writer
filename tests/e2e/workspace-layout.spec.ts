@@ -59,7 +59,7 @@ async function drag(page: Page, separator: Locator, dx: number, verifyDuringDrag
 }
 
 async function openNovel(page: Page) {
-  await button(page, `编辑 ${title}`).click();
+  await button(page, `${title}`).click();
   await button(page, chapterTitle).click();
 }
 
@@ -233,7 +233,7 @@ test('resizing and reopening AI retains an unsent draft, attachments and reading
       dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] });
     }, attachment);
     await button(panel, '添加参考文件').click();
-    const removeAttachment = button(panel, '缩放参考.md');
+    const removeAttachment = button(panel, '移除参考文件 缩放参考.md');
     await expect(removeAttachment).toBeVisible();
     await field.fill('未发送的下一条消息');
     const ai = aiSeparator(page);

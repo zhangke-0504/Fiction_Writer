@@ -18,7 +18,7 @@ async function create(page: Page, title: string, summary = '故事简介', genre
   await page.getByLabel('简介').fill(summary);
   if (genre) await page.getByLabel('题材').fill(genre);
   await button(page, '创建小说').click();
-  await expect(button(page, `编辑 ${title}`)).toBeVisible();
+  await expect(button(page, `${title}`)).toBeVisible();
 }
 async function chapter(page: Page, title: string) {
   await button(page, '新建章节').click();
@@ -56,10 +56,10 @@ test('offline library search, metadata edits, three subject groups, linked clues
       ).error,
     ).toBeUndefined();
     await page.getByLabel('搜索书库').fill('灯塔');
-    await expect(button(page, '编辑 灯塔笔记')).toBeVisible();
-    await expect(button(page, '编辑 海上清晨')).toBeVisible();
-    await expect(button(page, '编辑 另一本')).toHaveCount(0);
-    await button(page, '编辑 灯塔笔记').click();
+    await expect(button(page, '灯塔笔记')).toBeVisible();
+    await expect(button(page, '海上清晨')).toBeVisible();
+    await expect(button(page, '另一本')).toHaveCount(0);
+    await button(page, '灯塔笔记').click();
     await page.getByLabel('小说名').fill('雾中灯塔');
     await page.getByLabel('文风').fill('克制');
     await button(page, '保存基本信息').click();
@@ -120,12 +120,13 @@ test('offline library search, metadata edits, three subject groups, linked clues
     await page.getByRole('button', { name: /灯光约定/ }).click();
     await expect(page.locator('.references')).toContainText('未设置');
     await page.reload();
-    await button(page, '编辑 雾中灯塔').click();
+    await button(page, '雾中灯塔').click();
     await button(page, '大纲').click();
     await expect(editor).toHaveText('# 第一幕');
     await button(page, '返回书库').click();
-    await button(page, '删除 雾中灯塔').click();
-    await expect(button(page, '编辑 雾中灯塔')).toHaveCount(0);
+    await button(page, '雾中灯塔 的操作').click();
+    await page.getByRole('menuitem', { name: '删除', exact: true }).click();
+    await expect(button(page, '雾中灯塔')).toHaveCount(0);
     await expect(access(join(root, 'library', id))).rejects.toThrow();
   } finally {
     await app.close();
@@ -141,7 +142,7 @@ test('external file writes refresh a selected chapter; deleting a live book reta
   try {
     const page = await app.firstWindow();
     await create(page, '实验作品');
-    await button(page, '编辑 实验作品').click();
+    await button(page, '实验作品').click();
     await chapter(page, '潮声');
     const bookId = (await rpc<LibraryView>(page, 'library.list')).books[0].id;
     const chapterId = (await rpc<BookView>(page, 'book.read', { bookId })).documents.find(
@@ -155,8 +156,9 @@ test('external file writes refresh a selected chapter; deleting a live book reta
     const run = await rpc<{ sessionId: string }>(page, 'test.start', { bookId, chapterId });
     await expect(page.getByText('生成中 · 未保存')).toBeVisible();
     await button(page, '返回书库').click();
-    await button(page, '删除 实验作品').click();
-    await expect(button(page, '编辑 实验作品')).toHaveCount(0);
+    await button(page, '实验作品 的操作').click();
+    await page.getByRole('menuitem', { name: '删除', exact: true }).click();
+    await expect(button(page, '实验作品')).toHaveCount(0);
     const snap = await rpc<RuntimeView>(page, 'runtime.snapshot');
     const history = snap.sessions.find((s) => s.session.id === run.sessionId);
     expect(history?.run?.status).toBe('cancelled');
@@ -175,7 +177,7 @@ test('basic information keeps an unsaved form when a new file revision arrives',
   try {
     const page = await app.firstWindow();
     await create(page, '灯塔', '磁盘原简介');
-    await button(page, '编辑 灯塔').click();
+    await button(page, '灯塔').click();
     const id = (await rpc<LibraryView>(page, 'library.list')).books[0].id;
     const read = () => rpc<Manuscript>(page, 'book.doc.read', { bookId: id, doc: { type: 'book', id } });
     const save = button(page, '保存基本信息');
@@ -196,7 +198,7 @@ test('basic information keeps an unsaved form when a new file revision arrives',
     await expect(page.getByLabel('简介')).toHaveValue('未保存的简介');
     await expect(save).toBeDisabled();
     await button(page, '返回书库').click();
-    await button(page, '编辑 灯塔').click();
+    await button(page, '灯塔').click();
     await expect(page.getByLabel('简介')).toHaveValue('未保存的简介');
     await expect(save).toBeDisabled();
     expect((await read()).fields.style).toBe('后台修改的文风');
@@ -231,7 +233,7 @@ test('a missed book-change event is recovered from the next runtime sequence gap
   try {
     const page = await app.firstWindow();
     await create(page, '缺帧补读');
-    await button(page, '编辑 缺帧补读').click();
+    await button(page, '缺帧补读').click();
     await chapter(page, '海边');
     const bookId = (await rpc<LibraryView>(page, 'library.list')).books[0].id;
     const chapterId = (await rpc<BookView>(page, 'book.read', { bookId })).documents.find(

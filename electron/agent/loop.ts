@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { diagnosticScope, noDiagnostic, type ReportDiagnostic } from '../../shared/diagnostics.js';
 import { classified, DiagnosticFailure, elapsed, safeReporter } from '../diagnostics/trace.js';
+import type { FeedbackMessage, NarrowStopReason } from '../../shared/feedback.js';
+import { feedbackOf } from '../feedback.js';
 import { runAgentLoop, type AgentTool, type StreamFn } from '@earendil-works/pi-agent-core';
 import {
   createAssistantMessageEventStream,
@@ -86,6 +88,7 @@ interface Round {
   report: ReportDiagnostic;
   candidates: Map<string, Candidate>;
   failure?: string;
+  failureFeedback?: FeedbackMessage;
 }
 function reject(candidate: Candidate, reason: string) {
   if (candidate.rejected || candidate.executed) return;
@@ -113,6 +116,7 @@ export interface NarrowedWritingStep {
   readonly complete: boolean;
   readonly canAdvance: boolean;
   readonly status: string;
+  readonly statusFeedback?: FeedbackMessage;
   readonly instructions: string;
   readonly toolNames?: readonly string[];
   accepts(name: string, args: Record<string, unknown>): boolean;
@@ -246,10 +250,27 @@ async function runLoop<Context extends ReadToolContext>(
     typeof budget === 'number' || !parent?.session.bookId
       ? undefined
       : budget.narrowedWritingStep?.(parent, prospective);
-  const stopped = (why: string, step?: NarrowedWritingStep, reason = 'output_limit') =>
+  const narrowStop: Record<NarrowStopReason, string> = {
+    noSafeStep: '已不能安全选出下一项，停止自动续接',
+    repeatLimit: '单步续接后再次达到输出上限，未执行该轮工具',
+    initialLimit: '模型达到输出上限，未能安全拆出下一项，未执行本轮工具',
+    inputBlocked: '模型达到输出上限，续接所需上下文无法装入',
+    retryLimit: '单步续接仍达到输出上限，未执行本轮工具',
+    retryFailed: '单步续接未完成，未执行本轮工具',
+    invalidArgumentsLimit: '重取坏 JSON 后达到输出上限，本轮已使用额外尝试，未执行本轮工具',
+    invalidStep: '续接响应没有给出一个合法且必要的小动作，未执行本轮工具',
+    noProgress: '逐项续接没有取得新的可核对结果',
+  };
+  const stopped = (why: NarrowStopReason, step?: NarrowedWritingStep, reason = 'output_limit') =>
     new DiagnosticFailure(
       reason,
-      `${why}。${step ? step.status + '。' : ''}已保存的内容保留，可在同一会话继续。`,
+      `${narrowStop[why]}。${step ? step.status + '。' : ''}已保存的内容保留，可在同一会话继续。`,
+      {
+        feedback: {
+          id: 'runNarrowStopped',
+          params: { reason: why, status: step && { text: step.status, feedback: step.statusFeedback } },
+        },
+      },
     );
   const narrowNotice = (step: NarrowedWritingStep, maxTokens: number) =>
     [
@@ -264,6 +285,7 @@ async function runLoop<Context extends ReadToolContext>(
   const roundLimit = () => (typeof budget === 'number' ? budget : budget.roundLimit());
   let active: Round | undefined;
   let failure: string | undefined;
+  let failureFeedback: FeedbackMessage | undefined;
   const finish = (outcome: string, reason: string, toolCount = 0) => {
     active?.report('loop.round.finished', {
       outcome,
@@ -484,7 +506,7 @@ async function runLoop<Context extends ReadToolContext>(
             ctx.signal.throwIfAborted();
             if (!step || (!step.complete && !step.canAdvance)) {
               recovery(report, 'no_safe_step', 'output_limit', recoveryOrigin);
-              throw stopped('已不能安全选出下一项，停止自动续接', step);
+              throw stopped('noSafeStep', step);
             }
             wire = fit(step);
             if (!readsPending) break;
@@ -561,21 +583,21 @@ async function runLoop<Context extends ReadToolContext>(
             ctx.signal.throwIfAborted();
             if (narrowed) {
               recovery(report, 'repeat_limit', 'output_limit', recoveryOrigin);
-              throw stopped('单步续接后再次达到输出上限，未执行该轮工具', round.narrowStep);
+              throw stopped('repeatLimit', round.narrowStep);
             }
             recoveryOrigin = spanId;
             const step = await stepFor();
             ctx.signal.throwIfAborted();
             if (!step || step.complete || !step.canAdvance) {
               recovery(report, step ? 'no_safe_step' : 'ineligible', 'output_limit', spanId);
-              throw stopped('模型达到输出上限，未能安全拆出下一项，未执行本轮工具', step);
+              throw stopped('initialLimit', step);
             }
             try {
               wire = fit(step);
             } catch (fitError) {
               if (classified(fitError) !== 'context_limit') throw fitError;
               recovery(report, 'input_blocked', 'context_limit', spanId);
-              throw stopped('模型达到输出上限，续接所需上下文无法装入', step);
+              throw stopped('inputBlocked', step);
             }
             ctx.signal.throwIfAborted();
             narrowed = true;
@@ -595,9 +617,7 @@ async function runLoop<Context extends ReadToolContext>(
                 round.narrowSpanId,
               );
               throw stopped(
-                retryError instanceof MessagesOutputLimit
-                  ? '单步续接仍达到输出上限，未执行本轮工具'
-                  : '单步续接未完成，未执行本轮工具',
+                retryError instanceof MessagesOutputLimit ? 'retryLimit' : 'retryFailed',
                 step,
                 classified(retryError, ctx.signal),
               );
@@ -622,15 +642,18 @@ async function runLoop<Context extends ReadToolContext>(
               ctx.signal.throwIfAborted();
               if (retryError instanceof MessagesOutputLimit) {
                 recovery(report, 'attempt_used', 'output_limit', spanId, retryId);
-                throw stopped(
-                  '重取坏 JSON 后达到输出上限，本轮已使用额外尝试，未执行本轮工具',
-                  round.narrowStep,
-                );
+                throw stopped('invalidArgumentsLimit', round.narrowStep);
               }
               throw new DiagnosticFailure(
                 classified(retryError, ctx.signal),
                 `Messages 工具参数无效，已重取一次当前轮，仍未完成：${safeText(retryError)}。本轮未执行工具；已保存内容保留，可在同一会话继续。`,
-                { cause: retryError },
+                {
+                  cause: retryError,
+                  feedback: {
+                    id: 'runMessagesRetryFailed',
+                    params: { detail: { text: safeText(retryError), feedback: feedbackOf(retryError) } },
+                  },
+                },
               );
             }
           }
@@ -664,7 +687,7 @@ async function runLoop<Context extends ReadToolContext>(
               );
             }
             recovery(report, 'invalid_step', 'invalid_call', recoveryOrigin, answeredSpanId);
-            throw stopped('续接响应没有给出一个合法且必要的小动作，未执行本轮工具', step);
+            throw stopped('invalidStep', step);
           }
         }
         const badBatch =
@@ -708,12 +731,16 @@ async function runLoop<Context extends ReadToolContext>(
           if (!badBatch)
             base.content.push({ type: 'toolCall', id: call.id, name: call.name, arguments: args });
         }
-        if (badBatch) throw new DiagnosticFailure('invalid_call', '工具调用 ID 重复或数量超限');
+        if (badBatch)
+          throw new DiagnosticFailure('invalid_call', '工具调用 ID 重复或数量超限', {
+            feedback: { id: 'runToolBatchInvalid' },
+          });
         round.answer = answer;
         finalAnswer = answer;
         if (answer.text) base.content.unshift({ type: 'text', text: answer.text });
         base.stopReason = answer.calls.length ? 'toolUse' : 'stop';
       } catch (e) {
+        round.failureFeedback = feedbackOf(e);
         round.failure =
           task && !ctx.signal.aborted && e instanceof ChatOutputLimit
             ? 'output_limit'
@@ -780,6 +807,7 @@ async function runLoop<Context extends ReadToolContext>(
             finish('cancelled', 'cancelled', toolResults.length);
           } else if (message.stopReason === 'error') {
             failure = active?.failure ?? 'provider_error';
+            failureFeedback = active?.failureFeedback;
             finish('failed', failure);
           } else if (receiptFailure) {
             finish('failed', 'io_failure', toolResults.length);
@@ -804,7 +832,7 @@ async function runLoop<Context extends ReadToolContext>(
               active.narrowSpanId,
             );
             projectionFailure = stopped(
-              '逐项续接没有取得新的可核对结果',
+              'noProgress',
               active.narrowStep,
               results[0]?.result.reason ?? 'output_limit',
             );
@@ -867,12 +895,18 @@ async function runLoop<Context extends ReadToolContext>(
   }
   ctx.signal.throwIfAborted();
   if (receiptFailure)
-    throw new DiagnosticFailure('io_failure', '工具可能已执行，但回执无法保存；请先核对已落盘的文件');
+    throw new DiagnosticFailure('io_failure', '工具可能已执行，但回执无法保存；请先核对已落盘的文件', {
+      feedback: { id: 'runToolReceiptUncertain' },
+    });
   if (projectionFailure) throw projectionFailure;
   const last = [...result].reverse().find((message) => message.role === 'assistant');
   if (last?.stopReason === 'error')
-    throw new DiagnosticFailure(failure ?? 'provider_error', last.errorMessage ?? '模型请求失败');
+    throw new DiagnosticFailure(failure ?? 'provider_error', last.errorMessage ?? '模型请求失败', {
+      feedback: last.errorMessage ? failureFeedback : { id: 'providerRequestFailed' },
+    });
   if (last?.stopReason === 'toolUse' && rounds >= roundLimit())
-    throw new DiagnosticFailure('iteration_limit', '已达到模型往返上限；已提交的文件仍保留');
+    throw new DiagnosticFailure('iteration_limit', '已达到模型往返上限；已提交的文件仍保留', {
+      feedback: { id: 'runIterationLimit' },
+    });
   return finalAnswer ? [...history, finalAnswer] : history;
 }
