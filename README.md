@@ -21,9 +21,13 @@ npm ci
 npm run dev
 ```
 
-This builds and launches the Electron desktop app. No separate web server is needed. In the library, click **New Novel** (`新建小说`), enter a title and synopsis, then click **Edit** (`编辑`) to open the workspace. Create a chapter to start writing, and press `Ctrl+S` to save.
+This builds and launches the Electron desktop app. No separate web server is needed.
 
-**Want to try the AI assistant?** In **Settings** (`设置`), add a model profile with a name, API key, provider base URL, and model ID. Do not include a specific endpoint path such as `/chat/completions` in the base URL. Save the profile, open a novel's workspace, and press `Ctrl+Alt+I` to open Harness. Try asking, “Draft chapter one from the outline.”
+Writer defaults to English. Choose your interface language in **Settings** → **Language**. The change takes effect immediately and Writer remembers your choice.
+
+In **Library**, click **New Novel**, fill in **Novel title** and **Summary**, then click **Create Novel**. Open the novel’s **…** menu and select **Edit**. In **Chapters**, click **+** (**New Chapter**), fill in **Chapter title**, and click **Create**. Press `Ctrl+S` to save your writing.
+
+**Want to try the AI assistant?** Go to **Settings** → **Model Configuration** → **New Profile**. Choose a provider preset or **Custom Profile**, then fill in **Name**, **Model ID**, **API Key**, and **API base URL** as needed. Writer appends the endpoint path, such as `/chat/completions`, to the base URL. Click **Save Profile**, open a novel’s workspace, and press `Ctrl+Alt+I` to open Harness. Try asking, “Draft chapter one from the outline.”
 
 ## Local data and migration
 
@@ -45,3 +49,4 @@ Thanks to the maintainers and contributors of these open-source projects:
 - [OpenClaw](https://github.com/openclaw/openclaw): Its separation of candidate evidence from established long-term memory informed book-scoped memory. Its distinction between bounded continuation and resending the same request also informed output-limit recovery.
 - [OpenAI Codex](https://github.com/openai/codex): Harness took cues from how Codex distinguishes incomplete model responses from transport retries, budgets tool results separately, and waits for delegated tasks when needed.
 - [CC Switch](https://github.com/farion1231/cc-switch): Its provider grouping and two-step flow informed how we add model profiles: choose a preset or the custom option, then fill in the settings.
+- Writer’s Markdown split view, synchronized scrolling, and sidebar resizing draw on [VS Code](https://github.com/microsoft/vscode).

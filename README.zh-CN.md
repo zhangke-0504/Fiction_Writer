@@ -21,9 +21,13 @@ npm ci
 npm run dev
 ```
 
-这会构建并启动 Electron 桌面窗口，无需另起 Web 服务。在书库点「新建小说」，填写小说名和简介，再点「编辑」进入工作区。新建章节即可写作，按 `Ctrl+S` 保存。
+这会构建并启动 Electron 桌面窗口，无需另起 Web 服务。
 
-**想试用 AI 助手？** 在「设置」添加模型配置，填写名称、API Key、供应商基地址和模型 ID。基地址不要包含具体请求路径（如 `/chat/completions`）。保存后，进入小说编辑页，按 `Ctrl+Alt+I` 打开 Harness，例如输入「根据大纲写第一章」。
+Writer 默认使用英文。打开 **Settings** → **Language**，选择「简体中文」即可切换。要切回英文，可在「设置」→「语言」选择 **English**。切换即时生效，重启后会保留。
+
+在「书库」点击「新建小说」，填写「小说名」和「简介」，再点击「创建小说」。打开小说卡片的「…」菜单，选择「编辑」。在「章节」区域点击「+」（新建章节），填写「章节名」后点击「创建」。写作时按 `Ctrl+S` 保存。
+
+**想试用 AI 助手？** 打开「设置」→「模型配置」→「新建配置」，选择供应商预设或「自定义配置」，按需填写「名称」「模型 ID」「API Key」和「API 请求地址」。请填写基地址，Writer 会自动追加相应的请求路径（如 `/chat/completions`）。点击「保存配置」后，进入小说工作区，按 `Ctrl+Alt+I` 打开 Harness，例如输入「根据大纲写第一章」。
 
 ## 本地数据与迁移
 
@@ -45,3 +49,4 @@ Windows 安装版采用相同的数据布局，`data/` 位于已安装 EXE 旁�
 - [OpenClaw](https://github.com/openclaw/openclaw)：书级记忆参考了它把候选证据与已确认的长期记忆分开处理的做法；输出触限恢复也参考了它对有限续接和原样重发的区分。
 - [OpenAI Codex](https://github.com/openai/codex)：Harness 参考了它区分未完成的模型响应与传输失败重试、为工具结果单独分配上下文预算，以及按需等待子任务的做法。
 - [CC Switch](https://github.com/farion1231/cc-switch)：新增模型配置的界面参考了它的供应商分组和两步流程：先选预设或自定义，再填写配置。
+- Markdown 分屏预览、源码与预览的滚动同步，以及侧栏宽度调整参考了 [VS Code](https://github.com/microsoft/vscode)。
