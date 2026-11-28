@@ -34,6 +34,8 @@ Use Node.js 24 as documented in the [README](README.md).
 
 Use strict TypeScript, two-space indentation, single quotes, and LF line endings. Match `.prettierrc.json` (105-column print width); check touched files with `npx prettier --check <paths>`. Use PascalCase for React component filenames (`MarkdownEditor.tsx`) and kebab-case for multiword backend modules (`chapter-patch.ts`). Keep `.js` on relative imports in Electron's NodeNext modules.
 
+Interface colors, type sizes, radii and font stacks come from the role tokens in `src/tokens.css`. Both themes share the same roles, so reference tokens instead of raw values in component styles. Interface fonts are bundled (`src/assets/fonts/` and `@fontsource-variable/noto-sans-sc`) and load locally only, so font files must stay files and must not be inlined as `data:` URLs.
+
 ## Testing
 
 Add a regression test for changed behavior. Prefer temporary libraries and scripted providers or local protocol fixtures; fixture success does not verify a real gateway.

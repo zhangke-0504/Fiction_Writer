@@ -1,4 +1,5 @@
-import type { DesktopBridge } from '../shared/rpc';
+import type { DesktopBridge, InterfaceTheme } from '../shared/rpc';
+import { displayThemeMethod } from '../shared/rpc';
 import type { FeedbackMessage } from '../shared/feedback';
 declare global {
   interface Window {
@@ -24,3 +25,8 @@ export const api = {
   subscribe: window.fw.subscribe,
   diagnostic: window.fw.diagnostic,
 };
+export function reportTheme(theme: InterfaceTheme) {
+  void window.fw.request(displayThemeMethod, { theme }).catch(() => {
+    /* The window keeps its initial material when the report cannot be delivered. */
+  });
+}

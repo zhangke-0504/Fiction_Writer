@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ModelProfile } from '../shared/contracts';
 import { InterfaceLanguageContext, languageRegistry, useLanguage } from './i18n';
 import { useRuntime } from './runtime';
-import { api } from './bridge';
+import { api, reportTheme } from './bridge';
 import { Settings, type SettingsCategory } from './Settings';
 import {
   readInterfacePreferences,
@@ -22,6 +22,8 @@ import {
   workspaceSidebarBounds,
   type Sidebar,
 } from './workspace-layout';
+import '@fontsource-variable/noto-sans-sc';
+import './tokens.css';
 import './styles.css';
 function App({
   display,
@@ -131,7 +133,7 @@ function App({
       <header className="topbar">
         <button className="brand text-button" onClick={back}>
           <span className="brand-icon">
-            <Icon name="logo" size={19} />
+            <Icon name="logo" size={15} />
           </span>
           <strong>Fiction Writer</strong>
         </button>
@@ -254,12 +256,37 @@ function applyDisplay(display: InterfacePreferences) {
   root.dir = locale.dir;
 }
 
+/** How long the main process may wait for this report; `document.fonts` usually settles far sooner. */
+const fontSettleLimitMs = 1000;
+
 function Desktop() {
   const [display, setDisplay] = useState(initialDisplay);
+  const reported = useRef(false);
   useLayoutEffect(() => {
     applyDisplay(display);
     saveInterfacePreferences(display);
+    if (reported.current) reportTheme(display.theme);
   }, [display]);
+  useEffect(() => {
+    // The main process shows the window after this report, once the saved theme and the bundled fonts
+    // have settled, so the first frame the author sees is already in the right material and type.
+    let active = true;
+    const report = () => {
+      if (!active || reported.current) return;
+      reported.current = true;
+      reportTheme(initialDisplay.theme);
+    };
+    const timeout = setTimeout(report, fontSettleLimitMs);
+    let frame = 0;
+    frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => void document.fonts.ready.then(report));
+    });
+    return () => {
+      active = false;
+      clearTimeout(timeout);
+      cancelAnimationFrame(frame);
+    };
+  }, []);
   return (
     <ThemeContext.Provider value={display.theme}>
       <InterfaceLanguageContext.Provider value={display.language}>

@@ -1,7 +1,8 @@
 import { createContext } from 'react';
 import { languageRegistry, type InterfaceLocale } from './i18n';
+import type { InterfaceTheme } from '../shared/rpc';
 
-export type InterfaceTheme = 'light' | 'dark';
+export type { InterfaceTheme } from '../shared/rpc';
 export type InterfacePreferences<Language extends string = InterfaceLocale> = {
   theme: InterfaceTheme;
   language: Language;

@@ -1,82 +1,3 @@
-:root {
-  font-family: Inter, 'Segoe UI', 'Microsoft YaHei UI', 'PingFang SC', sans-serif;
-  color: var(--ink);
-  background: var(--bg);
-  font-size: 14px;
-  color-scheme: light;
-  --paper: #fff;
-  --bg: #f7f7f3;
-  --soft: #f1f1eb;
-  --panel: #f7f7f2;
-  --harness-bg: #fafaf6;
-  --editor-bg: #fdfdfb;
-  --code-bg: #f4f4ef;
-  --selected: #eaece5;
-  --border: #deded4;
-  --border-subtle: #edede5;
-  --control-border: var(--border);
-  --ink: #262724;
-  --muted: #686b60;
-  --accent: #b3442b;
-  --accent-dark: #943622;
-  --accent-soft: #f7eae3;
-  --accent-border: #e6beb0;
-  --accent-hover: var(--accent-dark);
-  --accent-ink: #fff;
-  --focus: var(--accent);
-  --brand-bg: #2b302b;
-  --brand-ink: #faf9f3;
-  --teal: #3b5050;
-  --teal-fill: var(--teal);
-  --teal-ink: #fff;
-  --profile-mark: #e8e9e2;
-  --danger: #9e3222;
-  --danger-bg: #fbefeb;
-  --danger-border: #edc7bb;
-  --notice-bg: #f7ecd9;
-  --notice-border: #e7d5b6;
-  --success: #236248;
-  --overlay-shadow: #24261c4d;
-  --backdrop: #26292265;
-}
-:root[data-theme='dark'] {
-  color-scheme: dark;
-  --paper: #242521;
-  --bg: #1b1c19;
-  --soft: #33352f;
-  --panel: #20211e;
-  --harness-bg: #20211e;
-  --editor-bg: #1e201d;
-  --code-bg: #30322d;
-  --selected: #383b33;
-  --border: #494b42;
-  --border-subtle: #383a33;
-  --control-border: #737567;
-  --ink: #eeeee8;
-  --muted: #b5b8ad;
-  --accent: #f0a48c;
-  --accent-dark: #f6baa7;
-  --accent-soft: #3b2925;
-  --accent-border: #885847;
-  --accent-hover: #ffc1ac;
-  --accent-ink: #2c1812;
-  --focus: #ffc1ac;
-  --brand-bg: #39443d;
-  --teal: #a1beb8;
-  --teal-fill: #425f5a;
-  --profile-mark: #30332d;
-  --danger: #ffad9d;
-  --danger-bg: #422923;
-  --danger-border: #7b463a;
-  --notice-bg: #3d3221;
-  --notice-border: #765d3b;
-  --success: #99d5b4;
-  --overlay-shadow: #0009;
-  --backdrop: #10110fb3;
-  --editor-selection: #384b51;
-  --editor-search-match: #4d4930;
-  --editor-search-current: #554638;
-}
 * {
   box-sizing: border-box;
 }
@@ -104,13 +25,15 @@ button {
   background: var(--paper);
   color: var(--ink);
   border: 1px solid var(--control-border);
-  border-radius: 7px;
+  border-radius: var(--radius-control);
   padding: 7px 11px;
   min-height: 34px;
+  line-height: 1.35;
+  font-weight: 500;
   white-space: nowrap;
 }
 button:hover {
-  background: var(--soft);
+  background: var(--hover);
 }
 button:disabled {
   opacity: 0.48;
@@ -120,17 +43,20 @@ button svg {
   flex: none;
 }
 .primary {
-  color: var(--accent-ink);
-  background: var(--accent);
-  border-color: var(--accent);
+  color: var(--action-ink);
+  background: var(--action-bg);
+  border-color: var(--action-bg);
   font-weight: 600;
 }
 .primary:not(:disabled):hover {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
+  background: var(--action-hover);
+  border-color: var(--action-hover);
 }
 .primary:disabled {
-  background: var(--accent);
+  opacity: 1;
+  color: var(--muted);
+  background: var(--soft);
+  border-color: var(--border);
 }
 .text-button {
   background: transparent;
@@ -147,26 +73,31 @@ button svg {
   padding: 6px;
   width: 34px;
   min-height: 34px;
+  border-color: transparent;
 }
 .destructive:not(:disabled):hover {
   color: var(--danger);
-  border-color: var(--accent-border);
-  background: var(--accent-soft);
+  border-color: var(--danger-border);
+  background: var(--danger-bg);
 }
 :focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
+}
+input[type='checkbox'] {
+  accent-color: var(--accent);
 }
 input:not([type='checkbox']),
 textarea,
 select {
   width: 100%;
   border: 1px solid var(--control-border);
-  border-radius: 7px;
+  border-radius: var(--radius-control);
   background: var(--paper);
   color: var(--ink);
   padding: 8px 10px;
   min-height: 36px;
+  line-height: 1.4;
 }
 input::placeholder,
 textarea::placeholder {
@@ -188,14 +119,14 @@ textarea {
   padding: 9px 12px;
   background: var(--danger-bg);
   border: 1px solid var(--danger-border);
-  border-radius: 7px;
+  border-radius: var(--radius-control);
   overflow-wrap: anywhere;
 }
 .notice {
   background: var(--notice-bg);
   border: 1px solid var(--notice-border);
   padding: 8px 12px;
-  border-radius: 7px;
+  border-radius: var(--radius-control);
   display: flex;
   align-items: center;
   gap: 9px;
@@ -206,25 +137,29 @@ textarea {
   color: var(--accent);
 }
 .topbar {
-  height: 61px;
+  height: 48px;
   background: var(--paper);
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: stretch;
-  gap: 34px;
+  gap: 28px;
   padding: 0 24px;
   z-index: 4;
+  -webkit-app-region: drag;
+}
+.topbar button {
+  -webkit-app-region: no-drag;
 }
 .brand {
   gap: 10px;
-  font-size: 17px;
+  font-size: var(--text-lg);
 }
 .brand-icon {
   background: var(--brand-bg);
   color: var(--brand-ink);
-  width: 31px;
-  height: 31px;
-  border-radius: 8px;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-control);
   display: grid;
   place-items: center;
 }
@@ -247,6 +182,8 @@ textarea {
 }
 .topbar-end {
   margin-left: auto;
+  /* Keep clear of the system window controls overlay. */
+  margin-right: calc(100vw - env(titlebar-area-x, 100vw) - env(titlebar-area-width, 0px));
   display: flex;
   align-items: center;
 }
@@ -286,10 +223,10 @@ textarea {
   margin-bottom: 32px;
 }
 .page-heading h1 {
-  font-size: 42px;
-  line-height: 1.15;
-  letter-spacing: -0.055em;
-  margin: 8px 0 9px;
+  font-size: var(--text-2xl);
+  line-height: 1.25;
+  letter-spacing: 0;
+  margin: 0 0 8px;
 }
 .page-heading p:last-child {
   margin: 0;
@@ -299,9 +236,9 @@ textarea {
 }
 .eyebrow {
   color: var(--muted);
-  font-size: 11px;
-  font-weight: 650;
-  letter-spacing: 0.13em;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  letter-spacing: 0.02em;
   margin: 0;
 }
 .tabline {
@@ -328,7 +265,7 @@ textarea {
   padding-left: 11px;
   background: var(--paper);
   border: 1px solid var(--control-border);
-  border-radius: 7px;
+  border-radius: var(--radius-control);
   color: var(--muted);
   margin-bottom: 16px;
 }
@@ -346,13 +283,12 @@ textarea {
 }
 .surface {
   background: var(--paper);
-  border: 1px solid var(--border);
-  border-radius: 9px;
 }
 .library-list {
   --book-row-height: 76px;
 
   flex: 1;
+  border-top: 1px solid var(--border);
   min-height: 0;
   overflow: clip;
 }
@@ -361,24 +297,21 @@ textarea {
   align-items: center;
   gap: 14px;
   height: var(--book-row-height);
-  padding: 8px 18px;
+  padding: 8px 16px;
 }
 .book-row + .book-row {
   border-top: 1px solid var(--border-subtle);
 }
+/* A quiet glyph for empty states; list rows and headings no longer carry tiles. */
 .book-mark {
-  width: 43px;
-  height: 43px;
-  border-radius: 7px;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-control);
   display: grid;
   place-items: center;
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--soft);
+  color: var(--muted);
   flex: none;
-}
-.book-mark.small {
-  width: 37px;
-  height: 37px;
 }
 .book-info {
   min-width: 0;
@@ -386,8 +319,8 @@ textarea {
 }
 .book-title {
   display: block;
-  font-weight: 700;
-  font-size: 16px;
+  font-weight: 600;
+  font-size: var(--text-lg);
   max-width: 100%;
 }
 .book-title,
@@ -436,7 +369,7 @@ textarea {
 }
 .empty h2 {
   color: var(--ink);
-  font-size: 17px;
+  font-size: var(--text-lg);
   margin: 13px 0 3px;
 }
 .empty p {
@@ -450,8 +383,8 @@ textarea {
     margin-bottom: 14px;
   }
   .library .page-heading h1 {
-    font-size: 32px;
-    margin: 4px 0;
+    font-size: var(--text-xl);
+    margin: 0;
   }
   .library .tabline,
   .library .search-box {
@@ -474,26 +407,10 @@ textarea {
 .workspace {
   display: flex;
   flex-direction: column;
-  width: min(1460px, calc(100% - 48px));
+  width: 100%;
+  max-width: 1920px;
   height: 100%;
-  padding: 18px 0 22px;
-}
-.breadcrumb {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--muted);
-  margin-bottom: 12px;
-  min-height: 28px;
-}
-.breadcrumb > :not(.breadcrumb-title) {
-  flex: none;
-}
-.breadcrumb-title,
-.workspace-brand-text strong {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  margin: 0 auto;
 }
 .workspace-frame {
   display: grid;
@@ -505,36 +422,34 @@ textarea {
 .workspace-nav {
   display: flex;
   flex-direction: column;
-  background: var(--panel);
+  background: var(--paper);
   min-width: 0;
   min-height: 0;
   container-type: inline-size;
 }
 .workspace-brand {
   display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 18px 14px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 10px 12px 14px;
   border-bottom: 1px solid var(--border);
   overflow-wrap: anywhere;
 }
-.workspace-brand .book-mark {
-  background: var(--teal-fill);
-  color: var(--teal-ink);
-  width: 39px;
-  height: 39px;
-}
-.workspace-brand-text {
-  min-width: 0;
-}
-.workspace-brand-text strong {
-  display: block;
-}
-.workspace-brand small {
-  display: block;
+.workspace-back {
   color: var(--muted);
-  margin-top: 4px;
-  font-size: 11px;
+  font-size: var(--text-sm);
+  justify-content: flex-start;
+}
+.workspace-title-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  padding-inline: 2px;
+  font-size: var(--text-lg);
+  font-weight: 600;
+  line-height: 1.35;
 }
 .nav-block {
   padding: 12px 9px;
@@ -560,7 +475,7 @@ textarea {
   color: var(--ink);
   font-weight: 650;
   box-shadow: inset 2px 0 var(--accent);
-  border-radius: 6px;
+  border-radius: var(--radius-control);
 }
 .chapter-row .nav-item {
   width: 100%;
@@ -569,7 +484,7 @@ textarea {
 }
 .chapter-number {
   color: var(--muted);
-  font-size: 11px;
+  font-size: var(--text-xs);
   min-width: 15px;
   text-align: right;
 }
@@ -618,23 +533,26 @@ textarea {
 .workspace-heading {
   display: flex;
   align-items: center;
-  gap: 10px;
-  border-bottom: 1px solid var(--border-subtle);
-  padding: 15px 22px;
-  min-height: 73px;
+  gap: 16px;
+  border-bottom: 1px solid var(--border);
+  padding: 18px 24px 16px;
   flex-wrap: wrap;
 }
 .workspace-title {
   flex: 1 1 125px;
   min-width: 0;
 }
+.workspace-title .eyebrow {
+  margin-bottom: 4px;
+}
 .workspace-heading h1 {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
-  margin: 3px 0 0;
-  font-size: 22px;
-  font-weight: 700;
+  margin: 0;
+  font-size: var(--text-2xl);
+  font-weight: 650;
+  line-height: 1.3;
   overflow: hidden;
   overflow-wrap: anywhere;
 }
@@ -660,14 +578,14 @@ textarea {
   gap: 2px;
   padding: 2px;
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: var(--radius-control);
   background: var(--soft);
 }
 .markdown-modes button {
   min-height: 26px;
   padding: 3px 7px;
   border-color: transparent;
-  border-radius: 4px;
+  border-radius: var(--radius-control);
   background: transparent;
   font-size: 12px;
 }
@@ -675,7 +593,7 @@ textarea {
   color: var(--accent-dark);
   background: var(--paper);
   border-color: var(--border);
-  font-weight: 700;
+  font-weight: 600;
 }
 .editor-layout-note {
   margin: 0;
@@ -708,16 +626,32 @@ textarea {
   flex: none;
 }
 .workspace-return {
-  padding: 8px 22px 0;
+  padding: 12px 24px 0;
 }
 .workspace-content {
-  padding: 19px 22px 18px;
+  padding: 8px 24px 24px;
   flex: 1;
   min-height: 0;
   min-width: 0;
 }
 .workspace-return + .workspace-content {
   padding-top: 4px;
+}
+@container (max-width: 720px) {
+  .workspace-heading,
+  .workspace-content,
+  .workspace-return {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+}
+@container (max-width: 460px) {
+  .workspace-heading,
+  .workspace-content,
+  .workspace-return {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
 }
 .workspace-editor-content {
   display: flex;
@@ -733,41 +667,132 @@ textarea {
 .workspace-diagnostics {
   align-self: flex-start;
 }
-.workspace-content .form-grid {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  max-width: 760px;
+/* Basic information: label on the left, field on the right, a rule across every row. */
+.book-details-row {
+  display: grid;
+  grid-template-columns: 8rem minmax(0, 1fr);
+  align-items: start;
+  column-gap: 24px;
+  padding: 16px 0;
 }
+.book-details-row > label,
+.book-details-label {
+  font-weight: 500;
+  line-height: 40px;
+}
+.book-details-row > :is(input, textarea) {
+  margin: 0;
+}
+.book-details-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 24px;
+}
+.book-details-pair > div {
+  min-width: 0;
+}
+.book-details-pair label {
+  display: block;
+  font-weight: 500;
+}
+.book-details-pair :is(input, textarea, select) {
+  margin-top: 8px;
+}
+.book-details-actions {
+  justify-items: end;
+  padding-top: 20px;
+}
+/* The action ends the field column, so it aligns with the fields' right edge above it. */
+.book-details-actions > button {
+  grid-column: 2;
+}
+/* A wide document area keeps the form in one centered column; the cells take the extra width,
+   and the heading shares the column's left edge. */
+@container (min-width: 1200px) {
+  .workspace-main[data-view='book-details'] :is(.workspace-heading, .workspace-content) {
+    padding-inline: max(24px, calc((100cqw - 1200px) / 2));
+  }
+}
+
+/* Asset lists: each group spans the content area; its rows flow into columns. */
 .asset-groups {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
+  gap: 28px;
+}
+.asset-group h2 {
+  margin: 0;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+.asset-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr));
+  column-gap: 24px;
+  /* The negative margin keeps row text on the content edge while hover fills extend. */
+  margin: 0 -12px;
+}
+.asset-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
   gap: 12px;
-}
-.asset-groups h2 {
-  font-size: 15px;
-  margin: 9px 0;
-}
-.asset-card {
-  display: flex;
-  justify-content: flex-start;
   width: 100%;
-  max-width: 700px;
-  margin-bottom: 5px;
+  min-width: 0;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--border-subtle);
+  border-radius: 0;
+  background: transparent;
   text-align: left;
   white-space: normal;
-  padding: 10px;
-  min-width: 0;
 }
-.asset-card svg:last-child {
-  margin-left: auto;
-  color: var(--muted);
+.asset-row[data-kind='clue'] {
+  /* A fixed track keeps the payoff status aligned whatever the title length. */
+  grid-template-columns: minmax(0, 1fr) 7.5em auto;
 }
-.asset-card small {
-  color: var(--muted);
-  margin-left: auto;
-}
-.asset-card strong {
+.asset-row strong {
   min-width: 0;
   overflow-wrap: anywhere;
+}
+.asset-row small {
+  color: var(--muted);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+.asset-row svg:last-child {
+  color: var(--muted);
+}
+.asset-row:focus-visible {
+  outline-offset: -2px;
+}
+.asset-group .empty-mini {
+  margin: 4px 0 0 12px;
+}
+@container (max-width: 560px) {
+  .book-details-row {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 6px;
+    padding: 12px 0;
+  }
+  .book-details-row > label,
+  .book-details-label {
+    line-height: 1.4;
+  }
+  .book-details-pair {
+    gap: 12px;
+  }
+  .book-details-actions > button {
+    grid-column: 1;
+  }
+  .asset-grid {
+    margin: 0 -8px;
+  }
+  .asset-row {
+    padding-inline: 8px;
+  }
 }
 .workspace-references {
   flex: none;
@@ -806,7 +831,7 @@ textarea {
 .markdown-editor {
   background: var(--editor-bg);
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: var(--radius-control);
   flex: 1;
   min-height: 0;
   overflow: clip;
@@ -814,13 +839,13 @@ textarea {
 }
 .markdown-editor .cm-editor {
   height: 100%;
-  font-size: 15px;
+  font-size: var(--text-editor);
 }
 .markdown-editor .cm-scroller {
   overscroll-behavior-y: contain;
 }
 .cm-editor .cm-content {
-  font-family: 'Cascadia Mono', 'Microsoft YaHei UI', monospace;
+  font-family: var(--font-mono);
   line-height: 1.75;
   padding: 16px 0;
   font-variant-ligatures: none;
@@ -829,7 +854,7 @@ textarea {
   padding: 0 12px;
 }
 .cm-editor .cm-gutters {
-  background: var(--panel);
+  background: var(--paper);
   color: var(--muted);
   border-inline-end-color: var(--border-subtle);
 }
@@ -842,14 +867,15 @@ textarea {
 dialog {
   padding: 0;
   border: 1px solid var(--border);
-  border-radius: 11px;
+  border-radius: var(--radius-overlay);
   background: var(--paper);
   color: var(--ink);
+  background: var(--raise);
   width: min(510px, calc(100% - 36px));
   max-height: calc(100vh - 40px);
   overflow-y: auto;
   overscroll-behavior-y: contain;
-  box-shadow: 0 24px 70px var(--overlay-shadow);
+  box-shadow: var(--overlay-shadow);
 }
 dialog::backdrop {
   background: var(--backdrop);
@@ -865,7 +891,7 @@ dialog::backdrop {
   margin-bottom: 17px;
 }
 .dialog-header h2 {
-  font-size: 22px;
+  font-size: var(--text-xl);
   margin: 4px 0 0;
 }
 .form-grid {
@@ -892,7 +918,7 @@ dialog::backdrop {
 }
 .form-grid fieldset {
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: var(--radius-control);
   padding: 6px 10px;
   min-width: 0;
 }
@@ -910,7 +936,7 @@ dialog::backdrop {
 }
 @media (max-width: 850px) {
   .topbar {
-    padding: 0 14px;
+    padding: 0 16px;
     gap: 17px;
   }
   .page-container {
@@ -919,20 +945,8 @@ dialog::backdrop {
   .library {
     padding-top: 32px;
   }
-  .workspace-content,
-  .workspace-heading,
-  .workspace-return {
-    padding-left: 13px;
-    padding-right: 13px;
-  }
 }
 @media (max-height: 620px) {
-  .workspace {
-    padding: 10px 0;
-  }
-  .workspace .breadcrumb {
-    margin-bottom: 6px;
-  }
   .workspace-brand,
   .workspace-nav .nav-block {
     padding-block: 8px;
@@ -986,7 +1000,6 @@ dialog::backdrop {
 .harness {
   display: flex;
   flex-direction: column;
-  background: var(--harness-bg);
   min-width: 0;
   min-height: 0;
 }
@@ -1071,7 +1084,7 @@ dialog::backdrop {
   gap: 5px;
   overflow: hidden;
   white-space: nowrap;
-  font-size: 11px;
+  font-size: var(--text-xs);
   margin-top: 4px;
 }
 .session-context small svg {
@@ -1087,8 +1100,8 @@ dialog::backdrop {
   border-bottom: 1px solid var(--border-subtle);
 }
 .chat-line > strong {
-  font-size: 11px;
-  color: var(--teal);
+  font-size: var(--text-xs);
+  color: var(--muted);
 }
 .chat-body {
   margin: 3px 0;
@@ -1098,6 +1111,9 @@ dialog::backdrop {
 }
 .chat-line > p {
   white-space: pre-wrap;
+}
+.chat-markdown {
+  font-family: var(--font-sans);
 }
 .chat-markdown :where(p, ul, ol, blockquote, pre),
 .chat-table-scroll {
@@ -1134,7 +1150,7 @@ dialog::backdrop {
   font-size: 12px;
 }
 .chat-markdown :not(pre) > code {
-  border-radius: 3px;
+  border-radius: var(--radius-control);
   padding: 1px 4px;
   background: var(--soft);
 }
@@ -1144,7 +1160,7 @@ dialog::backdrop {
   overflow-x: auto;
 }
 .chat-markdown pre {
-  border-radius: 5px;
+  border-radius: var(--radius-control);
   padding: 7px 9px;
   background: var(--soft);
   overflow-wrap: normal;
@@ -1174,10 +1190,10 @@ dialog::backdrop {
   background: var(--soft);
 }
 .tool-activity > summary strong {
-  color: var(--teal);
+  color: var(--ink);
 }
 .tool-activity-warning {
-  color: var(--accent-dark);
+  color: var(--danger);
 }
 .tool-activity-details {
   padding-inline-start: 14px;
@@ -1187,7 +1203,7 @@ dialog::backdrop {
   color: var(--muted);
 }
 .chat-line.tool > p {
-  font-size: 11px;
+  font-size: var(--text-xs);
   display: inline;
   margin-left: 6px;
 }
@@ -1275,22 +1291,15 @@ dialog::backdrop {
   white-space: normal;
   word-break: break-all;
   padding: 3px 6px;
-  font-size: 11px;
+  font-size: var(--text-xs);
   background: var(--soft);
 }
 @container (max-width: 155px) {
   .workspace-brand {
-    padding: 11px 8px;
-  }
-  .workspace-brand .book-mark {
-    display: none;
+    padding: 8px 8px 10px;
   }
 }
 @media (max-width: 930px) {
-  .with-harness .workspace-content,
-  .with-harness .workspace-heading {
-    padding: 10px;
-  }
   .with-harness .library .page-heading {
     align-items: flex-start;
   }
@@ -1312,7 +1321,7 @@ dialog::backdrop {
   overflow: hidden;
 }
 .settings-nav {
-  background: var(--panel);
+  background: var(--paper);
   padding: 15px 9px;
   border-right: 1px solid var(--border);
 }
@@ -1336,10 +1345,10 @@ dialog::backdrop {
   height: 27px;
   display: grid;
   place-items: center;
-  border-radius: 6px;
+  border-radius: var(--radius-control);
   background: var(--profile-mark);
-  color: var(--teal);
-  font-weight: 700;
+  color: var(--ink);
+  font-weight: 600;
   flex: none;
 }
 .profile-icon-branded {
@@ -1356,7 +1365,7 @@ dialog::backdrop {
 }
 .settings-body h2 {
   margin: 0 0 17px;
-  font-size: 19px;
+  font-size: var(--text-xl);
 }
 .provider-choice {
   display: grid;
@@ -1426,7 +1435,7 @@ dialog::backdrop {
 .advanced {
   padding: 10px 12px;
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: var(--radius-control);
 }
 .advanced summary {
   cursor: pointer;

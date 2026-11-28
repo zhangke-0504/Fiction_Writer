@@ -63,7 +63,7 @@ test('offline library search, metadata edits, three subject groups, linked clues
     await button(page, '灯塔笔记').click();
     await page.getByLabel('小说名').fill('雾中灯塔');
     await page.getByLabel('文风').fill('克制');
-    await button(page, '保存基本信息').click();
+    await button(page, '保存').click();
     await expect(page.locator('.workspace-brand')).toContainText('雾中灯塔');
     await chapter(page, '归航');
     await chapter(page, '点灯');
@@ -181,7 +181,7 @@ test('basic information keeps an unsaved form when a new file revision arrives',
     await button(page, '灯塔').click();
     const id = (await rpc<LibraryView>(page, 'library.list')).books[0].id;
     const read = () => rpc<Manuscript>(page, 'book.doc.read', { bookId: id, doc: { type: 'book', id } });
-    const save = button(page, '保存基本信息');
+    const save = button(page, '保存');
     await page.getByLabel('小说名').fill('未保存的书名');
     await page.getByLabel('简介').fill('未保存的简介');
     await button(page, '主体').click();

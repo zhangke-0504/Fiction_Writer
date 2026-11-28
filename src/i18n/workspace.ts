@@ -6,7 +6,6 @@ const en = formatMessages('en');
 export const workspaceZh = {
   untitled: '未命名',
   workspaceTitle: '小说工作区',
-  personalWork: '个人作品',
   storyAssets: '故事资产',
   chapterList: '章节列表',
   chapters: '章节',
@@ -94,7 +93,6 @@ export const workspaceZh = {
 export const workspaceEn: typeof workspaceZh = {
   untitled: 'Untitled',
   workspaceTitle: 'Novel Workspace',
-  personalWork: 'Personal novel',
   storyAssets: 'Story assets',
   chapterList: 'Chapter list',
   chapters: 'Chapters',

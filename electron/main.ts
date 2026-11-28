@@ -1,10 +1,26 @@
-import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell, utilityProcess } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  nativeTheme,
+  safeStorage,
+  shell,
+  utilityProcess,
+} from 'electron';
 import type { IpcMainEvent, IpcMainInvokeEvent, UtilityProcess } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import type { DesktopReply, Push, RpcResponse } from '../shared/rpc.js';
+import {
+  displayThemeMethod,
+  type DesktopReply,
+  type DisplayThemeArgs,
+  type InterfaceTheme,
+  type Push,
+  type RpcResponse,
+} from '../shared/rpc.js';
 import {
   isDiagnosticMethod,
   type DiagnosticEvent,
@@ -15,6 +31,7 @@ import { DiagnosticFailure, classified, elapsed, responseDiagnostic } from './di
 import { feedbackOf } from './feedback.js';
 import { migrateWorkspaceData } from './workspace-migration.js';
 import { prepareWorkspacePaths, resolveWorkspacePaths } from './workspace-paths.js';
+import { themeOf, windowMaterials, windowMayShow, windowShowFallbackMs } from './window-theme.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const isTest = !app.isPackaged && process.env.FW_E2E === '1';
@@ -22,6 +39,8 @@ const migrateData = !isTest && process.argv.includes('--migrate-data');
 const testRoot = isTest ? process.env.FW_TEST_ROOT : undefined;
 if (isTest && !testRoot) throw new Error('FW_E2E requires FW_TEST_ROOT');
 const hiddenTestWindow = !!testRoot && process.env.FW_E2E_SHOW_WINDOW !== '1';
+// Only Windows draws the system window controls as an overlay on our own top bar.
+const customTitleBar = process.platform === 'win32';
 if (testRoot) {
   const chromiumState = join(testRoot, 'electron-user-data');
   mkdirSync(chromiumState, { recursive: true });
@@ -35,6 +54,12 @@ const paths = resolveWorkspacePaths({
 });
 let node: UtilityProcess | undefined;
 let window: BrowserWindow | undefined;
+// Window display: the real window waits for its first frame and for the renderer's saved theme.
+let firstFrame = false,
+  themeReported = false,
+  fallbackElapsed = false,
+  shown = false;
+let showFallback: NodeJS.Timeout | undefined;
 let logger: DailyDiagnosticWriter | undefined;
 let workerId: string | undefined, rendererId: string | undefined;
 let journalSeq = 0;
@@ -195,15 +220,41 @@ function request(method: string, args: unknown, requestId?: string) {
     }
   });
 }
+// The saved theme lives in the renderer; until it reports, guess the material from the system appearance.
+function initialTheme(): InterfaceTheme {
+  return nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
+}
+function showWhenReady(win: BrowserWindow) {
+  if (shown || hiddenTestWindow || win.isDestroyed()) return;
+  if (!windowMayShow({ firstFrame, themeReported, fallbackElapsed })) return;
+  shown = true;
+  clearTimeout(showFallback);
+  showFallback = undefined;
+  win.show();
+}
+function applyWindowTheme(win: BrowserWindow, theme: InterfaceTheme) {
+  nativeTheme.themeSource = theme;
+  const material = windowMaterials[theme];
+  win.setBackgroundColor(material.backgroundColor);
+  if (customTitleBar) win.setTitleBarOverlay(material.overlay);
+  themeReported = true;
+  showWhenReady(win);
+}
 function createWindow() {
+  const material = windowMaterials[initialTheme()];
   const win = new BrowserWindow({
     width: 1320,
     height: 900,
     minWidth: 760,
     minHeight: 540,
-    show: !hiddenTestWindow,
+    // Every window starts hidden; showWhenReady reveals it once its first frame and theme are ready.
+    show: false,
     autoHideMenuBar: true,
-    backgroundColor: '#f7f6f3',
+    backgroundColor: material.backgroundColor,
+    ...(customTitleBar && {
+      titleBarStyle: 'hidden' as const,
+      titleBarOverlay: { ...material.overlay },
+    }),
     webPreferences: {
       preload: join(here, 'preload.cjs'),
       contextIsolation: true,
@@ -213,6 +264,20 @@ function createWindow() {
     },
   });
   rendererId = undefined;
+  firstFrame = themeReported = fallbackElapsed = false;
+  shown = false;
+  clearTimeout(showFallback);
+  showFallback = undefined;
+  // Measured from creation: a renderer that never reports its theme, or never loads, still gets a
+  // visible window.
+  showFallback = setTimeout(() => {
+    fallbackElapsed = true;
+    showWhenReady(win);
+  }, windowShowFallbackMs);
+  win.once('ready-to-show', () => {
+    firstFrame = true;
+    showWhenReady(win);
+  });
   const startRenderer = () => {
     rendererId = randomUUID();
     report('window.started', { rendererId });
@@ -261,6 +326,13 @@ async function invoke(method: string, args: unknown, requestId?: string) {
   }
   if (method === 'shutdown' || method === 'internal.bookDirectory')
     throw new DiagnosticFailure('invalid_request', '无效请求', { feedback: { id: 'requestInvalid' } });
+  if (method === displayThemeMethod) {
+    const theme = themeOf((args as DisplayThemeArgs | undefined)?.theme);
+    if (!theme)
+      throw new DiagnosticFailure('invalid_request', '无效请求', { feedback: { id: 'requestInvalid' } });
+    if (window && !window.isDestroyed()) applyWindowTheme(window, theme);
+    return;
+  }
   if (method === 'book.openDirectory') {
     const path = await request('internal.bookDirectory', args).catch(() => undefined);
     if (typeof path !== 'string')

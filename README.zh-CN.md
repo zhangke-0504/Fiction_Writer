@@ -40,3 +40,13 @@ Writer 默认使用英文。打开 **Settings** → **Language**，选择「简�
 - [OpenAI Codex](https://github.com/openai/codex)：Harness 参考了它区分未完成的模型响应与传输失败重试、为工具结果单独分配上下文预算，以及按需等待子任务的做法。
 - [CC Switch](https://github.com/farion1231/cc-switch)：新增模型配置的界面参考了它的供应商分组和两步流程：先选预设或自定义，再填写配置。
 - [VS Code](https://github.com/microsoft/vscode)：Writer 参考了它的 Markdown 并排预览、按源码行同步源码与预览滚动的做法，以及拖动分隔条调整侧栏宽度的交互。
+- [Inter](https://github.com/rsms/inter)：内置的拉丁界面字体，按 SIL Open Font License 1.1 分发。
+- [Noto Sans SC](https://github.com/notofonts/noto-cjk)：内置的简体中文界面字体，按 SIL Open Font License 1.1 分发。
+
+## 请我喝杯咖啡
+
+如果大佬们觉得Fiction_Writer还不错，愿意请作者喝杯咖啡的话，作者感激不尽。
+
+<p align="center">
+  <img src="docs/assets/wechat-pay.png" alt="请我喝杯咖啡的微信支付二维码" width="360" />
+</p>
