@@ -1,6 +1,7 @@
 import { test, expect, _electron as electron } from '@playwright/test';
 import { join } from 'node:path';
 import type { RuntimeView, Session } from '../../shared/contracts';
+import { firstWindowInChinese } from './interface-language';
 
 test('renderer reload keeps the same backend', async ({}, testInfo) => {
   const app = await electron.launch({
@@ -8,7 +9,7 @@ test('renderer reload keeps the same backend', async ({}, testInfo) => {
     env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: testInfo.outputPath('app') },
   });
   try {
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     const getPid = () =>
       page.evaluate(async () => (await window.fw.request<{ pid: number }>('ping')).pid);
     await expect(page.getByRole('heading', { name: '书库', exact: true })).toBeVisible();
@@ -30,7 +31,7 @@ test('create, edit and reopen a novel without configuring a model', async ({}, t
     env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: testInfo.outputPath('app') },
   });
   try {
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     await page.getByRole('button', { name: '新建小说' }).click();
     await page.getByLabel('小说名').fill('潮汐之后');
     await page.getByLabel('简介').fill('一个发生在潮间带的故事。');
@@ -70,7 +71,7 @@ test('the same run stays live across books and a page reload; buffers stay separ
     env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: testInfo.outputPath('app') },
   });
   try {
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     const call = <T>(method: string, args?: unknown) =>
       page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
     await createNovel(page, '小说 A');
@@ -167,7 +168,7 @@ test('the AI sidebar opens a draft for an empty history and searches only the cu
     env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: testInfo.outputPath('app') },
   });
   try {
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     const call = <T>(method: string, args?: unknown) =>
       page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
     const toggle = page.getByRole('button', { name: 'AI', exact: true });

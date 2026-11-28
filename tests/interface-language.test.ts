@@ -27,13 +27,15 @@ test('a registered test language uses the same settings choices, messages and sa
   );
 });
 
-test('unknown and malformed stored language values fall back without affecting the saved theme', () => {
+test('missing, unknown and malformed language preferences default to English', () => {
   const read = (saved: string | null) => decodeInterfacePreferences(saved, languageRegistry.resolve);
-  assert.deepEqual(read(null), { theme: 'light', language: 'zh-CN' });
-  assert.deepEqual(read('invalid'), { theme: 'light', language: 'zh-CN' });
+  assert.deepEqual(read(null), { theme: 'light', language: 'en' });
+  assert.deepEqual(read('invalid'), { theme: 'light', language: 'en' });
+  assert.deepEqual(read('{"theme":"dark"}'), { theme: 'dark', language: 'en' });
   assert.deepEqual(read('{"theme":"dark","language":"__proto__"}'), {
     theme: 'dark',
-    language: 'zh-CN',
+    language: 'en',
   });
+  assert.deepEqual(read('{"theme":"dark","language":"zh-CN"}'), { theme: 'dark', language: 'zh-CN' });
   assert.deepEqual(read('{"theme":"dark","language":"en"}'), { theme: 'dark', language: 'en' });
 });

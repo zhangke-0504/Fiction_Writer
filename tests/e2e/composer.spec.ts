@@ -4,6 +4,7 @@ import { unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { RuntimeView } from '../../shared/contracts';
 import { diagnosticText, readDiagnostics } from './diagnostic-files';
+import { firstWindowInChinese } from './interface-language';
 
 test('Harness keyboard and button share submission, protect IME and trace a Messages retry without leaking content', async ({}, info) => {
   const root = info.outputPath('app');
@@ -55,7 +56,7 @@ test('Harness keyboard and button share submission, protect IME and trace a Mess
     env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root, FW_E2E_SHOW_WINDOW: '0' },
   });
   try {
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     const rpc = <T>(method: string, args?: unknown) =>
       page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
     const book = await rpc<{ id: string }>('book.create', {

@@ -15,6 +15,7 @@ import type {
   WriteReport,
 } from '../../shared/contracts.js';
 import { diagnosticText, readDiagnostics } from './diagnostic-files.js';
+import { firstWindowInChinese } from './interface-language';
 
 const whole = '把十章航海故事全部写完，并补齐信使卡。WHOLE_DIRECTION_FIXTURE';
 const single = '只补第十一章正文和这一章的大纲，不接手原整书。';
@@ -92,7 +93,7 @@ async function harness(
   let app: Awaited<ReturnType<typeof launch>> | undefined;
   try {
     app = await launch();
-    let page = await app.firstWindow();
+    let page = await firstWindowInChinese(app);
     const { id: profileId } = await rpc<ModelProfile>(page, 'profiles.save', {
       name: 'local-whole-fixture',
       model: 'fixture',

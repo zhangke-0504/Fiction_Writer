@@ -77,7 +77,7 @@ function formatFeedback(
   }
 }
 
-export const languageRegistry = createLanguageRegistry(languageResources, 'zh-CN');
+export const languageRegistry = createLanguageRegistry(languageResources, 'en');
 export type InterfaceLocale = keyof typeof languageResources;
 export const InterfaceLanguageContext = createContext<InterfaceLocale>(languageRegistry.defaultCode);
 

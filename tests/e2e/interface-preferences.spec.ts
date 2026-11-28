@@ -6,6 +6,7 @@ import {
   type Page,
 } from '@playwright/test';
 import type { BookSummary, Manuscript } from '../../shared/contracts';
+import { firstWindowInChinese } from './interface-language';
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
 const categories = (page: Page) =>
@@ -25,12 +26,12 @@ async function resize(app: ElectronApplication, page: Page, width: number, heigh
 test('settings defaults to models, keeps the model draft, and scrolls inside the content pane', async ({}, info) => {
   const app = await launch(info.outputPath('app'));
   try {
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     await resize(app, page, 760, 540);
     await rpc<BookSummary>(page, 'book.create', { title: '设置入口测试', summary: '测试设置导航。' });
     await button(page, '设置').click();
     const nav = categories(page);
-    await expect(nav.getByRole('button')).toHaveText(['模型配置', '语言', '主题']);
+    await expect(nav.getByRole('button')).toHaveText(['模型配置', '语言', '主题', '关于']);
     const models = nav.getByRole('button', { name: '模型配置' });
     await expect(models).toHaveAttribute('aria-current', 'page');
     await expect(page.getByRole('heading', { name: '选择供应商' })).toBeVisible();
@@ -61,6 +62,14 @@ test('settings defaults to models, keeps the model draft, and scrolls inside the
       }),
     ).toEqual([0, 0]);
 
+    const about = nav.getByRole('button', { name: '关于' });
+    await about.click();
+    await expect(about).toHaveAttribute('aria-current', 'page');
+    await expect(page.getByRole('heading', { name: '关于', exact: true })).toBeInViewport({ ratio: 1 });
+    await button(page, '设置').click();
+    await expect(models).toHaveAttribute('aria-current', 'page');
+    await expect(model).toHaveValue('unsaved-model');
+
     await button(page, '书库').click();
     await button(page, '设置入口测试').click();
     await button(page, 'AI').click();
@@ -72,7 +81,69 @@ test('settings defaults to models, keeps the model draft, and scrolls inside the
   }
 });
 
-test('theme and interface language apply across Writer and survive restarting in both directions', async ({}, info) => {
+test('About localizes its copy and keeps the bundled QR code reachable offline', async ({}, info) => {
+  const app = await launch(info.outputPath('app'));
+  try {
+    const page = await app.firstWindow();
+    await resize(app, page, 760, 540);
+    await page.context().setOffline(true);
+    await button(page, 'Settings').click();
+
+    const nav = categories(page);
+    const details = page.getByRole('region', { name: /^(设置详情|Settings details)$/ });
+    await nav.getByRole('button', { name: 'About' }).click();
+
+    await expect(details.getByRole('heading', { name: 'About', exact: true })).toBeVisible();
+    await expect(details.getByRole('paragraph')).toHaveText([
+      /I’m the developer of Fiction_Writer/,
+      /what line of work I could go into to make a little money if coding ever stops being my main job/,
+      /a Markdown editor for writing novels first and an AI harness tool second/,
+      /would like to buy its developer a cup of coffee/,
+    ]);
+    await expect(details).toHaveCSS('background-color', 'rgb(255, 255, 255)');
+    const qr = details.getByRole('img', { name: 'WeChat Pay QR code to buy me a coffee' });
+    await expect(qr).toHaveJSProperty('naturalWidth', 1118);
+    const source = await qr.evaluate((image: HTMLImageElement) => image.currentSrc);
+    expect(new URL(source).protocol).toBe('file:');
+
+    await qr.scrollIntoViewIfNeeded();
+    await expect(qr).toBeInViewport({ ratio: 1 });
+    expect(
+      await qr.evaluate((image) => {
+        const pane = image.closest('.settings-content')!;
+        const { left, width } = image.getBoundingClientRect();
+        const paneCenter = pane.getBoundingClientRect().left + pane.clientWidth / 2;
+        return Math.abs(left + width / 2 - paneCenter);
+      }),
+    ).toBeLessThan(1);
+    expect(await details.evaluate((pane) => pane.scrollTop)).toBeGreaterThan(0);
+    await expect(nav).toBeInViewport({ ratio: 1 });
+    expect(await page.evaluate(() => document.scrollingElement!.scrollTop)).toBe(0);
+
+    await nav.getByRole('button', { name: 'Theme' }).click();
+    await button(page, 'Dark').click();
+    await nav.getByRole('button', { name: 'Language' }).click();
+    await button(page, '简体中文').click();
+    await nav.getByRole('button', { name: '关于' }).click();
+
+    await expect(details.getByRole('heading', { name: '关于', exact: true })).toBeVisible();
+    await expect(details.getByRole('paragraph')).toHaveText([
+      '各位作家大佬们好，我是Fiction_Writer的开发者。',
+      '2026年已经是全员vibe coding时代了，我经常在思考如果我以后不再以敲代码作为主页，我可以选择一个什么样的赛道来挣点小钱。',
+      '我非常喜欢看网络小说，所以小说是我考虑的副业方向之一。我调研过几个写小说的小伙伴，他们一致认为，AI可以作为提供灵感的工具，但是完全由ai来创作的小说读起来很平很乏味（至少2026年是这样的），所以Fiction_Writer的基调至此定下，它先是一个写小说用的markdown编辑器，然后才是一个ai harness工具。',
+      '如果大佬们觉得Fiction_Writer还不错，愿意请作者喝杯咖啡的话，作者感激不尽',
+    ]);
+    await expect(details).toHaveCSS('background-color', 'rgb(36, 37, 33)');
+    await expect(details.getByRole('img', { name: '请我喝杯咖啡的微信支付二维码' })).toHaveJSProperty(
+      'currentSrc',
+      source,
+    );
+  } finally {
+    await app.close();
+  }
+});
+
+test('Writer starts in English and restores changed language and theme preferences', async ({}, info) => {
   test.setTimeout(90_000);
   const root = info.outputPath('app');
   const title = '夜色样书';
@@ -104,7 +175,14 @@ test('theme and interface language apply across Writer and survive restarting in
         .evaluate((element) => getComputedStyle(element).color);
 
     await expect(theme()).toHaveCSS('color-scheme', 'light');
+    await expect(theme()).toHaveAttribute('lang', 'en');
+    await expect(button(page, 'New Novel')).toBeVisible();
+    await button(page, 'Settings').click();
+    await categories(page).getByRole('button', { name: 'Language' }).click();
+    await expect(button(page, 'English')).toHaveAttribute('aria-pressed', 'true');
+    await button(page, '简体中文').click();
     await expect(theme()).toHaveAttribute('lang', 'zh-CN');
+    await button(page, '书库').click();
     await expect(button(page, '新建小说')).toBeVisible();
     const lightLibrary = await background('.library-list');
     await button(page, title).click();
@@ -130,6 +208,7 @@ test('theme and interface language apply across Writer and survive restarting in
       'Model Configuration',
       'Language',
       'Theme',
+      'About',
     ]);
     await expect(page.getByRole('heading', { name: 'Language', exact: true })).toBeVisible();
 
@@ -191,6 +270,7 @@ test('theme and interface language apply across Writer and survive restarting in
     app = await launch(root);
     page = await app.firstWindow();
     await expect(theme()).toHaveCSS('color-scheme', 'light');
+    await expect(theme()).toHaveAttribute('lang', 'zh-CN');
     await expect(button(page, '新建小说')).toBeVisible();
   } finally {
     await app.close();

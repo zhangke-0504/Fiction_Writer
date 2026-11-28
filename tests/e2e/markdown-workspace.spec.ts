@@ -3,6 +3,7 @@ import { access, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { BookSummary, Change, DocRef, Manuscript, WriteReport } from '../../shared/contracts';
 import { readDiagnostics } from './diagnostic-files';
+import { firstWindowInChinese } from './interface-language';
 
 const bookTitle = 'Markdown 稿件';
 const chapter = { type: 'chapter', id: 'chapter-one' } as const;
@@ -30,12 +31,12 @@ const rpc = <T>(page: Page, method: string, args?: unknown) =>
 const readDoc = (page: Page, bookId: string, doc: DocRef) =>
   rpc<Manuscript>(page, 'book.doc.read', { bookId, doc });
 
-async function launchWide(root: string) {
+async function launchWide(root: string, language: 'zh-CN' | 'en' = 'zh-CN') {
   const app = await electron.launch({
     args: ['.'],
     env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root },
   });
-  const page = await app.firstWindow();
+  const page = language === 'zh-CN' ? await firstWindowInChinese(app) : await app.firstWindow();
   const win = await app.browserWindow(page);
   await win.evaluate((window) => window.setSize(1320, 900));
   return { app, page };
@@ -84,7 +85,7 @@ async function openDocument(page: Page, doc: DocRef) {
 
 test('the writing interface changes language while manuscript and linked names stay intact', async ({}, info) => {
   const root = info.outputPath('app');
-  const { app, page } = await launchWide(root);
+  const { app, page } = await launchWide(root, 'en');
   try {
     const bookId = await seedBook(page);
     const directory = join(root, 'library', bookId);
@@ -98,11 +99,6 @@ test('the writing interface changes language while manuscript and linked names s
     const manuscriptFiles = () => Promise.all(files.map((file) => readFile(join(directory, file))));
     const before = await manuscriptFiles();
 
-    await button(page, '设置').click();
-    await button(page, '语言').click();
-    await button(page, 'English').click();
-    await button(page, 'Library').click();
-    await button(page, bookTitle).click();
     const novelTitle = page.getByLabel('Novel title');
     await expect(novelTitle).toHaveValue(bookTitle);
     await expect(page.getByLabel('Synopsis')).toHaveValue('测试稿件的简介。');

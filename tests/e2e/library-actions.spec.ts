@@ -1,6 +1,7 @@
 import { _electron as electron, expect, test, type Page } from '@playwright/test';
 import { readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { firstWindowInChinese } from './interface-language';
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
 
@@ -14,7 +15,7 @@ test('the book menu opens the same Markdown directory after a rename and reports
     env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root, FW_E2E_SHOW_WINDOW: '0' },
   });
   try {
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     await app.evaluate(({ shell }, output) => {
       const { appendFileSync } = process.getBuiltinModule('node:fs');
       let calls = 0;

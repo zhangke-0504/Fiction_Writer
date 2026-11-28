@@ -10,6 +10,7 @@ import { writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { BookSummary, Manuscript, ModelProfile, WriteReport } from '../../shared/contracts';
+import { firstWindowInChinese } from './interface-language';
 
 const title = '小说布局验收';
 const chapterTitle = '小说的长章节标题用于验证窄窗口操作仍能在工具栏中显示'.repeat(2);
@@ -99,7 +100,7 @@ test('sidebar sizing preserves split preference, unsaved text and workspace sett
   const root = info.outputPath('app');
   let app = await launch(root);
   try {
-    let page = await app.firstWindow();
+    let page = await firstWindowInChinese(app);
     const bookId = await seedNovel(page);
     await button(page, 'AI').click();
     await expect(modeButton(page, '分屏')).toHaveAttribute('aria-pressed', 'true');
@@ -205,7 +206,7 @@ test('resizing and reopening AI retains an unsent draft, attachments and reading
   let app: ElectronApplication | undefined;
   try {
     app = await launch(info.outputPath('app'));
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     await seedNovel(page);
     const profile = await rpc<ModelProfile>(page, 'profiles.save', {
       name: '布局验收模型',

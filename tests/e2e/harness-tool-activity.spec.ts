@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ChatLine, RunInfo, RuntimeView, Session } from '../../shared/contracts';
+import { firstWindowInChinese } from './interface-language';
 
 test('Harness localizes restored interface messages while preserving conversation records', async ({}, info) => {
   const root = info.outputPath('app');
@@ -98,7 +99,7 @@ test('Harness localizes restored interface messages while preserving conversatio
 
   const app = await launch();
   try {
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     const restored = await page.evaluate(async (sessionId) => {
       const view = await window.fw.request<RuntimeView>('runtime.snapshot');
       return view.sessions.find(({ session }) => session.id === sessionId);

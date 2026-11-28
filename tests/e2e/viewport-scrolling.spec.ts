@@ -20,6 +20,7 @@ import type {
   Session,
   WriteReport,
 } from '../../shared/contracts';
+import { firstWindowInChinese } from './interface-language';
 
 const title = '窗口滚动验收';
 const subjectName = '界面创建的长主体';
@@ -181,7 +182,7 @@ test('long chapter, subject, clue and outline regions scroll independently withi
   test.setTimeout(300_000);
   const app = await launch(info.outputPath('app'));
   try {
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     const bookId = await seedBook(page);
     const heading = (name: string) => page.getByRole('heading', { name, exact: true });
     const chapters = page.locator('.chapter-list');
@@ -344,7 +345,7 @@ test('Harness keeps its scroll regions and composer accessible in a short window
   let app: ElectronApplication | undefined;
   try {
     app = await launch(info.outputPath('app'));
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     const bookId = await seedBook(page);
     const profile = await rpc<ModelProfile>(page, 'profiles.save', {
       name: '滚动验收模型',

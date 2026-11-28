@@ -9,6 +9,7 @@ import type {
   RuntimeView,
   WriteReport,
 } from '../../shared/contracts';
+import { firstWindowInChinese } from './interface-language';
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
 const rpc = <T>(page: Page, method: string, args?: unknown) =>
   page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
@@ -36,7 +37,7 @@ test('offline library search, metadata edits, three subject groups, linked clues
     env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root },
   });
   try {
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     await create(page, '灯塔笔记');
     await create(page, '海上清晨');
     await create(page, '另一本', '另一部作品', '灯塔类');
@@ -140,7 +141,7 @@ test('external file writes refresh a selected chapter; deleting a live book reta
       env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root },
     });
   try {
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     await create(page, '实验作品');
     await button(page, '实验作品').click();
     await chapter(page, '潮声');
@@ -175,7 +176,7 @@ test('basic information keeps an unsaved form when a new file revision arrives',
     env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: info.outputPath('app') },
   });
   try {
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     await create(page, '灯塔', '磁盘原简介');
     await button(page, '灯塔').click();
     const id = (await rpc<LibraryView>(page, 'library.list')).books[0].id;
@@ -231,7 +232,7 @@ test('a missed book-change event is recovered from the next runtime sequence gap
     env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: info.outputPath('app') },
   });
   try {
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     await create(page, '缺帧补读');
     await button(page, '缺帧补读').click();
     await chapter(page, '海边');

@@ -6,6 +6,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { BookView, Manuscript, RuntimeView, WriteReport } from '../../shared/contracts';
 import { readDiagnostics } from './diagnostic-files';
+import { firstWindowInChinese } from './interface-language';
 
 const planning =
   '加一个暗线的反派，跟2个以上的人物主体有关联，剧情中期出现该反派的种种迹象，后期剧情抛头露面。你看看要改哪些内容才能把这个反派合理的加到当前小说里';
@@ -298,7 +299,7 @@ for (const { label, request, approval, object } of variants)
       env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root, FW_E2E_SHOW_WINDOW: '0' },
     });
     try {
-      const page = await app.firstWindow();
+      const page = await firstWindowInChinese(app);
       await rpc(page, 'profiles.save', {
         name: '夹具',
         model: 'fixture',

@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import type { ChatLine, ModelProfile, RuntimeView } from '../../shared/contracts';
+import { firstWindowInChinese } from './interface-language';
 
 test('Harness formats a streaming reply and saves the original Markdown once', async ({}, info) => {
   const title = '开篇核对';
@@ -41,7 +42,7 @@ test('Harness formats a streaming reply and saves the original Markdown once', a
       args: ['.'],
       env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root },
     });
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     const { bookId, profileId } = await page.evaluate(async (port) => {
       const book = await window.fw.request<{ id: string }>('book.create', {
         title: '流式排版',

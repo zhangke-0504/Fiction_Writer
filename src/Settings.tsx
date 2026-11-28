@@ -1,5 +1,6 @@
-import { useState, type FormEvent } from 'react';
+import { useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import type { CheckResult, ModelProfile, Protocol, ProviderId } from '../shared/contracts';
+import wechatPayQr from './assets/about/wechat-pay.png';
 import { languageRegistry, useLanguage } from './i18n';
 import { api } from './bridge';
 import type { InterfacePreferences } from './interface-preferences';
@@ -10,6 +11,7 @@ const categories = [
   { id: 'models', icon: 'sliders', label: 'modelConfiguration' },
   { id: 'language', icon: 'language', label: 'language' },
   { id: 'theme', icon: 'moon', label: 'theme' },
+  { id: 'about', icon: 'info', label: 'about' },
 ] as const;
 
 export type SettingsCategory = (typeof categories)[number]['id'];
@@ -30,6 +32,12 @@ export function Settings({
   setDisplay: (preferences: InterfacePreferences) => void;
 }) {
   const { actions, shell } = useLanguage();
+  const content = useRef<HTMLElement>(null);
+
+  useLayoutEffect(() => {
+    content.current?.scrollTo(0, 0);
+  }, [category]);
+
   return (
     <div className="settings-shell">
       <nav className="settings-categories" aria-label={shell.settingsCategories}>
@@ -46,6 +54,7 @@ export function Settings({
         ))}
       </nav>
       <section
+        ref={content}
         className="settings-content scroll-region"
         aria-label={shell.settingsDetails}
         tabIndex={0}
@@ -90,6 +99,17 @@ export function Settings({
                 </button>
               ))}
             </div>
+          </div>
+        )}
+        {category === 'about' && (
+          <div className="settings-page page-container settings-about">
+            <div className="page-heading">
+              <h1>{actions.about}</h1>
+            </div>
+            {shell.aboutParagraphs.map((paragraph) => (
+              <p key={paragraph}>{paragraph}</p>
+            ))}
+            <img className="settings-about-qr" src={wechatPayQr} alt={shell.aboutPaymentQrAlt} />
           </div>
         )}
       </section>

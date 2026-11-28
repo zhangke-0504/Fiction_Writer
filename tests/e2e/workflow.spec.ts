@@ -8,6 +8,7 @@ import {
 import { createServer, type ServerResponse } from 'node:http';
 import { diagnosticText, readDiagnostics } from './diagnostic-files';
 import type { BookView, Manuscript, RuntimeView, WriteReport } from '../../shared/contracts';
+import { firstWindowInChinese } from './interface-language';
 
 const odyssey = '基于神话故事奥德赛来写10章内容';
 const antagonistRequest =
@@ -764,7 +765,7 @@ test('two natural-language sends complete the Odyssey and insert a related antag
   let app: ElectronApplication | undefined;
   try {
     app = await launch(root);
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     const bookId = await setup(page, mock.baseUrl);
     await openBook(page);
     await openComposer(page);
@@ -949,7 +950,7 @@ for (const fault of ['incomplete_stream', 'output_limit'] as const) {
     let app: ElectronApplication | undefined;
     try {
       app = await launch(root);
-      let page = await app.firstWindow();
+      let page = await firstWindowInChinese(app);
       const bookId = await setup(page, mock.baseUrl);
       await openBook(page);
       await openComposer(page);
@@ -1034,7 +1035,7 @@ test('single-chapter request uses the same composer, can be stopped, and never s
   let app: ElectronApplication | undefined;
   try {
     app = await launch(root);
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     const bookId = await setup(page, mock.baseUrl);
     const report = await rpc<WriteReport>(page, 'book.changes.write', {
       bookId,
@@ -1087,7 +1088,7 @@ test('a saved ten-chapter catalog cannot hide a missing required description, an
   let app: ElectronApplication | undefined;
   try {
     app = await launch(root);
-    let page = await app.firstWindow();
+    let page = await firstWindowInChinese(app);
     const bookId = await setup(page, mock.baseUrl);
     const outline = await rpc<Manuscript>(page, 'book.doc.read', {
       bookId,

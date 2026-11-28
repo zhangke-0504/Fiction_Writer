@@ -13,6 +13,7 @@ import type {
 } from '../../shared/contracts';
 import type { BookRecall } from '../../electron/agent/book-memory';
 import { diagnosticText, readDiagnostics, type Log } from './diagnostic-files';
+import { firstWindowInChinese } from './interface-language';
 
 const bookTitle = '潮岛';
 const early = 'private-earlier-chapter';
@@ -120,7 +121,7 @@ test('new editor sessions isolate book memory and diagnostics match actual reque
     env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root },
   });
   try {
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     const profile = await rpc<ModelProfile>(page, 'profiles.save', {
       name: '本地记忆夹具',
       model: 'fixture',

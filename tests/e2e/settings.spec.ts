@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ModelProfile, RuntimeView, Session } from '../../shared/contracts';
+import { firstWindowInChinese } from './interface-language';
 
 test('encrypted profiles, routing selection, effort fallback and attachment snapshot', async ({}, testInfo) => {
   test.setTimeout(90_000);
@@ -58,7 +59,7 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     });
   let app = await launch();
   try {
-    let page = await app.firstWindow();
+    let page = await firstWindowInChinese(app);
     const request = <T>(method: string, args?: unknown) =>
       page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
     await page.getByRole('button', { name: '设置', exact: true }).click();

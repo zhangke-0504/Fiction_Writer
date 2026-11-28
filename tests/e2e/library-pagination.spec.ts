@@ -2,6 +2,7 @@ import { _electron as electron, expect, test, type Page } from '@playwright/test
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { LibraryView } from '../../shared/contracts';
+import { firstWindowInChinese } from './interface-language';
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
 
@@ -31,7 +32,7 @@ test('library pages fit the window and preserve search and navigation through da
     env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root, FW_E2E_SHOW_WINDOW: '0' },
   });
   try {
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     const win = await app.browserWindow(page);
     const resize = async (width: number, height: number) => {
       await win.evaluate((window, size) => window.setSize(...size), [width, height] as const);
@@ -162,7 +163,7 @@ test('the list uses the footer height when the last complete row fits without pa
     env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: info.outputPath('app'), FW_E2E_SHOW_WINDOW: '0' },
   });
   try {
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     const win = await app.browserWindow(page);
     await expect(page.getByRole('heading', { name: '还没有小说' })).toBeVisible();
     const { capacity, height } = await page.locator('.library-list').evaluate((list) => {

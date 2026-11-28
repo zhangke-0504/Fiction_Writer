@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import type { ModelProfile, RuntimeView, Session } from '../../shared/contracts';
 import type { ReportableUiEvents } from '../../shared/diagnostics';
 import { diagnosticText, readDiagnostics } from './diagnostic-files';
+import { firstWindowInChinese } from './interface-language';
 
 const launch = (root: string, extra: NodeJS.ProcessEnv = {}) =>
   electron.launch({ args: ['.'], env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root, ...extra } });
@@ -14,7 +15,7 @@ test('same-day Electron boots append to both daily files and observe backend res
   for (let i = 0; i < 2; i++) {
     const app = await launch(root);
     try {
-      const page = await app.firstWindow();
+      const page = await firstWindowInChinese(app);
       await expect(page.getByRole('heading', { name: '书库', exact: true })).toBeVisible();
       await expect
         .poll(
@@ -83,7 +84,7 @@ test('book-change receipts cannot invent or borrow a different publication', asy
     app = await launch(root);
   let actual: Receipt;
   try {
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     await expect(page.getByRole('heading', { name: '书库', exact: true })).toBeVisible();
     actual = await page.evaluate(async () => {
       const { workerId } = await window.fw.request<RuntimeView>('runtime.snapshot');
@@ -154,7 +155,7 @@ test('a rejected Harness submission localizes its alert and keeps the diagnostic
   const root = info.outputPath('app'),
     app = await launch(root);
   try {
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     const fixture = {
       credential: 'SYNTHETIC_KEY_NOT_FOR_DIAGNOSTICS',
       prompt: 'SYNTHETIC_PROMPT_NOT_FOR_DIAGNOSTICS',
@@ -355,7 +356,7 @@ test('local diaries reconstruct concurrent runs and actual tool decisions withou
   const app = await launch(root);
   let runId: string, failedId: string;
   try {
-    const page = await app.firstWindow();
+    const page = await firstWindowInChinese(app);
     const call = <T>(method: string, args?: unknown) =>
       page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
     const port = (server.address() as import('node:net').AddressInfo).port;
