@@ -10,6 +10,8 @@ import {
 } from 'react';
 import { api } from './bridge';
 import { startReload } from './diagnostics';
+import { PaneSeparator } from './PaneSeparator';
+import type { MarkdownMode, WorkspaceLayout } from './workspace-layout';
 import type { UiRefreshContext } from '../shared/diagnostics';
 import { Dialog, ErrorText, Icon, errorMessage, kinds, labels, norm } from './ui';
 import type {
@@ -23,9 +25,11 @@ import type {
   SubjectKind,
   WriteReport,
 } from '../shared/contracts';
-const MarkdownEditor = lazy(() =>
-  import('./MarkdownEditor').then((m) => ({ default: m.MarkdownEditor })),
+const MarkdownWorkspace = lazy(() =>
+  import('./MarkdownWorkspace').then((m) => ({ default: m.MarkdownWorkspace })),
 );
+const modes: Record<MarkdownMode, string> = { source: '源码', split: '分屏', preview: '预览' };
+const splitWidth = 600;
 type BookInfo = { title: string; summary: string; genre: string; style: string };
 type Draft = { base: string; text: string; info?: BookInfo };
 export type Drafts = Map<string, Draft>;
@@ -51,6 +55,7 @@ export function Workspace({
   refresh,
   preview,
   drafts,
+  layout,
   back,
   onChapter,
 }: {
@@ -58,6 +63,7 @@ export function Workspace({
   refresh: UiRefreshContext;
   preview?: ChapterPreview;
   drafts: Drafts;
+  layout: WorkspaceLayout;
   back: () => void;
   onChapter?: (chapter: ActiveChapter | undefined) => void;
 }) {
@@ -75,6 +81,10 @@ export function Workspace({
   const [orphan, setOrphan] = useState<Draft>(),
     [, redraw] = useState(0);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [wideEditor, setWideEditor] = useState(true);
+  const writingArea = useRef<HTMLDivElement>(null);
+  const assetFormElement = useRef<HTMLFormElement>(null);
+  const writingDraftKey = useRef<string>(undefined);
   const chapterList = useRef<HTMLElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const assetListScroll = useRef({ subject: 0, clue: 0 });
@@ -88,6 +98,19 @@ export function Workspace({
     clues = documents.filter((d) => d.type === 'clue');
   const selected = documents.find((d) => matches(d, selection)),
     current = doc && matches(doc, selection) ? doc : undefined;
+  const manuscript = current?.type === 'book' ? undefined : current;
+  const markdown = !!manuscript;
+  const narrowSplit = layout.mode === 'split' && !wideEditor;
+  const mode = narrowSplit ? 'source' : layout.mode;
+  useLayoutEffect(() => {
+    const area = writingArea.current;
+    if (!area) return;
+    const measure = () => setWideEditor(area.clientWidth >= splitWidth);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(area);
+    return () => observer.disconnect();
+  }, [markdown]);
   const assetType =
     selection.type === 'subject' || selection.type === 'clue' ? selection.type : undefined;
   const listType = selection.id ? undefined : assetType;
@@ -117,6 +140,7 @@ export function Workspace({
       ? preview
       : undefined;
   const conflict = !!draft && !!current && draft.base !== current.revision;
+  const manuscriptText = live?.content ?? draft?.text ?? manuscript?.body ?? '';
   const select = (ref: DocRef) => {
     if (listType && content.current) assetListScroll.current[listType] = content.current.scrollTop;
     setError('');
@@ -210,7 +234,6 @@ export function Workspace({
       });
     else if (!showingDraft) api.diagnostic('ui.revision_applied', { ...context, revision });
   }, [currentRef, revision, showingDraft, showingPreview, conflict, base, bookId, loaded?.origin]);
-  const markdown = current?.type === 'chapter' || current?.type === 'outline';
   useEffect(() => {
     if (!markdown) observeVisible();
   }, [markdown, observeVisible]);
@@ -221,7 +244,12 @@ export function Workspace({
     return () => api.diagnostic('ui.preview', { ...fields, outcome: 'cleared' });
   }, [bookId, currentRef, showingPreview]);
   useEffect(() => {
-    if (view && selection.id && !selected && ['chapter', 'subject', 'clue'].includes(selection.type)) {
+    if (
+      view &&
+      selection.id &&
+      !selected &&
+      ['chapter', 'subject', 'clue', 'outline'].includes(selection.type)
+    ) {
       if (draft) {
         setOrphan(draft);
         drafts.delete(draftKey);
@@ -236,50 +264,74 @@ export function Workspace({
         });
       }
       setSelection(
-        selection.type === 'chapter' ? { type: 'book', id: bookId } : { type: selection.type, id: '' },
+        selection.type === 'chapter' || selection.type === 'outline'
+          ? { type: 'book', id: bookId }
+          : { type: selection.type, id: '' },
       );
     }
   }, [view, selected, selection, draft, drafts, draftKey, bookId]);
   function editText(text: string) {
-    if (!current) return;
-    if (text === current.body && (!draft || draft.base === current.revision)) drafts.delete(draftKey);
-    else drafts.set(draftKey, { base: draft?.base ?? current.revision, text });
+    if (!manuscript) return;
+    const pending = drafts.get(draftKey);
+    if (
+      text === manuscript.body &&
+      writingDraftKey.current !== draftKey &&
+      (!pending || pending.base === manuscript.revision)
+    )
+      drafts.delete(draftKey);
+    else drafts.set(draftKey, { base: pending?.base ?? manuscript.revision, text });
     redraw((n) => n + 1);
   }
   async function saveBody() {
-    if (!current || !draft || saving || live || conflict) return;
+    const pending = drafts.get(draftKey);
+    if (
+      !manuscript ||
+      pending?.base !== manuscript.revision ||
+      saving ||
+      live ||
+      mode === 'preview' ||
+      editing
+    )
+      return;
+    writingDraftKey.current = draftKey;
     setSaving(true);
     setError('');
     try {
       check(
         await api.request<WriteReport>('book.doc.write', {
           bookId,
-          doc: { ...current, revision: draft.base, body: draft.text },
+          doc: { ...manuscript, revision: pending.base, body: pending.text },
         }),
       );
-      const latest = await api.request<Manuscript>('book.doc.read', { bookId, doc: current });
-      if (drafts.get(draftKey) === draft) drafts.delete(draftKey);
-      else {
-        const next = drafts.get(draftKey);
-        if (next?.base === draft.base && latest.body === draft.text)
-          drafts.set(draftKey, { base: latest.revision, text: next.text });
+      const latest = await api.request<Manuscript>('book.doc.read', { bookId, doc: manuscript });
+      const next = drafts.get(draftKey);
+      if (next === pending) drafts.delete(draftKey);
+      else if (next?.base === pending.base && latest.body === pending.text) {
+        if (next.text === latest.body) drafts.delete(draftKey);
+        else drafts.set(draftKey, { ...next, base: latest.revision });
       }
-      setLoaded((old) => (old && matches(old.doc, current) ? { doc: latest } : old));
+      setLoaded((old) => (old && matches(old.doc, manuscript) ? { doc: latest } : old));
       refreshLocal();
     } catch (e) {
       setError(errorMessage(e));
       refreshLocal();
     } finally {
+      writingDraftKey.current = undefined;
       setSaving(false);
     }
   }
-  const saveRef = useRef(saveBody);
-  saveRef.current = current?.type === 'book' ? saveInfo : saveBody;
+  const saveRef = useRef<() => void>(() => {});
+  saveRef.current = () => {
+    if (saving || showDiagnostics) return;
+    if (editing) assetFormElement.current?.requestSubmit();
+    else if (current?.type === 'book') void saveInfo();
+    else void saveBody();
+  };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      if ((e.ctrlKey || e.metaKey) && !e.isComposing && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        void saveRef.current();
+        if (!e.repeat) saveRef.current();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -382,7 +434,7 @@ export function Workspace({
   }
   async function assetForm(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (!editing) return;
+    if (!editing || saving) return;
     const values = new FormData(e.currentTarget),
       original = editing.item;
     const id = original?.id ?? crypto.randomUUID(),
@@ -408,26 +460,35 @@ export function Workspace({
     }
     setSaving(true);
     setError('');
+    const ref = { type, id };
+    const body = original?.body ?? (type === 'chapter' ? '' : String(values.get('body') ?? ''));
     try {
-      const body = type === 'chapter' ? (original?.body ?? '') : String(values.get('body') ?? '');
       check(
         await api.request<WriteReport>('book.doc.write', {
           bookId,
-          doc: { type, id, revision: original?.revision ?? '', body, fields },
+          doc: { ...ref, revision: original?.revision ?? '', body, fields },
         }),
       );
-      const nextView = await api.request<BookView>('book.read', { bookId });
-      bookReadOrigin.current = { reason: 'user' };
-      setView(nextView);
-      if (type === 'chapter' && draft && selected?.id === id && draft.base === original?.revision) {
-        const latest = await api.request<Manuscript>('book.doc.read', { bookId, doc: { type, id } });
-        if (latest.body === body) drafts.set(draftKey, { ...draft, base: latest.revision });
-      }
       setEditing(undefined);
-      if (type === 'chapter' || original) select({ type, id });
+      if (original) {
+        const latest = await api.request<Manuscript>('book.doc.read', { bookId, doc: ref });
+        const key = `${bookId}/${type}/${id}`;
+        const pending = drafts.get(key);
+        if (pending?.base === original.revision && latest.body === original.body)
+          drafts.set(key, { ...pending, base: latest.revision });
+        setLoaded((old) =>
+          old && matches(old.doc, ref) && old.doc.revision === original.revision ? { doc: latest } : old,
+        );
+      } else if (type === 'chapter') {
+        const nextView = await api.request<BookView>('book.read', { bookId });
+        bookReadOrigin.current = { reason: 'user' };
+        setView(nextView);
+        select(ref);
+      }
     } catch (e) {
       setError(errorMessage(e));
     } finally {
+      refreshLocal();
       setSaving(false);
     }
   }
@@ -467,8 +528,11 @@ export function Workspace({
           {book ? title(book) : '小说工作区'}
         </span>
       </div>
-      <div className="workspace-frame surface">
-        <aside className="workspace-nav">
+      <div
+        className="workspace-frame surface"
+        style={{ gridTemplateColumns: `${layout.navWidth}px 1px minmax(0, 1fr)` }}
+      >
+        <aside id="workspace-nav" className="workspace-nav">
           <div className="workspace-brand">
             <span className="book-mark">
               <Icon name="book" size={22} />
@@ -541,6 +605,15 @@ export function Workspace({
             </section>
           </div>
         </aside>
+        <PaneSeparator
+          label="调整小说导航宽度"
+          controls="workspace-nav"
+          edge="right"
+          width={layout.navWidth}
+          min={layout.navMin}
+          max={layout.navMax}
+          onResize={layout.resizeNav}
+        />
         <section className="workspace-main" aria-label="写作区域">
           <div className="workspace-heading">
             <div className="book-mark small">
@@ -554,66 +627,82 @@ export function Workspace({
               </p>
               <h1 title={sectionTitle}>{sectionTitle}</h1>
             </div>
-            <div className="actions heading-actions">
-              {assetList && (
-                <button
-                  className="primary"
-                  onClick={() => {
-                    setError('');
-                    setEditing({ type: selection.type as 'subject' | 'clue' });
-                  }}
-                >
-                  <Icon name="plus" />
-                  新建{labels[selection.type]}
-                </button>
-              )}
-              {current && ['subject', 'clue', 'chapter'].includes(current.type) && (
-                <>
+            <div className="workspace-toolbar">
+              <div className="actions heading-actions">
+                {assetList && (
                   <button
-                    className="icon-button"
-                    aria-label={current.type === 'chapter' ? '重命名章节' : '编辑资料'}
-                    onClick={() => void editAsset(current)}
+                    className="primary"
+                    onClick={() => {
+                      setError('');
+                      setEditing({ type: selection.type as 'subject' | 'clue' });
+                    }}
                   >
-                    <Icon name="edit" />
+                    <Icon name="plus" />
+                    新建{labels[selection.type]}
                   </button>
-                  {current.type === 'chapter' && (
-                    <>
-                      <button
-                        className="icon-button"
-                        aria-label="上移章节"
-                        disabled={chapters[0]?.id === current.id}
-                        onClick={() =>
-                          void reorder(
-                            chapters.findIndex((c) => c.id === current.id),
-                            -1,
-                          )
-                        }
-                      >
-                        <Icon name="up" />
-                      </button>
-                      <button
-                        className="icon-button"
-                        aria-label="下移章节"
-                        disabled={chapters.at(-1)?.id === current.id}
-                        onClick={() =>
-                          void reorder(
-                            chapters.findIndex((c) => c.id === current.id),
-                            1,
-                          )
-                        }
-                      >
-                        <Icon name="down" />
-                      </button>
-                    </>
-                  )}
-                  <button
-                    className="icon-button destructive"
-                    aria-label={current.type === 'chapter' ? '删除章节' : '删除资料'}
-                    onClick={() => void remove(current)}
-                  >
-                    <Icon name="trash" />
-                  </button>
-                </>
+                )}
+                {current && ['subject', 'clue', 'chapter'].includes(current.type) && (
+                  <>
+                    <button
+                      className="icon-button"
+                      aria-label={current.type === 'chapter' ? '重命名章节' : '编辑资料'}
+                      onClick={() => void editAsset(current)}
+                    >
+                      <Icon name="edit" />
+                    </button>
+                    {current.type === 'chapter' && (
+                      <>
+                        <button
+                          className="icon-button"
+                          aria-label="上移章节"
+                          disabled={chapters[0]?.id === current.id}
+                          onClick={() =>
+                            void reorder(
+                              chapters.findIndex((c) => c.id === current.id),
+                              -1,
+                            )
+                          }
+                        >
+                          <Icon name="up" />
+                        </button>
+                        <button
+                          className="icon-button"
+                          aria-label="下移章节"
+                          disabled={chapters.at(-1)?.id === current.id}
+                          onClick={() =>
+                            void reorder(
+                              chapters.findIndex((c) => c.id === current.id),
+                              1,
+                            )
+                          }
+                        >
+                          <Icon name="down" />
+                        </button>
+                      </>
+                    )}
+                    <button
+                      className="icon-button destructive"
+                      aria-label={current.type === 'chapter' ? '删除章节' : '删除资料'}
+                      onClick={() => void remove(current)}
+                    >
+                      <Icon name="trash" />
+                    </button>
+                  </>
+                )}
+              </div>
+              {markdown && (
+                <div className="markdown-modes" role="group" aria-label="Markdown 显示模式">
+                  {(Object.keys(modes) as MarkdownMode[]).map((item) => (
+                    <button
+                      key={item}
+                      type="button"
+                      aria-pressed={mode === item}
+                      onClick={() => layout.setMode(item)}
+                    >
+                      {modes[item]}
+                    </button>
+                  ))}
+                </div>
               )}
             </div>
           </div>
@@ -772,61 +861,67 @@ export function Workspace({
                   {!clues.length && <p className="empty-mini">还没有伏笔</p>}
                 </div>
               ))}
-            {(current?.type === 'subject' || current?.type === 'clue') && (
-              <>
-                <div className="asset-body">{current.body || '暂无说明'}</div>
-                {current.type === 'clue' && (
-                  <dl className="references">
-                    <dt>关联主体</dt>
-                    <dd>
-                      {(current.fields.subjectIds ?? [])
-                        .map((id) => title(subjects.find((s) => s.id === id)))
-                        .join('、') || '无'}
-                    </dd>
-                    <dt>埋设章节</dt>
-                    <dd>
-                      {current.fields.setupChapterId
-                        ? title(chapters.find((c) => c.id === current.fields.setupChapterId))
-                        : '未设置'}
-                    </dd>
-                    <dt>回收章节</dt>
-                    <dd>
-                      {current.fields.payoffChapterId
-                        ? title(chapters.find((c) => c.id === current.fields.payoffChapterId))
-                        : '未设置'}
-                    </dd>
-                  </dl>
-                )}
-              </>
-            )}
-            {(current?.type === 'chapter' || current?.type === 'outline') && (
-              <div className="writing-area">
+            {manuscript && (
+              <div className="writing-area" ref={writingArea}>
                 <div className="editor-meta">
                   <span role="status">
                     {live ? '生成中 · 未保存' : conflict ? '存在编辑冲突' : draft ? '未保存' : '已保存'}
                   </span>
-                  <span>{Array.from(live?.content ?? draft?.text ?? current.body).length} 字符</span>
+                  <span>{Array.from(manuscriptText).length} 字符</span>
                 </div>
+                {narrowSplit && <p className="editor-layout-note">空间不足，暂以源码显示</p>}
                 <Suspense fallback={<p>正在打开 Markdown 编辑器…</p>}>
-                  <MarkdownEditor
-                    key={`${current.type}/${current.id}`}
-                    value={live?.content ?? draft?.text ?? current.body}
+                  <MarkdownWorkspace
+                    key={`${manuscript.type}/${manuscript.id}`}
+                    mode={mode}
+                    value={manuscriptText}
                     onChange={editText}
                     readOnly={!!live}
                     onApplied={observeVisible}
                   />
                 </Suspense>
-                <div className="editor-footer">
-                  <small>Markdown · Ctrl+S 保存</small>
-                  <button
-                    className="primary"
-                    disabled={saving || !draft || conflict || !!live}
-                    onClick={() => void saveBody()}
+                {manuscript.type === 'clue' && (
+                  <div
+                    className="workspace-references scroll-region"
+                    role="region"
+                    aria-label="伏笔关系"
+                    tabIndex={0}
                   >
-                    <Icon name="check" />
-                    保存
-                  </button>
-                </div>
+                    <dl className="references">
+                      <dt>关联主体</dt>
+                      <dd>
+                        {(manuscript.fields.subjectIds ?? [])
+                          .map((id) => title(subjects.find((s) => s.id === id)))
+                          .join('、') || '无'}
+                      </dd>
+                      <dt>埋设章节</dt>
+                      <dd>
+                        {manuscript.fields.setupChapterId
+                          ? title(chapters.find((c) => c.id === manuscript.fields.setupChapterId))
+                          : '未设置'}
+                      </dd>
+                      <dt>回收章节</dt>
+                      <dd>
+                        {manuscript.fields.payoffChapterId
+                          ? title(chapters.find((c) => c.id === manuscript.fields.payoffChapterId))
+                          : '未设置'}
+                      </dd>
+                    </dl>
+                  </div>
+                )}
+                {mode !== 'preview' && (
+                  <div className="editor-footer">
+                    <small>Ctrl+S 保存</small>
+                    <button
+                      className="primary"
+                      disabled={saving || !draft || conflict || !!live}
+                      onClick={() => void saveBody()}
+                    >
+                      <Icon name="check" />
+                      保存
+                    </button>
+                  </div>
+                )}
               </div>
             )}
             {!!view?.diagnostics.length && (
@@ -860,7 +955,7 @@ export function Workspace({
             }
           }}
         >
-          <form className="form-grid" onSubmit={assetForm}>
+          <form className="form-grid" onSubmit={assetForm} ref={assetFormElement}>
             <label className="wide">
               {editing.type === 'chapter' ? '章节名' : '名称'}
               <input
@@ -882,10 +977,10 @@ export function Workspace({
                 </select>
               </label>
             )}
-            {editing.type !== 'chapter' && (
+            {editing.type !== 'chapter' && !editing.item && (
               <label className="wide">
                 说明
-                <textarea name="body" rows={5} defaultValue={editing.item?.body ?? ''} />
+                <textarea name="body" rows={5} />
               </label>
             )}
             {editing.type === 'clue' && (

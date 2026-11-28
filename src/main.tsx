@@ -1,5 +1,5 @@
 import { createRoot } from 'react-dom/client';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ModelProfile } from '../shared/contracts';
 import { useRuntime } from './runtime';
 import { api } from './bridge';
@@ -7,7 +7,14 @@ import { Settings } from './Settings';
 import { Library, type LibraryPosition } from './Library';
 import { Workspace, type ActiveChapter, type Drafts } from './Workspace';
 import { Harness } from './Harness';
+import { PaneSeparator } from './PaneSeparator';
 import { Icon } from './ui';
+import {
+  readWorkspacePreferences,
+  saveWorkspacePreferences,
+  workspaceSidebarBounds,
+  type Sidebar,
+} from './workspace-layout';
 import './styles.css';
 function App() {
   const [bookId, setBook] = useState<string>(),
@@ -21,8 +28,38 @@ function App() {
     pageSize: 1,
   });
   const editorBook = settings ? undefined : bookId;
+  const aiOpen = open && !!editorBook;
+  const desktop = useRef<HTMLDivElement>(null);
+  const [desktopWidth, setDesktopWidth] = useState(() => document.documentElement.clientWidth);
+  const [preferences, setPreferences] = useState(readWorkspacePreferences);
+  const [sizing, setSizing] = useState<{ side: Sidebar; width: number }>();
+  const bounds = workspaceSidebarBounds(desktopWidth, aiOpen);
+  const navWidth = Math.min(bounds.nav.max, sizing?.side === 'nav' ? sizing.width : preferences.nav);
+  const aiWidth = Math.min(bounds.ai.max, sizing?.side === 'ai' ? sizing.width : preferences.ai);
   const { view, ready, refresh, error } = useRuntime(editorBook);
   const drafts = useRef<Drafts>(new Map());
+  useLayoutEffect(() => {
+    const node = desktop.current!;
+    const measure = () => setDesktopWidth(node.clientWidth);
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    measure();
+    return () => observer.disconnect();
+  }, []);
+  useLayoutEffect(() => saveWorkspacePreferences(preferences), [preferences]);
+  useLayoutEffect(() => {
+    setSizing(undefined);
+  }, [editorBook, aiOpen]);
+  function resizeSidebar(side: Sidebar, width: number | undefined, commit: boolean) {
+    if (commit || width === undefined) {
+      setSizing(undefined);
+      if (width !== undefined) setPreferences((current) => ({ ...current, [side]: width }));
+      return;
+    }
+    setSizing((current) =>
+      current?.side === side && current.width === width ? current : { side, width },
+    );
+  }
   useEffect(() => {
     api.diagnostic('ui.ready', {});
     const error = () => api.diagnostic('ui.error', { reason: 'exception' });
@@ -107,7 +144,11 @@ function App() {
           )}
         </div>
       </header>
-      <div className={`desktop-grid ${open && editorBook ? 'with-harness' : ''}`}>
+      <div
+        className={`desktop-grid ${aiOpen ? 'with-harness' : ''}`}
+        ref={desktop}
+        style={aiOpen ? { gridTemplateColumns: `minmax(0, 1fr) 1px ${aiWidth}px` } : undefined}
+      >
         <main
           className={settings ? 'scroll-region' : undefined}
           aria-label={settings ? '设置内容' : undefined}
@@ -124,6 +165,14 @@ function App() {
               back={back}
               drafts={drafts.current}
               onChapter={setChapter}
+              layout={{
+                mode: preferences.mode,
+                setMode: (mode) => setPreferences((current) => ({ ...current, mode })),
+                navWidth,
+                navMin: bounds.nav.min,
+                navMax: bounds.nav.max,
+                resizeNav: (width, commit) => resizeSidebar('nav', width, commit),
+              }}
             />
           ) : (
             <Library
@@ -137,10 +186,22 @@ function App() {
             />
           )}
         </main>
+        {aiOpen && (
+          <PaneSeparator
+            label="调整 AI 面板宽度"
+            controls="harness-sidebar"
+            edge="left"
+            width={aiWidth}
+            min={bounds.ai.min}
+            max={bounds.ai.max}
+            onResize={(width, commit) => resizeSidebar('ai', width, commit)}
+          />
+        )}
         {editorBook && (
           <Harness
             key={editorBook}
             open={open}
+            width={aiWidth}
             close={() => setOpen(false)}
             view={view}
             ready={ready}

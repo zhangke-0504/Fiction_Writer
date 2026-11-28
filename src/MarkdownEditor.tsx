@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useLayoutEffect, useRef, type RefObject } from 'react';
 import { basicSetup, EditorView } from 'codemirror';
 import { markdown } from '@codemirror/lang-markdown';
 import { Annotation, Compartment, EditorState, Transaction } from '@codemirror/state';
@@ -9,18 +9,23 @@ export function MarkdownEditor({
   onChange,
   readOnly = false,
   onApplied,
+  hidden = false,
+  viewRef,
 }: {
   value: string;
   onChange: (s: string) => void;
   readOnly?: boolean;
   onApplied?: () => void;
+  hidden?: boolean;
+  viewRef?: RefObject<EditorView | null>;
 }) {
-  const container = useRef<HTMLDivElement>(null),
-    view = useRef<EditorView | null>(null);
+  const container = useRef<HTMLDivElement>(null);
+  const ownView = useRef<EditorView | null>(null);
+  const view = viewRef ?? ownView;
   const callbacks = useRef({ value, onChange });
   callbacks.current = { value, onChange };
   const mode = useRef(new Compartment());
-  useEffect(() => {
+  useLayoutEffect(() => {
     const editor = new EditorView({
       parent: container.current!,
       doc: callbacks.current.value,
@@ -41,8 +46,8 @@ export function MarkdownEditor({
       editor.destroy();
       view.current = null;
     };
-  }, []);
-  useEffect(() => {
+  }, [view]);
+  useLayoutEffect(() => {
     const editor = view.current;
     if (!editor) return;
     const previous = editor.state.doc.toString();
@@ -52,15 +57,15 @@ export function MarkdownEditor({
         : { from: 0, to: previous.length, insert: value };
       editor.dispatch({ changes, annotations: [external.of(true), Transaction.addToHistory.of(false)] });
     }
-    onApplied?.();
-  }, [value, onApplied]);
-  useEffect(() => {
+    if (!hidden) onApplied?.();
+  }, [value, hidden, onApplied, view]);
+  useLayoutEffect(() => {
     view.current?.dispatch({
       effects: mode.current.reconfigure([
         EditorView.editable.of(!readOnly),
         EditorState.readOnly.of(readOnly),
       ]),
     });
-  }, [readOnly]);
-  return <div className="markdown-editor" ref={container} />;
+  }, [readOnly, view]);
+  return <div className="markdown-editor" hidden={hidden} ref={container} />;
 }

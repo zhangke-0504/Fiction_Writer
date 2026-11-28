@@ -1,0 +1,113 @@
+import { createElement, memo, useDeferredValue, useEffect, useLayoutEffect, useRef } from 'react';
+import type { ComponentPropsWithoutRef } from 'react';
+import type { EditorView } from 'codemirror';
+import Markdown, { type Components, type ExtraProps } from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { MarkdownEditor } from './MarkdownEditor';
+import { connectMarkdownScroll } from './markdown-scroll';
+import type { MarkdownMode } from './workspace-layout';
+import './markdown-workspace.css';
+
+const remarkPlugins = [remarkGfm];
+
+function sourceLines(node: ExtraProps['node']) {
+  return {
+    'data-source-start': node?.position?.start.line,
+    'data-source-end': node?.position?.end.line,
+  };
+}
+
+function block<Tag extends 'h1' | 'h2' | 'h3' | 'h4' | 'h5' | 'h6' | 'p' | 'li' | 'pre' | 'hr' | 'tr'>(
+  tag: Tag,
+) {
+  return ({ node, ...props }: ComponentPropsWithoutRef<Tag> & ExtraProps) =>
+    createElement(tag, { ...props, ...sourceLines(node) });
+}
+
+const components: Components = {
+  h1: block('h1'),
+  h2: block('h2'),
+  h3: block('h3'),
+  h4: block('h4'),
+  h5: block('h5'),
+  h6: block('h6'),
+  p: block('p'),
+  li: block('li'),
+  pre: block('pre'),
+  hr: block('hr'),
+  tr: block('tr'),
+  a: ({ children, href }) => <span>{children || href}</span>,
+  img: ({ alt }) => alt,
+  table: ({ children }) => (
+    <div className="markdown-table-scroll">
+      <table>{children}</table>
+    </div>
+  ),
+};
+
+const MarkdownContent = memo(function MarkdownContent({ value }: { value: string }) {
+  return (
+    <Markdown components={components} remarkPlugins={remarkPlugins} skipHtml>
+      {value}
+    </Markdown>
+  );
+});
+
+export function MarkdownWorkspace({
+  mode,
+  value,
+  onChange,
+  readOnly,
+  onApplied,
+}: {
+  mode: MarkdownMode;
+  value: string;
+  onChange: (value: string) => void;
+  readOnly?: boolean;
+  onApplied?: () => void;
+}) {
+  const editor = useRef<EditorView | null>(null);
+  const preview = useRef<HTMLDivElement>(null);
+  const scroll = useRef<ReturnType<typeof connectMarkdownScroll> | null>(null);
+  const previewValue = useDeferredValue(value);
+  const previewCurrent = previewValue === value;
+
+  useLayoutEffect(() => {
+    const connection = connectMarkdownScroll(editor.current!, preview.current!);
+    scroll.current = connection;
+    return connection.dispose;
+  }, []);
+
+  useLayoutEffect(() => {
+    scroll.current?.update(mode, previewCurrent, previewValue.split(/\r\n?|\n/).length);
+  }, [mode, previewCurrent, previewValue]);
+
+  useEffect(() => {
+    if (mode === 'preview' && previewCurrent) onApplied?.();
+  }, [mode, onApplied, previewCurrent, previewValue]);
+
+  return (
+    <div className={`markdown-workspace markdown-workspace-${mode}`}>
+      <MarkdownEditor
+        value={value}
+        onChange={onChange}
+        readOnly={readOnly}
+        onApplied={onApplied}
+        hidden={mode === 'preview'}
+        viewRef={editor}
+      />
+      <div
+        className="markdown-preview"
+        ref={preview}
+        hidden={mode === 'source'}
+        role="region"
+        aria-label="Markdown 预览"
+        tabIndex={0}
+      >
+        <div className="markdown-preview-body">
+          {mode !== 'source' && <MarkdownContent value={previewValue} />}
+        </div>
+      </div>
+    </div>
+  );
+}

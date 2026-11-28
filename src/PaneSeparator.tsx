@@ -1,0 +1,71 @@
+import { useRef, useState } from 'react';
+
+type Props = {
+  label: string;
+  controls: string;
+  edge: 'left' | 'right';
+  width: number;
+  min: number;
+  max: number;
+  onResize: (width: number | undefined, commit: boolean) => void;
+};
+
+export function PaneSeparator({ label, controls, edge, width, min, max, onResize }: Props) {
+  const drag = useRef<{ pointer: number; x: number; width: number }>(null);
+  const [dragging, setDragging] = useState(false);
+  const sign = edge === 'right' ? 1 : -1;
+  const clamp = (value: number) => Math.min(max, Math.max(min, Math.round(value)));
+
+  function finish(width?: number) {
+    drag.current = null;
+    setDragging(false);
+    onResize(width, true);
+  }
+
+  return (
+    <div
+      className="pane-separator"
+      data-dragging={dragging || undefined}
+      role="separator"
+      tabIndex={0}
+      aria-label={label}
+      aria-controls={controls}
+      aria-orientation="vertical"
+      aria-valuemin={min}
+      aria-valuemax={max}
+      aria-valuenow={width}
+      aria-valuetext={`${width} 像素`}
+      onPointerDown={(event) => {
+        if (event.button !== 0 || !event.isPrimary || drag.current) return;
+        event.preventDefault();
+        event.currentTarget.focus();
+        event.currentTarget.setPointerCapture(event.pointerId);
+        drag.current = { pointer: event.pointerId, x: event.clientX, width };
+        setDragging(true);
+      }}
+      onPointerMove={(event) => {
+        const start = drag.current;
+        if (start?.pointer !== event.pointerId) return;
+        onResize(clamp(start.width + sign * (event.clientX - start.x)), false);
+      }}
+      onPointerUp={(event) => {
+        const start = drag.current;
+        if (start?.pointer !== event.pointerId) return;
+        const next = clamp(start.width + sign * (event.clientX - start.x));
+        finish(next === start.width ? undefined : next);
+      }}
+      onPointerCancel={(event) => {
+        if (drag.current?.pointer === event.pointerId) finish();
+      }}
+      onLostPointerCapture={(event) => {
+        if (drag.current?.pointer === event.pointerId) finish();
+      }}
+      onKeyDown={(event) => {
+        if (drag.current || (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight')) return;
+        event.preventDefault();
+        const next = clamp(width + sign * (event.key === 'ArrowRight' ? 12 : -12));
+        if (next !== width) onResize(next, true);
+      }}
+    />
+  );
+}

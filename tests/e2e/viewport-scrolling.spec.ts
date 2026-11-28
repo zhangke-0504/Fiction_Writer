@@ -24,7 +24,7 @@ import type {
 const title = '窗口滚动验收';
 const subjectName = '界面创建的长主体';
 const clueName = '界面创建的长伏笔';
-const longBody = Array.from({ length: 60 }, (_, index) => `第 ${index + 1} 行测试正文`).join('\n');
+const longBody = Array.from({ length: 60 }, (_, index) => `第 ${index + 1} 行测试正文`).join('\n\n');
 const windowSizes = [
   [1320, 900],
   [760, 540],
@@ -35,7 +35,8 @@ const rpc = <T>(page: Page, method: string, args?: unknown) =>
   page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
 const launch = (root: string) =>
   electron.launch({
-    args: ['.'],
+    // Hidden Electron can defer the compositor animation for native keyboard scrolling.
+    args: ['--disable-smooth-scrolling', '.'],
     env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root, FW_E2E_SHOW_WINDOW: '0' },
   });
 
@@ -186,6 +187,7 @@ test('long chapter, subject, clue and outline regions scroll independently withi
     const chapters = page.locator('.chapter-list');
     const content = page.locator('.workspace-content');
     const editor = page.locator('.cm-scroller');
+    const preview = page.getByRole('region', { name: 'Markdown 预览' });
     const dialog = page.getByRole('dialog');
 
     await resize(app, page, windowSizes[1]);
@@ -223,24 +225,32 @@ test('long chapter, subject, clue and outline regions scroll independently withi
         ['伏笔', clueName],
       ] as const) {
         await button(page, section).click();
-        await checkWheel(page, content, chapters);
         await expect(heading(section)).toBeInViewport({ ratio: 1 });
         await expect(button(page, `新建${section}`)).toBeInViewport({ ratio: 1 });
         if (section === '主体') {
+          await content.focus();
           await content.evaluate((el) => (el.scrollTop = 0));
-          await content.press('PageDown');
+          await expect(content).toBeFocused();
+          await page.keyboard.press('PageDown');
           await expect.poll(() => scrollTop(content)).toBeGreaterThan(0);
         }
+        await checkWheel(page, content, chapters);
 
         const asset = content.getByRole('button', { name: new RegExp(`^${name}`) });
         await asset.scrollIntoViewIfNeeded();
         const listTop = await scrollTop(content);
         await asset.click();
         await expect(heading(name)).toBeVisible();
-        await expect(content.locator('.asset-body')).toContainText('第 60 行测试正文');
-        expect(await scrollTop(content)).toBe(0);
-        if (section === '主体' && size === windowSizes[0]) await checkThumb(page, content, chapters);
-        await checkWheel(page, content, chapters);
+        await button(page, '预览').click();
+        await expect(preview).toContainText('第 60 行测试正文');
+        expect(await scrollTop(preview)).toBe(0);
+        if (section === '主体' && size === windowSizes[0]) {
+          await preview.focus();
+          await page.keyboard.press('PageDown');
+          await expect.poll(() => scrollTop(preview)).toBeGreaterThan(0);
+          await checkThumb(page, preview, chapters);
+        }
+        await checkWheel(page, preview, chapters);
         if (section === '伏笔') {
           const links = content.locator('.references');
           await expect(links).toBeInViewport();
@@ -259,6 +269,7 @@ test('long chapter, subject, clue and outline regions scroll independently withi
       for (const name of ['大纲', '测试章节 28']) {
         await button(page, name).click();
         await expect(heading(name)).toBeVisible();
+        await button(page, '分屏').click();
         await checkWheel(page, editor, chapters);
         await expect(button(page, '保存')).toBeInViewport({ ratio: 1 });
       }
@@ -268,18 +279,19 @@ test('long chapter, subject, clue and outline regions scroll independently withi
     await button(page, '主体').click();
     await button(page, subjectName).click();
     await expect(heading(subjectName)).toBeVisible();
-    await wheel(page, content, 160);
-    await expect.poll(() => scrollTop(content)).toBeGreaterThan(0);
-    const readingTop = await scrollTop(content);
+    await button(page, '预览').click();
+    await wheel(page, preview, 160);
+    await expect.poll(() => scrollTop(preview)).toBeGreaterThan(0);
+    const readingTop = await scrollTop(preview);
     const book = await rpc<BookView>(page, 'book.read', { bookId });
     const subject = book.documents.find((doc) => doc.fields.name === subjectName)!;
     const result = await rpc<WriteReport>(page, 'book.doc.write', {
       bookId,
-      doc: { ...subject, body: `${longBody}\n后台补充资料` },
+      doc: { ...subject, body: `${longBody}\n\n后台补充资料` },
     });
     expect(result.error).toBeUndefined();
-    await expect(content.locator('.asset-body')).toContainText('后台补充资料');
-    expect(await scrollTop(content)).toBe(readingTop);
+    await expect(preview).toContainText('后台补充资料');
+    expect(await scrollTop(preview)).toBe(readingTop);
 
     await button(page, '基本信息').click();
     await button(page, '保存基本信息').scrollIntoViewIfNeeded();

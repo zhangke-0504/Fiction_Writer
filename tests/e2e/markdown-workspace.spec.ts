@@ -1,0 +1,400 @@
+import { _electron as electron, expect, test, type Locator, type Page } from '@playwright/test';
+import { access, readFile, unlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { BookSummary, Change, DocRef, Manuscript, WriteReport } from '../../shared/contracts';
+import { readDiagnostics } from './diagnostic-files';
+
+const bookTitle = 'Markdown 稿件';
+const chapter = { type: 'chapter', id: 'chapter-one' } as const;
+const nextChapter = { type: 'chapter', id: 'chapter-two' } as const;
+const outline = { type: 'outline', id: 'outline' } as const;
+const subject = { type: 'subject', id: 'subject-one' } as const;
+const clue = { type: 'clue', id: 'clue-one' } as const;
+const chapterTitle = '返航';
+const nextChapterTitle = '退潮';
+const subjectName = '潮声石';
+const clueName = '灯下暗号';
+const chapterBody = '# 原稿标题\n\n海雾尚未散去。';
+const subjectBody = '# 主体原说明\n\n石面留有盐渍。';
+const clueBody = '# 伏笔原说明\n\n岸边留下三盏灯。';
+
+const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
+const mode = (page: Page, name: '源码' | '分屏' | '预览') =>
+  page.getByRole('group', { name: 'Markdown 显示模式' }).getByRole('button', { name, exact: true });
+const source = (page: Page) => page.getByLabel('Markdown 编辑器', { exact: true });
+const preview = (page: Page) => page.getByRole('region', { name: 'Markdown 预览', exact: true });
+const previewHeading = (page: Page, name: string) =>
+  preview(page).getByRole('heading', { name, exact: true });
+const rpc = <T>(page: Page, method: string, args?: unknown) =>
+  page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
+const readDoc = (page: Page, bookId: string, doc: DocRef) =>
+  rpc<Manuscript>(page, 'book.doc.read', { bookId, doc });
+
+async function launchWide(root: string) {
+  const app = await electron.launch({
+    args: ['.'],
+    env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root },
+  });
+  const page = await app.firstWindow();
+  const win = await app.browserWindow(page);
+  await win.evaluate((window) => window.setSize(1320, 900));
+  return { app, page };
+}
+
+async function seedBook(page: Page, outlineBody = '# 原始大纲') {
+  const { id: bookId } = await rpc<BookSummary>(page, 'book.create', {
+    title: bookTitle,
+    summary: '测试稿件的简介。',
+  });
+  const savedOutline = await readDoc(page, bookId, outline);
+  const changes: Change[] = [
+    { ...outline, expect: savedOutline.revision, fields: savedOutline.fields, body: outlineBody },
+    { ...chapter, expect: null, fields: { title: chapterTitle, order: 1 }, body: chapterBody },
+    { ...nextChapter, expect: null, fields: { title: nextChapterTitle, order: 2 }, body: '' },
+    { ...subject, expect: null, fields: { name: subjectName, kind: 'item' }, body: subjectBody },
+    {
+      ...clue,
+      expect: null,
+      fields: {
+        title: clueName,
+        subjectIds: [subject.id],
+        setupChapterId: chapter.id,
+        payoffChapterId: nextChapter.id,
+      },
+      body: clueBody,
+    },
+  ];
+  const report = await rpc<WriteReport>(page, 'book.changes.write', { bookId, changes });
+  expect(report.error).toBeUndefined();
+  expect(report.committed).toHaveLength(changes.length);
+  await button(page, `编辑 ${bookTitle}`).click();
+  return bookId;
+}
+
+async function openDocument(page: Page, doc: DocRef) {
+  if (doc.type === 'subject' || doc.type === 'clue') {
+    await button(page, doc.type === 'subject' ? '主体' : '伏笔').click();
+  }
+  if (doc.type === 'chapter') await button(page, chapterTitle).click();
+  if (doc.type === 'outline') await button(page, '大纲').click();
+  if (doc.type === 'subject') await button(page, subjectName).click();
+  if (doc.type === 'clue') await page.getByRole('button', { name: new RegExp(`^${clueName}`) }).click();
+  await expect(mode(page, '源码')).toBeVisible();
+}
+
+test('all four documents share modes and live drafts while restart restores only the mode', async ({}, info) => {
+  test.setTimeout(90_000);
+  const root = info.outputPath('app');
+  const { app, page } = await launchWide(root);
+  const documents = [
+    { ref: chapter, heading: '章回草稿', saved: chapterBody },
+    { ref: outline, heading: '大纲草稿', saved: '# 原始大纲' },
+    { ref: subject, heading: '主体草稿', saved: subjectBody },
+    { ref: clue, heading: '伏笔草稿', saved: clueBody },
+  ];
+  const editor = source(page);
+  const references = page.getByRole('region', { name: '伏笔关系' });
+  try {
+    const bookId = await seedBook(page);
+    for (const { ref, heading, saved } of documents) {
+      await openDocument(page, ref);
+      await expect(editor).toBeEditable();
+      await expect(preview(page)).toBeVisible();
+      const body = `# ${heading}\n\n有一段新稿。`;
+      await editor.fill(body);
+      await expect(previewHeading(page, heading)).toBeVisible();
+      if (ref.type === 'chapter') {
+        await editor.press('Control+End');
+        await editor.press('Shift+ArrowLeft');
+        await expect.poll(() => page.evaluate(() => window.getSelection()?.toString())).toBe('。');
+      }
+      if (ref.type === 'clue') await expect(references).toContainText(subjectName);
+
+      await mode(page, '预览').click();
+      await expect(editor).toBeHidden();
+      await expect(previewHeading(page, heading)).toBeVisible();
+      await expect(button(page, '保存').and(page.locator(':enabled'))).toHaveCount(0);
+      if (ref.type === 'clue') await expect(references).toContainText(chapterTitle);
+      await page.keyboard.press('Control+s');
+      expect((await readDoc(page, bookId, ref)).body).toBe(saved);
+
+      await mode(page, '源码').click();
+      await expect(preview(page)).toBeHidden();
+      await expect(editor).toContainText(heading);
+      if (ref.type === 'chapter') {
+        await editor.focus();
+        await expect.poll(() => page.evaluate(() => window.getSelection()?.toString())).toBe('。');
+        await editor.press('Control+z');
+        await expect(editor).toContainText('原稿标题');
+        await editor.press('Control+y');
+        await expect(editor).toContainText(heading);
+      }
+      if (ref.type === 'clue') await expect(references).toContainText(nextChapterTitle);
+      await mode(page, '分屏').click();
+      await expect(previewHeading(page, heading)).toBeVisible();
+    }
+
+    await mode(page, '预览').click();
+    await button(page, '返回书库').click();
+    await button(page, `编辑 ${bookTitle}`).click();
+    for (const { ref, heading } of documents) {
+      await openDocument(page, ref);
+      await expect(previewHeading(page, heading)).toBeVisible();
+      await expect(editor).toBeHidden();
+    }
+  } finally {
+    await app.close();
+  }
+
+  const reopened = await launchWide(root);
+  try {
+    await button(reopened.page, `编辑 ${bookTitle}`).click();
+    await openDocument(reopened.page, chapter);
+    await expect(source(reopened.page)).toBeHidden();
+    await expect(previewHeading(reopened.page, '原稿标题')).toBeVisible();
+  } finally {
+    await reopened.app.close();
+  }
+});
+
+const top = (item: Locator) => item.evaluate((el) => el.getBoundingClientRect().top);
+
+async function scrollByBlock(page: Page, region: Locator, item: Locator, inset = 24) {
+  const offset = (await top(item)) - (await top(region)) - inset;
+  await region.hover();
+  await page.mouse.wheel(0, offset);
+  await expectNearTop(region, item);
+}
+
+async function expectNearTop(region: Locator, item: Locator) {
+  await expect.poll(async () => Math.abs((await top(item)) - (await top(region)))).toBeLessThan(95);
+}
+
+test('outline renders Markdown structure and aligns split scrolling in both directions', async ({}, info) => {
+  const { app, page } = await launchWide(info.outputPath('app'));
+  const markup = [
+    '# 海图',
+    '这里是**关键线索**，使用 `方位` 标记。',
+    '- 北岸\n- 南岸',
+    '> 密封的信件。',
+    '```text\n灯号：三短一长\n```',
+    '| 时辰 | 方位 |\n| --- | --- |\n| 黎明 | 北岸 |',
+    '<!-- beat:harbor -->',
+    '<details open><summary>原生 HTML</summary></details>',
+  ].join('\n\n');
+  const sections = Array.from({ length: 18 }, (_, index) => {
+    const paragraph = '海岸线从无灯的浅滩一直伸向礁石，长段落会在源码与预览中以不同宽度折行。';
+    return `## 对齐段落 ${index + 1}\n\n${paragraph.repeat((index % 4) + 3)}`;
+  });
+  try {
+    const outlineBody = [markup, ...sections].join('\n\n');
+    const bookId = await seedBook(page, outlineBody);
+    await openDocument(page, outline);
+    const rendered = preview(page);
+    await expect(previewHeading(page, '海图')).toBeVisible();
+    await expect(rendered.locator('strong')).toHaveText('关键线索');
+    await expect(rendered.getByRole('listitem')).toHaveCount(2);
+    await expect(rendered.locator('blockquote')).toContainText('密封的信件。');
+    await expect(rendered.locator('pre')).toContainText('灯号：三短一长');
+    await expect(rendered.getByRole('table')).toContainText('黎明');
+    await expect(rendered).not.toContainText('beat:harbor');
+    await expect(rendered.locator('details, summary')).toHaveCount(0);
+
+    const scroller = page.locator('.cm-scroller');
+    const sourceHeading = (number: number) =>
+      scroller.locator('.cm-line').filter({ hasText: new RegExp(`^## 对齐段落 ${number}$`) });
+    const renderedHeading = (number: number) => previewHeading(page, `对齐段落 ${number}`);
+    await scrollByBlock(page, scroller, sourceHeading(1));
+    await expectNearTop(rendered, renderedHeading(1));
+    const previewInset = 35;
+    await scrollByBlock(page, rendered, renderedHeading(10), previewInset);
+    await expectNearTop(scroller, sourceHeading(10));
+    await expect
+      .poll(async () =>
+        Math.abs((await top(renderedHeading(10))) - (await top(rendered)) - previewInset),
+      )
+      .toBeLessThan(6);
+    await mode(page, '预览').click();
+    await expectNearTop(rendered, renderedHeading(10));
+    await mode(page, '分屏').click();
+    await expectNearTop(scroller, sourceHeading(10));
+
+    await source(page).press('Control+End');
+    await source(page).press('Enter');
+    await source(page).press('Enter');
+    await page.keyboard.insertText('校阅完成。');
+    await source(page).press('Control+s');
+    await expect(page.getByText('已保存', { exact: true })).toBeVisible();
+    expect((await readDoc(page, bookId, outline)).body).toBe(`${outlineBody}\n\n校阅完成。`);
+  } finally {
+    await app.close();
+  }
+});
+
+test('asset attributes and Markdown descriptions commit independently', async ({}, info) => {
+  const { app, page } = await launchWide(info.outputPath('app'));
+  const editor = source(page);
+  const dialog = page.getByRole('dialog');
+  try {
+    const bookId = await seedBook(page);
+    await openDocument(page, subject);
+    await editor.fill('# 主体新说明');
+    await mode(page, '预览').click();
+    await button(page, '编辑资料').click();
+    await expect(dialog.getByLabel('说明')).toHaveCount(0);
+    await dialog.getByLabel('名称').fill('雾纹石');
+    await dialog.getByLabel('主体类型').selectOption('character');
+    await dialog.getByLabel('名称').press('Control+s');
+    await expect(dialog).toBeHidden();
+    expect(await readDoc(page, bookId, subject)).toMatchObject({
+      fields: { name: '雾纹石', kind: 'character' },
+      body: subjectBody,
+    });
+    await expect(previewHeading(page, '主体新说明')).toBeVisible();
+    await mode(page, '源码').click();
+    await editor.press('Control+s');
+    await expect(page.getByText('已保存', { exact: true })).toBeVisible();
+    expect(await readDoc(page, bookId, subject)).toMatchObject({
+      fields: { name: '雾纹石', kind: 'character' },
+      body: '# 主体新说明',
+    });
+
+    await openDocument(page, clue);
+    await editor.fill('# 伏笔新说明');
+    await button(page, '编辑资料').click();
+    await expect(dialog.getByLabel('说明')).toHaveCount(0);
+    await dialog.getByLabel('名称').fill('雾警');
+    await dialog.getByLabel('雾纹石', { exact: true }).uncheck();
+    await dialog.getByLabel('埋设章节').selectOption(nextChapter.id);
+    await dialog.getByLabel('回收章节').selectOption('');
+    await dialog.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(dialog).toBeHidden();
+    const updated = await readDoc(page, bookId, clue);
+    expect(updated).toMatchObject({
+      fields: { title: '雾警', subjectIds: [], setupChapterId: nextChapter.id },
+      body: clueBody,
+    });
+    expect(updated.fields.payoffChapterId).toBeUndefined();
+    await expect(editor).toContainText('伏笔新说明');
+    await expect(button(page, '保存')).toBeEnabled();
+    await button(page, '保存').click();
+    await expect(page.getByText('已保存', { exact: true })).toBeVisible();
+    expect(await readDoc(page, bookId, clue)).toMatchObject({
+      fields: updated.fields,
+      body: '# 伏笔新说明',
+    });
+  } finally {
+    await app.close();
+  }
+});
+
+test('external writes and deletion preserve a recoverable description draft', async ({}, info) => {
+  const root = info.outputPath('app');
+  const { app, page } = await launchWide(root);
+  try {
+    const bookId = await seedBook(page);
+    await openDocument(page, subject);
+    const draft = '# 尚未保存的说明';
+    await source(page).fill(draft);
+    await button(page, '编辑资料').click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByLabel('名称').fill('过期的主体名称');
+    const file = join(root, 'library', bookId, 'subjects', `${subject.id}.md`);
+    const external = '\n\n外部编辑器已更新。';
+    await writeFile(file, (await readFile(file, 'utf8')) + external, 'utf8');
+    await dialog.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(dialog.getByRole('alert')).toContainText(/变化|冲突/);
+    await expect(dialog.getByLabel('名称')).toHaveValue('过期的主体名称');
+    await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    await expect(source(page)).toHaveText(draft);
+    await expect(button(page, '保存')).toBeDisabled();
+    expect(await readDoc(page, bookId, subject)).toMatchObject({
+      fields: { name: subjectName },
+      body: subjectBody + external,
+    });
+
+    // Observe the clipboard payload without changing the OS clipboard from the test.
+    await page.evaluate(() => {
+      Object.defineProperty(navigator.clipboard, 'writeText', {
+        value: async (text: string) => {
+          document.body.dataset.testClipboard = text;
+        },
+      });
+    });
+    await unlink(file);
+    const copy = button(page, '复制未保存文字');
+    await expect(copy).toBeVisible();
+    await copy.click();
+    await expect(page.locator('body')).toHaveAttribute('data-test-clipboard', draft);
+    await page.keyboard.press('Control+s');
+    await expect(access(file)).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally {
+    await app.close();
+  }
+});
+
+test('chapter generation follows every Markdown mode through commit and cancellation', async ({}, info) => {
+  const root = info.outputPath('app');
+  const { app, page } = await launchWide(root);
+  const editor = source(page);
+  const rendered = preview(page);
+  try {
+    const bookId = await seedBook(page);
+    await openDocument(page, chapter);
+    const start = () =>
+      rpc<{ sessionId: string; runId: string }>(page, 'test.start', {
+        bookId,
+        chapterId: chapter.id,
+        addSubject: false,
+      });
+    const { sessionId, runId } = await start();
+    await expect(rendered).toContainText('海面亮了。');
+    await expect(editor).toContainText('海面亮了。');
+    await expect(editor).not.toBeEditable();
+    await expect(button(page, '保存')).toBeDisabled();
+
+    await mode(page, '源码').click();
+    await expect(rendered).toBeHidden();
+    await expect(editor).toContainText('海面亮了。');
+    await expect(editor).not.toBeEditable();
+    await page.keyboard.press('Control+s');
+    expect((await readDoc(page, bookId, chapter)).body).toBe(chapterBody);
+
+    await mode(page, '预览').click();
+    await expect(editor).toBeHidden();
+    await expect(page.getByText('生成中 · 未保存', { exact: true })).toBeVisible();
+    await rpc(page, 'test.release', { sessionId, step: 'next' });
+    await expect(rendered).toContainText('潮水开始退却。');
+    expect((await readDoc(page, bookId, chapter)).body).toBe(chapterBody);
+    await rpc(page, 'test.release', { sessionId, step: 'finish' });
+    await expect(page.getByText('已保存', { exact: true })).toBeVisible();
+    await expect(rendered).toContainText('海面亮了。潮水开始退却。');
+    const committedBody = `${chapterBody}\n\n海面亮了。潮水开始退却。`;
+    expect((await readDoc(page, bookId, chapter)).body).toBe(committedBody);
+    await expect
+      .poll(async () => {
+        const commits = await readDiagnostics(root, 'backend');
+        const commit = commits.find(
+          (event) => event.event === 'workspace.document.committed' && event.fields.runId === runId,
+        );
+        const frontend = await readDiagnostics(root, 'frontend');
+        return frontend.some(
+          (event) =>
+            commit &&
+            event.event === 'ui.revision_applied' &&
+            event.fields.documentRef === commit.fields.documentRef &&
+            event.fields.revision === commit.fields.revision,
+        );
+      })
+      .toBe(true);
+
+    const cancelled = await start();
+    await expect(page.getByText('生成中 · 未保存', { exact: true })).toBeVisible();
+    await rpc(page, 'session.stop', { id: cancelled.sessionId });
+    await expect(page.getByText('已保存', { exact: true })).toBeVisible();
+    await expect(rendered.getByText('海面亮了。潮水开始退却。', { exact: true })).toHaveCount(1);
+    expect((await readDoc(page, bookId, chapter)).body).toBe(committedBody);
+  } finally {
+    await app.close();
+  }
+});

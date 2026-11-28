@@ -442,7 +442,6 @@ textarea {
 }
 .workspace-frame {
   display: grid;
-  grid-template-columns: minmax(155px, 215px) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   flex: 1;
   min-height: 0;
@@ -451,10 +450,10 @@ textarea {
 .workspace-nav {
   display: flex;
   flex-direction: column;
-  border-right: 1px solid var(--border);
   background: #f7f7f2;
   min-width: 0;
   min-height: 0;
+  container-type: inline-size;
 }
 .workspace-brand {
   display: flex;
@@ -588,11 +587,66 @@ textarea {
   flex: none;
   margin-left: auto;
 }
+.workspace-toolbar,
+.markdown-modes {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.workspace-toolbar {
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  max-width: 100%;
+  margin-left: auto;
+}
+.markdown-modes {
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--soft);
+}
+.markdown-modes button {
+  min-height: 26px;
+  padding: 3px 7px;
+  border-color: transparent;
+  border-radius: 4px;
+  background: transparent;
+  font-size: 12px;
+}
+.markdown-modes button[aria-pressed='true'] {
+  color: var(--accent-dark);
+  background: var(--paper);
+  border-color: var(--border);
+  font-weight: 700;
+}
+.editor-layout-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
 .workspace-main {
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  container-type: inline-size;
+}
+@container (max-width: 360px) {
+  .workspace-toolbar,
+  .workspace-toolbar .heading-actions {
+    gap: 4px;
+  }
+  .workspace-toolbar .icon-button {
+    width: 28px;
+    min-height: 28px;
+  }
+  .markdown-modes button {
+    min-height: 24px;
+    padding-inline: 4px;
+  }
 }
 .workspace-heading,
 .workspace-return {
@@ -660,16 +714,16 @@ textarea {
   min-width: 0;
   overflow-wrap: anywhere;
 }
-.asset-body {
-  white-space: pre-wrap;
-  line-height: 1.75;
-  margin: 17px 0;
-  overflow-wrap: anywhere;
+.workspace-references {
+  flex: none;
+  max-height: min(100px, 17vh);
 }
 .references {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
-  gap: 8px 16px;
+  gap: 4px 12px;
+  margin: 0;
+  font-size: 13px;
   color: var(--muted);
 }
 .references dd {
@@ -810,9 +864,6 @@ dialog::backdrop {
   .library {
     padding-top: 32px;
   }
-  .workspace-frame {
-    grid-template-columns: 155px minmax(0, 1fr);
-  }
   .workspace-content,
   .workspace-heading,
   .workspace-return {
@@ -847,8 +898,29 @@ dialog::backdrop {
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
 }
-.desktop-grid.with-harness {
-  grid-template-columns: minmax(0, 1fr) minmax(300px, 380px);
+.pane-separator {
+  position: relative;
+  z-index: 1;
+  min-height: 0;
+  cursor: col-resize;
+  touch-action: none;
+  background: var(--border);
+}
+.pane-separator::before {
+  position: absolute;
+  inset: 0 -4px;
+  content: '';
+}
+.pane-separator:hover,
+.pane-separator:focus-visible,
+.pane-separator[data-dragging] {
+  outline: none;
+  background: var(--accent);
+}
+.pane-separator:hover::before,
+.pane-separator:focus-visible::before,
+.pane-separator[data-dragging]::before {
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
 }
 .desktop-grid main {
   min-width: 0;
@@ -866,7 +938,6 @@ dialog::backdrop {
   display: flex;
   flex-direction: column;
   background: #fafaf6;
-  border-left: 1px solid var(--border);
   min-width: 0;
   min-height: 0;
 }
@@ -1158,19 +1229,15 @@ dialog::backdrop {
   font-size: 11px;
   background: var(--soft);
 }
-@media (max-width: 930px) {
-  .desktop-grid.with-harness {
-    grid-template-columns: minmax(0, 1fr) 300px;
-  }
-  .with-harness .workspace-frame {
-    grid-template-columns: 115px minmax(0, 1fr);
-  }
-  .with-harness .workspace-brand {
+@container (max-width: 155px) {
+  .workspace-brand {
     padding: 11px 8px;
   }
-  .with-harness .workspace-brand .book-mark {
+  .workspace-brand .book-mark {
     display: none;
   }
+}
+@media (max-width: 930px) {
   .with-harness .workspace-content,
   .with-harness .workspace-heading {
     padding: 10px;

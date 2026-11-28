@@ -1,4 +1,12 @@
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from 'react';
 import { api } from './bridge';
 import { HarnessMarkdown } from './HarnessMarkdown';
 import { ErrorText, Icon, errorDetails, norm } from './ui';
@@ -160,6 +168,7 @@ type Conversation = 'new' | { id: string; pending?: Session };
 
 export function Harness({
   open,
+  width,
   close,
   view,
   ready,
@@ -170,6 +179,7 @@ export function Harness({
   backendError,
 }: {
   open: boolean;
+  width: number;
   close: () => void;
   view: RuntimeView;
   ready: boolean;
@@ -226,6 +236,10 @@ export function Harness({
     if (open && ready && !showList && sticky.current && feed.current)
       feed.current.scrollTop = feed.current.scrollHeight;
   }, [open, ready, showList, current]);
+  useLayoutEffect(() => {
+    if (open && !showList && sticky.current && feed.current)
+      feed.current.scrollTop = feed.current.scrollHeight;
+  }, [open, showList, width]);
   async function perform(work: () => Promise<void>) {
     setBusy(true);
     setError('');
@@ -286,7 +300,7 @@ export function Harness({
       }
     });
   return (
-    <aside className="harness" aria-label="AI 面板" hidden={!open}>
+    <aside className="harness" id="harness-sidebar" aria-label="AI 面板" hidden={!open}>
       <header className="harness-header">
         <div className="actions">
           <button
