@@ -12,8 +12,6 @@ Fiction Writer 是一个面向 Windows 的本地 Markdown 小说编辑器。不�
 
 ## 快速开始（Windows）
 
-已有数据的用户请在首次启动新版前完成迁移。[本地数据与迁移](#本地数据与迁移)
-
 安装 Node.js 24 后，在项目目录运行：
 
 ```powershell
@@ -29,14 +27,6 @@ Writer 默认使用英文。打开 **Settings** → **Language**，选择「简�
 
 **想试用 AI 助手？** 打开「设置」→「模型配置」→「新建配置」，选择供应商预设或「自定义配置」，按需填写「名称」「模型 ID」「API Key」和「API 请求地址」。请填写基地址，Writer 会自动追加相应的请求路径（如 `/chat/completions`）。点击「保存配置」后，进入小说工作区，按 `Ctrl+Alt+I` 打开 Harness，例如输入「根据大纲写第一章」。
 
-## 本地数据与迁移
-
-源码运行时，作品保存在项目根目录下的 `data/library/`，会话保存在 `data/state/sessions/`。复制整个 `data/` 可同时备份作品、作品记忆和会话。模型配置、凭据、界面偏好和诊断日志存放在 Electron 用户数据目录中，Windows 上通常是 `%APPDATA%\fiction-writer`。
-
-已有数据的用户请先关闭 Fiction Writer，运行 `npm ci` 后执行 `npm run migrate:data`，再正常启动。命令会复制 Windows「文档」下的旧书库 `Fiction_Writer/library` 和 Electron 用户数据目录下的 `sessions/`，校验后放入 `data/`，并保留原目录。若 `data/` 已存在，命令会报告冲突并保留两处数据。如需使用旧版本，先备份 `data/` 中的新增内容，再用旧版本打开原目录。
-
-Windows 安装版采用相同的数据布局，`data/` 位于已安装 EXE 旁。制作安装器时，应让用户选择普通权限下可写的目录，并从安装包中排除 `data/` 和 `.data-migration/`。这两个目录已在 Git 中忽略。
-
 开发与贡献说明见 [AGENTS.md](AGENTS.md)。
 
 ## 致谢
@@ -49,4 +39,4 @@ Windows 安装版采用相同的数据布局，`data/` 位于已安装 EXE 旁�
 - [OpenClaw](https://github.com/openclaw/openclaw)：书级记忆参考了它把候选证据与已确认的长期记忆分开处理的做法；输出触限恢复也参考了它对有限续接和原样重发的区分。
 - [OpenAI Codex](https://github.com/openai/codex)：Harness 参考了它区分未完成的模型响应与传输失败重试、为工具结果单独分配上下文预算，以及按需等待子任务的做法。
 - [CC Switch](https://github.com/farion1231/cc-switch)：新增模型配置的界面参考了它的供应商分组和两步流程：先选预设或自定义，再填写配置。
-- Markdown 分屏预览、源码与预览的滚动同步，以及侧栏宽度调整参考了 [VS Code](https://github.com/microsoft/vscode)。
+- [VS Code](https://github.com/microsoft/vscode)：Writer 参考了它的 Markdown 并排预览、按源码行同步源码与预览滚动的做法，以及拖动分隔条调整侧栏宽度的交互。
