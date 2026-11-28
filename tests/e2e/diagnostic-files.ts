@@ -9,7 +9,7 @@ export type Log = {
   fields: Record<string, any>;
 };
 export async function diagnosticText(root: string, stream: 'frontend' | 'backend') {
-  const folder = join(root, 'electron-user-data', 'logs');
+  const folder = join(root, 'state', 'logs');
   const names = await readdir(folder).catch(() => []);
   const matches = names.sort().filter((name) => name.startsWith(`${stream}-`));
   return (await Promise.all(matches.map((name) => readFile(join(folder, name), 'utf8')))).join('\n');

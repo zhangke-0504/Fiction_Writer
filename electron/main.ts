@@ -444,7 +444,7 @@ if (!testRoot && !app.requestSingleInstanceLock()) {
       app.exit(1);
       return;
     }
-    logger = new DailyDiagnosticWriter(join(app.getPath('userData'), 'logs'));
+    logger = new DailyDiagnosticWriter(join(paths.stateRoot, 'logs'));
     report('app.started', { version: app.getVersion(), pid: process.pid });
     process.on('uncaughtExceptionMonitor', () => {
       report('app.fatal', { reason: 'exception' });

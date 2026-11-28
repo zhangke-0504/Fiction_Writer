@@ -49,12 +49,12 @@ A backup provider configuration is available locally at `design/20261123/ds_conf
 
 ## Harness Diagnostics
 
-Search logs in the environment where the error occurred. Logs stay on the local machine, in `logs` under Electron's `app.getPath('userData')` (typically `%APPDATA%\fiction-writer\logs` on Windows). The app writes `frontend-YYYY-MM-DD.jsonl` and `backend-YYYY-MM-DD.jsonl` for each local day and keeps today plus the previous 29 days. It does not prune while closed; a hard crash can lose unflushed records.
+Search logs on the machine where the error occurred. On Windows, the app writes `frontend-YYYY-MM-DD.jsonl` and `backend-YYYY-MM-DD.jsonl` to `data/state/logs` under the project root for source runs or beside the installed EXE. It keeps today plus the previous 29 local calendar days and prunes while running. A hard crash can lose unflushed records.
 
-Paste the diagnostic ID from the Harness error into this PowerShell query to search both daily log streams:
+Run this PowerShell query from the project root or the directory containing the installed EXE. Paste the diagnostic ID from the Harness error to search both daily log streams.
 
 ```powershell
-$logDir = Join-Path $env:APPDATA 'fiction-writer\logs'
+$logDir = Join-Path (Get-Location) 'data\state\logs'
 $id = 'paste-diagnostic-id-here'
 Get-ChildItem -LiteralPath $logDir -File |
   Where-Object { $_.Name -match '^(frontend|backend)-\d{4}-\d{2}-\d{2}\.jsonl$' } |

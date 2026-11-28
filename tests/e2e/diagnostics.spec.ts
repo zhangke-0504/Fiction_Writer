@@ -1,8 +1,15 @@
 import { test, expect, _electron as electron } from '@playwright/test';
 import { join } from 'node:path';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import type { ModelProfile, RuntimeView, Session } from '../../shared/contracts';
+import { localDay } from '../../electron/diagnostics/daily';
+import type {
+  Manuscript,
+  ModelProfile,
+  RuntimeView,
+  Session,
+  WriteReport,
+} from '../../shared/contracts';
 import type { ReportableUiEvents } from '../../shared/diagnostics';
 import { diagnosticText, readDiagnostics } from './diagnostic-files';
 import { firstWindowInChinese } from './interface-language';
@@ -12,6 +19,21 @@ const launch = (root: string, extra: NodeJS.ProcessEnv = {}) =>
 
 test('same-day Electron boots append to both daily files and observe backend restart', async ({}, info) => {
   const root = info.outputPath('app');
+  const day = localDay(new Date());
+  const currentLogs = join(root, 'state', 'logs');
+  const legacyLogs = join(root, 'electron-user-data', 'logs');
+  const retained = [
+    { stream: 'backend', source: 'main', event: 'ipc.finished' },
+    { stream: 'frontend', source: 'renderer', event: 'ui.operation.finished' },
+  ].map(({ stream, source, event }) => ({
+    name: `${stream}-${day}.jsonl`,
+    text: `${JSON.stringify({ event, source, bootId: 'retained-boot', logSeq: 1, fields: { requestId: 'retained-request' } })}\n`,
+  }));
+  for (const directory of [currentLogs, legacyLogs]) {
+    await mkdir(directory, { recursive: true });
+    for (const { name, text } of retained) await writeFile(join(directory, name), text);
+  }
+
   for (let i = 0; i < 2; i++) {
     const app = await launch(root);
     try {
@@ -38,6 +60,10 @@ test('same-day Electron boots append to both daily files and observe backend res
       await app.close();
     }
   }
+  for (const { name, text } of retained) {
+    expect(await readFile(join(legacyLogs, name), 'utf8')).toBe(text);
+    expect((await readFile(join(currentLogs, name), 'utf8')).startsWith(text)).toBe(true);
+  }
   const backend = await readDiagnostics(root, 'backend'),
     frontend = await readDiagnostics(root, 'frontend');
   const boots = backend.filter((e) => e.event === 'app.started');
@@ -60,6 +86,36 @@ test('same-day Electron boots append to both daily files and observe backend res
   expect(crash.fields.expected).toBe(false);
   const second = backend.filter((e) => e.bootId === boots[1].bootId && e.event === 'worker.ready');
   expect(new Set(second.map((e) => e.fields.workerId)).size).toBe(2);
+});
+
+test('a blocked diagnostics directory still allows starting and editing a book', async ({}, info) => {
+  const root = info.outputPath('app');
+  const blocked = join(root, 'state', 'logs');
+  await mkdir(join(root, 'state'), { recursive: true });
+  await writeFile(blocked, 'occupied');
+  const app = await launch(root);
+  try {
+    const page = await app.firstWindow();
+    await page.waitForFunction(() => !!window.fw);
+    const saved = await page.evaluate(async () => {
+      const { id } = await window.fw.request<{ id: string }>('book.create', {
+        title: 'Logging failure fixture',
+        summary: 'Original summary.',
+      });
+      const doc = { type: 'book', id };
+      const read = () => window.fw.request<Manuscript>('book.doc.read', { bookId: id, doc });
+      const report = await window.fw.request<WriteReport>('book.doc.write', {
+        bookId: id,
+        doc: { ...(await read()), body: 'Saved while logs are blocked.' },
+      });
+      return { committed: report.committed, doc, body: (await read()).body };
+    });
+    expect(saved.committed).toEqual([saved.doc]);
+    expect(saved.body.trim()).toBe('Saved while logs are blocked.');
+  } finally {
+    await app.close();
+  }
+  expect(await readFile(blocked, 'utf8')).toBe('occupied');
 });
 
 test('an unready renderer is not reported as healthy', async ({}, info) => {
