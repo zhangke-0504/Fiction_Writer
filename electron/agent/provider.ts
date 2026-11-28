@@ -3,6 +3,7 @@ import { diagnosticScope, noDiagnostic, type ReportDiagnostic } from '../../shar
 import { classified, elapsed, safeReporter } from '../diagnostics/trace.js';
 import type { CheckResult, Effort, ModelProfile } from '../../shared/contracts.js';
 import type { FeedbackMessage } from '../../shared/feedback.js';
+import { localOllamaMessagesBase, officialMessagesRoute } from '../../shared/model-providers.js';
 import { FeedbackError } from '../feedback.js';
 import type { AssistantTurn, ModelProvider, ModelRequest, ToolCall, ToolSpec } from './model.js';
 import { contextOverflow, inputEstimate, planModelBudget } from './context-budget.js';
@@ -145,25 +146,44 @@ function toolDefinitions(tools: ToolSpec[], protocol: ModelProfile['protocol']) 
         : { type: 'function', function: { name, description, parameters: schema } },
   );
 }
-function chatBody(request: ModelRequest, profile: ModelProfile, maxTokens: number) {
+type ChatContinuation = { reasoning?: string; toolSignatures: Record<string, string> };
+type ChatToolCall = ToolCall & { signature?: string };
+type ChatReasoningField = 'reasoning_content' | 'reasoning';
+
+function chatBody(
+  request: ModelRequest,
+  profile: ModelProfile,
+  maxTokens: number,
+  reasoningField: ChatReasoningField,
+) {
   const messages: unknown[] = [{ role: 'system', content: request.system }];
   for (const turn of request.history) {
     if (turn.role === 'user') messages.push({ role: 'user', content: turn.text });
-    if (turn.role === 'assistant')
+    if (turn.role === 'assistant') {
+      const native = turn.native as string | ChatContinuation | undefined;
+      const reasoning = typeof native === 'string' ? native : native?.reasoning;
+      const signatures = typeof native === 'string' ? undefined : native?.toolSignatures;
       messages.push({
         role: 'assistant',
         content: turn.text || (turn.calls.length ? null : ''),
         ...(turn.calls.length
           ? {
-              tool_calls: turn.calls.map((c) => ({
-                id: c.id,
-                type: 'function',
-                function: { name: c.name, arguments: c.args },
-              })),
+              tool_calls: turn.calls.map(({ id, name, args }) => {
+                const signature = signatures?.[id];
+                return {
+                  id,
+                  type: 'function',
+                  function: { name, arguments: args },
+                  ...(typeof signature === 'string' && {
+                    extra_content: { google: { thought_signature: signature } },
+                  }),
+                };
+              }),
             }
           : {}),
-        ...(typeof turn.native === 'string' ? { reasoning_content: turn.native } : {}),
+        ...(reasoning !== undefined && { [reasoningField]: reasoning }),
       });
+    }
     if (turn.role === 'tool')
       messages.push({ role: 'tool', tool_call_id: turn.id, content: JSON.stringify(turn.result) });
   }
@@ -252,11 +272,12 @@ async function parseChat(
   textOut: (delta: string) => void,
   request: ModelRequest,
   report: ReportDiagnostic,
+  reasoningField: ChatReasoningField,
 ) {
   let text = '',
     reasoning = '',
     stop = '';
-  const calls = new Map<number, ToolCall>();
+  const calls = new Map<number, ChatToolCall>();
   try {
     for await (const { value } of events) {
       const choice = value.choices?.find((c: any) => (c.index ?? 0) === 0);
@@ -266,14 +287,17 @@ async function parseChat(
         text += delta.content;
         textOut(delta.content);
       }
-      if (typeof delta.reasoning_content === 'string') reasoning += delta.reasoning_content;
+      const deltaReasoning = delta[reasoningField] ?? delta.reasoning_content;
+      if (typeof deltaReasoning === 'string') reasoning += deltaReasoning;
       for (const call of delta.tool_calls ?? []) {
         if (!Number.isInteger(call.index) || call.index < 0 || call.index >= 32)
           throw error('工具调用索引无效', { id: 'providerToolIndexInvalid' });
-        const current = calls.get(call.index) ?? { id: '', name: '', args: '' };
+        const current: ChatToolCall = calls.get(call.index) ?? { id: '', name: '', args: '' };
         if (call.id) current.id = call.id;
         if (call.function?.name) current.name += call.function.name;
         if (call.function?.arguments) current.args += call.function.arguments;
+        const signature = call.extra_content?.google?.thought_signature;
+        if (typeof signature === 'string' && signature) current.signature = signature;
         calls.set(call.index, current);
       }
       if (typeof choice.finish_reason === 'string') stop = choice.finish_reason;
@@ -290,7 +314,17 @@ async function parseChat(
   if (stop === 'tool_calls' && !ordered.length)
     throw error('模型未传回工具调用', { id: 'providerToolCallsMissing' }, 'incomplete_stream');
   assertCalls(ordered, request, report);
-  return reply(text, ordered, reasoning || undefined);
+  const signatures = ordered.flatMap(({ id, signature }) =>
+    signature ? [[id, signature] as const] : [],
+  );
+  const native: ChatContinuation | string | undefined = signatures.length
+    ? { reasoning: reasoning || undefined, toolSignatures: Object.fromEntries(signatures) }
+    : reasoning || undefined;
+  return reply(
+    text,
+    ordered.map(({ id, name, args }) => ({ id, name, args })),
+    native,
+  );
 }
 async function parseResponses(
   events: AsyncIterable<Payload>,
@@ -468,11 +502,19 @@ async function parseMessages(
 }
 export function createProvider(
   profile: ModelProfile,
-  key: string,
+  key: string | undefined,
   effort: Effort = 'high',
   timeoutMs = 120_000,
 ): ModelProvider {
   const configuration = settings(profile, effort);
+  const messages = profile.protocol === 'messages';
+  const officialMessages = messages ? officialMessagesRoute(profile.baseUrl) : undefined;
+  const ollamaMessagesBase = messages ? localOllamaMessagesBase(profile.baseUrl) : undefined;
+  const endpoint = officialMessages?.baseUrl ?? ollamaMessagesBase ?? profile.baseUrl;
+  const messagesBearer = officialMessages?.bearer || !!ollamaMessagesBase;
+  const officialOpenAIResponses =
+    profile.protocol === 'responses' && profile.baseUrl === 'https://api.openai.com/v1';
+  const chatReasoningField = profile.providerId === 'ollama' ? 'reasoning' : 'reasoning_content';
   // This is protocol compatibility, not derived from the advertised token limits.
   const deepSeekMessages =
     profile.protocol === 'messages' &&
@@ -509,18 +551,19 @@ export function createProvider(
             ? 180_000
             : timeoutMs;
         const signal = AbortSignal.any([request.signal, AbortSignal.timeout(turnTimeout)]);
-        const url = profile.baseUrl + operation[profile.protocol];
+        const url = endpoint + operation[profile.protocol];
         const hdr: Record<string, string> = {
           'content-type': 'application/json',
           accept: 'text/event-stream',
         };
-        if (profile.protocol === 'messages') {
-          hdr['x-api-key'] = key;
-          hdr['anthropic-version'] = '2023-06-01';
-        } else hdr.authorization = `Bearer ${key}`;
+        if (messages) hdr['anthropic-version'] = '2023-06-01';
+        if (key) {
+          if (messages && !messagesBearer) hdr['x-api-key'] = key;
+          else hdr.authorization = `Bearer ${key}`;
+        }
         const params =
           profile.protocol === 'chat'
-            ? chatBody(request, profile, maxTokens)
+            ? chatBody(request, profile, maxTokens, chatReasoningField)
             : profile.protocol === 'responses'
               ? responsesBody(request, maxTokens)
               : messagesBody(request, maxTokens);
@@ -529,6 +572,7 @@ export function createProvider(
           model: profile.model,
           stream: true,
           ...configuration.fields,
+          ...(officialOpenAIResponses && { include: ['reasoning.encrypted_content'] }),
           ...(deepSeekMessages &&
             ((request.directProse && !request.tools.length) ||
               (request.directToolResult && request.tools.length === 1)) && {
@@ -575,6 +619,10 @@ export function createProvider(
         }
         let pending = '';
         const display = (delta: string, final = false) => {
+          if (!key) {
+            if (delta) request.onText(delta);
+            return;
+          }
           pending = (pending + delta).replaceAll(key, '[已隐藏]');
           let tail = 0;
           if (!final)
@@ -593,13 +641,13 @@ export function createProvider(
             report('model.first_event', { elapsedMs: elapsed(started) }),
           );
           const result = await (profile.protocol === 'chat'
-            ? parseChat(events, display, request, report)
+            ? parseChat(events, display, request, report, chatReasoningField)
             : profile.protocol === 'responses'
               ? parseResponses(events, display, request, report)
               : parseMessages(events, display, request, report));
           request.signal.throwIfAborted();
           display('', true);
-          if (JSON.stringify(result).includes(key))
+          if (key && JSON.stringify(result).includes(key))
             throw error('模型返回了受保护的凭据信息，已拒绝写入', { id: 'providerCredentialExposed' });
           report('model.finished', {
             outcome: 'ok',
@@ -643,7 +691,7 @@ export function createProvider(
 }
 export async function checkProvider(
   profile: ModelProfile,
-  key: string,
+  key: string | undefined,
   signal: AbortSignal,
   diagnostic = noDiagnostic,
 ): Promise<CheckResult> {

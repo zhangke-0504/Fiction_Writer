@@ -323,7 +323,9 @@ async function handle(
     }
     case 'profiles.check': {
       await ensureProfiles();
-      const { profile, key } = await profiles.resolve(args.id, requestId);
+      const { profile, key } = await (args.draft
+        ? profiles.resolveDraft(args.draft, requestId)
+        : profiles.resolve(args.id, requestId));
       return checkProvider(profile, key, AbortSignal.timeout(58_000), report);
     }
     case 'session.stop':

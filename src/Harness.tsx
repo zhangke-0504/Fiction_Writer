@@ -4,6 +4,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type FormEvent,
   type ReactNode,
 } from 'react';
@@ -12,6 +13,12 @@ import { HarnessMarkdown } from './HarnessMarkdown';
 import { useLanguage } from './i18n';
 import { formatMessages } from './i18n/format';
 import type { HarnessMessages } from './i18n/harness';
+import {
+  forgetSessionModelProfile,
+  readModelPreferences,
+  rememberModelProfile,
+  subscribeModelPreferences,
+} from './session-model-preferences';
 import { ErrorText, Icon, errorDetails, norm, type DisplayFeedback } from './ui';
 import type { ActiveChapter } from './Workspace';
 import type {
@@ -216,7 +223,6 @@ export function Harness({
     [historyOpen, setHistoryOpen] = useState(false),
     [query, setQuery] = useState('');
   const [prompt, setPrompt] = useState(''),
-    [profileId, setProfile] = useState(''),
     [effort, setEffort] = useState<Effort>('high');
   const [attachments, setAttachments] = useState<string[]>([]),
     [error, setError] = useState<DisplayFeedback>(),
@@ -225,6 +231,7 @@ export function Harness({
   const feed = useRef<HTMLDivElement>(null),
     sticky = useRef(true);
   const submitting = useRef(false);
+  const creatingSession = useRef<{ profileId: string } | null>(null);
   const composing = useRef(false);
   const composerHint = useId();
   const sessions = view.sessions.filter((s) => s.session.bookId === bookId);
@@ -244,9 +251,16 @@ export function Harness({
       title: sessionTitle(session, messages, harness.newSessionTitle),
     }))
     .filter((row) => norm(row.title).includes(search));
+  const preferences = useSyncExternalStore(subscribeModelPreferences, () =>
+    readModelPreferences(bookId),
+  );
+  const sessionProfileId = session && preferences.sessions[session.id];
+  const profile =
+    profiles.find((p) => p.id === sessionProfileId) ??
+    profiles.find((p) => p.id === preferences.recent) ??
+    profiles[0];
   const run = current?.run,
-    running = run?.status === 'running',
-    profile = profiles.find((p) => p.id === profileId) ?? profiles[0];
+    running = run?.status === 'running';
   const hasChapter = !!chapter && chapter.bookId === bookId;
   const canSend = !!(
     ready &&
@@ -289,6 +303,10 @@ export function Harness({
     setAttachments([]);
     sticky.current = true;
   }
+  function selectProfile(profileId: string) {
+    if (creatingSession.current) creatingSession.current.profileId = profileId;
+    rememberModelProfile(bookId, profileId, { sessionId: session?.id, explicit: true });
+  }
   async function send(e: FormEvent) {
     e.preventDefault();
     if (!canSend || !profile || submitting.current) return;
@@ -304,8 +322,12 @@ export function Harness({
       await perform(async () => {
         let target = session;
         if (!target) {
+          const draft = { profileId: profile.id };
+          creatingSession.current = draft;
           setConversation('new');
           target = await api.request<Session>('session.create', { bookId });
+          creatingSession.current = null;
+          rememberModelProfile(bookId, draft.profileId, { sessionId: target.id });
           setConversation({ id: target.id, pending: target });
         }
         await api.request('session.start', { ...options, id: target.id });
@@ -314,12 +336,14 @@ export function Harness({
         sticky.current = true;
       });
     } finally {
+      creatingSession.current = null;
       submitting.current = false;
     }
   }
   const remove = (id: string) =>
     perform(async () => {
       await api.request('session.delete', { id });
+      forgetSessionModelProfile(bookId, id);
       if (selection?.id === id) {
         setConversation(undefined);
         setHistoryOpen(true);
@@ -554,7 +578,7 @@ export function Harness({
               <select
                 aria-label={harness.model}
                 value={profile?.id ?? ''}
-                onChange={(e) => setProfile(e.target.value)}
+                onChange={(e) => selectProfile(e.target.value)}
               >
                 {!profiles.length && <option value="">{harness.noModel}</option>}
                 {profiles.map((p) => (

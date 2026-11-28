@@ -52,6 +52,11 @@ function sse(res: ServerResponse, ...events: unknown[]) {
 const chat = (delta: object, finish_reason: string | null = null) => ({
   choices: [{ index: 0, delta, finish_reason }],
 });
+function fixtureStream(...events: unknown[]) {
+  return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''), {
+    headers: { 'content-type': 'text/event-stream' },
+  });
+}
 const ctx = (): ModelRequest => ({
   system: 'System',
   history: [{ role: 'user', text: 'Call read_file.' }],
@@ -228,6 +233,162 @@ test('Messages validates fragmented tool input, repeats the original tool_use bl
   assert.deepEqual(body.messages.at(-2).content[0].input, { path: 'a.md' });
   assert.equal(body.messages.at(-1).content[0].tool_use_id, 'toolu_1');
   assert.equal(body.messages.at(-1).content[0].is_error, true);
+});
+
+test('official Zhipu Messages uses the versioned endpoint and Bearer authentication', async (t) => {
+  const requests: { url: string; authorization: string | null; apiKey: string | null }[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: unknown, init: RequestInit) => {
+    const headers = new Headers(init.headers);
+    requests.push({
+      url: String(url),
+      authorization: headers.get('authorization'),
+      apiKey: headers.get('x-api-key'),
+    });
+    assert.equal(headers.get('anthropic-version'), '2023-06-01');
+    assert.equal(JSON.parse(init.body as string).model, 'glm-5.4');
+    const events = [
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'OK' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' } },
+      { type: 'message_stop' },
+    ];
+    return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''), {
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  });
+  const official = 'https://open.bigmodel.cn/api/anthropic';
+  const gateway = 'https://open.bigmodel.cn.example.invalid/api/anthropic/v1';
+  for (const baseUrl of [official, official + '/v1', gateway]) {
+    const provider = createProvider(
+      {
+        id: 'fixture',
+        name: 'GLM',
+        model: 'glm-5.4',
+        protocol: 'messages',
+        providerId: 'zhipu',
+        baseUrl,
+      },
+      key,
+    );
+    assert.equal((await provider.turn({ ...ctx(), tools: [] })).text, 'OK');
+  }
+  const bearer = { url: official + '/v1/messages', authorization: `Bearer ${key}`, apiKey: null };
+  assert.deepEqual(requests, [
+    bearer,
+    bearer,
+    { url: gateway + '/messages', authorization: null, apiKey: key },
+  ]);
+});
+
+test('official Messages endpoints use their versioned path and provider authentication', async (t) => {
+  const requests: { url: string; headers: Headers }[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    requests.push({ url, headers: new Headers(init.headers) });
+    return fixtureStream(
+      { type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'OK' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' } },
+      { type: 'message_stop' },
+    );
+  });
+
+  const endpoints = [
+    { id: 'deepseek', baseUrl: 'https://api.deepseek.com/anthropic', bearer: false },
+    { id: 'claude', baseUrl: 'https://api.anthropic.com', bearer: false },
+    { id: 'kimi', baseUrl: 'https://api.moonshot.cn/anthropic', bearer: true },
+    { id: 'qwen', baseUrl: 'https://dashscope.aliyuncs.com/apps/anthropic', bearer: true },
+    { id: 'volcengine', baseUrl: 'https://ark.cn-beijing.volces.com/api/coding', bearer: true },
+  ] as const;
+  for (const { id, baseUrl, bearer } of endpoints) {
+    const provider = createProvider(
+      { id, name: id, providerId: id, model: 'synthetic', baseUrl, protocol: 'messages' },
+      key,
+    );
+    assert.equal((await provider.turn({ ...ctx(), tools: [] })).text, 'OK');
+    const { url, headers } = requests.at(-1)!;
+    assert.equal(url, baseUrl + '/v1/messages');
+    assert.equal(headers.get('anthropic-version'), '2023-06-01');
+    assert.equal(headers.get('authorization'), bearer ? `Bearer ${key}` : null);
+    assert.equal(headers.get('x-api-key'), bearer ? null : key);
+  }
+  assert.equal(requests.length, endpoints.length);
+});
+
+test('official OpenAI stateless Responses requests encrypted reasoning for GPT-6.1', async (t) => {
+  const requests: { url: string; headers: Headers; body: unknown }[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    requests.push({ url, headers: new Headers(init.headers), body: JSON.parse(init.body as string) });
+    return fixtureStream(
+      { type: 'response.output_text.delta', delta: 'OK' },
+      { type: 'response.completed', response: { output: [] } },
+    );
+  });
+  const provider = createProvider(
+    {
+      id: 'openai',
+      name: 'OpenAI',
+      providerId: 'openai',
+      model: 'gpt-6.1-sol',
+      baseUrl: 'https://api.openai.com/v1',
+      protocol: 'responses',
+    },
+    key,
+  );
+  assert.equal((await provider.turn({ ...ctx(), tools: [] })).text, 'OK');
+  assert.equal(requests.length, 1);
+  const { url, headers, body } = requests[0];
+  assert.equal(url, 'https://api.openai.com/v1/responses');
+  assert.equal(headers.get('authorization'), `Bearer ${key}`);
+  assert.partialDeepStrictEqual(body, { store: false, include: ['reasoning.encrypted_content'] });
+});
+
+test('keyless Ollama Chat resubmits its native reasoning with the tool result', async (t) => {
+  const messages: object[][] = [];
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(url, 'http://localhost:11434/v1/chat/completions');
+    const headers = new Headers(init.headers);
+    assert.equal(headers.get('authorization'), null);
+    assert.equal(headers.get('x-api-key'), null);
+    messages.push(JSON.parse(init.body as string).messages);
+    if (messages.length > 1) return fixtureStream(chat({ content: 'OK' }), chat({}, 'stop'));
+    return fixtureStream(
+      chat({ reasoning: 'fixture ' }),
+      chat({ reasoning: 'reasoning' }),
+      chat({
+        tool_calls: [{ index: 0, id: 'call_1', function: { name: 'read_file', arguments: '{}' } }],
+      }),
+      chat({}, 'tool_calls'),
+    );
+  });
+  const provider = createProvider(
+    {
+      id: 'ollama',
+      name: 'Ollama',
+      providerId: 'ollama',
+      model: 'local-model',
+      baseUrl: 'http://localhost:11434/v1',
+      protocol: 'chat',
+    },
+    undefined,
+  );
+  const request = ctx();
+  const first = await provider.turn(request);
+  assert.deepEqual(first.calls, [{ id: 'call_1', name: 'read_file', args: '{}' }]);
+  const reply = await provider.turn({
+    ...request,
+    history: [...request.history, first, { role: 'tool', id: 'call_1', result: { ok: true } }],
+  });
+  assert.equal(reply.text, 'OK');
+  assert.equal(messages.length, 2);
+  assert.deepEqual(messages[1].slice(-2), [
+    {
+      role: 'assistant',
+      content: null,
+      tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'read_file', arguments: '{}' } }],
+      reasoning: 'fixture reasoning',
+    },
+    { role: 'tool', tool_call_id: 'call_1', content: '{"ok":true}' },
+  ]);
 });
 
 test('auth diagnostics never include provider response body and ordinary chat cannot pass the tool check', async (t) => {

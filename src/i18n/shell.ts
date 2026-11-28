@@ -1,7 +1,20 @@
+import type { PresetProviderId } from '../../shared/model-providers';
 import { formatMessages } from './format';
 
 const zh = formatMessages('zh-CN');
 const en = formatMessages('en');
+
+const providerNames = {
+  deepseek: 'DeepSeek',
+  openai: 'OpenAI API',
+  claude: 'Claude API',
+  zhipu: 'Zhipu GLM',
+  kimi: 'Kimi',
+  qwen: 'Qwen',
+  volcengine: 'Volcengine (Ark)',
+  gemini: 'Gemini',
+  ollama: 'Ollama',
+} satisfies Record<PresetProviderId, string>;
 
 export const shellZh = {
   mainNavigation: '主导航',
@@ -50,6 +63,7 @@ export const shellZh = {
   chooseProvider: '选择供应商',
   customProfileHelp: '手动填写请求地址和 API Key',
   modelProviders: '模型厂商',
+  modelProviderNames: { ...providerNames, zhipu: '智谱 GLM', volcengine: '火山引擎（方舟）' },
   newModelProfile: '新建模型配置',
   newProviderProfile: (name: string) => `新建 ${name} 配置`,
   modelLimits: '模型额度',
@@ -66,6 +80,7 @@ export const shellZh = {
   modelIdPlaceholder: '使用供应商提供的 ID',
   apiKey: 'API Key',
   apiKeyPlaceholder: '输入供应商 API Key',
+  apiKeyOptional: '本机 Ollama 可留空',
   apiKeyKeep: '留空保留已保存的 Key',
   apiUrl: 'API 请求地址',
   apiUrlHelp: '填写基地址；会按协议追加请求路径，不要包含具体操作名。',
@@ -127,6 +142,7 @@ export const shellEn: typeof shellZh = {
   chooseProvider: 'Choose a provider',
   customProfileHelp: 'Enter an API endpoint and key manually',
   modelProviders: 'Model providers',
+  modelProviderNames: providerNames,
   newModelProfile: 'New model profile',
   newProviderProfile: (name) => `New ${name} profile`,
   modelLimits: 'Model limits',
@@ -143,6 +159,7 @@ export const shellEn: typeof shellZh = {
   modelIdPlaceholder: 'Enter the ID from your provider',
   apiKey: 'API Key',
   apiKeyPlaceholder: 'Enter your provider API key',
+  apiKeyOptional: 'Optional for local Ollama',
   apiKeyKeep: 'Leave blank to keep the saved key',
   apiUrl: 'API base URL',
   apiUrlHelp: 'Enter the base URL. Writer adds the endpoint path for the selected protocol.',

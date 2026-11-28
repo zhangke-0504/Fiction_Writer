@@ -152,3 +152,35 @@ test('profile store persists discovery and fallback, reloads without querying an
   assert.doesNotMatch(await readFile(path, 'utf8'), /synthetic-auth-marker/);
   assert.doesNotMatch(JSON.stringify(restarted.list()), /synthetic-cipher|synthetic-auth-marker/);
 });
+
+test('the official Zhipu Anthropic addresses select Messages for saved and existing profiles', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'fw-zhipu-profile-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'profiles.json');
+  const zhipu = {
+    name: 'My Zhipu GLM',
+    model: 'glm-5.4',
+    protocol: 'chat',
+    providerId: 'zhipu',
+    cipher,
+  } as const;
+  const official = 'https://open.bigmodel.cn/api/anthropic';
+  const profiles = [
+    { ...zhipu, id: 'legacy-root', baseUrl: official },
+    { ...zhipu, id: 'legacy-versioned', baseUrl: official + '/v1' },
+    { ...zhipu, id: 'standard', baseUrl: 'https://open.bigmodel.cn/api/paas/v4' },
+    { ...zhipu, id: 'gateway', baseUrl: 'https://open.bigmodel.cn.example.invalid/api/anthropic' },
+  ];
+  await writeFile(path, JSON.stringify(profiles));
+  const store = new ProfileStore(dir, async () => key);
+  await store.init();
+  assert.deepEqual(
+    store.list().map(({ protocol }) => protocol),
+    ['messages', 'messages', 'chat', 'chat'],
+  );
+  assert.equal((await store.resolve('legacy-root')).profile.protocol, 'messages');
+  for (const baseUrl of [official, official + '/v1']) {
+    const saved = await store.save({ ...zhipu, baseUrl });
+    assert.equal(saved.protocol, 'messages');
+  }
+});

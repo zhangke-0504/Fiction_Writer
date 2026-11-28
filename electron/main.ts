@@ -266,8 +266,14 @@ async function invoke(method: string, args: unknown, requestId?: string) {
       });
     return;
   }
-  if (method === 'profiles.save') {
-    const { id, name, model, baseUrl, protocol, providerId, apiKey } = args as Record<
+  if (method === 'profiles.save' || method === 'profiles.check') {
+    const check = args as { id?: string; draft?: unknown } | undefined;
+    if (method === 'profiles.check' && check?.draft === undefined)
+      return request(method, { id: check?.id }, requestId);
+    const input = method === 'profiles.save' ? args : check?.draft;
+    if (!input || typeof input !== 'object')
+      throw new DiagnosticFailure('invalid_request', '无效请求', { feedback: { id: 'requestInvalid' } });
+    const { id, name, model, baseUrl, protocol, providerId, apiKey } = input as Record<
       string,
       string | undefined
     >;
@@ -301,7 +307,8 @@ async function invoke(method: string, args: unknown, requestId?: string) {
         });
       }
     }
-    return request(method, { id, name, model, baseUrl, protocol, providerId, cipher }, requestId);
+    const profile = { id, name, model, baseUrl, protocol, providerId, cipher };
+    return request(method, method === 'profiles.check' ? { draft: profile } : profile, requestId);
   }
   if (method === 'runtime.snapshot') {
     const selectedWorker = workerId;

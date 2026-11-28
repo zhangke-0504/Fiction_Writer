@@ -1,6 +1,16 @@
 import { useLayoutEffect, useRef, useState, type FormEvent } from 'react';
-import type { CheckResult, ModelProfile, Protocol, ProviderId } from '../shared/contracts';
+import type { CheckResult, ModelProfile, ProviderId } from '../shared/contracts';
+import { providerPresets, requiresProviderKey, type PresetProviderId } from '../shared/model-providers';
 import wechatPayQr from './assets/about/wechat-pay.png';
+import claudeLogo from './assets/providers/claude.svg?no-inline';
+import deepseekLogo from './assets/providers/deepseek.svg?no-inline';
+import geminiLogo from './assets/providers/gemini.png';
+import kimiLogo from './assets/providers/kimi.ico';
+import ollamaLogo from './assets/providers/ollama.png?no-inline';
+import openaiLogo from './assets/providers/openai.svg?no-inline';
+import qwenLogo from './assets/providers/qwen.png';
+import volcengineLogo from './assets/providers/volcengine.png?no-inline';
+import zhipuLogo from './assets/providers/zhipu.png?no-inline';
 import { languageRegistry, useLanguage } from './i18n';
 import { api } from './bridge';
 import type { InterfacePreferences } from './interface-preferences';
@@ -13,6 +23,18 @@ const categories = [
   { id: 'theme', icon: 'moon', label: 'theme' },
   { id: 'about', icon: 'info', label: 'about' },
 ] as const;
+
+const providerLogos: Record<PresetProviderId, string> = {
+  deepseek: deepseekLogo,
+  openai: openaiLogo,
+  claude: claudeLogo,
+  zhipu: zhipuLogo,
+  kimi: kimiLogo,
+  qwen: qwenLogo,
+  volcengine: volcengineLogo,
+  gemini: geminiLogo,
+  ollama: ollamaLogo,
+};
 
 export type SettingsCategory = (typeof categories)[number]['id'];
 
@@ -122,14 +144,16 @@ export const protocols = {
   responses: 'OpenAI Responses',
   messages: 'Anthropic Messages',
 };
-const presets: { id: ProviderId; name: string; baseUrl: string; protocol: Protocol }[] = [
-  {
-    id: 'deepseek',
-    name: 'DeepSeek',
-    baseUrl: 'https://api.deepseek.com/anthropic',
-    protocol: 'messages',
-  },
-];
+
+function ProviderMark({ id, name }: { id?: ProviderId; name: string }) {
+  const logo = id && id !== 'custom' ? providerLogos[id] : undefined;
+  return (
+    <span className={logo ? 'profile-icon profile-icon-branded' : 'profile-icon'} aria-hidden="true">
+      {logo ? <img src={logo} alt="" /> : Array.from(name)[0]?.toUpperCase()}
+    </span>
+  );
+}
+
 function ModelSettings({ profiles, refresh }: { profiles: ModelProfile[]; refresh: () => void }) {
   const { actions, shell, feedback } = useLanguage();
   const [active, setActive] = useState<string | null>(profiles[0]?.id ?? null),
@@ -142,10 +166,14 @@ function ModelSettings({ profiles, refresh }: { profiles: ModelProfile[]; refres
   const [adding, setAdding] = useState<'pick' | ProviderId>();
   const [justSaved, setJustSaved] = useState<ModelProfile>();
   const [formRevision, setFormRevision] = useState(0);
+  const editRevision = useRef(0);
   const selected = justSaved ?? profiles.find((p) => p.id === active) ?? profiles[0];
   const current = adding ?? (selected ? undefined : 'pick');
   const edited = current ? undefined : selected;
-  const preset = presets.find((entry) => entry.id === current);
+  const preset = providerPresets.find((entry) => entry.id === current);
+  const presetName = preset && shell.modelProviderNames[preset.id];
+  const providerId = edited?.providerId ?? preset?.id ?? 'custom';
+  const keyRequired = !edited && requiresProviderKey(providerId);
   const capabilities = edited?.capabilities;
   const disabled = checking || saving;
   const issue = feedback(result?.issueFeedback, result?.issue);
@@ -158,10 +186,8 @@ function ModelSettings({ profiles, refresh }: { profiles: ModelProfile[]; refres
     setResult(undefined);
     setReveal(false);
   }
-  async function submit(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    if (disabled) return;
-    const invalid = Array.from(e.currentTarget.elements).find(
+  function formValues(form: HTMLFormElement) {
+    const invalid = Array.from(form.elements).find(
       (field): field is HTMLInputElement => field instanceof HTMLInputElement && !field.validity.valid,
     );
     if (invalid) {
@@ -177,17 +203,25 @@ function ModelSettings({ profiles, refresh }: { profiles: ModelProfile[]; refres
       invalid.focus();
       return;
     }
-    const values = new FormData(e.currentTarget);
+    return { ...Object.fromEntries(new FormData(form)), id: edited?.id, providerId };
+  }
+  function formChanged() {
+    editRevision.current += 1;
+    setStatus(false);
+    setError(undefined);
+    setResult(undefined);
+  }
+  async function submit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (disabled) return;
+    const values = formValues(e.currentTarget);
+    if (!values) return;
     setSaving(true);
     setError(undefined);
     setStatus(false);
     setResult(undefined);
     try {
-      const saved = await api.request<ModelProfile>('profiles.save', {
-        ...Object.fromEntries(values),
-        id: edited?.id,
-        providerId: edited?.providerId ?? preset?.id ?? 'custom',
-      });
+      const saved = await api.request<ModelProfile>('profiles.save', values);
       select(saved.id);
       setJustSaved(saved);
       setFormRevision((revision) => revision + 1);
@@ -199,15 +233,19 @@ function ModelSettings({ profiles, refresh }: { profiles: ModelProfile[]; refres
       setSaving(false);
     }
   }
-  async function check() {
-    if (!edited || disabled) return;
+  async function check(form: HTMLFormElement | null) {
+    if (!form || disabled) return;
+    const draft = formValues(form);
+    if (!draft) return;
+    const revision = editRevision.current;
     setChecking(true);
     setError(undefined);
     setResult(undefined);
     try {
-      setResult(await api.request<CheckResult>('profiles.check', { id: edited.id }));
+      const checked = await api.request<CheckResult>('profiles.check', { draft });
+      if (editRevision.current === revision) setResult(checked);
     } catch (e) {
-      setError(errorDetails(e));
+      if (editRevision.current === revision) setError(errorDetails(e));
     } finally {
       setChecking(false);
     }
@@ -235,7 +273,7 @@ function ModelSettings({ profiles, refresh }: { profiles: ModelProfile[]; refres
               className={`nav-item ${edited?.id === p.id ? 'selected' : ''}`}
               onClick={() => select(p.id)}
             >
-              <span className="profile-icon">{Array.from(p.name)[0]?.toUpperCase()}</span>
+              <ProviderMark id={p.providerId} name={p.name} />
               <span>
                 <strong>{p.name}</strong>
                 <small>{p.model}</small>
@@ -259,23 +297,23 @@ function ModelSettings({ profiles, refresh }: { profiles: ModelProfile[]; refres
                 <Icon name="right" />
               </button>
               <h3 className="eyebrow provider-heading">{shell.modelProviders}</h3>
-              {presets.map((entry) => (
-                <button
-                  key={entry.id}
-                  type="button"
-                  className="provider-choice"
-                  onClick={() => select(null, entry.id)}
-                >
-                  <span className="profile-icon" aria-hidden="true">
-                    {entry.name[0]}
-                  </span>
-                  <span>
-                    <strong>{entry.name}</strong>
-                    <small>{new URL(entry.baseUrl).hostname}</small>
-                  </span>
-                  <Icon name="right" />
-                </button>
-              ))}
+              <div className="provider-list">
+                {providerPresets.map((entry) => (
+                  <button
+                    key={entry.id}
+                    type="button"
+                    className="provider-choice"
+                    onClick={() => select(null, entry.id)}
+                  >
+                    <ProviderMark id={entry.id} name={shell.modelProviderNames[entry.id]} />
+                    <span>
+                      <strong>{shell.modelProviderNames[entry.id]}</strong>
+                      <small>{new URL(entry.baseUrl).hostname}</small>
+                    </span>
+                    <Icon name="right" />
+                  </button>
+                ))}
+              </div>
             </section>
           ) : (
             <>
@@ -291,7 +329,7 @@ function ModelSettings({ profiles, refresh }: { profiles: ModelProfile[]; refres
               )}
               <h2>
                 {edited?.name ??
-                  (preset ? shell.newProviderProfile(preset.name) : shell.newModelProfile)}
+                  (presetName ? shell.newProviderProfile(presetName) : shell.newModelProfile)}
               </h2>
               {capabilities && (
                 <div className="profile-capabilities" aria-label={shell.modelLimits}>
@@ -307,6 +345,7 @@ function ModelSettings({ profiles, refresh }: { profiles: ModelProfile[]; refres
               <form
                 className="form-grid"
                 key={`${edited?.id ?? current}:${formRevision}`}
+                onChange={formChanged}
                 onSubmit={submit}
                 noValidate
               >
@@ -316,7 +355,7 @@ function ModelSettings({ profiles, refresh }: { profiles: ModelProfile[]; refres
                     name="name"
                     required
                     maxLength={100}
-                    defaultValue={edited?.name ?? preset?.name}
+                    defaultValue={edited?.name ?? presetName}
                     placeholder={shell.profileNamePlaceholder}
                   />
                 </label>
@@ -332,16 +371,22 @@ function ModelSettings({ profiles, refresh }: { profiles: ModelProfile[]; refres
                 </label>
                 <div className="wide">
                   <label>
-                    {shell.apiKey} {edited ? null : <span className="required">*</span>}
+                    {shell.apiKey} {keyRequired && <span className="required">*</span>}
                     <div className="key-field">
                       <input
                         aria-label={shell.apiKey}
                         name="apiKey"
                         type={reveal ? 'text' : 'password'}
-                        required={!edited}
+                        required={keyRequired}
                         autoComplete="off"
                         maxLength={8192}
-                        placeholder={edited ? shell.apiKeyKeep : shell.apiKeyPlaceholder}
+                        placeholder={
+                          edited
+                            ? shell.apiKeyKeep
+                            : keyRequired
+                              ? shell.apiKeyPlaceholder
+                              : shell.apiKeyOptional
+                        }
                       />
                       <button type="button" className="text-button" onClick={() => setReveal(!reveal)}>
                         {reveal ? actions.hide : actions.show}
@@ -393,7 +438,11 @@ function ModelSettings({ profiles, refresh }: { profiles: ModelProfile[]; refres
                   )}
                 </div>
                 <div className="wide dialog-actions">
-                  <button type="button" disabled={!edited || disabled} onClick={() => void check()}>
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    onClick={(e) => void check(e.currentTarget.form)}
+                  >
                     {checking ? actions.testingConnection : actions.testConnectionAndTools}
                   </button>
                   <button className="primary" disabled={disabled}>

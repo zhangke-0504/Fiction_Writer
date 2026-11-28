@@ -1,4 +1,7 @@
 import type { DiagnosticFeedback, FeedbackMessage } from './feedback.js';
+import type { ProviderId } from './model-providers.js';
+
+export type { ProviderId } from './model-providers.js';
 
 export type DocType = 'book' | 'outline' | 'subject' | 'clue' | 'chapter';
 export type SubjectKind = 'character' | 'item' | 'scene';
@@ -74,7 +77,6 @@ export interface WriteReport {
 }
 export type Protocol = 'chat' | 'responses' | 'messages';
 export type Effort = 'low' | 'medium' | 'high';
-export type ProviderId = 'custom' | 'deepseek';
 export type CapabilitySource = 'provider' | 'provider-fallback' | 'generic-fallback';
 export type CapabilityIssue =
   'not_supported' | 'unavailable' | 'auth' | 'timeout' | 'invalid' | 'model_missing';

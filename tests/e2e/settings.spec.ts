@@ -8,15 +8,38 @@ import { firstWindowInChinese } from './interface-language';
 test('encrypted profiles, routing selection, effort fallback and attachment snapshot', async ({}, testInfo) => {
   test.setTimeout(90_000);
   const requests: { url?: string; body: any }[] = [];
+  const draftRequests: { model: string; authorized: boolean }[] = [];
   let release!: () => void;
   const wait = new Promise<void>((resolve) => {
     release = resolve;
   });
   const key = 'test-config-secret-not-real';
+  const draftKey = 'test-draft-secret-not-real';
   const server = createServer(async (req, res) => {
     let source = '';
     for await (const bytes of req) source += bytes;
     const body = JSON.parse(source);
+    if (req.url === '/draft/v1/chat/completions') {
+      const authorized = req.headers.authorization === `Bearer ${draftKey}`;
+      draftRequests.push({ model: body.model, authorized });
+      if (!authorized) {
+        res.writeHead(401).end();
+        return;
+      }
+      const last = body.messages.at(-1);
+      const callsTool = body.tools?.length && last.role !== 'tool';
+      const delta = callsTool
+        ? {
+            tool_calls: [
+              { index: 0, id: 'fixture-call', function: { name: 'fixture_value', arguments: '{}' } },
+            ],
+          }
+        : { content: last.role === 'tool' ? JSON.parse(last.content).value : 'FW_OK' };
+      const event = { choices: [{ index: 0, delta, finish_reason: callsTool ? 'tool_calls' : 'stop' }] };
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`);
+      return;
+    }
     requests.push({ url: req.url, body });
     if (req.headers.authorization !== `Bearer ${key}` && req.headers['x-api-key'] !== key) {
       res.writeHead(401);
@@ -64,7 +87,13 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
       page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
     await page.getByRole('button', { name: '设置', exact: true }).click();
     await expect(page.getByRole('heading', { name: '选择供应商' })).toBeVisible();
-    await page.getByRole('button', { name: /DeepSeek/ }).click();
+    const deepSeek = page.getByRole('button', { name: /DeepSeek/ });
+    const deepSeekLogo = deepSeek.locator('img');
+    await expect(deepSeekLogo).toBeVisible();
+    await expect
+      .poll(() => deepSeekLogo.evaluate((image: HTMLImageElement) => image.naturalWidth))
+      .toBeGreaterThan(0);
+    await deepSeek.click();
     await expect(page.getByLabel('API 请求地址')).toHaveValue('https://api.deepseek.com/anthropic');
     await expect(page.getByLabel('模型 ID')).toHaveValue('');
     await page.getByRole('button', { name: '返回供应商列表' }).click();
@@ -86,6 +115,7 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     await page.getByLabel('上游协议').selectOption('messages');
     await page.getByRole('button', { name: '保存配置' }).click();
     await expect(page.getByText('配置已保存', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: /测试供应商 B/ }).locator('img')).toBeVisible();
     let profiles = await request<ModelProfile[]>('profiles.list');
     const a = profiles.find((p) => p.model === 'test-a')!,
       b = profiles.find((p) => p.model === 'test-b')!;
@@ -99,7 +129,19 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     });
     expect(requests).toHaveLength(0);
     expect(JSON.stringify(profiles)).not.toContain(key);
-    expect(await readFile(join(root, 'state', 'profiles.json'), 'utf8')).not.toContain(key);
+    const profileFile = join(root, 'state', 'profiles.json');
+    const savedProfiles = await readFile(profileFile, 'utf8');
+    expect(savedProfiles).not.toContain(key);
+    await page.getByLabel('模型 ID').fill('draft-b');
+    await page.getByLabel('API Key').fill(draftKey);
+    await page.getByLabel('API 请求地址').fill(`http://127.0.0.1:${port}/draft/v1`);
+    await page.getByText('高级选项', { exact: true }).click();
+    await page.getByLabel('上游协议').selectOption('chat');
+    await page.getByRole('button', { name: '测试连接与工具' }).click();
+    await expect(page.getByText('已连接 · 流式工具往返通过', { exact: true })).toBeVisible();
+    expect(draftRequests).toEqual(Array(3).fill({ model: 'draft-b', authorized: true }));
+    expect(await request<ModelProfile[]>('profiles.list')).toEqual(profiles);
+    expect(await readFile(profileFile, 'utf8')).toBe(savedProfiles);
     await page.reload();
     profiles = await request('profiles.list');
     expect(profiles).toHaveLength(2);

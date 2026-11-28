@@ -1342,6 +1342,14 @@ dialog::backdrop {
   font-weight: 700;
   flex: none;
 }
+.profile-icon-branded {
+  background: #fff;
+}
+.profile-icon-branded img {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+}
 .settings-body {
   padding: 20px 23px 24px;
   min-width: 0;
@@ -1363,6 +1371,19 @@ dialog::backdrop {
   display: block;
   color: var(--muted);
   margin-top: 3px;
+}
+.provider-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: 8px;
+  max-width: 730px;
+}
+.provider-list .provider-choice {
+  min-width: 0;
+  width: 100%;
+}
+.provider-list .provider-choice small {
+  overflow-wrap: anywhere;
 }
 .provider-heading {
   margin: 18px 0 8px;
