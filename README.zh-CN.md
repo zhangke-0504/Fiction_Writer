@@ -12,6 +12,8 @@ Fiction Writer 是一个面向 Windows 的本地 Markdown 小说编辑器。不�
 
 ## 快速开始（Windows）
 
+已有数据的用户请在首次启动新版前完成迁移。[本地数据与迁移](#本地数据与迁移)
+
 安装 Node.js 24 后，在项目目录运行：
 
 ```powershell
@@ -23,7 +25,13 @@ npm run dev
 
 **想试用 AI 助手？** 在「设置」添加模型配置，填写名称、API Key、供应商基地址和模型 ID。基地址不要包含具体请求路径（如 `/chat/completions`）。保存后，进入小说编辑页，按 `Ctrl+Alt+I` 打开 Harness，例如输入「根据大纲写第一章」。
 
-作品保存在系统「文档」文件夹下的 `Fiction_Writer/library`。备份或迁移时，复制整个作品目录；模型配置和会话历史不随作品目录迁移。
+## 本地数据与迁移
+
+源码运行时，作品保存在项目根目录下的 `data/library/`，会话保存在 `data/state/sessions/`。复制整个 `data/` 可同时备份作品、作品记忆和会话。模型配置、凭据、界面偏好和诊断日志存放在 Electron 用户数据目录中，Windows 上通常是 `%APPDATA%\fiction-writer`。
+
+已有数据的用户请先关闭 Fiction Writer，运行 `npm ci` 后执行 `npm run migrate:data`，再正常启动。命令会复制 Windows「文档」下的旧书库 `Fiction_Writer/library` 和 Electron 用户数据目录下的 `sessions/`，校验后放入 `data/`，并保留原目录。若 `data/` 已存在，命令会报告冲突并保留两处数据。如需使用旧版本，先备份 `data/` 中的新增内容，再用旧版本打开原目录。
+
+Windows 安装版采用相同的数据布局，`data/` 位于已安装 EXE 旁。制作安装器时，应让用户选择普通权限下可写的目录，并从安装包中排除 `data/` 和 `.data-migration/`。这两个目录已在 Git 中忽略。
 
 开发与贡献说明见 [AGENTS.md](AGENTS.md)。
 

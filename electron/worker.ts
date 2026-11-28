@@ -37,8 +37,8 @@ import {
 } from './diagnostics/trace.js';
 const port = process.parentPort;
 if (!port) throw new Error('Missing Electron parent port');
-const [libraryRoot, stateRoot, mode, skillsPath] = process.argv.slice(2);
-if (!libraryRoot || !stateRoot || !skillsPath) throw new Error('Missing worker roots');
+const [libraryRoot, stateRoot, profileRoot, mode, skillsPath] = process.argv.slice(2);
+if (!libraryRoot || !stateRoot || !profileRoot || !skillsPath) throw new Error('Missing worker roots');
 const test = mode === 'test';
 function post(message: unknown) {
   port!.postMessage(message);
@@ -78,18 +78,26 @@ function decrypt(cipher: string, requestId?: string) {
     post({ secretTicket: ticket, cipher, requestId });
   });
 }
-const profiles = new ProfileStore(stateRoot, decrypt);
+const profiles = new ProfileStore(profileRoot, decrypt);
 function invalidate(reason: 'watcher' | 'command', bookId?: string, report = diagnostic) {
   const changeId = randomUUID();
   const journalSeq = journal.emit({ type: 'book-change', bookId, changeId });
   report('workspace.notified', { journalSeq, changeId, workspaceRef: bookId, reason });
 }
-const files = new FileTools(workspace, stateRoot, (report) => invalidate('command', undefined, report));
+const files = new FileTools(
+  workspace,
+  stateRoot,
+  (report) => invalidate('command', undefined, report),
+  profileRoot,
+);
 let closeWatcher: (() => void) | undefined;
-const ready = Promise.all([workspace.init(), runs.init()]).then(() => {
-  closeWatcher = workspace.watchExternal((bookId) => invalidate('watcher', bookId));
-  diagnostic('worker.ready', { pid: process.pid });
-});
+const ready = workspace
+  .init()
+  .then(() => runs.init((bookId) => (isId(bookId) ? workspace.bookRoot(bookId) : '')))
+  .then(() => {
+    closeWatcher = workspace.watchExternal((bookId) => invalidate('watcher', bookId));
+    diagnostic('worker.ready', { pid: process.pid });
+  });
 void ready.catch(() => diagnostic('worker.initialization_failed', { reason: 'initialization_failed' }));
 const profileInit = profiles.init().then(
   () => undefined,

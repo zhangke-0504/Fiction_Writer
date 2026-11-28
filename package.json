@@ -10,6 +10,7 @@
   "scripts": {
     "dev": "npm run build && electron .",
     "start": "electron .",
+    "migrate:data": "npm run build && electron . --migrate-data",
     "build": "tsc -p tsconfig.electron.json && vite build",
     "typecheck": "tsc -p tsconfig.electron.json --noEmit && tsc -p tsconfig.json --noEmit",
     "test": "tsx --test tests/*.test.ts",

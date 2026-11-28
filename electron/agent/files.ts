@@ -105,16 +105,20 @@ export class FileTools {
     private workspace: WorkspaceService,
     private stateRoot: string,
     private rescan: (report?: ReportDiagnostic) => void = () => {},
+    private profileRoot = stateRoot,
   ) {}
+  private isPrivate(path: string) {
+    return inside(this.stateRoot, path) || inside(this.profileRoot, path);
+  }
   private async path(cwd: string, name: string, allowMissing: boolean) {
     const path = resolve(cwd, name);
-    if (!inside(cwd, path) || inside(this.stateRoot, path) || blockedPath(path))
+    if (!inside(cwd, path) || this.isPrivate(path) || blockedPath(path))
       throw new Error('请选择工作目录内的普通文件');
     let nearest = path;
     for (;;) {
       try {
         const canonical = await realpath(nearest);
-        if (!inside(cwd, canonical) || inside(this.stateRoot, canonical) || blockedPath(canonical))
+        if (!inside(cwd, canonical) || this.isPrivate(canonical) || blockedPath(canonical))
           throw new Error('路径不属于工作目录');
         return resolve(canonical, relative(nearest, path));
       } catch (e) {
@@ -131,7 +135,7 @@ export class FileTools {
     for (const selection of paths) {
       try {
         const path = await realpath(selection);
-        if (inside(this.stateRoot, path) || blockedPath(path) || !(await stat(path)).isFile())
+        if (this.isPrivate(path) || blockedPath(path) || !(await stat(path)).isFile())
           throw new Error('不是可附加的普通文件');
         const text = await readText(path, AbortSignal.timeout(5000), Math.min(32_000, budget));
         budget -= Buffer.byteLength(text);
@@ -194,7 +198,7 @@ export class FileTools {
           const root = await this.path(ctx.session.cwd, path, false),
             files: string[] = [];
           for await (const file of walk(root, ctx.signal)) {
-            if (inside(this.stateRoot, file)) continue;
+            if (this.isPrivate(file)) continue;
             files.push(relative(ctx.session.cwd, file));
             if (files.length === 250) break;
           }
@@ -228,7 +232,7 @@ export class FileTools {
               truncated,
             });
           for await (const file of walk(root, ctx.signal, { left: 1600 })) {
-            if (inside(this.stateRoot, file)) continue;
+            if (this.isPrivate(file)) continue;
             let text: string;
             try {
               text = await readText(file, ctx.signal);

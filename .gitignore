@@ -9,6 +9,8 @@
 /playwright-report/
 
 # Local application data and credentials
+/data/
+/.data-migration/
 /state/
 /user-data/
 /userData/

@@ -105,7 +105,7 @@ export class RunManager {
   ) {
     this.directory = join(root, 'sessions');
   }
-  async init() {
+  async init(resolveBookRoot?: (bookId: string) => string) {
     await mkdir(this.directory, { recursive: true });
     for (const file of await readdir(this.directory)) {
       if (!/^[0-9a-f-]{36}\.jsonl$/.test(file)) continue;
@@ -148,6 +148,8 @@ export class RunManager {
         }
       }
       if (state) {
+        if (resolveBookRoot && state.session.bookId)
+          state.session.cwd = resolveBookRoot(state.session.bookId);
         const first = state.messages.find((line) => line.role === 'user' && line.text.trim());
         if (first) state.session.label = authorTitle(first.text);
         if (state.run?.status === 'running') {

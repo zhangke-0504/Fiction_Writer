@@ -12,6 +12,8 @@ Fiction Writer is a local Markdown editor for writing novels on Windows. You can
 
 ## Quick Start (Windows)
 
+If you are upgrading an existing checkout, complete the migration before the first launch. [Local data and migration](#local-data-and-migration)
+
 Install Node.js 24, then run these commands from the project directory:
 
 ```powershell
@@ -23,7 +25,13 @@ This builds and launches the Electron desktop app. No separate web server is nee
 
 **Want to try the AI assistant?** In **Settings** (`设置`), add a model profile with a name, API key, provider base URL, and model ID. Do not include a specific endpoint path such as `/chat/completions` in the base URL. Save the profile, open a novel's workspace, and press `Ctrl+Alt+I` to open Harness. Try asking, “Draft chapter one from the outline.”
 
-Your novels are stored under `Fiction_Writer/library` in your Windows Documents folder. To back up or move a novel, copy its entire folder. Model profiles and session history are stored separately and do not transfer with the novel.
+## Local data and migration
+
+Source builds store novels in `data/library/` and session history in `data/state/sessions/` under the project root. Copy the entire `data/` directory to back up both, including book memory. Model profiles, credentials, interface preferences and diagnostic logs live in Electron's user data directory, typically `%APPDATA%\fiction-writer` on Windows.
+
+If you are upgrading an existing checkout, close Fiction Writer and run `npm run migrate:data` after `npm ci` and before the first normal launch. The command copies the old `Fiction_Writer/library` in Windows Documents and `sessions/` in Electron's user data directory, checks both copies, and puts them into `data/`. The original folders are retained. If `data/` already exists, the command reports the conflict and preserves both locations. To return to the old version, first back up any newer work under `data/`, then open the original folders with that version.
+
+The Windows installation layout uses the same `data/` paths beside the installed EXE. When creating the installer, allow users to select a directory they can write to and exclude `data/` and `.data-migration/` from the distributable. Both directories are ignored by Git.
 
 See [AGENTS.md](AGENTS.md) for development and contribution guidelines.
 

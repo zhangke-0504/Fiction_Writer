@@ -13,16 +13,26 @@ import {
 import { DailyDiagnosticWriter } from './diagnostics/daily.js';
 import { DiagnosticFailure, classified, elapsed, responseDiagnostic } from './diagnostics/trace.js';
 import { feedbackOf } from './feedback.js';
+import { migrateWorkspaceData } from './workspace-migration.js';
+import { prepareWorkspacePaths, resolveWorkspacePaths } from './workspace-paths.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const isTest = !app.isPackaged && process.env.FW_E2E === '1';
+const migrateData = !isTest && process.argv.includes('--migrate-data');
 const testRoot = isTest ? process.env.FW_TEST_ROOT : undefined;
+if (isTest && !testRoot) throw new Error('FW_E2E requires FW_TEST_ROOT');
 const hiddenTestWindow = !!testRoot && process.env.FW_E2E_SHOW_WINDOW !== '1';
 if (testRoot) {
   const chromiumState = join(testRoot, 'electron-user-data');
   mkdirSync(chromiumState, { recursive: true });
   app.setPath('userData', chromiumState);
 }
+const paths = resolveWorkspacePaths({
+  appPath: app.getAppPath(),
+  executablePath: app.isPackaged ? app.getPath('exe') : undefined,
+  userData: app.getPath('userData'),
+  testRoot,
+});
 let node: UtilityProcess | undefined;
 let window: BrowserWindow | undefined;
 let logger: DailyDiagnosticWriter | undefined;
@@ -53,8 +63,9 @@ function startNode() {
   const child = utilityProcess.fork(
     join(here, 'worker.js'),
     [
-      testRoot ? join(testRoot, 'library') : join(app.getPath('documents'), 'Fiction_Writer', 'library'),
-      testRoot ? join(testRoot, 'state') : app.getPath('userData'),
+      paths.libraryRoot,
+      paths.stateRoot,
+      paths.profileRoot,
       isTest ? 'test' : 'production',
       join(app.getAppPath(), 'skills'),
     ],
@@ -317,15 +328,50 @@ async function invoke(method: string, args: unknown, requestId?: string) {
   }
   return request(method, args, requestId);
 }
-if (!testRoot && !app.requestSingleInstanceLock()) app.quit();
-else {
+if (!testRoot && !app.requestSingleInstanceLock()) {
+  if (migrateData) {
+    console.error('迁移前请关闭正在运行的 Fiction Writer。');
+    app.exit(1);
+  } else app.quit();
+} else if (migrateData) {
+  void app.whenReady().then(async () => {
+    try {
+      const result = await migrateWorkspaceData({
+        documents: app.getPath('documents'),
+        userData: app.getPath('userData'),
+        dataRoot: paths.dataRoot,
+      });
+      if (result.outcome === 'none') console.log('没有可迁移的旧数据。');
+      else {
+        if (result.missingLibrary) console.log('旧书库目录不存在。');
+        if (result.missingSessions) console.log('旧会话目录不存在。');
+        console.log(
+          `已校验并迁移 ${result.libraryFiles} 个书库文件和 ${result.sessionFiles} 个会话文件到 ${paths.dataRoot}`,
+        );
+      }
+      app.exit(0);
+    } catch (error) {
+      console.error(`迁移失败：${(error as Error).message}`);
+      app.exit(1);
+    }
+  });
+} else {
   app.on('second-instance', () => {
     if (window && !hiddenTestWindow) {
       if (window.isMinimized()) window.restore();
       window.focus();
     }
   });
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
+    try {
+      await prepareWorkspacePaths(paths);
+    } catch (error) {
+      const message = (error as Error).message;
+      if (hiddenTestWindow) console.error(message);
+      else dialog.showErrorBox('Fiction Writer', message);
+      app.exit(1);
+      return;
+    }
     logger = new DailyDiagnosticWriter(join(app.getPath('userData'), 'logs'));
     report('app.started', { version: app.getVersion(), pid: process.pid });
     process.on('uncaughtExceptionMonitor', () => {
