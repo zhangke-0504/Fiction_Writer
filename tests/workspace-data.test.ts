@@ -55,15 +55,23 @@ test('workspace roots use the app, installed executable or isolated test directo
   await mkdir(userData, { recursive: true });
   const profile = join(userData, 'profiles.json');
   const history = join(dev.stateRoot, 'sessions', 'session.jsonl');
+  const logs = join(dev.stateRoot, 'logs');
+  const diagnostic = join(logs, 'backend-2026-01-01.jsonl');
   const chapter = join(dev.libraryRoot, 'chapter.md');
-  await Promise.all([writeFile(profile, '{}'), writeFile(history, '{}'), writeFile(chapter, 'fixture')]);
+  await mkdir(logs);
+  await Promise.all([
+    writeFile(profile, '{}'),
+    writeFile(history, '{}'),
+    writeFile(diagnostic, '{}'),
+    writeFile(chapter, 'fixture'),
+  ]);
   const files = new FileTools(
     new WorkspaceService({ libraryRoot: dev.libraryRoot }),
     dev.stateRoot,
     undefined,
     userData,
   );
-  for (const path of [history, profile]) await assert.rejects(files.attachments([path]));
+  for (const path of [history, profile, diagnostic]) await assert.rejects(files.attachments([path]));
   assert.equal((await files.attachments([chapter]))[0].text, 'fixture');
 });
 
