@@ -88,6 +88,26 @@ async function seedBook(page: Page) {
       },
     );
   }
+  // Asset rows flow into several columns in a wide window. These short rows keep both lists taller
+  // than the document area at every size below, so the scrolling checks always have something to scroll.
+  for (let index = 29; index <= 80; index++) {
+    changes.push(
+      {
+        type: 'subject',
+        id: `subject-${index}`,
+        expect: null,
+        fields: { name: `测试人物 ${index}`, kind: 'character' },
+        body: '用于撑高列表的说明。',
+      },
+      {
+        type: 'clue',
+        id: `clue-${index}`,
+        expect: null,
+        fields: { title: `测试伏笔 ${index}` },
+        body: '用于撑高列表的说明。',
+      },
+    );
+  }
   const result = await rpc<WriteReport>(page, 'book.changes.write', { bookId, changes });
   expect(result.error).toBeUndefined();
   expect(result.committed).toHaveLength(changes.length);
@@ -208,8 +228,11 @@ test('long chapter, subject, clue and outline regions scroll independently withi
     await dialog.getByLabel(subjectName, { exact: true }).check();
     await dialog.getByLabel('埋设章节').selectOption('chapter-1');
     await dialog.getByLabel('回收章节').selectOption('chapter-28');
-    await expect(dialog.getByRole('button', { name: '创建', exact: true })).toBeInViewport({ ratio: 1 });
-    await dialog.getByRole('button', { name: '创建', exact: true }).click();
+    // Eighty subjects make the related-subject list long; the create action waits at the end of the dialog.
+    const create = dialog.getByRole('button', { name: '创建', exact: true });
+    await create.scrollIntoViewIfNeeded();
+    await expect(create).toBeInViewport({ ratio: 1 });
+    await create.click();
     await expect(dialog).toBeHidden();
 
     for (const size of windowSizes) {
@@ -295,8 +318,8 @@ test('long chapter, subject, clue and outline regions scroll independently withi
     expect(await scrollTop(preview)).toBe(readingTop);
 
     await button(page, '基本信息').click();
-    await button(page, '保存基本信息').scrollIntoViewIfNeeded();
-    await expect(button(page, '保存基本信息')).toBeInViewport({ ratio: 1 });
+    await button(page, '保存').scrollIntoViewIfNeeded();
+    await expect(button(page, '保存')).toBeInViewport({ ratio: 1 });
     await expectRootFixed(page);
   } finally {
     await app.close();

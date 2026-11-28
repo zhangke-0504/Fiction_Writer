@@ -15,6 +15,17 @@ export interface Push {
   type: string;
   [key: string]: unknown;
 }
+export type InterfaceTheme = 'light' | 'dark';
+/** The renderer reports the applied theme so the window material can follow it. */
+export const displayThemeMethod = 'display.theme';
+export interface DisplayThemeArgs {
+  theme: unknown;
+}
+/** Colors the main process owns: the window behind the page and the system window controls overlay. */
+export interface WindowMaterial {
+  backgroundColor: string;
+  overlay: { color: string; symbolColor: string; height: number };
+}
 export interface DesktopBridge {
   request<T>(method: string, args?: unknown): Promise<T>;
   requestReply<T>(method: string, args?: unknown): Promise<DesktopReply<T>>;

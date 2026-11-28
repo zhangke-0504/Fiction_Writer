@@ -36,7 +36,7 @@ test('the book menu opens the same Markdown directory after a rename and reports
     await button(page, `${title} 的操作`).click();
     await page.getByRole('menuitem', { name: '编辑', exact: true }).click();
     await page.getByLabel('小说名').fill(renamed);
-    await button(page, '保存基本信息').click();
+    await button(page, '保存').click();
     await expect(page.locator('.workspace-brand')).toContainText(renamed);
     await button(page, '返回书库').click();
 

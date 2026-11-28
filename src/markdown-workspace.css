@@ -26,7 +26,7 @@
   overscroll-behavior: contain;
   overflow-anchor: none;
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: var(--radius-control);
   background: var(--paper);
 }
 
@@ -35,11 +35,13 @@
 }
 
 .markdown-preview-body {
+  font-family: var(--font-sans);
   max-width: 52rem;
   margin-inline: auto;
   padding: 16px clamp(12px, 2.25vw, 24px);
-  font-size: 15px;
-  line-height: 1.75;
+  font-size: var(--text-lg);
+  line-height: 1.8;
+  font-variant-numeric: normal;
   overflow-wrap: anywhere;
 }
 
@@ -96,9 +98,9 @@
 
 .markdown-preview-body code {
   padding: 0.1em 0.3em;
-  border-radius: 4px;
-  background: var(--code-bg);
-  font-family: 'Cascadia Mono', 'Microsoft YaHei UI', monospace;
+  border-radius: var(--radius-control);
+  background: var(--soft);
+  font-family: var(--font-mono);
   font-size: 0.88em;
 }
 
@@ -111,8 +113,8 @@
 .markdown-preview-body pre {
   padding: 8px 10px;
   border: 1px solid var(--border);
-  border-radius: 5px;
-  background: var(--code-bg);
+  border-radius: var(--radius-control);
+  background: var(--soft);
   line-height: 1.5;
 }
 
@@ -132,7 +134,7 @@
 }
 
 .markdown-preview-body th {
-  background: var(--code-bg);
+  background: var(--soft);
 }
 
 .markdown-preview-body hr {

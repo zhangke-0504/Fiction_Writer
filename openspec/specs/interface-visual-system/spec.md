@@ -1,0 +1,66 @@
+# Interface Visual System Specification
+
+## Purpose
+
+规范 Fiction Writer 的界面视觉系统：按角色命名的主题令牌、随应用内置的界面字体，以及跨页面统一的平面化构件几何。日间与夜间主题共用同一组角色，组件样式只引用令牌。
+
+## Requirements
+
+### Requirement: Two theme materials from shared tokens
+
+Writer 的颜色 SHALL 由按角色命名的主题令牌提供，组件样式只引用令牌。日间和夜间主题 SHALL 共用同一组角色，并各自只有一个强调色。界面底色、正文、次要文字、细线和强调色 SHALL 符合下表：
+
+| 角色     | 日间              | 夜间              |
+| -------- | ----------------- | ----------------- |
+| 界面底色 | `#FFFFFF`         | `#000000`         |
+| 正文     | `#111111`         | `#EDEBE6`         |
+| 次要文字 | `#6B6B6B`         | `#8E8E8A`         |
+| 细线     | 黑色 12% 不透明度 | 白色 10% 不透明度 |
+| 强调色   | `#DA291C`         | `#D2B676`         |
+
+强调色 SHALL 只标记当前位置和可操作焦点：选中的导航项和章节、激活的标签与开关、焦点环、链接和顶栏品牌标识。主操作按钮在日间 SHALL 以正文色填充，在夜间 SHALL 以强调色填充。危险、成功和提示状态 SHALL 使用各自的语义色，不借用强调色。正文、次要文字、强调色文字和状态色文字对各自底色的对比度 SHALL 不低于 4.5:1。
+
+#### Scenario: Switch between the two materials
+
+- **WHEN** 用户在「主题」页于日间和夜间之间切换，并依次查看书库、设置、写作区、对话框和 AI 侧栏
+- **THEN** 各处同时按上表切换界面底色、正文、次要文字、细线和强调色，不残留另一种主题的取值
+
+#### Scenario: Distinguish destructive actions from the accent
+
+- **WHEN** 日间主题下用户把指针移到「删除」类操作上，并与同一工具栏中的主操作按钮对比
+- **THEN** 删除类操作显示危险语义色的文字和底色，主操作按钮保持正文色填充，两者不是同一种强调样式
+
+### Requirement: Bundled interface typography
+
+Writer SHALL 随应用内置拉丁字体 Inter 和简体中文字体 Noto Sans SC 的可变字重版本。两款字体均为 OFL 许可，并只从本地加载。界面字体栈 SHALL 先用 Inter 取拉丁字母和数字，再用 Noto Sans SC 取中文。中文语境下的双引号、破折号和省略号 SHALL 取 Noto Sans SC 的全角字形，拉丁语境下取 Inter，撇号始终取 Inter。稿件预览和 AI 回复 SHALL 按内容是否含汉字标记语言。表情符号 SHALL 取系统表情字体，其余字符回退到系统字体。构建产物中的字体文件合计 SHALL 不超过 6 MB，README 的致谢 SHALL 列出两款字体及其许可。
+
+界面 SHALL 只使用 12、13、14、16、20、28 px 六档字号，界面正文为 14 px，稿件预览为 16 px；源码编辑器保持 15 px，不计入界面字号。500、550、600 和 650 字重的中文和拉丁文字 SHALL 按各自字重渲染，不坍缩为粗体。章节序号、计数和页码 SHALL 使用等宽数字。
+
+#### Scenario: Render interface text with the bundled fonts
+
+- **WHEN** 应用在未安装 Inter 或 Noto Sans SC 的 Windows 上显示中文、中文标点、拉丁字母和数字
+- **THEN** 中文与中文标点取自 Noto Sans SC，拉丁字母和数字取自 Inter，500 字重与 700 字重的中文呈现不同的笔画粗细
+
+#### Scenario: Keep an English apostrophe narrow under the Chinese interface
+
+- **WHEN** 中文界面下显示带撇号的英文名称，以及带双引号、破折号和省略号的中文
+- **THEN** 撇号与拉丁字母取自 Inter，中文的双引号、破折号和省略号取自 Noto Sans SC 的全角字形
+
+#### Scenario: Label rendered prose by its script
+
+- **WHEN** 作者在任意界面语言下分别预览一段中文和一段纯英文的稿件，或查看一段中文和一段纯英文的 AI 回复
+- **THEN** 中文内容标记为中文并使用全角标点，英文内容标记为英文，双引号、破折号和省略号取自 Inter
+
+#### Scenario: Load the bundled fonts offline within the size budget
+
+- **WHEN** 应用离线启动，并依次访问书库、设置、写作区和 AI 侧栏
+- **THEN** 界面文字全部由本地内置字体渲染，没有字体请求发往网络，构建产物中的字体文件合计不超过 6 MB
+
+### Requirement: Flat shared chrome
+
+Writer SHALL 用细线和栏位分隔界面区域。按钮和输入框的圆角 SHALL 不超过 2 px，对话框与浮层的圆角 SHALL 不超过 6 px。界面 SHALL 不使用全大写加宽字距的小标题，也不显示不随内容变化的图标块和固定小字；顶栏品牌标识和对话框标题上方的作品名或书库名除外。
+
+#### Scenario: Apply the shared geometry across pages
+
+- **WHEN** 用户在日间和夜间主题下查看书库、设置、写作区和 AI 侧栏的按钮、输入框、对话框和页面标题
+- **THEN** 按钮与输入框的圆角不超过 2 px，对话框圆角不超过 6 px，页面标题上方没有全大写加宽字距的小标题，作品行、导航头部和文档区域标题旁没有重复的图标块

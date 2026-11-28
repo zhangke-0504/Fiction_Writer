@@ -546,32 +546,20 @@ export function Workspace({
   const editAction = current?.type === 'chapter' ? actions.renameChapter : actions.editAsset;
   const deleteAction = current?.type === 'chapter' ? actions.deleteChapter : actions.deleteAsset;
   return (
-    <div className="workspace page-container">
-      <div className="breadcrumb">
-        <button className="text-button" onClick={back}>
-          <Icon name="back" size={16} />
-          {actions.backToLibrary}
-        </button>
-        <Icon name="right" size={13} />
-        <span className="breadcrumb-title" title={book ? title(book) : undefined}>
-          {book ? title(book) : workspace.workspaceTitle}
-        </span>
-      </div>
+    <div className="workspace">
       <div
-        className="workspace-frame surface"
+        className="workspace-frame"
         style={{ gridTemplateColumns: `${layout.navWidth}px 1px minmax(0, 1fr)` }}
       >
         <aside id="workspace-nav" className="workspace-nav">
           <div className="workspace-brand">
-            <span className="book-mark">
-              <Icon name="book" size={22} />
-            </span>
-            <div className="workspace-brand-text">
-              <strong title={book ? title(book) : undefined}>
-                {book ? title(book) : workspace.workspaceTitle}
-              </strong>
-              <small>{workspace.personalWork}</small>
-            </div>
+            <button className="text-button workspace-back" onClick={back}>
+              <Icon name="back" size={16} />
+              {actions.backToLibrary}
+            </button>
+            <strong className="workspace-title-text" title={book ? title(book) : undefined}>
+              {book ? title(book) : workspace.workspaceTitle}
+            </strong>
           </div>
           <div className="nav-block">
             <p className="eyebrow">{workspace.storyAssets}</p>
@@ -646,19 +634,20 @@ export function Workspace({
           max={layout.navMax}
           onResize={layout.resizeNav}
         />
-        <section className="workspace-main" aria-label={workspace.writingArea}>
+        <section
+          className="workspace-main"
+          data-view={info ? 'book-details' : undefined}
+          aria-label={workspace.writingArea}
+        >
           <div className="workspace-heading">
-            <div className="book-mark small">
-              <Icon name={icons[selection.type]} />
-            </div>
             <div className="workspace-title">
-              <p className="eyebrow">
-                {selection.type === 'chapter'
-                  ? workspace.chapterNumber(
-                      Math.max(1, chapters.findIndex((c) => c.id === selection.id) + 1),
-                    )
-                  : workspace.workspaceTitle}
-              </p>
+              {selection.type === 'chapter' && (
+                <p className="eyebrow">
+                  {workspace.chapterNumber(
+                    Math.max(1, chapters.findIndex((c) => c.id === selection.id) + 1),
+                  )}
+                </p>
+              )}
               <h1 title={sectionTitle}>{sectionTitle}</h1>
             </div>
             <div className="workspace-toolbar">
@@ -814,54 +803,63 @@ export function Workspace({
             </div>
             {info && (
               <form
-                className="form-grid"
+                className="book-details"
                 onSubmit={(e) => {
                   e.preventDefault();
                   void saveInfo();
                 }}
               >
-                <label className="wide">
-                  {workspace.novelTitle}
+                <div className="book-details-row" data-field="title">
+                  <label htmlFor="book-details-title">{workspace.novelTitle}</label>
                   <input
+                    id="book-details-title"
                     name="title"
                     value={info.title}
                     required
                     disabled={saving}
                     onChange={(e) => editInfo('title', e.target.value)}
                   />
-                </label>
-                <label className="wide">
-                  {workspace.synopsis}
+                </div>
+                <div className="book-details-row" data-field="summary">
+                  <label htmlFor="book-details-summary">{workspace.synopsis}</label>
                   <textarea
+                    id="book-details-summary"
                     name="summary"
-                    rows={5}
+                    rows={6}
                     value={info.summary}
                     required
                     disabled={saving}
                     onChange={(e) => editInfo('summary', e.target.value)}
                   />
-                </label>
-                <label>
-                  {workspace.genre}
-                  <input
-                    name="genre"
-                    value={info.genre}
-                    disabled={saving}
-                    onChange={(e) => editInfo('genre', e.target.value)}
-                  />
-                </label>
-                <label>
-                  {workspace.writingStyle}
-                  <input
-                    name="style"
-                    value={info.style}
-                    disabled={saving}
-                    onChange={(e) => editInfo('style', e.target.value)}
-                  />
-                </label>
-                <div className="wide dialog-actions">
+                </div>
+                <div className="book-details-row" data-field="meta">
+                  <span className="book-details-label" aria-hidden="true" />
+                  <div className="book-details-pair">
+                    <div>
+                      <label htmlFor="book-details-genre">{workspace.genre}</label>
+                      <input
+                        id="book-details-genre"
+                        name="genre"
+                        value={info.genre}
+                        disabled={saving}
+                        onChange={(e) => editInfo('genre', e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="book-details-style">{workspace.writingStyle}</label>
+                      <input
+                        id="book-details-style"
+                        name="style"
+                        value={info.style}
+                        disabled={saving}
+                        onChange={(e) => editInfo('style', e.target.value)}
+                      />
+                    </div>
+                  </div>
+                </div>
+                <div className="book-details-row book-details-actions" data-field="actions">
                   <button className="primary" disabled={!draft?.info || conflict || saving}>
-                    {actions.saveBookInfo}
+                    {actions.save}
                   </button>
                 </div>
               </form>
@@ -869,41 +867,47 @@ export function Workspace({
             {assetList &&
               (selection.type === 'subject' ? (
                 <div className="asset-groups">
-                  {subjectKinds.map((kind) => (
-                    <div key={kind}>
-                      <h2>{workspace.subjectGroups[kind]}</h2>
-                      {subjects
-                        .filter((s) => s.fields.kind === kind)
-                        .map((s) => (
-                          <button className="asset-card" key={s.id} onClick={() => select(s)}>
-                            <Icon
-                              name={
-                                kind === 'character' ? 'people' : kind === 'item' ? 'spark' : 'folder'
-                              }
-                            />
-                            <strong>{title(s)}</strong>
-                            <Icon name="right" />
-                          </button>
-                        ))}
-                      {!subjects.some((s) => s.fields.kind === kind) && (
-                        <p className="empty-mini">{workspace.emptySubjectGroup[kind]}</p>
-                      )}
-                    </div>
-                  ))}
+                  {subjectKinds.map((kind) => {
+                    const members = subjects.filter((s) => s.fields.kind === kind);
+                    return (
+                      <section className="asset-group" key={kind}>
+                        <h2>{workspace.subjectGroups[kind]}</h2>
+                        <div className="asset-grid">
+                          {members.map((s) => (
+                            <button className="asset-row" key={s.id} onClick={() => select(s)}>
+                              <strong>{title(s)}</strong>
+                              <Icon name="right" size={15} />
+                            </button>
+                          ))}
+                        </div>
+                        {!members.length && (
+                          <p className="empty-mini">{workspace.emptySubjectGroup[kind]}</p>
+                        )}
+                      </section>
+                    );
+                  })}
                 </div>
               ) : (
                 <div className="asset-groups">
-                  {clues.map((c) => (
-                    <button className="asset-card" key={c.id} onClick={() => select(c)}>
-                      <Icon name="spark" />
-                      <strong>{title(c)}</strong>
-                      <small>
-                        {c.fields.payoffChapterId ? workspace.hasPayoff : workspace.noPayoff}
-                      </small>
-                      <Icon name="right" />
-                    </button>
-                  ))}
-                  {!clues.length && <p className="empty-mini">{workspace.noClues}</p>}
+                  <section className="asset-group">
+                    <div className="asset-grid">
+                      {clues.map((c) => (
+                        <button
+                          className="asset-row"
+                          data-kind="clue"
+                          key={c.id}
+                          onClick={() => select(c)}
+                        >
+                          <strong>{title(c)}</strong>
+                          <small>
+                            {c.fields.payoffChapterId ? workspace.hasPayoff : workspace.noPayoff}
+                          </small>
+                          <Icon name="right" size={15} />
+                        </button>
+                      ))}
+                    </div>
+                    {!clues.length && <p className="empty-mini">{workspace.noClues}</p>}
+                  </section>
                 </div>
               ))}
             {manuscript && (

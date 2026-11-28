@@ -18,9 +18,9 @@ const darkTheme = [
       '.cm-selectionBackground, &.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground':
         { backgroundColor: 'var(--editor-selection)' },
       '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'var(--soft)' },
-      '.cm-gutters': { backgroundColor: 'var(--panel)', color: 'var(--muted)' },
+      '.cm-gutters': { backgroundColor: 'var(--paper)', color: 'var(--muted)' },
       '.cm-gutters-before': { borderInlineEnd: '1px solid var(--border-subtle)' },
-      '.cm-panels': { backgroundColor: 'var(--panel)', color: 'var(--ink)' },
+      '.cm-panels': { backgroundColor: 'var(--paper)', color: 'var(--ink)' },
       '.cm-button, .cm-button:active': { backgroundImage: 'none', borderColor: 'var(--control-border)' },
       '.cm-textfield': { backgroundColor: 'var(--paper)', borderColor: 'var(--control-border)' },
       '.cm-searchMatch, .cm-selectionMatch': { backgroundColor: 'var(--editor-search-match)' },
@@ -35,17 +35,13 @@ const darkTheme = [
   ),
   syntaxHighlighting(
     HighlightStyle.define([
+      // Two inks and one accent: marks, code and quotes recede; only links take the accent.
       { tag: [tags.comment, tags.meta, tags.quote], color: 'var(--muted)' },
-      { tag: [tags.keyword, tags.processingInstruction], color: 'var(--accent)' },
-      { tag: [tags.string, tags.monospace, tags.literal], color: 'var(--success)' },
-      { tag: [tags.atom, tags.labelName, tags.escape, tags.contentSeparator], color: 'var(--teal)' },
-      { tag: [tags.link, tags.url], color: 'var(--teal)', textDecoration: 'underline' },
-      {
-        tag: tags.heading,
-        color: 'var(--accent-dark)',
-        fontWeight: 'bold',
-        textDecoration: 'underline',
-      },
+      { tag: [tags.keyword, tags.processingInstruction], color: 'var(--muted)' },
+      { tag: [tags.string, tags.monospace, tags.literal], color: 'var(--muted)' },
+      { tag: [tags.atom, tags.labelName, tags.escape, tags.contentSeparator], color: 'var(--muted)' },
+      { tag: [tags.link, tags.url], color: 'var(--accent)', textDecoration: 'underline' },
+      { tag: tags.heading, color: 'var(--ink)', fontWeight: 'bold' },
       { tag: tags.emphasis, fontStyle: 'italic' },
       { tag: tags.strong, fontWeight: 'bold' },
       { tag: tags.strikethrough, textDecoration: 'line-through' },

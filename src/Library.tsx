@@ -254,7 +254,6 @@ export function Library({
     <div className="library page-container">
       <div className="page-heading">
         <div>
-          <p className="eyebrow">FICTION WRITER / {actions.library}</p>
           <h1>{actions.library}</h1>
           <p className="muted">{shell.libraryDescription}</p>
         </div>
@@ -288,9 +287,6 @@ export function Library({
         <section className="library-list surface" aria-label={shell.personalLibrary} ref={list}>
           {books.slice(start, start + pageSize).map((b) => (
             <article key={b.id} className="book-row">
-              <div className="book-mark">
-                <Icon name="book" size={21} />
-              </div>
               <div className="book-info">
                 <button className="text-button book-title" title={b.title} onClick={() => open(b.id)}>
                   {b.title}
