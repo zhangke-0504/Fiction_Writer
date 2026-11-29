@@ -5,6 +5,7 @@ import type { RpcRequest } from '../shared/rpc.js';
 import type { Change, DocRef, Manuscript, StartRun, WriteReport } from '../shared/contracts.js';
 import type { FeedbackMessage } from '../shared/feedback.js';
 import { WorkspaceService } from './workspace.js';
+import { BookDeletions } from './book-deletions.js';
 import { FeedbackError, feedbackOf } from './feedback.js';
 import { Journal } from './journal.js';
 import { RunManager } from './agent/runs.js';
@@ -79,7 +80,7 @@ function decrypt(cipher: string, requestId?: string) {
   });
 }
 const profiles = new ProfileStore(profileRoot, decrypt);
-function invalidate(reason: 'watcher' | 'command', bookId?: string, report = diagnostic) {
+function invalidate(reason: 'watcher' | 'command' | 'recovery', bookId?: string, report = diagnostic) {
   const changeId = randomUUID();
   const journalSeq = journal.emit({ type: 'book-change', bookId, changeId });
   report('workspace.notified', { journalSeq, changeId, workspaceRef: bookId, reason });
@@ -90,12 +91,23 @@ const files = new FileTools(
   (report) => invalidate('command', undefined, report),
   profileRoot,
 );
+const bookDeletions = new BookDeletions(
+  stateRoot,
+  workspace,
+  runs,
+  (bookId) => invalidate('recovery', bookId),
+  diagnostic,
+);
 let closeWatcher: (() => void) | undefined;
 const ready = workspace
   .init()
   .then(() => runs.init((bookId) => (isId(bookId) ? workspace.bookRoot(bookId) : '')))
+  .then(() => bookDeletions.resume())
   .then(() => {
     closeWatcher = workspace.watchExternal((bookId) => invalidate('watcher', bookId));
+    void runs.cleanMissingBookSessions(
+      async (bookId) => isId(bookId) && workspace.bookDirectoryMissing(bookId),
+    );
     diagnostic('worker.ready', { pid: process.pid });
   });
 void ready.catch(() => diagnostic('worker.initialization_failed', { reason: 'initialization_failed' }));
@@ -255,8 +267,9 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
 const gates = new Map<string, Gate>();
 async function createSession(bookId?: string, cwd?: string, report = diagnostic) {
   if (bookId) {
-    await workspace.readDocument(bookId, { type: 'book', id: bookId });
-    return runs.create({ cwd: await realpath(workspace.bookRoot(bookId)), bookId }, '新会话', report);
+    return runs.create({ cwd: workspace.bookRoot(bookId), bookId }, '新会话', report, () =>
+      workspace.readDocument(bookId, { type: 'book', id: bookId }),
+    );
   }
   if (!cwd || !(await stat(cwd)).isDirectory())
     throw new FeedbackError('请选择工作目录', { id: 'runSelectWorkspace' });
@@ -282,7 +295,7 @@ async function handle(
     case 'ping':
       return { pid: process.pid, libraryRoot };
     case 'library.list':
-      return workspace.listBooks();
+      return bookDeletions.libraryView();
     case 'book.create':
       return workspace.createBook(args, report);
     case 'book.read':
@@ -299,14 +312,8 @@ async function handle(
       );
     case 'book.doc.delete':
       return writeReply(workspace.deleteDocument(args.bookId, args.doc as DocRef, undefined, report));
-    case 'book.delete': {
-      await runs.removeTarget(
-        await realpath(workspace.bookRoot(args.bookId)),
-        () => workspace.deleteBook(args.bookId, report),
-        report,
-      );
-      return;
-    }
+    case 'book.delete':
+      return bookDeletions.remove(args?.bookId, report);
     case 'runtime.snapshot':
       return runs.snapshot(args?.bookId);
     case 'runtime.after':

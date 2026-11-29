@@ -29,7 +29,17 @@
 #### Scenario: Hard-delete a novel
 
 - **WHEN** 用户在书库点击删除且作品可删除
-- **THEN** 系统不弹确认或移入归档，移除作品目录和书库条目，重启后也不显示该作品
+- **THEN** 系统不弹确认或移入归档，硬删除作品目录、书库条目和该作品的全部 Session。只有作品目录和会话清理完成才报告成功。书库获知删除完成后清除该 `bookId` 下保存的会话模型偏好
+
+#### Scenario: Report a partially completed novel deletion
+
+- **WHEN** 关联会话清理失败，或会话已清理而作品目录删除失败
+- **THEN** 书库报告失败阶段和已完成的部分，并按磁盘上的实际作品状态刷新。待删记录保留供重启恢复，作品仍可见时可从原删除入口重试
+
+#### Scenario: Resume an interrupted hard deletion
+
+- **WHEN** 应用在已受理的硬删除进行中退出，随后重新打开
+- **THEN** 按保存的作品 ID 继续硬删除。清理结束后，书库刷新并移除该作品条目。恢复遇到磁盘错误时报告实际状态，其他作品仍能正常使用
 
 #### Scenario: Use the last visible book's actions
 

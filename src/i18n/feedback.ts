@@ -148,6 +148,14 @@ export const feedbackZh: FeedbackResource = {
   backendFailed: '后台请求失败',
   bookDirectoryUnavailable: '作品目录不可用',
   bookDirectoryOpenFailed: '无法打开作品目录',
+  bookDeleteRecordReadFailed: '无法读取待删记录。',
+  bookDeleteRecordWriteFailed: '无法保存待删记录，删除未开始。',
+  bookDeleteRecordClearFailed: '作品和会话已删除，但待删记录尚未清理。',
+  bookDeleteRecoveryFailed: '无法继续上次的作品删除，请检查数据目录后重试。',
+  bookDeleteHistoryUnreadable: '无法确认部分会话的归属，请检查会话文件后重试。',
+  bookDeleteSessionsFailed: ({ deleted }) =>
+    `部分会话未能删除。已删除 ${deleted} 个会话，作品仍在书库中。`,
+  bookDeleteDirectoryFailed: ({ deleted }) => `作品目录删除失败。已删除 ${deleted} 个会话。`,
   bookDirectoryOutsideLibrary: '作品目录不在作品库内',
   bookPathOutsideLibrary: '路径不在作品库内',
   bookInvalidId: '无效作品 ID',
@@ -324,6 +332,18 @@ export const feedbackEn: FeedbackResource = {
   backendFailed: 'The background request failed.',
   bookDirectoryUnavailable: 'The novel folder is unavailable.',
   bookDirectoryOpenFailed: 'Could not open the novel folder.',
+  bookDeleteRecordReadFailed: 'Could not read the pending deletion record.',
+  bookDeleteRecordWriteFailed: 'Could not save the pending deletion record. Deletion has not started.',
+  bookDeleteRecordClearFailed:
+    'The novel and its sessions were removed. The pending record could not be cleared.',
+  bookDeleteRecoveryFailed:
+    'Could not resume deleting the novel. Check the data directory and try again.',
+  bookDeleteHistoryUnreadable:
+    'Could not determine which novel some sessions belong to. Check the session files and try again.',
+  bookDeleteSessionsFailed: ({ deleted }) =>
+    `Some sessions could not be deleted. Sessions removed: ${deleted}. The novel is still in the library.`,
+  bookDeleteDirectoryFailed: ({ deleted }) =>
+    `Could not delete the novel folder. Sessions removed: ${deleted}.`,
   bookDirectoryOutsideLibrary: 'The novel folder is outside the library.',
   bookPathOutsideLibrary: 'The path is outside the library.',
   bookInvalidId: 'Invalid novel ID.',

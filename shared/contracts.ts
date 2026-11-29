@@ -50,6 +50,7 @@ export interface LibraryView {
   books: BookSummary[];
   diagnostics: string[];
   diagnosticFeedback?: (DiagnosticFeedback | null)[];
+  completedBookDeletions?: string[];
 }
 export type Change =
   | (DocRef & { expect: string | null; fields: Fields; body: string })

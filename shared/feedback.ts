@@ -28,6 +28,8 @@ export interface FeedbackDetail {
 }
 
 interface FeedbackParams {
+  bookDeleteSessionsFailed: { deleted: number };
+  bookDeleteDirectoryFailed: { deleted: number };
   runNarrowChecked: {
     kind: 'run' | 'plan';
     done: number;
@@ -97,6 +99,11 @@ type TextFeedbackId =
   | 'backendFailed'
   | 'bookDirectoryUnavailable'
   | 'bookDirectoryOpenFailed'
+  | 'bookDeleteRecordReadFailed'
+  | 'bookDeleteRecordWriteFailed'
+  | 'bookDeleteRecordClearFailed'
+  | 'bookDeleteRecoveryFailed'
+  | 'bookDeleteHistoryUnreadable'
   | 'bookDirectoryOutsideLibrary'
   | 'bookPathOutsideLibrary'
   | 'bookInvalidId'

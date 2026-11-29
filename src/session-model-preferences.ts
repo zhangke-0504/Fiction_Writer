@@ -67,3 +67,13 @@ export function forgetSessionModelProfile(bookId: string, sessionId: string) {
   const { [sessionId]: _, ...sessions } = prior.sessions;
   saveModelPreferences(bookId, { ...prior, sessions });
 }
+
+export function forgetBookModelPreferences(bookId: string) {
+  books.delete(bookId);
+  try {
+    localStorage.removeItem(prefix + bookId);
+  } catch {
+    // The in-memory record is already cleared.
+  }
+  for (const listener of listeners) listener();
+}
