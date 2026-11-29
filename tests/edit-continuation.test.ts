@@ -428,7 +428,7 @@ for (const repeat of [false, true]) {
         },
         insertion(f, 6),
         ...(repeat
-          ? [rejected]
+          ? [rejected, rejected]
           : [
               insertion(f, 9),
               () => syncRequest('subject'),
@@ -440,10 +440,10 @@ for (const repeat of [false, true]) {
       const result = await run.wait();
       assert.equal(result.status, repeat ? 'failed' : 'completed', result.error);
       if (repeat) {
-        assert.match(result.error ?? '', /再次达到输出上限.*late-arrival.*已保存/s);
+        assert.match(result.error ?? '', /续接仍达到输出上限.*late-arrival.*已保存/s);
         assert.deepEqual(await f.bytes(9), lastChapterBefore);
       } else assert.equal(result.progress?.done, 7);
-      assert.equal(wires.length, repeat ? 6 : 9);
+      assert.equal(wires.length, repeat ? 7 : 9);
       assert.equal(scripted.length, 0);
       assert.deepEqual(await f.bytes(4), before);
       for (const n of repeat ? [4, 6] : [4, 6, 9]) {
@@ -460,7 +460,7 @@ for (const repeat of [false, true]) {
         run.trace.rows.filter(
           (r) => r.event === 'model.output_limit_recovery' && r.fields.recovery === 'dispatched',
         ).length,
-        1,
+        repeat ? 2 : 1,
       );
       assert.deepEqual(run.trace.rejected, []);
     },

@@ -49,6 +49,8 @@ const reasons = new Set([
   'malformed_stream',
   'incomplete_stream',
   'output_limit',
+  'insertion_size_limit',
+  'writing_size_limit',
   'network',
   'auth',
   'http_error',

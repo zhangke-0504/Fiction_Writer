@@ -150,6 +150,7 @@ function itemType(folder: string): DocType | undefined {
 }
 export function storyLinks(body: string) {
   const links: { ref: DocRef; from: number; to: number; label: string }[] = [];
+  if (!/\b(?:subjects|foreshadowing|chapters)\//u.test(body)) return links;
   parser.parse(body).iterate({
     enter: (node) => {
       if (node.name !== 'Link') return;
@@ -173,6 +174,7 @@ export function storyLinks(body: string) {
 }
 export function storyBeats(body: string) {
   const ids: string[] = [];
+  if (!body.includes('beat:')) return ids;
   parser.parse(body).iterate({
     enter: (node) => {
       if (node.name !== 'CommentBlock' && node.name !== 'Comment') return;

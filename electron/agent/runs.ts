@@ -22,6 +22,12 @@ import { classified, DiagnosticFailure, elapsed, safeReporter } from '../diagnos
 
 import { readNovelTask, type NovelContinuation, type NovelTaskState } from './novel-goal.js';
 import { readCheckpoint, type SessionCheckpoint, type SessionHistory } from './context-budget.js';
+import {
+  chapterCheckpoints,
+  clearChapterCheckpoints,
+  type ChapterCheckpoints,
+  type DraftMode,
+} from './chapter-checkpoint.js';
 import { readReceipt, recentReceiptLimit, type ToolReceipt } from './tool-receipts.js';
 import {
   readEditPlan,
@@ -62,6 +68,13 @@ export interface RunContext {
   authorLine?: number;
   narrowedWriting?: boolean;
   history?: SessionHistory;
+  chapterDrafts?: ChapterCheckpoints;
+  chapterDraftPublished?: (
+    chapterId: string,
+    mode: DraftMode,
+    revision: string,
+    whole?: boolean,
+  ) => void;
   recordTool?: (receipt: ToolReceipt) => Promise<void>;
   /** Observe only the tool result actually sent, after handoff to transport. */
   onToolResultDispatch?: (observe: (report: ReportDiagnostic, result: ToolResult) => void) => void;
@@ -80,6 +93,7 @@ interface Active {
 interface SessionRemoval {
   cancelDecisions: (sessionId: string) => Promise<void>;
   clearReviews: (sessionId: string) => Promise<void>;
+  clearArtifacts?: (sessionId: string) => Promise<void>;
 }
 export const directoryKey = (path: string) => {
   const key = normalize(path);
@@ -121,6 +135,13 @@ export class RunManager {
     for (const file of await readdir(this.directory)) {
       if (!/^[0-9a-f-]{36}\.jsonl$/.test(file)) continue;
       await this.loadHistory(file.slice(0, -6));
+    }
+    for (const id of this.states.keys()) {
+      try {
+        await clearChapterCheckpoints(this.directory, id, true);
+      } catch (error) {
+        this.diagnostic('session.history_load_failed', { sessionRef: id, reason: classified(error) });
+      }
     }
   }
   private async loadHistory(id: string) {
@@ -384,6 +405,35 @@ export class RunManager {
     let stagedEdit: { plan: EditPlan; basis: EditBasis } | undefined;
     let authorLine: number | undefined;
     const cancel = new AbortController();
+    const chapterDrafts = view.session.bookId
+      ? chapterCheckpoints(this.directory, id, view.session.bookId, cancel.signal)
+      : undefined;
+    const publishedDrafts = new Map<
+      string,
+      { chapterId: string; mode: DraftMode; revision: string; whole?: boolean }
+    >();
+    const clearPublishedDrafts = async (receipt?: ToolReceipt) => {
+      for (const [key, draft] of publishedDrafts) {
+        if (
+          receipt &&
+          (!draft.whole ||
+            !receipt.commits.some(
+              ({ type, id, operation, revision }) =>
+                type === 'chapter' &&
+                id === draft.chapterId &&
+                operation === 'write' &&
+                revision === draft.revision,
+            ))
+        )
+          continue;
+        try {
+          await chapterDrafts?.remove(draft.chapterId, draft.mode);
+          publishedDrafts.delete(key);
+        } catch {
+          // The publish intent remains usable if cleanup fails.
+        }
+      }
+    };
     const pushLine = async (line: ChatLine) => {
       const firstTitle =
         line.role === 'user' && !view.messages.some((m) => m.role === 'user' && m.text.trim())
@@ -419,6 +469,11 @@ export class RunManager {
           signal: cancel.signal,
           session: structuredClone(view.session),
           authorLine,
+          chapterDrafts,
+          chapterDraftPublished: (chapterId, mode, revision, whole) => {
+            if (chapterDrafts)
+              publishedDrafts.set(`${chapterId}/${mode}`, { chapterId, mode, revision, whole });
+          },
           continuation,
           previousLocalWork,
           bookEdit: structuredClone(this.bookEdits.get(id)),
@@ -467,6 +522,7 @@ export class RunManager {
               });
             await this.append(view, { toolReceipt: receipt });
             this.rememberReceipt(id, receipt);
+            await clearPublishedDrafts(receipt);
           },
           saveNovelTask: async (value) => {
             cancel.signal.throwIfAborted();
@@ -557,6 +613,7 @@ export class RunManager {
             view.messages.push(line);
             this.bookEdits.set(id, { proposal, commits: [] });
           } else await this.append(view, { run: { ...run } });
+          if (run.status === 'completed') await clearPublishedDrafts();
         } catch {
           run.status = 'failed';
           run.error = '无法保存会话状态';
@@ -612,6 +669,8 @@ export class RunManager {
       await this.stop(id, report);
       await this.updateHistory(id, async () => {
         await this.removal?.clearReviews(id);
+        await this.removal?.clearArtifacts?.(id);
+        await clearChapterCheckpoints(this.directory, id);
         await unlink(this.historyPath(id)).catch((error: NodeJS.ErrnoException) => {
           if (error.code !== 'ENOENT') throw error;
         });

@@ -15,7 +15,7 @@ import type { WorkspaceService } from '../workspace.js';
 import type { ModelProvider, Turn } from './model.js';
 import { inputEstimate, planModelBudget } from './context-budget.js';
 import { object, ToolFailure } from './loop.js';
-import { classified } from '../diagnostics/trace.js';
+import { ProviderOutputLimit } from './provider.js';
 import {
   prepareWritingDispatch,
   reportWritingBlock,
@@ -499,83 +499,118 @@ export async function generateStoryAssets(
         },
       );
   }
-  const spanId = randomUUID();
   const trace = diagnosticScope(ctx.diagnostic ?? noDiagnostic, {
     workspaceRef: bookId,
-    spanId,
     lane: 'asset',
   });
   const scope = { kind: input.kind, action: input.action };
-  const compiled = (() => {
+  const result = new Map<string, Candidate>();
+  const sources = new Map<string, DocRef & { revision: string }>();
+  const blocked: DocRef[] = [];
+  async function generate(batch: Target[], originalSpanId?: string, compact = false): Promise<void> {
+    ctx.signal.throwIfAborted();
+    const spanId = randomUUID();
+    const requestTrace = diagnosticScope(trace, { spanId });
+    let compiled: ReturnType<typeof buildWritingRequest>;
     try {
-      return buildWritingRequest(model, scope, intent, assetContext(documents, targets, intent), {
+      compiled = buildWritingRequest(model, scope, intent, assetContext(documents, batch, intent), {
         budgetPurpose: 'long-writing',
+        correction: compact
+          ? '只为当前一项目标给出紧凑说明。保留作者要求的事实、关系、必需段落和已有资料中的适用限制；用简洁句子表达，省去重复的交代和示例。'
+          : undefined,
       });
     } catch (error) {
-      if (error instanceof WritingContextFailure) reportWritingBlock(trace, scope, error);
+      if (error instanceof WritingContextFailure) reportWritingBlock(requestTrace, scope, error);
       throw error;
     }
-  })();
-  ctx.signal.throwIfAborted();
-  const onDispatch = prepareWritingDispatch(trace, scope, compiled, spanId);
-  const output = await model
-    .turn({
-      ...compiled.request,
-      signal: ctx.signal,
-      diagnostic: trace,
-      spanId,
-      onDispatch,
-      onText() {},
-    })
-    .catch((error: unknown) => {
-      if (classified(error, ctx.signal) !== 'output_limit') throw error;
-      reportWritingOutputLimit(trace, scope, refs.length);
-      const suggestedBatchSize = Math.max(1, Math.floor(targets.length / 2));
-      throw new ToolFailure(
-        'output_limit',
-        targets.length > 1
-          ? `这批说明触及输出上限，未保存。只重试未提交 ID，改成每批 ${suggestedBatchSize} 项，不重放整批。`
-          : '这份说明触及输出上限，未保存。请缩短安排或报告缺项；不要重放同一请求。',
-        { refs, suggestedBatchSize },
-      );
-    });
-  ctx.signal.throwIfAborted();
-  if (output.calls.length !== 1 || output.calls[0].name !== assetResultTool.name)
-    throw new ToolFailure('invalid_call', '模型未返回唯一的说明候选批次。');
-  const result = (() => {
+    const onDispatch = prepareWritingDispatch(requestTrace, scope, compiled, spanId);
+    let output: Awaited<ReturnType<ModelProvider['turn']>>;
     try {
-      const result = candidatesFrom(output.calls[0].args, targets, input.kind);
-      // Validate the exact source parts the writer uses, before committing any candidate in this batch.
-      const futureClues = [
-        ...documents.filter(
-          (doc) => doc.type === 'clue' && !(input.kind === 'clue' && result.has(doc.id)),
-        ),
-        ...targets
-          .filter((target) => target.type === 'clue')
-          .map((target) => ({ ...target, body: result.get(target.id)!.body, revision: '' })),
-      ];
-      const beforePayoff = storyVisibility(futureClues, []);
-      for (const target of targets) {
-        const candidate = result.get(target.id)!;
-        const part = target.type === 'subject' ? 'stable' : 'visible';
-        const usable = beforePayoff.visible(storyPart(candidate.body, part, true)!.text);
-        if (!hasStoryDescription(usable)) {
-          const ref = { type: target.type, id: target.id };
-          throw new WritingContextFailure(
-            'context_required',
-            `${docKey(ref)} 在保密事实之外缺少可用说明。`,
-            [ref],
-            [{ kind: 'no_visible_evidence', ref, part }],
-          );
-        }
-      }
-      return result;
+      output = await model.turn({
+        ...compiled.request,
+        signal: ctx.signal,
+        diagnostic: requestTrace,
+        spanId,
+        onDispatch(actualSpanId) {
+          onDispatch(actualSpanId);
+          if (originalSpanId)
+            requestTrace('model.output_limit_recovery', {
+              spanId: actualSpanId,
+              originalSpanId,
+              recovery: 'dispatched',
+              reason: 'output_limit',
+            });
+        },
+        onText() {},
+      });
     } catch (error) {
-      if (error instanceof WritingContextFailure) reportWritingBlock(trace, scope, error, 'candidate');
-      throw error;
+      ctx.signal.throwIfAborted();
+      if (!(error instanceof ProviderOutputLimit)) throw error;
+      reportWritingOutputLimit(requestTrace, scope, batch.length);
+      const splitAt = Math.floor(batch.length / 2);
+      if (splitAt || !compact) {
+        requestTrace('model.output_limit_recovery', { recovery: 'split', reason: 'output_limit' });
+        if (splitAt) {
+          await generate(batch.slice(0, splitAt), spanId);
+          await generate(batch.slice(splitAt), spanId);
+        } else {
+          await generate(batch, spanId, true);
+        }
+        return;
+      }
+      requestTrace('model.output_limit_recovery', {
+        recovery: 'no_safe_step',
+        reason: 'output_limit',
+      });
+      blocked.push(...batch.map(({ type, id }) => ({ type, id })));
+      return;
     }
-  })();
-  const changes = targets.map((target) => {
+    ctx.signal.throwIfAborted();
+    if (output.calls.length !== 1 || output.calls[0].name !== assetResultTool.name)
+      throw new ToolFailure('invalid_call', '模型未返回唯一的说明候选批次。');
+    for (const [id, candidate] of candidatesFrom(output.calls[0].args, batch, input.kind))
+      result.set(id, candidate);
+    for (const source of writingSources(compiled.included)) sources.set(docKey(source), source);
+  }
+  await generate(targets);
+  const unresolved = (committed: DocRef[]) =>
+    new ToolFailure('output_limit', '仍有单项紧凑说明触及输出上限。', {
+      refs: blocked,
+      committed,
+      suggestedBatchSize: 1,
+    });
+  if (!result.size) throw unresolved([]);
+  const completed = targets.filter(({ id }) => result.has(id));
+  try {
+    // Validate the exact source parts used by the writer before committing any candidate.
+    const futureClues = [
+      ...documents.filter(
+        (doc) => doc.type === 'clue' && !(input.kind === 'clue' && result.has(doc.id)),
+      ),
+      ...completed
+        .filter((target) => target.type === 'clue')
+        .map((target) => ({ ...target, body: result.get(target.id)!.body, revision: '' })),
+    ];
+    const beforePayoff = storyVisibility(futureClues, []);
+    for (const target of completed) {
+      const candidate = result.get(target.id)!;
+      const part = target.type === 'subject' ? 'stable' : 'visible';
+      const usable = beforePayoff.visible(storyPart(candidate.body, part, true)!.text);
+      if (!hasStoryDescription(usable)) {
+        const ref = { type: target.type, id: target.id };
+        throw new WritingContextFailure(
+          'context_required',
+          `${docKey(ref)} 在保密事实之外缺少可用说明。`,
+          [ref],
+          [{ kind: 'no_visible_evidence', ref, part }],
+        );
+      }
+    }
+  } catch (error) {
+    if (error instanceof WritingContextFailure) reportWritingBlock(trace, scope, error, 'candidate');
+    throw error;
+  }
+  const changes = completed.map((target) => {
     let body = result.get(target.id)!.body;
     const present = new Set(storyLinks(body).map(({ ref }) => docKey(ref)));
     const requiredLinks = (target.relatedSubjects ?? []).filter((doc) => !present.has(docKey(doc)));
@@ -615,7 +650,7 @@ export async function generateStoryAssets(
           authorScope: intent.author,
           proposed: changes.map((change, i) => ({
             id: change.id,
-            previous: targets[i].existing?.body,
+            previous: completed[i].existing?.body,
             candidate: change.body,
           })),
         }),
@@ -649,13 +684,14 @@ export async function generateStoryAssets(
     bookId,
     changes,
     ctx.signal,
-    writingSources(compiled.included),
+    [...sources.values()],
     trace,
     false,
     undefined,
     { origin: reviewOrigin(ctx, bookId) },
   );
   if (report.error) throw new ToolFailure(report.reason ?? 'unknown', report.error, report);
+  if (blocked.length) throw unresolved(report.committed);
   return {
     assets: changes.map((change) => ({
       type: change.type,

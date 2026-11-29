@@ -201,6 +201,114 @@ test('a supplied count cannot be silently reduced at initial registration', asyn
   assert.equal(result.status, 'failed');
 });
 
+test('a frozen 1,000-chapter goal can resume page registration without returning the whole target', async (t) => {
+  let f = await fixture(t, 3);
+  const ids = [...chapterIds, ...Array.from({ length: 997 }, (_, i) => `chapter-${i + 4}`)];
+  const page = (offset: number, chapterIds = ids.slice(offset, offset + 64)) =>
+    tool(`register-at-${offset}`, 'book_get_context', {
+      novelGoal: { action: 'register', chapterOffset: offset, chapterIds },
+    });
+  const interrupted = await run(f, '写完这本 1000 章的完整小说，沿用现有三章', [
+    enroll(f.id, 1000),
+    activate,
+    () => page(0),
+    ({ history }) => {
+      assert.match(JSON.stringify(history.at(-1)), /"nextRegistrationOffset":64/);
+      return page(64, ['ONE']);
+    },
+    ({ history }) => {
+      assert.match(JSON.stringify(history.at(-1)), /novel_goal_conflict/);
+      return text('请保留登记进度。');
+    },
+  ]);
+  assert.equal(interrupted.status, 'failed');
+  f = await reboot(f);
+  const resumed = await run(f, '接着完成刚才那本 1000 章小说', [
+    enroll(f.id, 'resume'),
+    activate,
+    () => resume(false),
+    ({ history }) => {
+      const last = history.at(-1);
+      assert.equal(last?.role, 'tool');
+      assert.match(JSON.stringify(last), /"nextRegistrationOffset":64/);
+      return page(64);
+    },
+    ...Array.from({ length: 14 }, (_, i) => () => page((i + 2) * 64)),
+    () =>
+      tool('last-goal-page', 'book_get_context', {
+        novelGoal: { action: 'check', offset: 995, limit: 8 },
+      }),
+    ({ history }) => {
+      const last = history.at(-1);
+      assert.ok(last?.role === 'tool' && last.result.ok);
+      const result = last.result.value as Record<string, unknown>;
+      assert.deepEqual(result.chapterIds, ids.slice(995));
+      assert.deepEqual(result.missingChapters, ids.slice(995));
+      assert.equal(result.registeredChapters, 1000);
+      assert.equal(result.registrationPending, false);
+      assert.equal(result.firstUnwritten, 'chapter-4');
+      assert.equal(result.complete, false);
+      return text('已核对目标，正文尚未完成。');
+    },
+  ]);
+  assert.equal(resumed.status, 'failed');
+  assert.match(resumed.error ?? '', /整书未完成/);
+  assert.equal(resumed.progress?.total, 1000);
+});
+
+test('a paged whole-book goal can save outline sections and draft a current catalog page', async (t) => {
+  const f = await fixture(t, 3);
+  const ids = [...chapterIds, ...Array.from({ length: 97 }, (_, i) => `chapter-${i + 4}`)];
+  const outline = { type: 'outline' as const, id: 'outline' };
+  const before = await f.workspace.readDocument(f.id, outline);
+  const addition = '## 第四章 海上的门\n\n信中的说法在港口得到印证。';
+  const append = (id: string) =>
+    tool(id, 'book_apply_changes', { operations: [{ ...outline, action: 'update', append: addition }] });
+  const create = (id: string, order: number) =>
+    tool(`create-${id}`, 'book_apply_changes', {
+      operations: [{ type: 'chapter', action: 'create', id, fields: { title: id, order } }],
+    });
+  const result = await run(f, '把已有故事补成 100 章完整小说', [
+    enroll(f.id, 100),
+    activate,
+    () =>
+      tool('goals-0', 'book_get_context', {
+        novelGoal: { action: 'register', chapterOffset: 0, chapterIds: ids.slice(0, 64) },
+      }),
+    () =>
+      tool('goals-64', 'book_get_context', {
+        novelGoal: { action: 'register', chapterOffset: 64, chapterIds: ids.slice(64) },
+      }),
+    () =>
+      tool('outline-range', 'book_get_context', { type: 'outline', documentId: 'outline', length: 6 }),
+    () => append('append-outline'),
+    ({ history }) => {
+      assert.match(JSON.stringify(history.at(-1)), /"committed":\[\{"type":"outline"/);
+      return append('duplicate-append');
+    },
+    ({ history }) => {
+      assert.match(JSON.stringify(history.at(-1)), /"committed":\[\]/);
+      return create('chapter-5', 2);
+    },
+    ({ history }) => {
+      assert.match(JSON.stringify(history.at(-1)), /novel_goal_conflict/);
+      return create('chapter-4', 4);
+    },
+    () =>
+      tool('draft-partial-catalog', 'book_generate_chapter', { chapterId: 'chapter-4', mode: 'draft' }),
+    () => text('她打开了港口的门，向守夜人出示来信。'),
+    () => text('第四章已保存，其余目录和正文待办。'),
+  ]);
+  assert.equal(result.status, 'failed');
+  assert.equal(result.progress?.done, 4);
+  assert.equal((await f.workspace.readDocument(f.id, outline)).body, `${before.body}\n\n${addition}`);
+  await assert.rejects(f.workspace.readDocument(f.id, { type: 'chapter', id: 'chapter-5' }));
+  assert.match(
+    (await f.workspace.readDocument(f.id, { type: 'chapter', id: 'chapter-4' })).body,
+    /守夜人/,
+  );
+});
+
 test('already saved chapters are reused and only the next empty chapter is drafted', async (t) => {
   const f = await fixture(t, 2);
   const generate = (id: string) =>
@@ -291,7 +399,7 @@ test('a truncated first whole-book action recovers the full goal and writes only
   assert.equal(scripted.length, 0);
   assert.deepEqual(
     wires.map((w) => w.max_tokens),
-    [8192, 8192, 65536, 65536, 65536, 65536],
+    [8_192, 8_192, 65_536, 65_536, 4_096, 4_096],
   );
   assert.match(JSON.stringify(wires[3].messages), /generate-novel/);
   assert.match(wires[3].system, /novelGoal.register/);
@@ -417,7 +525,7 @@ test('resuming cannot silently recreate a chapter that disappeared from the save
   assert.equal(journal.split(/\r?\n/).filter((line) => line.includes('"novelTask":')).length, 1);
 });
 
-test('a registered chapter goal uses the same model round limit', async (t) => {
+test('the next whole-book window stops when the same index cannot advance it', async (t) => {
   const f = await fixture(t, 2);
   let repeatedRounds = 0;
   const repeat = (i: number) => () => {
@@ -428,12 +536,12 @@ test('a registered chapter goal uses the same model round limit', async (t) => {
     enroll(f.id),
     activate,
     () => goal('register', chapterIds),
-    ...Array.from({ length: defaultRoundLimit - 3 }, (_, i) => repeat(i)),
+    ...Array.from({ length: 2 * defaultRoundLimit - 3 }, (_, i) => repeat(i)),
     () => {
-      throw new Error('must not exceed the shared round limit');
+      throw new Error('must not open another window without new progress');
     },
   ]);
-  assert.equal(repeatedRounds + 3, defaultRoundLimit);
+  assert.equal(repeatedRounds + 3, 2 * defaultRoundLimit);
   assert.equal(result.status, 'failed');
   assert.match(result.error ?? '', /往返上限/);
 });

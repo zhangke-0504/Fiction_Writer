@@ -4,7 +4,9 @@ import { docKey, isId } from '../documents.js';
 import { chapterAssetRequirements } from './chapter-context.js';
 import { clueAnchors, hasStoryDescription } from './story-notes.js';
 
-export const maxGoalChapters = 80;
+export const maxGoalChapters = 10_000;
+export const goalChapterPageSize = 64;
+export const legacyGoalChapterLimit = 80;
 export const maxGoalAssets = 2048;
 export type GoalAsset = DocRef & { type: 'subject' | 'clue' };
 export function validGoalAssets(input: unknown): input is GoalAsset[] {
@@ -32,6 +34,7 @@ export const sameChapterIds = (a: readonly string[], b: readonly string[]) =>
 /** Session history stores references to user messages, never another copy of creative instructions. */
 export interface NovelTaskState {
   chapterIds: string[];
+  expectedChapters?: number;
   originalLine: number;
   amendmentLine?: number;
   knownCatalog: string[];
@@ -39,6 +42,10 @@ export interface NovelTaskState {
   requiredAssets?: GoalAsset[];
   failedChapterId?: string;
 }
+export const goalChapterCount = (task: NovelTaskState) =>
+  task.expectedChapters ?? task.chapterIds.length;
+export const pendingChapterRegistration = (task: NovelTaskState) =>
+  task.chapterIds.length < goalChapterCount(task);
 export interface NovelContinuation {
   task: NovelTaskState;
   originalDirection: string;
@@ -48,12 +55,19 @@ export function readNovelTask(input: unknown, messages: ChatLine[]): NovelTaskSt
   if (!input || typeof input !== 'object') return undefined;
   const task = input as NovelTaskState;
   const userLine = (i: number) => Number.isSafeInteger(i) && i >= 0 && messages[i]?.role === 'user';
+  const registered = Array.isArray(task.chapterIds) ? new Set(task.chapterIds) : undefined;
   if (
     !validChapterIds(task.chapterIds) ||
+    (task.expectedChapters !== undefined &&
+      (!Number.isSafeInteger(task.expectedChapters) ||
+        task.expectedChapters < task.chapterIds.length ||
+        task.expectedChapters > maxGoalChapters)) ||
     !userLine(task.originalLine) ||
     (task.amendmentLine !== undefined && !userLine(task.amendmentLine)) ||
     !Array.isArray(task.knownCatalog) ||
-    !task.knownCatalog.every((id) => task.chapterIds.includes(id)) ||
+    !task.knownCatalog.every((id) =>
+      pendingChapterRegistration(task) ? isId(id) : registered?.has(id),
+    ) ||
     !Array.isArray(task.pendingReferences) ||
     !task.pendingReferences.every((key) => {
       if (typeof key !== 'string') return false;
@@ -66,6 +80,7 @@ export function readNovelTask(input: unknown, messages: ChatLine[]): NovelTaskSt
     return undefined;
   return {
     chapterIds: [...task.chapterIds],
+    ...(task.expectedChapters !== undefined && { expectedChapters: task.expectedChapters }),
     originalLine: task.originalLine,
     amendmentLine: task.amendmentLine,
     knownCatalog: [...new Set(task.knownCatalog)],
@@ -92,16 +107,18 @@ export function inspectNovelGoal(
 ) {
   const chapters = documents.filter((doc) => doc.type === 'chapter');
   const byId = new Map(chapters.map((doc) => [doc.id, doc]));
+  const targetIds = new Set(chapterIds);
+  const targetedChapters = chapters.filter(({ id }) => targetIds.has(id));
   const existing = chapterIds.filter((id) => byId.has(id));
   const missingChapters = chapterIds.filter((id) => !byId.has(id));
-  const unexpectedChapters = chapters.filter((doc) => !chapterIds.includes(doc.id)).map((doc) => doc.id);
+  const unexpectedChapters = chapters.filter((doc) => !targetIds.has(doc.id)).map((doc) => doc.id);
   const removedFromCatalog = knownCatalog.filter((id) => !byId.has(id));
   const catalogConflict =
     unexpectedChapters.length > 0 ||
     removedFromCatalog.length > 0 ||
     !sameChapterIds(
       existing,
-      chapters.filter((doc) => chapterIds.includes(doc.id)).map((doc) => doc.id),
+      targetedChapters.map((doc) => doc.id),
     ) ||
     new Set(chapters.map((doc) => doc.fields.order)).size !== chapters.length;
   const firstUnwritten = chapterIds.find((id) => !byId.get(id)?.body.trim());
@@ -111,7 +128,7 @@ export function inspectNovelGoal(
   const documentMap = new Map(documents.map((doc) => [docKey(doc), doc]));
   const targeted = new Map<string, DocRef>(requiredAssets.map((row) => [docKey(row), row]));
   const requirements = chapterAssetRequirements(documents);
-  for (const chapter of chapters.filter((doc) => chapterIds.includes(doc.id)))
+  for (const chapter of targetedChapters)
     for (const row of requirements(chapter)) targeted.set(docKey(row), row);
   // Existing linked subjects stay part of any explicitly requested clue, even if the note is still empty.
   for (const ref of targeted.values()) {
@@ -126,8 +143,8 @@ export function inspectNovelGoal(
       hasStoryDescription(doc.body) &&
       !!setup &&
       !!payoff &&
-      chapterIds.includes(setup.id) &&
-      chapterIds.includes(payoff.id) &&
+      targetIds.has(setup.id) &&
+      targetIds.has(payoff.id) &&
       (setup.fields.order ?? 0) <= (payoff.fields.order ?? 0) &&
       (doc.fields.subjectIds ?? []).every((id) =>
         hasStoryDescription(documentMap.get(`subject/${id}`)?.body ?? ''),

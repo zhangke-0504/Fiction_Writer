@@ -6,6 +6,16 @@ import type {
 } from '../../shared/contracts.js';
 
 const deepseekOrigin = 'https://api.deepseek.com';
+const zhipuChatBase = 'https://open.bigmodel.cn/api/paas/v4';
+const zhipuCodingChatBase = 'https://open.bigmodel.cn/api/coding/paas/v4';
+const documentedZhipuChatModels = new Set([
+  'glm-5.2',
+  'glm-5.3',
+  'glm-5.3-flash',
+  'glm-5.3-flashx',
+  'glm-5.3-flashx-legal',
+]);
+const documentedZhipuCodingChatModels = new Set(['glm-5.4', 'glm-5.3-flash']);
 const capabilityIssues = ['not_supported', 'unavailable', 'auth', 'timeout', 'invalid', 'model_missing'];
 const validTokenLimit = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
@@ -15,6 +25,26 @@ export function isOfficialDeepSeek(profile: Pick<ModelProfile, 'baseUrl' | 'prot
   return (profile.protocol === 'messages' ? ['/anthropic', '/anthropic/v1'] : ['', '/v1']).some(
     (path) => base === deepseekOrigin + path,
   );
+}
+
+export function isOfficialZhipuChat(profile: ModelProfile): boolean {
+  return (
+    profile.providerId === 'zhipu' && profile.protocol === 'chat' && profile.baseUrl === zhipuChatBase
+  );
+}
+
+function documentedZhipuCapabilities(
+  profile: ModelProfile,
+  issue: CapabilityIssue = 'not_supported',
+): ModelCapabilities | undefined {
+  if (profile.providerId !== 'zhipu' || profile.protocol !== 'chat') return;
+  if (
+    (profile.baseUrl === zhipuChatBase && documentedZhipuChatModels.has(profile.model)) ||
+    (profile.baseUrl === zhipuCodingChatBase && documentedZhipuCodingChatModels.has(profile.model))
+  ) {
+    // The published context is 1M. Use the conservative decimal value for planning.
+    return { contextWindow: 1_000_000, maxOutputTokens: 131_072, source: 'provider-fallback', issue };
+  }
 }
 
 function canonicalDeepSeekModel(profile: ModelProfile) {
@@ -64,6 +94,8 @@ export function fallbackCapabilities(
   profile: ModelProfile,
   issue: CapabilityIssue = 'not_supported',
 ): ModelCapabilities {
+  const documented = documentedZhipuCapabilities(profile, issue);
+  if (documented) return documented;
   const known = adapterFor(profile)?.fallback(profile);
   return known ? { ...known, source: 'provider-fallback', issue } : { ...genericCapabilities, issue };
 }
@@ -79,6 +111,8 @@ function validLimits(contextWindow: unknown, maxOutputTokens: unknown, maxInputT
 }
 
 export function savedCapabilities(profile: ModelProfile): ModelCapabilities {
+  const documented = documentedZhipuCapabilities(profile);
+  if (documented) return documented;
   const c = profile.capabilities;
   if (
     c &&

@@ -2,6 +2,7 @@ import { collectDiagnostics } from './diagnostic-fixture.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile, mkdir, rm } from 'node:fs/promises';
+import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WorkspaceError, WorkspaceService } from '../electron/workspace.js';
@@ -59,6 +60,39 @@ test('stable ids survive edits and revision conflicts refuse writes', async () =
   });
   assert.equal(Object.hasOwn(JSON.parse(JSON.stringify(conflict)), 'errorFeedback'), false);
   assert.equal((await service.readDocument(id, subject)).fields.name, '新主角');
+});
+test('indexed inventory reuses unchanged Markdown and refreshes external edits and removals', async (t) => {
+  const { root, service } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { id } = await service.createBook({ title: 'A', summary: 'S' });
+  const chapter = { type: 'chapter' as const, id: 'one' };
+  await service.writeChanges(id, [
+    { ...chapter, expect: null, fields: { title: 'One', order: 1 }, body: 'start' },
+  ]);
+  const path = join(service.bookRoot(id), 'chapters', 'one.md');
+  let reads = 0;
+  const read = fs.readFile;
+  t.mock.method(fs, 'readFile', (...args: Parameters<typeof read>) => {
+    if (args[0] === path) reads++;
+    return read(...args);
+  });
+  const first = (await service.readIndexed(id)).documents.find((doc) => doc.type === 'chapter')!;
+  assert.equal(first.body, 'start');
+  first.fields.order = 999;
+  const before = (await service.readAll(id)).documents.find((doc) => doc.type === 'chapter')!;
+  assert.equal(before.fields.order, 1);
+  assert.equal(reads, 1);
+  const file = (await read(path, 'utf8')).replace('start', 'other');
+  await writeFile(path, file);
+  const after = (await service.readIndexed(id)).documents.find((doc) => doc.type === 'chapter')!;
+  assert.equal(after.body, 'other');
+  assert.notEqual(after.revision, before.revision);
+  assert.equal(reads, 2);
+  await rm(path);
+  assert.equal(
+    (await service.readIndexed(id)).documents.some((doc) => doc.type === 'chapter'),
+    false,
+  );
 });
 test('deleting a chapter clears explicit references but keeps the clue', async () => {
   const { service } = await setup();

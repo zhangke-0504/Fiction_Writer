@@ -16,6 +16,7 @@ const uuid = regexp(requestIdPattern);
 const revision = regexp(/^[a-f0-9]{8,64}$/);
 const version = regexp(/^\d{1,4}\.\d{1,4}\.\d{1,4}(?:-(?:dev|alpha|beta|rc)(?:\.\d{1,5})?)?$/);
 const count: Rule = (v) => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : undefined);
+const streamCount: Rule = (v) => (typeof v === 'number' && v <= 65_535 ? count(v) : undefined);
 const sequence: Rule = (v) =>
   typeof v === 'number' && Number.isSafeInteger(v) && v > 0 ? v : undefined;
 const duration: Rule = (v) =>
@@ -81,6 +82,8 @@ const reason = one(
   'malformed_stream',
   'incomplete_stream',
   'output_limit',
+  'insertion_size_limit',
+  'writing_size_limit',
   'rewrite_not_authorized',
   'insert_not_authorized',
   'insertion_quality',
@@ -101,6 +104,7 @@ const reason = one(
   'novel_incomplete',
   'book_edit_incomplete',
   'provider_error',
+  'quota_exhausted',
   'unknown_tool',
   'invalid_json',
   'batch_invalid',
@@ -167,6 +171,7 @@ const tool = one(
   'delete_file',
   'run_command',
   'book_get_context',
+  'book_read_writing_artifact',
   'book_search_text',
   'book_propose_edits',
   'book_apply_changes',
@@ -183,6 +188,7 @@ const tool = one(
   'web_search',
   'web_fetch',
   'book_task_scope',
+  'check_book_scope',
   'start_task',
   'wait_tasks',
   'task_report',
@@ -211,6 +217,7 @@ const applied = {
   workerId: uuid,
 };
 const action = one('draft', 'append', 'replace', 'insert');
+const timeoutPhase = one('headers', 'first_payload', 'idle', 'total');
 const docType = one('book', 'outline', 'subject', 'clue', 'chapter');
 const writingTask = {
   writingTask: one('chapter', 'subject', 'clue'),
@@ -293,11 +300,46 @@ const core: Schema = {
   chapterIndex: count,
   changeId: uuid,
   turn: count,
+  window: sequence,
   callId: uuid,
   taskId: uuid,
   lane,
 };
 const final: Schema = { outcome, reason, elapsedMs: duration };
+const scopeStages = ['workspace', 'precheck', 'verification', 'registration'] as const;
+const scopeDecisions = [
+  'workspace_read_failed',
+  'binding_invalid',
+  'candidate_invalid',
+  'book_mismatch',
+  'resume_goal_unavailable',
+  'target_missing',
+  'checkpoint_missing',
+  'placement_invalid',
+  'evidence_conflict',
+  'asset_route_rejected',
+  'quote_too_short',
+  'quote_no_match',
+  'quote_ambiguous',
+  'reference_too_long',
+  'verification_budget',
+  'verifier_denied',
+  'verdict_invalid',
+  'verifier_failed',
+  'timeout',
+  'cancelled',
+  'registered',
+  'unexpected_failure',
+] as const;
+const scopeReferenceHistories = [
+  'recent_assistant',
+  'original_author',
+  'original_author_then_recent_assistant',
+] as const;
+export type ScopeStage = (typeof scopeStages)[number];
+export type ScopeDecision = (typeof scopeDecisions)[number];
+export type ScopeReferenceHistory = (typeof scopeReferenceHistories)[number];
+export const scopeEligibleLinesLimit = 256;
 const bookEvent: Schema = {
   journalSeq: count,
   revision,
@@ -434,13 +476,25 @@ const diag = new Map<string, Definition>(
       toolCount: count,
     }),
     'model.budget_dispatched': worker({
-      purpose: one('standard', 'long-writing', 'probe', 'compaction', 'readback', 'inline-completion'),
+      purpose: one(
+        'standard',
+        'control-recovery',
+        'scoped-recovery',
+        'scope-verification',
+        'long-writing',
+        'chapter-writing',
+        'probe',
+        'compaction',
+        'readback',
+        'inline-completion',
+      ),
       budgetBasis: one('first-whole-skill', 'active-whole-skill'),
       capabilitySource: one('provider', 'provider-fallback', 'generic-fallback'),
       contextWindow: sequence,
       maxOutputTokens: sequence,
       estimatedInput: count,
       maxTokens: sequence,
+      effort: one('low', 'medium', 'high', 'default'),
     }),
     'probe.finished': worker({ ...final, step: one('connection', 'tools') }),
     'model.http': worker({ httpStatus, elapsedMs: duration }),
@@ -462,7 +516,9 @@ const diag = new Map<string, Definition>(
     ),
     'model.arguments_retry': worker({ reason }, 'warn'),
     'model.output_limit_recovery': worker({
+      recoveryStage: one('pre_scope', 'before_guide', 'scoped_step'),
       recovery: one(
+        'evaluated',
         'dispatched',
         'advanced',
         'completed',
@@ -475,7 +531,24 @@ const diag = new Map<string, Definition>(
         'cancelled',
         'invalid_step',
         'no_progress',
+        'split',
+        'blocked',
       ),
+      reason,
+      maxTokens: sequence,
+      originalMaxTokens: sequence,
+    }),
+    'writing.checkpoint': worker({
+      action: one('saved', 'reused', 'invalidated', 'prepared', 'satisfied', 'published'),
+      unitId: uuid,
+      itemCount: count,
+      revision,
+      expectedRevision: revision,
+      reason,
+    }),
+    'writing.task_resume': worker({
+      outcome: one('reused', 'invalidated', 'missing'),
+      priorRunId: uuid,
       reason,
     }),
     'writing.edit.scope': worker({
@@ -552,13 +625,35 @@ const diag = new Map<string, Definition>(
     ),
     'model.finished': worker({
       ...final,
+      protocol: one('chat', 'responses', 'messages'),
       httpStatus,
       textLength: count,
       toolCount: count,
       providerStop: one('output_limit'),
+      timeoutPhase,
+      headersMs: duration,
+      firstEventMs: duration,
+      firstPayloadMs: duration,
+      lastPayloadMs: duration,
+      payloadEvents: streamCount,
+      textDeltas: streamCount,
+      textChars: streamCount,
+      reasoningDeltas: streamCount,
+      argumentDeltas: streamCount,
+      stopSource: one(
+        'chat_length',
+        'messages_max_tokens',
+        'responses_max_output_tokens',
+        'responses_incomplete',
+        'responses_failed',
+        'responses_cancelled',
+        'provider_context_limit',
+      ),
     }),
     'loop.round.started': worker({}),
     'loop.round.finished': worker({ ...final, toolCount: count }),
+    'loop.window.started': worker({}),
+    'loop.window.finished': worker({ ...final, count }),
     'task.accepted': worker({ activeCount: count }, undefined, ['runId', 'taskId', 'callId']),
     'task.finished': worker(
       {
@@ -591,6 +686,21 @@ const diag = new Map<string, Definition>(
     'tool.started': worker({ tool }),
     'tool.discovery': worker({ count, outcome }),
     'writing.task_scope': worker({ count, outcome, reason }),
+    'writing.task_scope_result': worker(
+      {
+        stage: one(...scopeStages),
+        decision: one(...scopeDecisions),
+        quotePresent: bool,
+        quoteNonempty: bool,
+        referenceHistory: one(...scopeReferenceHistories),
+        eligibleLines: (value) =>
+          typeof value === 'number' && value <= scopeEligibleLinesLimit ? count(value) : undefined,
+        matchCount: (value) => (value === 0 || value === 1 || value === 2 ? value : undefined),
+        verificationSpanId: uuid,
+      },
+      undefined,
+      ['runId', 'turn', 'callId', 'spanId', 'stage', 'decision'],
+    ),
     'writing.task_result': worker({ count, done: count, outcome }),
     'tool.finished': worker({
       tool,
@@ -669,6 +779,13 @@ const diag = new Map<string, Definition>(
     }),
     'novel.chapter.reused': worker({ reason }),
     'chapter.retry': worker({ reason }),
+    'chapter.timeout_recovery': worker({
+      recovery: one('split', 'dispatched', 'blocked'),
+      reason,
+      timeoutPhase,
+      maxTokens: sequence,
+      originalMaxTokens: sequence,
+    }),
     'chapter.patch.review': worker({
       verdict: one('approved', 'denied', 'invalid_verdict', 'incomplete'),
       hasVisibleText: bool,

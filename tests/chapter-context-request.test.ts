@@ -3,12 +3,12 @@ import test from 'node:test';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import type { Change } from '../shared/contracts.js';
+import type { Change, Manuscript } from '../shared/contracts.js';
 import { WorkspaceService } from '../electron/workspace.js';
 import { Journal } from '../electron/journal.js';
 import { RunManager } from '../electron/agent/runs.js';
 import { draftChapter } from '../electron/agent/draft.js';
-import { chapterContext } from '../electron/agent/chapter-context.js';
+import { chapterAssetRequirements, chapterContext } from '../electron/agent/chapter-context.js';
 import { WritingContextFailure, writingIssueDetails } from '../electron/agent/writing-request.js';
 import type { ChapterPlan } from '../electron/agent/chapter-boundary.js';
 import type { Script } from '../electron/agent/scripted.js';
@@ -28,6 +28,56 @@ const chapter = (id: string, order: number, body: string): Change => ({
   expect: null,
   fields: { title: id, order },
   body,
+});
+
+test('outline lookup preserves source order and repeated markers while deduplicating beat references', () => {
+  const parts = ['before', 'opening', 'after', 'coda'].map((id) => `[${id}](subjects/${id}.md)`);
+  const body = [
+    '<!-- beat:B -->',
+    parts[0],
+    '<!-- chapter:target -->',
+    parts[1],
+    '## Unmarked section',
+    '[unrelated](subjects/unrelated.md)',
+    '<!-- beat:A -->',
+    '<!-- beat:A -->',
+    parts[2],
+    '<!-- chapter:target -->',
+    parts[3],
+    '<!-- chapter:other -->',
+    '[also unrelated](subjects/other.md)',
+  ].join('\n\n');
+  const outline: Manuscript = {
+    type: 'outline',
+    id: 'outline',
+    fields: {},
+    body,
+    revision: 'outline-revision',
+  };
+  const target: Manuscript = {
+    type: 'chapter',
+    id: 'target',
+    fields: { order: 1, beatIds: ['A', 'B', 'B'] },
+    body: '',
+    revision: 'chapter-revision',
+  };
+  const documents = [outline, target];
+  const selected = chapterContext(documents, target).blocks.filter(({ group }) => group === 'outline');
+  assert.deepEqual(
+    selected.map(({ sources }) => {
+      const source = sources?.[0];
+      assert.equal(source?.revision, outline.revision);
+      assert.ok(source.range);
+      return body.slice(...source.range);
+    }),
+    parts,
+  );
+  assert.deepEqual(chapterAssetRequirements(documents)(target), [
+    { type: 'subject', id: 'before' },
+    { type: 'subject', id: 'opening' },
+    { type: 'subject', id: 'after' },
+    { type: 'subject', id: 'coda' },
+  ]);
 });
 
 async function fixture(

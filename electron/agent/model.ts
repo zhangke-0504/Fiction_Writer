@@ -19,12 +19,29 @@ export interface AssistantTurn {
 export type Turn =
   { role: 'user'; text: string } | AssistantTurn | { role: 'tool'; id: string; result: ToolResult };
 export type BudgetPurpose =
-  'standard' | 'long-writing' | 'probe' | 'compaction' | 'readback' | 'inline-completion';
+  | 'standard'
+  | 'control-recovery'
+  | 'scoped-recovery'
+  | 'scope-verification'
+  | 'chapter-writing'
+  | 'long-writing'
+  | 'probe'
+  | 'compaction'
+  | 'readback'
+  | 'inline-completion';
 export interface ModelRequest {
   system: string;
   history: Turn[];
   tools: ToolSpec[];
   budgetPurpose?: BudgetPurpose;
+  /** Host-calculated allowance, capped again against the saved provider capabilities. */
+  outputTarget?: number;
+  /** Use bounded response and stream deadlines for a compact main-Agent recovery request. */
+  controlRecovery?: boolean;
+  /** Use the extended, phased stream deadlines for a long-form chapter draft. */
+  chapterDraftStream?: boolean;
+  /** Prefer supported low reasoning when selecting chapter evidence for a draft. */
+  chapterReadback?: boolean;
   budgetBasis?: 'first-whole-skill' | 'active-whole-skill';
   /** A prose-only subrequest may use the endpoint's documented direct generation option. */
   directProse?: boolean;

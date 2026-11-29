@@ -5,8 +5,9 @@ import { docKey } from '../documents.js';
 import type { Manuscript } from '../../shared/contracts.js';
 import type { Guard } from '../workspace.js';
 import type { ChapterReadbackContext as Context } from './chapter-context.js';
-import type { ModelProvider, ToolSpec, Turn } from './model.js';
+import type { AssistantTurn, ModelProvider, ToolSpec, Turn } from './model.js';
 import { inputEstimate, planModelBudget } from './context-budget.js';
+import { ProviderOutputLimit } from './provider.js';
 import { callRef } from './tool-receipts.js';
 import type { RunContext } from './runs.js';
 import { noteExcerpt, type NoteExcerpt } from './story-notes.js';
@@ -52,6 +53,7 @@ export async function collectChapterReadbacks(
     end: number,
     focus?: [number, number],
   ) => NoteExcerpt | undefined = (doc, start, end) => noteExcerpt(doc.body, start, end),
+  wholeBook = false,
 ) {
   const readbacks: Readback[] = [];
   const guards = new Map<string, Guard>();
@@ -76,7 +78,8 @@ export async function collectChapterReadbacks(
     missing = 0,
     hits = 0,
     rejected = 0,
-    failure: string | undefined;
+    failure: string | undefined,
+    skipped: 'output_limit' | undefined;
   report('chapter.readback.started', { candidates: candidates.length });
   try {
     if (!candidates.length) return { readbacks, guards: [] };
@@ -104,16 +107,26 @@ export async function collectChapterReadbacks(
     // Optional readback can be skipped for a small endpoint rather than sending an oversized selection request.
     if (inputEstimate(system, history, [tool]) > planModelBudget(model, 'readback').inputTokens)
       return { readbacks, guards: [] };
-    const selection = await model.turn({
-      diagnostic: report,
-      spanId,
-      system,
-      history,
-      tools: [tool],
-      budgetPurpose: 'readback',
-      signal,
-      onText: () => {},
-    });
+    let selection: AssistantTurn;
+    try {
+      selection = await model.turn({
+        diagnostic: report,
+        spanId,
+        system,
+        history,
+        tools: [tool],
+        budgetPurpose: 'readback',
+        ...(wholeBook && { chapterReadback: true }),
+        signal,
+        onText: () => {},
+      });
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!wholeBook || !(error instanceof ProviderOutputLimit)) throw error;
+      // Required context is compiled before this optional selection. There is no valid batch to apply.
+      skipped = 'output_limit';
+      return { readbacks, guards: [] };
+    }
     signal.throwIfAborted();
     requested = selection.calls.length;
     for (const call of selection.calls.slice(0, MAX_READS)) {
@@ -227,7 +240,10 @@ export async function collectChapterReadbacks(
               : 'rejected';
     report('chapter.readback.finished', {
       outcome,
-      reason: failure ?? (!candidates.length ? 'no_source' : !requested ? 'not_requested' : undefined),
+      reason:
+        failure ??
+        skipped ??
+        (!candidates.length ? 'no_source' : !requested ? 'not_requested' : undefined),
       requested,
       hits,
       missing,
