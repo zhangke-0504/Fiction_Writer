@@ -1,0 +1,429 @@
+import { _electron as electron, expect, test, type Page } from '@playwright/test';
+import type { BookSummary, DocRef, Manuscript, RuntimeView, WriteReport } from '../../shared/contracts';
+import type {
+  EditReviewDecisionResult,
+  EditReviewDetail,
+  EditReviewSnapshot,
+} from '../../shared/edit-review';
+import { firstWindowInChinese } from './interface-language';
+
+const outline = { type: 'outline', id: 'outline' } as const;
+const chapter = { type: 'chapter', id: 'first-chapter' } as const;
+const subject = { type: 'subject', id: 'review-subject' } as const;
+const clue = { type: 'clue', id: 'review-clue' } as const;
+const title = '海图审阅夹具';
+const chapterBody = '船停在桅杆投下的影子里。';
+const middle = Array.from(
+  { length: 55 },
+  (_, index) => `第 ${index + 1} 段，港口的人开始收拾仓房。`,
+).join('\n\n');
+const outlineBody = `北面的灯塔仍旧熄灭。\n\n${middle}\n\n结尾，守夜人守着码头。`;
+const revisedOutline = outlineBody
+  .replace('灯塔仍旧熄灭', '灯塔重新点亮')
+  .replace('守夜人守着码头', '守夜人驶过港湾');
+
+const rpc = <T>(page: Page, method: string, args?: unknown) =>
+  page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
+const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
+const panel = (page: Page) => page.getByRole('region', { name: '已写入 · 待审' });
+const row = (page: Page, { type, id }: DocRef) =>
+  panel(page).locator(`[data-review-document="${type}/${id}"]`);
+const editor = (page: Page) => page.getByLabel('Markdown 编辑器', { exact: true });
+const navigation = (page: Page) => page.locator('.edit-review-navigation');
+const viewportActions = (page: Page) => page.locator('.edit-review-current-actions');
+
+async function launch(root: string) {
+  const app = await electron.launch({
+    args: ['.'],
+    env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root, FW_E2E_SHOW_WINDOW: '0' },
+  });
+  const page = await firstWindowInChinese(app);
+  await (await app.browserWindow(page)).evaluate((window) => window.setSize(1450, 850));
+  return { app, page };
+}
+
+async function seed(page: Page) {
+  const { id: bookId } = await rpc<BookSummary>(page, 'book.create', { title, summary: '海港的故事。' });
+  const initial = await rpc<Manuscript>(page, 'book.doc.read', { bookId, doc: outline });
+  const created = await rpc<WriteReport>(page, 'book.changes.write', {
+    bookId,
+    changes: [
+      { ...initial, expect: initial.revision, body: outlineBody },
+      { ...chapter, expect: null, fields: { title: '港湾', order: 1 }, body: chapterBody },
+    ],
+  });
+  expect(created.error).toBeUndefined();
+  return bookId;
+}
+
+async function openSession(page: Page) {
+  await button(page, title).click();
+  await button(page, 'AI').click();
+  await selectSession(page);
+}
+
+async function selectSession(page: Page) {
+  const history = button(page, 'Session 历史');
+  await expect(history).toBeEnabled();
+  if ((await history.getAttribute('aria-pressed')) !== 'true') await history.click();
+  await page.locator('.session-link').filter({ hasText: '测试章节续写' }).click();
+}
+
+test('review committed changes by hunk across files, preserve Keep on restart, and undo remaining edits', async ({}, info) => {
+  test.setTimeout(90_000);
+  const root = info.outputPath('app');
+  let { app, page } = await launch(root);
+  try {
+    const bookId = await seed(page);
+    const read = (doc: DocRef) => rpc<Manuscript>(page, 'book.doc.read', { bookId, doc });
+    const baseline = await read(chapter);
+    const { sessionId, runId } = await rpc<{ sessionId: string; runId: string }>(page, 'test.start', {
+      bookId,
+      chapterId: chapter.id,
+      addSubject: false,
+      reviewOutline: revisedOutline,
+    });
+    const scope = { bookId, sessionId, runId };
+    const snapshot = () => rpc<EditReviewSnapshot>(page, 'review.snapshot', scope);
+    const detail = () => rpc<EditReviewDetail>(page, 'review.detail', scope);
+    await expect
+      .poll(async () => (await snapshot()).runs[0])
+      .toMatchObject({ pending: 2, running: true });
+    await openSession(page);
+    await expect(row(page, outline)).toBeVisible();
+    await expect(row(page, chapter)).toHaveCount(0);
+    await button(page, '大纲').click();
+    const mode = (name: string) =>
+      page.getByRole('group', { name: 'Markdown 显示模式' }).getByRole('button', { name, exact: true });
+    await expect(editor(page)).toContainText('灯塔重新点亮');
+    await expect(page.getByRole('region', { name: 'Markdown 预览', exact: true })).toBeVisible();
+    const topUndo = () => viewportActions(page).getByRole('button', { name: '撤回', exact: true });
+    const lowerKeep = () => navigation(page).getByRole('button', { name: '保留导航选中的改动' });
+    await expect(topUndo()).toBeEnabled();
+    await expect(lowerKeep()).toBeEnabled();
+    await expect(panel(page).getByRole('button', { name: '全部保留' })).toBeEnabled();
+    await expect(panel(page).getByRole('button', { name: '全部撤回' })).toBeEnabled();
+    await mode('预览').click();
+    await rpc(page, 'test.release', { sessionId, step: 'next' });
+    await rpc(page, 'test.release', { sessionId, step: 'finish' });
+    await expect
+      .poll(async () => (await snapshot()).runs[0])
+      .toMatchObject({ pending: 3, running: false });
+    await expect(row(page, chapter)).toBeVisible();
+    const complete = await detail();
+    expect(complete.documents).toHaveLength(2);
+    const firstFile = complete.documents[0]!;
+    await row(page, firstFile.doc).click();
+    await expect(navigation(page)).toContainText('1 / 3');
+    for (let step = 0; step < firstFile.hunks.length; step++)
+      await navigation(page).getByRole('button', { name: '下一处 AI 改动' }).press('Enter');
+    const secondFile = complete.documents[1]!;
+    await expect(editor(page)).toContainText(
+      secondFile.doc.type === 'chapter' ? '潮水开始退却' : '灯塔重新点亮',
+    );
+    await expect(navigation(page)).toContainText(`${firstFile.hunks.length + 1} / 3`);
+
+    await row(page, outline).click();
+    const [first, last] = complete.documents.find(({ doc }) => doc.type === 'outline')!.hunks;
+    const navigationPosition = `${complete.documents[0]!.doc.type === 'outline' ? 1 : 2} / 3`;
+    await expect(navigation(page)).toHaveAttribute('data-review-hunk-id', first.id);
+    await expect(viewportActions(page)).toHaveAttribute('data-review-hunk-id', first.id);
+    const scroller = page.locator('.writing-area .cm-scroller');
+    const seek = (fraction: number) =>
+      scroller.evaluate(async (element, position) => {
+        // Let CodeMirror settle the preceding file reveal before moving its scroll thumb.
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        );
+        element.scrollTop = (element.scrollHeight - element.clientHeight) * position;
+      }, fraction);
+    await seek(0.5);
+    await expect(topUndo()).toHaveCount(0);
+    await expect(navigation(page)).toContainText(navigationPosition);
+    await seek(1);
+    await expect(editor(page)).toContainText('守夜人驶过港湾');
+    await expect(viewportActions(page)).toHaveAttribute('data-review-hunk-id', last.id);
+    await expect(navigation(page)).toHaveAttribute('data-review-hunk-id', first.id);
+    const beforeKeep = await read(outline);
+    await lowerKeep().click();
+    await expect.poll(async () => (await snapshot()).runs[0]?.pending).toBe(2);
+    expect((await detail()).documents.find(({ doc }) => doc.type === 'outline')?.hunks[0]?.id).toBe(
+      last.id,
+    );
+    expect((await read(outline)).revision).toBe(beforeKeep.revision);
+    await (await app.browserWindow(page)).evaluate((window) => window.setSize(1000, 720));
+    const narrowNavigation = navigation(page).getByRole('button', { name: '上一处 AI 改动' });
+    await expect(narrowNavigation).toBeVisible();
+    await expect(narrowNavigation).toBeEnabled();
+    await narrowNavigation.press('Enter');
+    await expect(editor(page)).toContainText('潮水开始退却');
+    await app.close();
+    ({ app, page } = await launch(root));
+    await openSession(page);
+    expect((await snapshot()).runs[0]?.pending).toBe(2);
+    await button(page, '大纲').click();
+    await expect(mode('预览')).toHaveAttribute('aria-pressed', 'true');
+    await panel(page).getByRole('button', { name: '全部撤回', exact: true }).click();
+    await expect.poll(async () => (await snapshot()).runs).toEqual([]);
+    await expect(panel(page)).toHaveCount(0);
+    await expect(navigation(page)).toHaveCount(0);
+    await expect(viewportActions(page)).toHaveCount(0);
+    expect((await read(outline)).body).toBe(outlineBody.replace('灯塔仍旧熄灭', '灯塔重新点亮'));
+    expect((await read(chapter)).body).toBe(baseline.body);
+
+    const stored = await rpc<RuntimeView>(page, 'runtime.snapshot', { bookId });
+    expect(stored.sessions.find((row) => row.session.id === sessionId)?.run?.status).toBe('completed');
+  } finally {
+    await app.close();
+  }
+});
+
+test('first card descriptions appear while the run is live and can be undone after a stop', async ({}, info) => {
+  test.setTimeout(90_000);
+  const { app, page } = await launch(info.outputPath('app'));
+  try {
+    const bookId = await seed(page);
+    const read = (doc: DocRef) => rpc<Manuscript>(page, 'book.doc.read', { bookId, doc });
+    const start = (options: object) =>
+      rpc<{ sessionId: string; runId: string }>(page, 'test.start', {
+        bookId,
+        chapterId: chapter.id,
+        addSubject: false,
+        ...options,
+      });
+    const older = await start({ reviewOutline: outlineBody.replace('仍旧熄灭', '重新点亮') });
+    const snapshot = () =>
+      rpc<EditReviewSnapshot>(page, 'review.snapshot', { bookId, sessionId: older.sessionId });
+    await expect
+      .poll(async () => (await snapshot()).runs[0])
+      .toMatchObject({ runId: older.runId, pending: 1 });
+    await rpc(page, 'session.stop', { id: older.sessionId });
+
+    const current = await start({ sessionId: older.sessionId, reviewAssets: true });
+    await expect
+      .poll(async () => (await snapshot()).runs[0])
+      .toMatchObject({ runId: current.runId, pending: 2, running: true });
+    await openSession(page);
+    await expect(row(page, subject)).toBeVisible();
+    await expect(row(page, clue)).toBeVisible();
+    await expect(row(page, chapter)).toHaveCount(0);
+    await button(page, '港湾').click();
+    await expect(editor(page)).toContainText('海面亮了。');
+    expect((await read(chapter)).body).toBe(chapterBody);
+    await row(page, subject).click();
+    await expect(editor(page)).toContainText('总在天黑之前点灯。');
+    const displayed = await rpc<EditReviewDetail>(page, 'review.detail', { bookId, ...current });
+    const subjectUnit = displayed.documents.find(({ doc }) => doc.type === 'subject')!.hunks[0]!.unitId;
+    await editor(page).focus();
+    await rpc(page, 'test.release', { sessionId: current.sessionId, step: 'next' });
+    await expect(editor(page)).toContainText('总在听到第二声钟后点灯。');
+    await expect(editor(page)).toBeFocused();
+    const active = await rpc<EditReviewDetail>(page, 'review.detail', { bookId, ...current });
+    expect(active.documents.find(({ doc }) => doc.type === 'subject')?.hunks).toEqual([
+      expect.objectContaining({ before: '', after: '总在听到第二声钟后点灯。' }),
+    ]);
+    await expect(
+      rpc<EditReviewDecisionResult>(page, 'review.decide', {
+        bookId,
+        ...current,
+        action: 'keep',
+        reviewVersion: displayed.reviewVersion,
+        unitId: subjectUnit,
+      }),
+    ).resolves.toMatchObject({ stale: true, outcomes: [] });
+    const picker = () => panel(page).getByRole('combobox', { name: '选择审阅轮次' });
+    await picker().selectOption(older.runId);
+    await expect(row(page, outline)).toBeVisible();
+    await button(page, 'Session 历史').click();
+    await button(page, '大纲').click();
+    await expect(viewportActions(page).getByRole('button', { name: '保留', exact: true })).toBeEnabled();
+    await expect(navigation(page)).toContainText('1 / 1');
+    await selectSession(page);
+    await expect(picker()).toHaveValue(older.runId);
+    await picker().selectOption(current.runId);
+    await rpc(page, 'session.stop', { id: current.sessionId });
+    await expect
+      .poll(async () => (await snapshot()).runs[0])
+      .toMatchObject({ runId: current.runId, pending: 2, running: false });
+    await expect(row(page, chapter)).toHaveCount(0);
+
+    const saved = await read(subject);
+    const author = '作者补充了另一处观察。';
+    const written = await rpc<WriteReport>(page, 'book.doc.write', {
+      bookId,
+      doc: { ...saved, body: `${saved.body}\n\n${author}` },
+    });
+    expect(written.error).toBeUndefined();
+    await row(page, clue).click();
+    const top = viewportActions(page).getByRole('button', { name: '撤回', exact: true });
+    await expect(top).toBeEnabled();
+    await top.click();
+    await expect.poll(async () => (await read(clue)).body).toBe('');
+    await panel(page).getByRole('button', { name: '全部撤回', exact: true }).click();
+    await expect(row(page, outline)).toBeVisible();
+    await expect(row(page, subject)).toHaveCount(0);
+    expect((await read(subject)).body.trim()).toBe(author);
+    expect((await read(subject)).fields.name).toBe('守塔人');
+    expect((await read(clue)).fields).toMatchObject({
+      subjectIds: [subject.id],
+      setupChapterId: chapter.id,
+    });
+    expect((await read(chapter)).body).toBe(chapterBody);
+
+    await panel(page).getByRole('button', { name: '全部保留', exact: true }).click();
+    await expect(panel(page)).toHaveCount(0);
+  } finally {
+    await app.close();
+  }
+});
+
+test('review a running novel with the conversation closed and show pending line changes in both themes', async ({}, info) => {
+  test.setTimeout(90_000);
+  const { app, page } = await launch(info.outputPath('app'));
+  try {
+    const bookId = await seed(page);
+    await rpc(page, 'session.create', { bookId });
+    const active = await rpc<{ sessionId: string; runId: string }>(page, 'test.start', {
+      bookId,
+      chapterId: chapter.id,
+      addSubject: false,
+      reviewOutline: revisedOutline,
+      reviewAssets: true,
+    });
+    const { sessionId } = active;
+    const scope = { bookId, ...active };
+    const pending = async () => (await rpc<EditReviewSnapshot>(page, 'review.snapshot', scope)).runs[0];
+    const history = button(page, 'Session 历史');
+    const topKeep = () => viewportActions(page).getByRole('button', { name: '保留', exact: true });
+    const topUndo = () => viewportActions(page).getByRole('button', { name: '撤回', exact: true });
+    const keepAll = () => panel(page).getByRole('button', { name: '全部保留', exact: true });
+    const readSubject = () => rpc<Manuscript>(page, 'book.doc.read', { bookId, doc: subject });
+
+    await expect.poll(pending).toMatchObject({ ...active, pending: 4, running: true });
+    await button(page, title).click();
+    await button(page, '大纲').click();
+    await expect(panel(page)).toHaveCount(0);
+    await expect(topKeep()).toBeEnabled();
+    await expect(navigation(page)).toContainText('/ 4');
+    await button(page, 'AI').click();
+    await expect(history).toHaveAttribute('aria-pressed', 'true');
+    await expect(topUndo()).toBeEnabled();
+    await page.locator('.session-link').filter({ hasText: '新会话' }).click();
+    await expect(panel(page)).toHaveCount(0);
+    await expect(topKeep()).toBeEnabled();
+    await selectSession(page);
+
+    async function expectReviewTheme(primary: string) {
+      await expect(row(page, outline).locator('.edit-review-line-counts')).toContainText(/\+2\s*−2/);
+      await expect(row(page, subject).locator('.edit-review-line-counts')).toContainText(/\+1\s*−0/);
+      await expect(row(page, clue).locator('.edit-review-line-counts')).toContainText(/\+1\s*−0/);
+      await page.mouse.move(0, 0);
+      await expect(keepAll()).toHaveCSS('background-color', primary);
+      await expect(topKeep()).toHaveCSS('background-color', primary);
+      await expect(page.locator('[data-review-sign="add"]').first()).toHaveText('+');
+      await expect(page.locator('[data-review-sign="remove"]').first()).toHaveText('−');
+      await expect(page.locator('.edit-review-deleted').first()).toContainText('灯塔仍旧熄灭');
+      await expect(page.locator('.edit-review-current').first()).toBeVisible();
+    }
+
+    await expectReviewTheme('rgb(17, 17, 17)');
+    await button(page, '设置').click();
+    await page
+      .getByRole('navigation', { name: '设置分类' })
+      .getByRole('button', { name: '主题' })
+      .click();
+    await button(page, '夜间').click();
+    await button(page, '书库').click();
+    await openSession(page);
+    await button(page, '大纲').click();
+    await expectReviewTheme('rgb(210, 182, 118)');
+    await keepAll().press('Tab');
+    await page.keyboard.press('Shift+Tab');
+    await expect(keepAll()).toBeFocused();
+    await expect(keepAll()).toHaveCSS('outline-style', 'solid');
+
+    await history.click();
+    await expect(history).toHaveAttribute('aria-pressed', 'true');
+    await button(page, '主体').click();
+    await button(page, '守塔人').click();
+    await expect(topKeep()).toBeEnabled();
+    await topKeep().click();
+    await expect.poll(pending).toMatchObject({ pending: 3, running: true });
+    await expect(topKeep()).toHaveCount(0);
+    expect((await readSubject()).body).toBe('总在天黑之前点灯。');
+
+    await selectSession(page);
+    await expect(row(page, subject)).toHaveCount(0);
+    await keepAll().click();
+    await expect.poll(pending).toBeUndefined();
+    await expect(panel(page)).toHaveCount(0);
+    await expect(navigation(page)).toHaveCount(0);
+    await button(page, '关闭 AI 侧栏').click();
+
+    await rpc(page, 'test.release', { sessionId, step: 'next' });
+    await expect.poll(pending).toMatchObject({ ...active, pending: 1, running: true });
+    await expect(editor(page)).toContainText('总在听到第二声钟后点灯。');
+    await expect(page.locator('.edit-review-deleted')).toContainText('总在天黑之前点灯。');
+    await expect(topUndo()).toBeEnabled();
+    await topUndo().click();
+    await expect.poll(async () => (await readSubject()).body).toBe('总在天黑之前点灯。');
+    await expect(navigation(page)).toHaveCount(0);
+
+    await rpc(page, 'test.release', { sessionId, step: 'finish' });
+    await expect.poll(pending).toMatchObject({ ...active, pending: 1, running: false });
+    await button(page, '港湾').click();
+    await expect(editor(page)).toContainText('潮水开始退却');
+    await expect(topKeep()).toBeEnabled();
+  } finally {
+    await app.close();
+  }
+});
+
+test('live changes on both sides of an unchanged paragraph preserve the reading position', async ({}, info) => {
+  test.setTimeout(90_000);
+  const { app, page } = await launch(info.outputPath('app'));
+  try {
+    const bookId = await seed(page);
+    const nextOutline = revisedOutline
+      .replace('灯塔重新点亮。', '灯塔重新点亮。\n三艘船循光进港。')
+      .replace('守夜人驶过港湾', '守夜人拿起旧海图');
+    const { sessionId } = await rpc<{ sessionId: string }>(page, 'test.start', {
+      bookId,
+      chapterId: chapter.id,
+      addSubject: false,
+      reviewOutline: revisedOutline,
+      reviewOutlineNext: nextOutline,
+    });
+    await openSession(page);
+    await row(page, outline).click();
+    await expect(row(page, outline).locator('.edit-review-line-counts')).toContainText(/\+2\s*−2/);
+    await expect(viewportActions(page).getByRole('button', { name: '保留', exact: true })).toBeEnabled();
+    await editor(page).focus();
+    const scroller = page.locator('.writing-area .cm-scroller');
+    await scroller.evaluate(async (element) => {
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+      element.scrollTop = (element.scrollHeight - element.clientHeight) / 2;
+    });
+    const paragraph = scroller
+      .locator('.cm-line')
+      .filter({ hasText: '第 28 段，港口的人开始收拾仓房。' });
+    await expect(paragraph).toBeInViewport();
+    const relativeTop = () =>
+      paragraph.evaluate(
+        (line) =>
+          line.getBoundingClientRect().top - line.closest('.cm-scroller')!.getBoundingClientRect().top,
+      );
+    const anchor = await relativeTop();
+    const lineHeight = await paragraph.evaluate((line) => parseFloat(getComputedStyle(line).lineHeight));
+    await rpc(page, 'test.release', { sessionId, step: 'next' });
+    await expect(row(page, outline).locator('.edit-review-line-counts')).toContainText(/\+3\s*−2/);
+    await expect(page.locator('.edit-review-inspection')).toHaveCount(0);
+    await expect(editor(page)).toBeFocused();
+    await expect(paragraph).toBeInViewport();
+    await expect.poll(async () => Math.abs((await relativeTop()) - anchor)).toBeLessThan(lineHeight + 2);
+  } finally {
+    await app.close();
+  }
+});

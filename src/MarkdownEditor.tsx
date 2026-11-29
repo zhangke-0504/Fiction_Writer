@@ -4,12 +4,17 @@ import { markdown } from '@codemirror/lang-markdown';
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { Annotation, Compartment, EditorState, Transaction } from '@codemirror/state';
 import { tags } from '@lezer/highlight';
+import { diffLines } from 'diff';
 import { useLanguage } from './i18n';
 import { ThemeContext } from './interface-preferences';
+import { CompletionProfileContext } from './completion-preferences';
+import { inlineCompletion } from './inline-completion';
+import type { MarkdownMode } from './workspace-layout';
 
 const external = Annotation.define<boolean>();
 const appearance = new Compartment();
 const language = new Compartment();
+const completion = new Compartment();
 const darkTheme = [
   EditorView.theme(
     {
@@ -50,6 +55,53 @@ const darkTheme = [
   ),
 ];
 
+function changedRange(before: string, after: string) {
+  let from = 0;
+  let to = before.length;
+  let end = after.length;
+  const length = Math.min(to, end);
+  while (from < length && before[from] === after[from]) from++;
+  while (to > from && end > from && before[to - 1] === after[end - 1]) {
+    to--;
+    end--;
+  }
+  return { from, to, insert: after.slice(from, end) };
+}
+
+function reviewChanges(before: string, after: string) {
+  const replacement = changedRange(before, after);
+  const removed = before.slice(replacement.from, replacement.to);
+  if (!removed || !replacement.insert || removed.length + replacement.insert.length > 600_000)
+    return replacement;
+
+  const diff = diffLines(removed, replacement.insert, { timeout: 30, maxEditLength: 4_096 });
+  if (!diff) return replacement;
+
+  // Keep unchanged stretches in the transaction so CodeMirror can map a reading anchor through them.
+  const changes: (typeof replacement)[] = [];
+  let offset = replacement.from;
+  let oldText = '';
+  let newText = '';
+  const flush = () => {
+    if (oldText !== newText) {
+      const { from, to, insert } = changedRange(oldText, newText);
+      changes.push({ from: offset + from, to: offset + to, insert });
+    }
+    offset += oldText.length;
+    oldText = newText = '';
+  };
+  for (const part of diff) {
+    if (part.removed) oldText += part.value;
+    else if (part.added) newText += part.value;
+    else {
+      flush();
+      offset += part.value.length;
+    }
+  }
+  flush();
+  return changes;
+}
+
 export function MarkdownEditor({
   value,
   onChange,
@@ -57,6 +109,9 @@ export function MarkdownEditor({
   onApplied,
   hidden = false,
   viewRef,
+  completionMode,
+  completionDisabled,
+  preserveReadingPosition,
 }: {
   value: string;
   onChange: (s: string) => void;
@@ -64,8 +119,12 @@ export function MarkdownEditor({
   onApplied?: () => void;
   hidden?: boolean;
   viewRef?: RefObject<EditorView | null>;
+  completionMode?: MarkdownMode;
+  completionDisabled?: boolean;
+  preserveReadingPosition?: boolean;
 }) {
   const theme = useContext(ThemeContext);
+  const completionProfile = useContext(CompletionProfileContext);
   const { workspace } = useLanguage();
   const container = useRef<HTMLDivElement>(null);
   const ownView = useRef<EditorView | null>(null);
@@ -84,6 +143,7 @@ export function MarkdownEditor({
         appearance.of([]),
         mode.current.of([]),
         language.of([]),
+        completion.of([]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged && !update.transactions.some((t) => t.annotation(external)))
             callbacks.current.onChange(update.state.doc.toString());
@@ -111,14 +171,23 @@ export function MarkdownEditor({
     const editor = view.current;
     if (!editor) return;
     const previous = editor.state.doc.toString();
-    if (previous !== value) {
-      const changes = value.startsWith(previous)
-        ? { from: previous.length, insert: value.slice(previous.length) }
-        : { from: 0, to: previous.length, insert: value };
-      editor.dispatch({ changes, annotations: [external.of(true), Transaction.addToHistory.of(false)] });
+    const next = preserveReadingPosition ? editor.state.toText(value).toString() : value;
+    if (previous !== next) {
+      const changes = editor.state.changes(
+        preserveReadingPosition
+          ? reviewChanges(previous, next)
+          : next.startsWith(previous)
+            ? { from: previous.length, insert: next.slice(previous.length) }
+            : { from: 0, to: previous.length, insert: next },
+      );
+      editor.dispatch({
+        changes,
+        effects: preserveReadingPosition ? editor.scrollSnapshot().map(changes) : undefined,
+        annotations: [external.of(true), Transaction.addToHistory.of(false)],
+      });
     }
     if (!hidden) onApplied?.();
-  }, [value, hidden, onApplied, view]);
+  }, [value, hidden, onApplied, view, preserveReadingPosition]);
   useLayoutEffect(() => {
     view.current?.dispatch({
       effects: mode.current.reconfigure([
@@ -127,5 +196,11 @@ export function MarkdownEditor({
       ]),
     });
   }, [readOnly, view]);
+  useLayoutEffect(() => {
+    const enabled = completionProfile && !hidden && !readOnly && !completionDisabled;
+    view.current?.dispatch({
+      effects: completion.reconfigure(enabled ? inlineCompletion(completionProfile.id) : []),
+    });
+  }, [completionProfile, hidden, readOnly, completionMode, completionDisabled, view]);
   return <div className="markdown-editor" hidden={hidden} ref={container} />;
 }

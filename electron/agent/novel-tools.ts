@@ -94,6 +94,7 @@ import {
 import type { ModelProvider } from './model.js';
 import type { SkillCatalog, SkillName } from './skills.js';
 import type { RunContext } from './runs.js';
+import { reviewOrigin } from './review-origin.js';
 import {
   noteSyncTargets,
   preservesSyncEvidence,
@@ -1608,6 +1609,7 @@ export class NovelTools {
         write.ctx.diagnostic,
         false,
         chapterPlacementFingerprint(documents),
+        { origin: reviewOrigin(ctx, this.bookId) },
       );
       wrote = result.committed.some((entry) => docKey(entry) === chapterKey);
       if (wrote) receipt.consumed = true;
@@ -1756,12 +1758,27 @@ export class NovelTools {
       const write = editWriteContext(
         taskScope && targets ? taskScope.track(patchContext, targets) : patchContext,
       );
+      const relocatesText =
+        edits.length === 2 &&
+        edits.some((source) => {
+          const moved = source.quote.trim();
+          return (
+            !source.replacement.trim() &&
+            edits.some(
+              (target) =>
+                target !== source && target.replacement.includes(moved) && !target.quote.includes(moved),
+            )
+          );
+        });
       const result = await this.workspace.writeChanges(
         this.bookId,
         [{ ...ref, fields: doc.fields, body, expect: doc.revision }],
         ctx.signal,
         guards,
         write.ctx.diagnostic,
+        false,
+        undefined,
+        { origin: reviewOrigin(ctx, this.bookId), coupled: relocatesText },
       );
       if (result.error) throw new ToolFailure(result.reason ?? 'unknown', result.error, result);
       const savedRevision = write.revisions([ref])[docKey(ref)];
@@ -1849,6 +1866,9 @@ export class NovelTools {
         ctx.signal,
         [],
         write.ctx.diagnostic,
+        false,
+        undefined,
+        { origin: reviewOrigin(ctx, this.bookId) },
       );
       if (result.reason === 'conflict') throw changed();
       if (result.error) throw new ToolFailure(result.reason ?? 'unknown', result.error, result);
@@ -2048,6 +2068,8 @@ export class NovelTools {
       guards,
       ctx.diagnostic,
       !!target,
+      undefined,
+      { origin: reviewOrigin(ctx, this.bookId) },
     );
     // The model already knows bytes it submitted. If the writer or an external editor changed
     // those bytes (including implicit relation cleanup), the revision will not match and a read is required.
@@ -2411,6 +2433,9 @@ export class NovelTools {
             ctx.signal,
             [chapter],
             write.ctx.diagnostic,
+            false,
+            undefined,
+            { origin: reviewOrigin(ctx, this.bookId) },
           );
           if (report.error) throw new ToolFailure(report.reason ?? 'unknown', report.error, report);
           const revisions = write.revisions(report.committed);

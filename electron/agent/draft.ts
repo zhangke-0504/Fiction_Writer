@@ -8,6 +8,7 @@ import type { Change, Manuscript, WriteReport } from '../../shared/contracts.js'
 import { chapterPlacementFingerprint, digest, docKey } from '../documents.js';
 import type { AssistantTurn, ModelProvider, ModelRequest } from './model.js';
 import type { RunContext } from './runs.js';
+import { reviewOrigin } from './review-origin.js';
 import type { WorkspaceService, Guard } from '../workspace.js';
 import { chapterContext, projectChapter } from './chapter-context.js';
 import type { ChapterPlan } from './chapter-boundary.js';
@@ -346,6 +347,7 @@ export async function draftChapter(
       trace,
       false,
       placement,
+      { origin: reviewOrigin(ctx, bookId), coupled: changes.length > 1 },
     );
     if (result.error) {
       partial = result.committed.length > 0;

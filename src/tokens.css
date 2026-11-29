@@ -97,6 +97,13 @@
   --editor-selection: rgb(218 41 28 / 16%);
   --editor-search-match: rgb(218 41 28 / 10%);
   --editor-search-current: rgb(218 41 28 / 26%);
+  --review-added-bg: #e4f3e7;
+  --review-added-active-bg: #cce8d3;
+  --review-added-ink: #17623b;
+  --review-removed-bg: #fbe8e5;
+  --review-removed-active-bg: #f6d0c8;
+  --review-removed-ink: #9b2d22;
+  --review-current-border: var(--focus);
   --scrollbar-thumb: #bdbdbd;
   --scrollbar-track: var(--paper);
 }
@@ -139,5 +146,11 @@
   --editor-selection: rgb(210 182 118 / 22%);
   --editor-search-match: rgb(210 182 118 / 12%);
   --editor-search-current: rgb(210 182 118 / 28%);
+  --review-added-bg: #183927;
+  --review-added-active-bg: #265134;
+  --review-added-ink: #a7e6b9;
+  --review-removed-bg: #46231f;
+  --review-removed-active-bg: #60332d;
+  --review-removed-ink: #ffafa4;
   --scrollbar-thumb: #3a3a3a;
 }

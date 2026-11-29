@@ -22,6 +22,7 @@ import {
   reportWritingOutputLimit,
 } from './writing-diagnostics.js';
 import type { RunContext } from './runs.js';
+import { reviewOrigin } from './review-origin.js';
 import {
   clueAnchors,
   hasStoryDescription,
@@ -650,6 +651,9 @@ export async function generateStoryAssets(
     ctx.signal,
     writingSources(compiled.included),
     trace,
+    false,
+    undefined,
+    { origin: reviewOrigin(ctx, bookId) },
   );
   if (report.error) throw new ToolFailure(report.reason ?? 'unknown', report.error, report);
   return {

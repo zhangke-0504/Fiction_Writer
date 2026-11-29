@@ -13,6 +13,7 @@ import zhipuLogo from './assets/providers/zhipu.png?no-inline';
 import { languageRegistry, useLanguage } from './i18n';
 import { api } from './bridge';
 import type { InterfacePreferences } from './interface-preferences';
+import type { CompletionPreferences } from './completion-preferences';
 import { ErrorText, Icon, errorDetails, type DisplayFeedback } from './ui';
 import './settings-navigation.css';
 
@@ -44,6 +45,8 @@ export function Settings({
   refresh,
   display,
   setDisplay,
+  completion,
+  setCompletion,
 }: {
   category: SettingsCategory;
   setCategory: (category: SettingsCategory) => void;
@@ -51,6 +54,8 @@ export function Settings({
   refresh: () => void;
   display: InterfacePreferences;
   setDisplay: (preferences: InterfacePreferences) => void;
+  completion: CompletionPreferences;
+  setCompletion: (preferences: CompletionPreferences) => void;
 }) {
   const { actions, shell } = useLanguage();
   const content = useRef<HTMLElement>(null);
@@ -81,7 +86,12 @@ export function Settings({
         tabIndex={0}
       >
         <div hidden={category !== 'models'}>
-          <ModelSettings profiles={profiles} refresh={refresh} />
+          <ModelSettings
+            profiles={profiles}
+            refresh={refresh}
+            completion={completion}
+            setCompletion={setCompletion}
+          />
         </div>
         {category === 'language' && (
           <div className="settings-page page-container">
@@ -152,7 +162,17 @@ function ProviderMark({ id, name }: { id?: ProviderId; name: string }) {
   );
 }
 
-function ModelSettings({ profiles, refresh }: { profiles: ModelProfile[]; refresh: () => void }) {
+function ModelSettings({
+  profiles,
+  refresh,
+  completion,
+  setCompletion,
+}: {
+  profiles: ModelProfile[];
+  refresh: () => void;
+  completion: CompletionPreferences;
+  setCompletion: (preferences: CompletionPreferences) => void;
+}) {
   const { actions, shell, feedback } = useLanguage();
   const [active, setActive] = useState<string | null>(profiles[0]?.id ?? null),
     [status, setStatus] = useState(false);
@@ -259,6 +279,17 @@ function ModelSettings({ profiles, refresh }: { profiles: ModelProfile[]; refres
           <Icon name="plus" />
           {actions.newProfile}
         </button>
+      </div>
+      <div className="completion-settings surface">
+        <label>
+          <input
+            type="checkbox"
+            checked={completion.enabled}
+            onChange={(event) => setCompletion({ enabled: event.target.checked })}
+          />
+          {shell.inlineCompletion}
+        </label>
+        <small>{shell.inlineCompletionHelp}</small>
       </div>
       <div className="settings-layout surface">
         <aside aria-label={shell.providerProfiles} className="settings-nav">

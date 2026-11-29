@@ -1,10 +1,16 @@
 import { createRoot } from 'react-dom/client';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ModelProfile } from '../shared/contracts';
+import type { EditReviewScope } from '../shared/edit-review';
 import { InterfaceLanguageContext, languageRegistry, useLanguage } from './i18n';
 import { useRuntime } from './runtime';
 import { api, reportTheme } from './bridge';
 import { Settings, type SettingsCategory } from './Settings';
+import {
+  CompletionProfileContext,
+  readCompletionPreferences,
+  saveCompletionPreferences,
+} from './completion-preferences';
 import {
   readInterfacePreferences,
   saveInterfacePreferences,
@@ -12,10 +18,13 @@ import {
   type InterfacePreferences,
 } from './interface-preferences';
 import { Library, type LibraryPosition } from './Library';
-import { Workspace, type ActiveChapter, type Drafts } from './Workspace';
+import { Workspace, type ActiveChapter, type ActiveDocument } from './Workspace';
 import { Harness } from './Harness';
 import { PaneSeparator } from './PaneSeparator';
 import { Icon } from './ui';
+import { useEditReview } from './use-edit-review';
+import { Drafts } from './workspace-drafts';
+import { readModelPreferences, rememberLastSessionModel } from './session-model-preferences';
 import {
   readWorkspacePreferences,
   saveWorkspacePreferences,
@@ -25,6 +34,10 @@ import {
 import '@fontsource-variable/noto-sans-sc';
 import './tokens.css';
 import './styles.css';
+
+const noProfiles: ModelProfile[] = [];
+type CompletionVisit = { bookId: string; profileId?: string; restoreProfileId?: string };
+
 function App({
   display,
   setDisplay,
@@ -37,13 +50,31 @@ function App({
     [open, setOpen] = useState(false),
     [settings, setSettings] = useState<SettingsCategory>();
   const [chapter, setChapter] = useState<ActiveChapter>(),
-    [profiles, setProfiles] = useState<ModelProfile[]>([]);
+    [savedProfiles, setProfiles] = useState<ModelProfile[]>();
+  const profiles = savedProfiles ?? noProfiles;
+  const [completion, setCompletion] = useState(readCompletionPreferences);
+  const [completionVisit, setCompletionVisit] = useState<CompletionVisit>();
   const [libraryPosition, setLibraryPosition] = useState<LibraryPosition>({
     query: '',
     start: 0,
     pageSize: 1,
   });
   const editorBook = settings ? undefined : bookId;
+  const completionProfile =
+    completion.enabled && completionVisit?.bookId === editorBook
+      ? profiles.find((profile) => profile.id === completionVisit?.profileId)
+      : undefined;
+  const onCompletionSession = useCallback(
+    (bookId: string, sessionId: string, profileId: string) => {
+      rememberLastSessionModel(bookId, { sessionId, profileId });
+      setCompletionVisit((visit) => {
+        if (visit?.bookId !== bookId || visit.profileId) return visit;
+        const restored = profiles.find((profile) => profile.id === visit.restoreProfileId);
+        return { bookId, profileId: restored?.id ?? profileId };
+      });
+    },
+    [profiles],
+  );
   const aiOpen = open && !!editorBook;
   const desktop = useRef<HTMLDivElement>(null);
   const [desktopWidth, setDesktopWidth] = useState(() => document.documentElement.clientWidth);
@@ -53,7 +84,25 @@ function App({
   const navWidth = Math.min(bounds.nav.max, sizing?.side === 'nav' ? sizing.width : preferences.nav);
   const aiWidth = Math.min(bounds.ai.max, sizing?.side === 'ai' ? sizing.width : preferences.ai);
   const { view, ready, refresh, error } = useRuntime(editorBook);
-  const drafts = useRef<Drafts>(new Map());
+  const [drafts] = useState(() => new Drafts());
+  const [reviewSession, setReviewSession] = useState<EditReviewScope>();
+  const [reviewDocument, setReviewDocument] = useState<ActiveDocument>();
+  const panelSessionId =
+    aiOpen && reviewSession?.bookId === editorBook ? reviewSession?.sessionId : undefined;
+  const activeReview = view.sessions.find(
+    ({ session, run }) => session.bookId === editorBook && !session.missing && run?.status === 'running',
+  );
+  const { editorReview, panelReview } = useEditReview({
+    bookId: editorBook,
+    panelSessionId,
+    activeRun:
+      editorBook && activeReview?.run
+        ? { bookId: editorBook, sessionId: activeReview.session.id, runId: activeReview.run.id }
+        : undefined,
+    document: reviewDocument?.bookId === editorBook ? reviewDocument?.doc : undefined,
+    refresh,
+    drafts,
+  });
   const settingsOpen = settings !== undefined;
   useLayoutEffect(() => {
     const node = desktop.current!;
@@ -64,6 +113,15 @@ function App({
     return () => observer.disconnect();
   }, []);
   useLayoutEffect(() => saveWorkspacePreferences(preferences), [preferences]);
+  useLayoutEffect(() => saveCompletionPreferences(completion), [completion]);
+  useLayoutEffect(() => {
+    if (!savedProfiles) return;
+    setCompletionVisit((visit) => {
+      if (!visit?.restoreProfileId) return visit;
+      const profile = savedProfiles.find(({ id }) => id === visit.restoreProfileId);
+      return { bookId: visit.bookId, profileId: profile?.id };
+    });
+  }, [savedProfiles]);
   useLayoutEffect(() => {
     setSizing(undefined);
   }, [editorBook, aiOpen]);
@@ -105,15 +163,18 @@ function App({
   useEffect(() => {
     loadProfiles();
     return api.subscribe((e) => {
+      if (e.type === 'backend-reset') setProfiles(undefined);
       if (e.type === 'profiles-change' || e.type === 'backend-reset') loadProfiles();
     });
   }, []);
   const back = () => {
+    setCompletionVisit(undefined);
     setOpen(false);
     setBook(undefined);
     setSettings(undefined);
   };
   const showSettings = () => {
+    setCompletionVisit(undefined);
     setOpen(false);
     setSettings('models');
   };
@@ -183,31 +244,44 @@ function App({
               refresh={loadProfiles}
               display={display}
               setDisplay={setDisplay}
+              completion={completion}
+              setCompletion={setCompletion}
             />
           ) : bookId ? (
-            <Workspace
-              key={bookId}
-              bookId={bookId}
-              refresh={refresh}
-              preview={preview}
-              back={back}
-              drafts={drafts.current}
-              onChapter={setChapter}
-              layout={{
-                mode: preferences.mode,
-                setMode: (mode) => setPreferences((current) => ({ ...current, mode })),
-                navWidth,
-                navMin: bounds.nav.min,
-                navMax: bounds.nav.max,
-                resizeNav: (width, commit) => resizeSidebar('nav', width, commit),
-              }}
-            />
+            <CompletionProfileContext.Provider value={completionProfile}>
+              <Workspace
+                key={bookId}
+                bookId={bookId}
+                refresh={refresh}
+                preview={preview}
+                back={back}
+                drafts={drafts}
+                onChapter={setChapter}
+                onDocument={setReviewDocument}
+                editReview={editorReview}
+                layout={{
+                  mode: preferences.mode,
+                  setMode: (mode) => setPreferences((current) => ({ ...current, mode })),
+                  navWidth,
+                  navMin: bounds.nav.min,
+                  navMax: bounds.nav.max,
+                  resizeNav: (width, commit) => resizeSidebar('nav', width, commit),
+                }}
+              />
+            </CompletionProfileContext.Provider>
           ) : (
             <Library
               refresh={refresh}
               position={libraryPosition}
               setPosition={setLibraryPosition}
               open={(id) => {
+                const remembered = readModelPreferences(id).lastSession?.profileId;
+                const profile = savedProfiles?.find((profile) => profile.id === remembered);
+                setCompletionVisit({
+                  bookId: id,
+                  profileId: profile?.id,
+                  restoreProfileId: savedProfiles ? undefined : remembered,
+                });
                 setOpen(false);
                 setBook(id);
               }}
@@ -238,6 +312,9 @@ function App({
             profiles={profiles}
             settings={showSettings}
             backendError={error}
+            editReview={panelReview}
+            onReviewSession={setReviewSession}
+            onCompletionSession={onCompletionSession}
           />
         )}
       </div>

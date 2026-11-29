@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 import { api } from './bridge';
+import { EditReviewPanel } from './EditReviewPanel';
 import { HarnessMarkdown } from './HarnessMarkdown';
 import { useLanguage } from './i18n';
 import { formatMessages } from './i18n/format';
@@ -20,7 +21,9 @@ import {
   subscribeModelPreferences,
 } from './session-model-preferences';
 import { ErrorText, Icon, errorDetails, norm, type DisplayFeedback } from './ui';
+import type { EditReviewPanelController } from './use-edit-review';
 import type { ActiveChapter } from './Workspace';
+import type { EditReviewScope } from '../shared/edit-review';
 import type {
   ChatLine,
   Effort,
@@ -205,6 +208,9 @@ export function Harness({
   profiles,
   settings,
   backendError,
+  editReview,
+  onReviewSession,
+  onCompletionSession,
 }: {
   open: boolean;
   width: number;
@@ -216,6 +222,9 @@ export function Harness({
   profiles: ModelProfile[];
   settings: () => void;
   backendError?: DisplayFeedback;
+  editReview?: EditReviewPanelController;
+  onReviewSession?: (scope: EditReviewScope | undefined) => void;
+  onCompletionSession?: (bookId: string, sessionId: string, profileId: string) => void;
 }) {
   const language = useLanguage();
   const { actions, harness } = language;
@@ -259,8 +268,21 @@ export function Harness({
     profiles.find((p) => p.id === sessionProfileId) ??
     profiles.find((p) => p.id === preferences.recent) ??
     profiles[0];
+  const completionSessionId = open && ready && !showList && !session?.missing ? session?.id : undefined;
+  const completionProfileId = profile?.id;
+  useLayoutEffect(() => {
+    if (completionSessionId && completionProfileId)
+      onCompletionSession?.(bookId, completionSessionId, completionProfileId);
+  }, [bookId, completionSessionId, completionProfileId, onCompletionSession]);
   const run = current?.run,
     running = run?.status === 'running';
+  const reviewSession =
+    open && ready && !showList && !session?.missing ? current?.session.id : undefined;
+  useLayoutEffect(() => {
+    if (!reviewSession) return;
+    onReviewSession?.({ bookId, sessionId: reviewSession });
+    return () => onReviewSession?.(undefined);
+  }, [bookId, reviewSession, onReviewSession]);
   const hasChapter = !!chapter && chapter.bookId === bookId;
   const canSend = !!(
     ready &&
@@ -497,6 +519,9 @@ export function Harness({
               </p>
             )}
           </div>
+          {reviewSession && editReview?.sessionId === reviewSession && (
+            <EditReviewPanel review={editReview} />
+          )}
           <form className="composer" onSubmit={(e) => void send(e)}>
             <div className="composer-details scroll-region">
               <ErrorText text={failure} />

@@ -55,6 +55,9 @@ export const shellZh = {
     '我非常喜欢看网络小说，所以小说是我考虑的副业方向之一。我调研过几个写小说的小伙伴，他们一致认为，AI可以作为提供灵感的工具，但是完全由ai来创作的小说读起来很平很乏味（至少2026年是这样的），所以Fiction_Writer的基调至此定下，它先是一个写小说用的markdown编辑器，然后才是一个ai harness工具。',
   ],
   modelsDescription: '连接你常用的模型，在 AI 侧栏中随时切换。',
+  inlineCompletion: '自动续写',
+  inlineCompletionHelp:
+    '续写沿用此小说上次使用的 AI 会话模型。暂停输入时发送光标附近的正文，按 Tab 接受建议。',
   providerProfiles: '供应商配置',
   savedProfiles: '已保存配置',
   noProfiles: '还没有模型配置',
@@ -132,6 +135,9 @@ export const shellEn: typeof shellZh = {
     'I love reading web novels, so writing novels is one of the side gigs I’m considering. I asked a few friends who write novels for their take, and they all agreed that AI can be a tool for finding inspiration. Novels written entirely by AI are flat and dull to read (at least in 2026). That’s what set the direction for Fiction_Writer. It’s a Markdown editor for writing novels first and an AI harness tool second.',
   ],
   modelsDescription: 'Connect your preferred models and switch between them in the AI sidebar.',
+  inlineCompletion: 'Inline writing suggestions',
+  inlineCompletionHelp:
+    'When you pause, send nearby text to the model from this novel’s last AI session. Press Tab to accept a suggestion.',
   providerProfiles: 'Provider profiles',
   savedProfiles: 'Saved profiles',
   noProfiles: 'No model profiles yet',

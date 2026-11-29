@@ -5,6 +5,7 @@ import Markdown, { type Components, type ExtraProps } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useLanguage } from './i18n';
 import { MarkdownEditor } from './MarkdownEditor';
+import { MarkdownReviewOverlay, type MarkdownReview } from './MarkdownReviewOverlay';
 import { connectMarkdownScroll } from './markdown-scroll';
 import { textLang } from './script-language';
 import type { MarkdownMode } from './workspace-layout';
@@ -61,12 +62,18 @@ export function MarkdownWorkspace({
   onChange,
   readOnly,
   onApplied,
+  completionDisabled,
+  hidden,
+  review,
 }: {
   mode: MarkdownMode;
   value: string;
   onChange: (value: string) => void;
   readOnly?: boolean;
   onApplied?: () => void;
+  completionDisabled?: boolean;
+  hidden?: boolean;
+  review?: MarkdownReview;
 }) {
   const { workspace } = useLanguage();
   const editor = useRef<EditorView | null>(null);
@@ -90,14 +97,17 @@ export function MarkdownWorkspace({
   }, [mode, onApplied, previewCurrent, previewValue]);
 
   return (
-    <div className={`markdown-workspace markdown-workspace-${mode}`}>
+    <div className={`markdown-workspace markdown-workspace-${mode}`} hidden={hidden}>
       <MarkdownEditor
         value={value}
         onChange={onChange}
         readOnly={readOnly}
         onApplied={onApplied}
-        hidden={mode === 'preview'}
+        hidden={hidden || mode === 'preview'}
         viewRef={editor}
+        completionMode={mode}
+        completionDisabled={completionDisabled}
+        preserveReadingPosition={!!review}
       />
       <div
         className="markdown-preview"
@@ -111,6 +121,9 @@ export function MarkdownWorkspace({
           {mode !== 'source' && <MarkdownContent value={previewValue} />}
         </div>
       </div>
+      {review && !hidden && mode !== 'preview' && (
+        <MarkdownReviewOverlay editor={editor} review={review} value={value} />
+      )}
     </div>
   );
 }

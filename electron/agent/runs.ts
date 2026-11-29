@@ -48,6 +48,7 @@ type StateEntry = {
 };
 export interface RunContext {
   id: string;
+  callId?: string;
   diagnostic?: ReportDiagnostic;
   signal: AbortSignal;
   session: Session;
@@ -75,6 +76,10 @@ interface Active {
   controller: AbortController;
   settled: Promise<void>;
   exiting?: boolean;
+}
+interface SessionRemoval {
+  cancelDecisions: (sessionId: string) => Promise<void>;
+  clearReviews: (sessionId: string) => Promise<void>;
 }
 export const directoryKey = (path: string) => {
   const key = normalize(path);
@@ -106,6 +111,7 @@ export class RunManager {
     root: string,
     private readonly journal: Journal,
     private readonly diagnostic: ReportDiagnostic = noDiagnostic,
+    private readonly removal?: SessionRemoval,
   ) {
     this.directory = join(root, 'sessions');
   }
@@ -317,6 +323,26 @@ export class RunManager {
         feedback: { id: 'runSessionMissing' },
       });
     return structuredClone(view);
+  }
+  reviewAccess(bookId: string, sessionId: string) {
+    const state = this.states.get(sessionId);
+    if (
+      !state ||
+      !bookId ||
+      state.session.bookId !== bookId ||
+      state.session.missing ||
+      this.deleting.has(sessionId) ||
+      this.isDeletingTarget(state.session)
+    )
+      throw new DiagnosticFailure('missing', '会话不存在或正在删除', {
+        feedback: { id: 'runSessionMissing' },
+      });
+    return this.active.has(sessionId) ? state.run?.id : undefined;
+  }
+  mayOwnReview(bookId: string, sessionId: string) {
+    return (
+      this.states.get(sessionId)?.session.bookId === bookId || this.unreadableHistories.has(sessionId)
+    );
   }
   start(
     id: string,
@@ -582,8 +608,10 @@ export class RunManager {
     const state = this.states.get(id);
     if (!state) return;
     const deletion = Promise.resolve().then(async () => {
+      await this.removal?.cancelDecisions(id);
       await this.stop(id, report);
       await this.updateHistory(id, async () => {
+        await this.removal?.clearReviews(id);
         await unlink(this.historyPath(id)).catch((error: NodeJS.ErrnoException) => {
           if (error.code !== 'ENOENT') throw error;
         });

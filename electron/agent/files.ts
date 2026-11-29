@@ -19,6 +19,7 @@ import type { WorkspaceService } from '../workspace.js';
 import { runCommand, CommandStopError } from './commands.js';
 import { object, str, type LocalTool, type ReadToolContext } from './local-tool.js';
 import type { RunContext } from './runs.js';
+import { reviewOrigin } from './review-origin.js';
 
 function inside(root: string, path: string) {
   const rel = relative(root, path);
@@ -164,6 +165,7 @@ export class FileTools {
         ctx.signal,
         expect,
         ctx.diagnostic,
+        { origin: reviewOrigin(ctx, managed.bookId) },
       );
     if (Buffer.byteLength(content) > MAX_FILE) throw new Error('文本文件超出大小限制');
     await mkdir(dirname(path), { recursive: true });

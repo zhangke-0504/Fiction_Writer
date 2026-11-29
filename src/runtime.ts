@@ -106,7 +106,7 @@ export function useRuntime(bookId: string | undefined) {
           });
         seen = seq;
       }
-      if (gap || event.type !== 'runtime-change') {
+      if (gap || (event.type !== 'runtime-change' && event.type !== 'review-change')) {
         const reason = gap
           ? 'sequence_gap'
           : event.type === 'book-change'

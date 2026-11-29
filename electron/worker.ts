@@ -2,17 +2,26 @@ import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { net } from 'electron';
 import type { RpcRequest } from '../shared/rpc.js';
+import { inlineCompletionMethods, type InlineCompletionRequest } from '../shared/inline-completion.js';
 import type { Change, DocRef, Manuscript, StartRun, WriteReport } from '../shared/contracts.js';
+import type {
+  EditReviewDecision,
+  EditReviewDecisionResult,
+  EditReviewRun,
+  EditReviewScope,
+} from '../shared/edit-review.js';
 import type { FeedbackMessage } from '../shared/feedback.js';
 import { WorkspaceService } from './workspace.js';
 import { BookDeletions } from './book-deletions.js';
 import { FeedbackError, feedbackOf } from './feedback.js';
 import { Journal } from './journal.js';
+import { EditReviewStore } from './edit-review.js';
 import { RunManager } from './agent/runs.js';
 import { Gate, ScriptedProvider } from './agent/scripted.js';
 import { draftChapter } from './agent/draft.js';
 import { ProfileStore } from './agent/profiles.js';
 import { createProvider, checkProvider } from './agent/provider.js';
+import { InlineCompletion } from './agent/inline-completion.js';
 import { FileTools } from './agent/files.js';
 import { runAgent } from './agent/loop.js';
 import { SkillCatalog } from './agent/skills.js';
@@ -48,13 +57,29 @@ const diagnostic: ReportDiagnostic = safeReporter((event, fields) =>
   post({ diagnostic: { event, fields } }),
 );
 const journal = new Journal((event) => post({ event }));
+const editReviews = new EditReviewStore(stateRoot, (bookId, sessionId) => {
+  journal.emit({ type: 'review-change', bookId, sessionId });
+});
 const workspace = new WorkspaceService({
   libraryRoot,
+  review: editReviews,
   onChange: (bookId, documents, changeId) =>
     journal.emit({ type: 'book-change', bookId, documents, changeId }),
 });
 const skills = new SkillCatalog(skillsPath);
-const runs = new RunManager(stateRoot, journal, diagnostic);
+const reviewDecisions = new Map<
+  string,
+  { sessionId: string; controller: AbortController; result: Promise<EditReviewDecisionResult> }
+>();
+const runs = new RunManager(stateRoot, journal, diagnostic, {
+  async cancelDecisions(sessionId) {
+    const decisions = [...reviewDecisions.values()].filter((entry) => entry.sessionId === sessionId);
+    for (const { controller } of decisions) controller.abort();
+    await Promise.allSettled(decisions.map(({ result }) => result));
+  },
+  clearReviews: (sessionId) => editReviews.removeSession(sessionId),
+});
+let reviewAvailable = true;
 let secretTicket = 0;
 const pendingSecrets = new Map<
   number,
@@ -97,11 +122,21 @@ const bookDeletions = new BookDeletions(
   runs,
   (bookId) => invalidate('recovery', bookId),
   diagnostic,
+  (bookId) => editReviews.removeBook(bookId),
 );
 let closeWatcher: (() => void) | undefined;
 const ready = workspace
   .init()
   .then(() => runs.init((bookId) => (isId(bookId) ? workspace.bookRoot(bookId) : '')))
+  .then(async () => {
+    try {
+      await editReviews.init();
+      await editReviews.pruneSessions(({ bookId, sessionId }) => runs.mayOwnReview(bookId, sessionId));
+      await editReviews.recover(workspace);
+    } catch {
+      reviewAvailable = false;
+    }
+  })
   .then(() => bookDeletions.resume())
   .then(() => {
     closeWatcher = workspace.watchExternal((bookId) => invalidate('watcher', bookId));
@@ -119,6 +154,11 @@ async function ensureProfiles() {
   const error = await profileInit;
   if (error) throw error;
 }
+
+const inlineCompletion = new InlineCompletion(async (profileId, requestId) => {
+  await ensureProfiles();
+  return profiles.resolve(profileId, requestId);
+});
 
 async function startSession(args: StartRun, report: ReportDiagnostic, requestId?: string) {
   const { id, profileId, chapterId, attachments, effort = 'high' } = args;
@@ -284,6 +324,31 @@ async function writeReply(pending: Promise<WriteReport>): Promise<WriteReport> {
   return report.errorFeedback ? { ...report, errorFeedback: report.errorFeedback } : report;
 }
 
+function checkReviewAccess({ bookId, sessionId, runId }: EditReviewRun) {
+  if (!isId(runId)) throw new DiagnosticFailure('input_validation', '无效审阅轮次');
+  const activeRun = runs.reviewAccess(bookId, sessionId);
+  if (!reviewAvailable) throw new DiagnosticFailure('unavailable', '改动审阅记录暂不可用');
+  return activeRun === runId;
+}
+
+async function decideReview(args: EditReviewDecision) {
+  checkReviewAccess(args);
+  if (args.action !== 'keep' && args.action !== 'undo')
+    throw new DiagnosticFailure('input_validation', '无效审阅操作');
+  if (typeof args.reviewVersion !== 'string' || !/^[a-f0-9]{64}$/.test(args.reviewVersion))
+    throw new DiagnosticFailure('input_validation', '无效审阅版本');
+  const id = args.decisionId ?? randomUUID();
+  if (reviewDecisions.has(id)) throw new DiagnosticFailure('unavailable', '该审阅操作正在处理');
+  const controller = new AbortController();
+  const result = editReviews.decide(args, workspace, controller.signal);
+  reviewDecisions.set(id, { sessionId: args.sessionId, controller, result });
+  try {
+    return await result;
+  } finally {
+    reviewDecisions.delete(id);
+  }
+}
+
 async function handle(
   method: string,
   args: any,
@@ -318,6 +383,43 @@ async function handle(
       return runs.snapshot(args?.bookId);
     case 'runtime.after':
       return journal.after(args.cursor);
+    case 'review.snapshot': {
+      const scope = args as EditReviewScope;
+      const activeRun = runs.reviewAccess(scope.bookId, scope.sessionId);
+      if (!reviewAvailable) return { runs: [], unavailable: true };
+      const snapshot = editReviews.snapshot(scope);
+      return {
+        ...snapshot,
+        runs: snapshot.runs.map((run) => ({ ...run, running: run.runId === activeRun })),
+      };
+    }
+    case 'review.bookSnapshot': {
+      const bookId: unknown = args?.bookId;
+      if (!isId(bookId)) throw new DiagnosticFailure('input_validation', '无效作品 ID');
+      if (!reviewAvailable) return { runs: [], unavailable: true };
+      const snapshot = editReviews.snapshot({ bookId });
+      const rows = snapshot.runs.flatMap((run) => {
+        try {
+          const activeRun = runs.reviewAccess(bookId, run.sessionId);
+          return [{ ...run, running: run.runId === activeRun }];
+        } catch {
+          return [];
+        }
+      });
+      return { ...snapshot, runs: rows };
+    }
+    case 'review.detail': {
+      const run = args as EditReviewRun;
+      const running = checkReviewAccess(run);
+      const detail = await editReviews.detail(run, workspace);
+      runs.reviewAccess(run.bookId, run.sessionId);
+      return { ...detail, running };
+    }
+    case 'review.decide':
+      return decideReview(args as EditReviewDecision);
+    case 'review.cancel':
+      reviewDecisions.get(args.decisionId)?.controller.abort();
+      return;
     case 'session.create':
       return createSession(args?.bookId, args?.cwd, report);
     case 'session.start':
@@ -327,6 +429,11 @@ async function handle(
         report('run.rejected', { reason: classified(error) });
         throw error;
       }
+    case inlineCompletionMethods.suggest:
+      return inlineCompletion.suggest(args as InlineCompletionRequest | undefined, report, requestId);
+    case inlineCompletionMethods.cancel:
+      if (typeof args?.id === 'string') inlineCompletion.cancel(args.id);
+      return;
     case 'profiles.list':
       await ensureProfiles();
       return profiles.list();
@@ -349,15 +456,30 @@ async function handle(
       return runs.remove(args.id, report);
     case 'shutdown':
       closeWatcher?.();
-      return runs.stopAll();
+      inlineCompletion.cancel();
+      for (const { controller } of reviewDecisions.values()) controller.abort();
+      await Promise.all([
+        runs.stopAll(),
+        Promise.allSettled([...reviewDecisions.values()].map((entry) => entry.result)),
+      ]);
+      return;
     case 'test.crash': {
       if (!test) throw new Error('仅在 E2E 模式可用');
       process.exit(23);
     }
     case 'test.start': {
       if (!test) throw new Error('仅在 E2E 模式可用');
-      const { bookId, chapterId, addSubject = true } = args;
-      const session = await createSession(bookId);
+      const {
+        bookId,
+        chapterId,
+        addSubject = true,
+        reviewAssets = false,
+        reviewOutline,
+        reviewOutlineNext,
+      } = args;
+      const session = args.sessionId ? runs.get(args.sessionId).session : await createSession(bookId);
+      if (session.bookId !== bookId || runs.reviewAccess(bookId, session.id))
+        throw new Error('测试会话不可用');
       const gate = new Gate(),
         finish = new Gate();
       gates.set(`${session.id}:next`, gate);
@@ -366,36 +488,96 @@ async function handle(
         session.id,
         '测试章节续写',
         async (ctx) => {
+          const recordReview =
+            reviewAssets || typeof reviewOutline === 'string' || typeof reviewOutlineNext === 'string';
+          const origin = () => ({ bookId, sessionId: session.id, runId: ctx.id, callId: randomUUID() });
+          const write = async (changes: Change[], review = false) => {
+            const report = await workspace.writeChanges(
+              bookId,
+              changes,
+              ctx.signal,
+              [],
+              ctx.diagnostic,
+              false,
+              undefined,
+              review ? { origin: origin() } : undefined,
+            );
+            if (report.error) throw new Error(report.error);
+          };
+          const reviewSubject = { type: 'subject', id: 'review-subject' } as const;
           try {
+            if (typeof reviewOutline === 'string') {
+              const outline = await workspace.readDocument(bookId, { type: 'outline', id: 'outline' });
+              await write([{ ...outline, expect: outline.revision, body: reviewOutline }], true);
+            }
             if (addSubject) {
-              const report = await workspace.writeChanges(
-                bookId,
+              await write([
+                {
+                  type: 'subject',
+                  id: 'tidal-key',
+                  expect: null,
+                  fields: { name: '潮汐钥匙', kind: 'item' },
+                  body: '等待潮水退去时出现。',
+                },
+              ]);
+            }
+            if (reviewAssets) {
+              await write(
                 [
                   {
-                    type: 'subject',
-                    id: 'tidal-key',
+                    ...reviewSubject,
                     expect: null,
-                    fields: { name: '潮汐钥匙', kind: 'item' },
-                    body: '等待潮水退去时出现。',
+                    fields: { name: '守塔人', kind: 'character' },
+                    body: '总在天黑之前点灯。',
+                  },
+                  {
+                    type: 'clue',
+                    id: 'review-clue',
+                    expect: null,
+                    fields: {
+                      title: '缺了一声的钟',
+                      subjectIds: [reviewSubject.id],
+                      setupChapterId: chapterId,
+                    },
+                    body: '守夜那晚少敲了一声钟。',
                   },
                 ],
-                ctx.signal,
-                [],
-                ctx.diagnostic,
+                true,
               );
-              if (report.error) throw new Error(report.error);
             }
             const provider = new ScriptedProvider([
               async ({ onText, signal }) => {
                 onText('海面亮了。');
                 await gate.wait(signal);
+                if (typeof reviewOutlineNext === 'string') {
+                  const outline = await workspace.readDocument(
+                    bookId,
+                    { type: 'outline', id: 'outline' },
+                    signal,
+                  );
+                  await write([{ ...outline, expect: outline.revision, body: reviewOutlineNext }], true);
+                }
+                if (reviewAssets) {
+                  const subject = await workspace.readDocument(bookId, reviewSubject, signal);
+                  await write(
+                    [{ ...subject, expect: subject.revision, body: '总在听到第二声钟后点灯。' }],
+                    true,
+                  );
+                }
                 onText('潮水开始退却。');
                 await finish.wait(signal);
                 if (args.fail) throw new Error('测试模型中断');
                 return { role: 'assistant', text: '海面亮了。潮水开始退却。', calls: [] };
               },
             ]);
-            await draftChapter(workspace, ctx, provider, chapterId, 'append', '续写一个潮汐场景');
+            await draftChapter(
+              workspace,
+              recordReview ? { ...ctx, callId: randomUUID() } : ctx,
+              provider,
+              chapterId,
+              'append',
+              '续写一个潮汐场景',
+            );
           } finally {
             gates.delete(`${session.id}:next`);
             gates.delete(`${session.id}:finish`);

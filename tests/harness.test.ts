@@ -155,6 +155,27 @@ test('hard deletion waits for cleanup and old events or a restart do not resurre
   assert.equal(afterCrash.get(b.id).run?.status, 'interrupted');
 });
 
+test('failed review cleanup leaves the session retryable before its history is hard-deleted', async (t) => {
+  const { state, dir, journal } = await fixture(t);
+  let attempts = 0;
+  const runs = new RunManager(state, journal, undefined, {
+    async cancelDecisions(id) {
+      assert.throws(() => runs.reviewAccess('book-one', id), /正在删除/u);
+    },
+    async clearReviews() {
+      if (++attempts === 1) throw new Error('fixture review state is locked');
+    },
+  });
+  await runs.init();
+  const session = await runs.create({ cwd: dir, bookId: 'book-one' }, 'Review cleanup');
+  const history = join(runs.directory, `${session.id}.jsonl`);
+  await assert.rejects(runs.remove(session.id), /fixture review state is locked/u);
+  await access(history);
+  await runs.remove(session.id);
+  await assert.rejects(access(history), { code: 'ENOENT' });
+  assert.equal(attempts, 2);
+});
+
 test('hard-deleting a novel drains pending creations and runs and preserves unrelated histories', async (t) => {
   const { workspace, runs, state, dir, journal } = await fixture(t);
   await workspace.init();

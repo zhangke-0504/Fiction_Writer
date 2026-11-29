@@ -18,7 +18,8 @@ export interface AssistantTurn {
 }
 export type Turn =
   { role: 'user'; text: string } | AssistantTurn | { role: 'tool'; id: string; result: ToolResult };
-export type BudgetPurpose = 'standard' | 'long-writing' | 'probe' | 'compaction' | 'readback';
+export type BudgetPurpose =
+  'standard' | 'long-writing' | 'probe' | 'compaction' | 'readback' | 'inline-completion';
 export interface ModelRequest {
   system: string;
   history: Turn[];

@@ -69,6 +69,7 @@ function parseArgs(raw: string): JsonObject {
   return value as JsonObject;
 }
 interface Candidate {
+  callId: string;
   report: ReportDiagnostic;
   context: ReportDiagnostic;
   fieldCount?: number;
@@ -324,6 +325,7 @@ async function runLoop<Context extends ReadToolContext>(
         const value = await tool.execute(params as Record<string, unknown>, {
           ...ctx,
           ...(parent && {
+            callId: call?.callId,
             narrowedWriting: narrowed,
             onToolResultDispatch(
               observe: Parameters<NonNullable<RunContext['onToolResultDispatch']>>[0],
@@ -701,8 +703,10 @@ async function runLoop<Context extends ReadToolContext>(
           });
         for (const call of badBatch ? answer.calls.slice(0, 32) : answer.calls) {
           const tool = registered.get(call.name);
-          const context = diagnosticScope(report, { callId: randomUUID(), spanId: answeredSpanId });
+          const callId = randomUUID();
+          const context = diagnosticScope(report, { callId, spanId: answeredSpanId });
           const candidate: Candidate = {
+            callId,
             context,
             report: (event, fields) => context(event, { tool: tool?.name ?? 'unknown', ...fields }),
           };
