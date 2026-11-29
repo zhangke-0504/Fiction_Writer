@@ -1,4 +1,4 @@
-# Fiction Writer
+![Fiction Writer brand illustration](docs/assets/fiction-writer-brand.png)
 
 [简体中文](README.zh-CN.md) · English
 
