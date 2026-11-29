@@ -19,6 +19,7 @@ import {
   storyLinks,
 } from '../documents.js';
 import { draftChapter, DraftCommitFailure, InsertionQualityFailure } from './draft.js';
+import { ProviderConnectionError, ProviderConnectionRetryDeadline } from './provider.js';
 import type { ChapterPlan } from './chapter-boundary.js';
 import {
   insertionAnchor,
@@ -3011,6 +3012,8 @@ export class NovelTools {
       if (
         !(error instanceof WritingContextFailure) &&
         (target ||
+          error instanceof ProviderConnectionError ||
+          error instanceof ProviderConnectionRetryDeadline ||
           reason === 'incomplete_stream' ||
           reason === 'output_limit' ||
           reason === 'insertion_size_limit')

@@ -27,6 +27,18 @@ const exitCode: Rule = (v) =>
     : undefined;
 const httpStatus: Rule = (v) =>
   typeof v === 'number' && Number.isInteger(v) && v >= 100 && v <= 599 ? v : undefined;
+const connectionCount: Rule = (v) => (typeof v === 'number' && v <= 6 ? sequence(v) : undefined);
+const connectionFailure = one(
+  'dns_temporary',
+  'dns_permanent',
+  'connect_timeout',
+  'socket',
+  'certificate',
+  'redirect',
+  'dispatch_callback',
+  'unknown',
+);
+const connectionAttempt = { connectionOriginSpanId: uuid, connectionAttempt: connectionCount };
 const bool: Rule = (v) => (typeof v === 'boolean' ? v : undefined);
 const ref: Rule = (v) =>
   typeof v === 'string' && v.length > 0 && v.length <= 2048 && !/[\x00-\x1f]/.test(v) ? v : undefined;
@@ -470,12 +482,15 @@ const diag = new Map<string, Definition>(
     'run.stop_requested': worker({ reason }),
     'run.stop_finished': worker({ ...final }),
     'model.started': worker({
+      ...connectionAttempt,
       protocol: one('chat', 'responses', 'messages'),
       effort: one('low', 'medium', 'high', 'default'),
       messageCount: count,
       toolCount: count,
     }),
     'model.budget_dispatched': worker({
+      ...connectionAttempt,
+      dispatchCount: connectionCount,
       purpose: one(
         'standard',
         'control-recovery',
@@ -495,6 +510,14 @@ const diag = new Map<string, Definition>(
       estimatedInput: count,
       maxTokens: sequence,
       effort: one('low', 'medium', 'high', 'default'),
+    }),
+    'model.connection_retry': worker({
+      ...connectionAttempt,
+      dispatchCount: connectionCount,
+      connectionFailure,
+      recovery: one('scheduled', 'dispatched', 'cancelled', 'deadline', 'blocked', 'exhausted'),
+      elapsedMs: duration,
+      reason,
     }),
     'probe.finished': worker({ ...final, step: one('connection', 'tools') }),
     'model.http': worker({ httpStatus, elapsedMs: duration }),
@@ -625,6 +648,16 @@ const diag = new Map<string, Definition>(
     ),
     'model.finished': worker({
       ...final,
+      ...connectionAttempt,
+      connectionFailure,
+      failureStage: one(
+        'before_dispatch',
+        'dispatch_callback',
+        'before_headers',
+        'http',
+        'before_payload',
+        'stream',
+      ),
       protocol: one('chat', 'responses', 'messages'),
       httpStatus,
       textLength: count,

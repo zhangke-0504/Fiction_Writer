@@ -5,7 +5,12 @@ import { applySkill } from './skills.js';
 import type { InsertedScene } from './edit-proposal.js';
 import type { Change, Manuscript, WriteReport } from '../../shared/contracts.js';
 import { chapterPlacementFingerprint, digest, docKey, renderDocument } from '../documents.js';
-import type { AssistantTurn, ModelProvider, ModelRequest } from './model.js';
+import {
+  ModelDispatchBudget,
+  type AssistantTurn,
+  type ModelProvider,
+  type ModelRequest,
+} from './model.js';
 import type { RunContext } from './runs.js';
 import { reviewOrigin } from './review-origin.js';
 import type { WorkspaceService, Guard } from '../workspace.js';
@@ -38,7 +43,12 @@ import {
   proseUnitNote,
 } from './chapter-units.js';
 import { planModelBudget } from './context-budget.js';
-import { ProviderDeadlineError, ProviderOutputLimit, type DeadlinePhase } from './provider.js';
+import {
+  ProviderConnectionRetryDeadline,
+  ProviderDeadlineError,
+  ProviderOutputLimit,
+  type DeadlinePhase,
+} from './provider.js';
 import {
   buildWritingRequest,
   WritingContextFailure,
@@ -328,21 +338,55 @@ export async function draftChapter(
           maxTokens,
         },
       );
+    const sources = new Map<string, Guard>();
+    const includeSources = (next: readonly Guard[]) => {
+      for (const { type, id, revision } of next)
+        sources.set(docKey({ type, id }), { type, id, revision });
+    };
+    includeSources(options.guard ?? []);
+    if (outline) includeSources([outline]);
+    const checkRetry = async (used: readonly Guard[]) => {
+      ctx.signal.throwIfAborted();
+      const current = await read();
+      const byKey = new Map(current.documents.map((entry) => [docKey(entry), entry]));
+      for (const source of [doc, ...sources.values(), ...used]) {
+        ctx.signal.throwIfAborted();
+        if (byKey.get(docKey(source))?.revision !== source.revision)
+          throw new DiagnosticFailure('conflict', `${docKey(source)} 已变化，请重新读取后再写作`, {
+            feedback: { id: 'draftSourceChanged', params: { document: docKey(source) } },
+          });
+      }
+      if (chapterPlacementFingerprint(current.documents) !== placement)
+        throw new DiagnosticFailure('conflict', '章节顺序或前后已写状态已变化，请重新核对衔接。', {
+          feedback: { id: 'writeChapterOrderChanged' },
+        });
+      if (offset !== undefined) insertionPoint(byKey.get(docKey(doc))!, options.insertion);
+      ctx.signal.throwIfAborted();
+    };
+    let attemptSpan: string = spanId;
     let dispatchedSpan: string | undefined;
-    const generate = (spanId: string, request = compiled, origin?: DraftRecovery) => {
+    const generate = (
+      request: typeof compiled,
+      dispatchBudget: ModelDispatchBudget,
+      used: readonly Guard[],
+      origin?: DraftRecovery,
+    ) => {
+      const requestSpan = attemptSpan;
       attempted = true;
       let sizeFailure: DiagnosticFailure | undefined;
       const attached = projectChapter(request.included);
-      const reportDispatch = prepareWritingDispatch(trace, scope, request, spanId);
+      const reportDispatch = prepareWritingDispatch(trace, scope, request, requestSpan);
       return model
         .turn({
           ...request.request,
           diagnostic: trace,
-          spanId,
+          spanId: requestSpan,
+          dispatchBudget,
+          beforeConnectionRetry: () => checkRetry(used),
           ...(chapterDraftStream && { chapterDraftStream: true }),
           onDispatch(dispatchedSpanId) {
-            dispatchedSpan = spanId;
-            if (origin)
+            dispatchedSpan = attemptSpan = dispatchedSpanId;
+            if (origin && requestSpan === dispatchedSpanId)
               reportRecovery(
                 origin,
                 'dispatched',
@@ -350,11 +394,9 @@ export async function draftChapter(
                 planModelBudget(model, budgetPurpose, request.request.outputTarget).maxTokens,
               );
             reportDispatch(dispatchedSpanId);
-            reportAttachedMemory?.(
-              diagnosticScope(trace, { spanId: dispatchedSpanId }),
-              attached.memory,
-            );
-            if (options.skill) applySkill(trace, 'write-chapter', options.skill, mode);
+            const dispatchedTrace = diagnosticScope(trace, { spanId: dispatchedSpanId });
+            reportAttachedMemory?.(dispatchedTrace, attached.memory);
+            if (options.skill) applySkill(dispatchedTrace, 'write-chapter', options.skill, mode);
           },
           directProse: options.directProse ?? isDraftMode(mode),
           signal: ctx.signal,
@@ -383,30 +425,6 @@ export async function draftChapter(
           throw sizeFailure ?? error;
         });
     };
-    const sources = new Map<string, Guard>();
-    const includeSources = (next: readonly Guard[]) => {
-      for (const { type, id, revision } of next)
-        sources.set(docKey({ type, id }), { type, id, revision });
-    };
-    includeSources(options.guard ?? []);
-    if (outline) includeSources([outline]);
-    const checkRetry = async (used: readonly Guard[]) => {
-      const current = await read();
-      const byKey = new Map(current.documents.map((entry) => [docKey(entry), entry]));
-      for (const source of [doc, ...sources.values(), ...used]) {
-        ctx.signal.throwIfAborted();
-        if (byKey.get(docKey(source))?.revision !== source.revision)
-          throw new DiagnosticFailure('conflict', `${docKey(source)} 已变化，请重新读取后再写作`, {
-            feedback: { id: 'draftSourceChanged', params: { document: docKey(source) } },
-          });
-      }
-      if (chapterPlacementFingerprint(current.documents) !== placement)
-        throw new DiagnosticFailure('conflict', '章节顺序或前后已写状态已变化，请重新核对衔接。', {
-          feedback: { id: 'writeChapterOrderChanged' },
-        });
-      if (offset !== undefined) insertionPoint(byKey.get(docKey(doc))!, options.insertion);
-      ctx.signal.throwIfAborted();
-    };
     const inspect = (candidate: AssistantTurn, attempt: number) => {
       ctx.signal.throwIfAborted();
       if (candidate.calls.length || !candidate.text.trim())
@@ -434,19 +452,29 @@ export async function draftChapter(
         ctx.preview({ bookId, chapterId, content: compose(acceptedText), base: doc.revision });
       }
     };
-    let attemptSpan = spanId;
-    const getProse = async (request: typeof compiled, origin?: DraftRecovery, adapted = false) => {
+    const getProse = async (
+      request: typeof compiled,
+      dispatchBudget: ModelDispatchBudget,
+      used: readonly Guard[],
+      origin?: DraftRecovery,
+      adapted = false,
+    ) => {
       try {
-        return await generate(attemptSpan, request, origin);
+        return await generate(request, dispatchBudget, used, origin);
       } catch (error) {
         ctx.signal.throwIfAborted();
-        if (adapted || !options.retryIncomplete || classified(error) !== 'incomplete_stream')
+        if (
+          adapted ||
+          !dispatchBudget.available ||
+          !options.retryIncomplete ||
+          classified(error) !== 'incomplete_stream'
+        )
           throw error;
         refreshAcceptedPreview();
-        await checkRetry(writingSources(request.included));
+        await checkRetry(used);
         trace('chapter.retry', { reason: 'incomplete_stream' });
         attemptSpan = randomUUID();
-        return generate(attemptSpan, request);
+        return generate(request, dispatchBudget, used);
       }
     };
     const persist = async (
@@ -525,6 +553,7 @@ export async function draftChapter(
       const state = checkpoint;
       let recoveryOrigin: DraftRecovery | undefined;
       let adaptedUnitId: string | undefined;
+      let dispatch: { unitId: string; budget: ModelDispatchBudget } | undefined;
       const split = async (unit: ChapterUnit, origin?: DraftRecovery) => {
         const plan = compile(supplement);
         const planSpanId = randomUUID();
@@ -589,10 +618,14 @@ export async function draftChapter(
           continue;
         }
         const adapted = adaptedUnitId === unit.id;
+        if (dispatch?.unitId !== unit.id)
+          dispatch = { unitId: unit.id, budget: new ModelDispatchBudget() };
+        const { budget } = dispatch;
+        const used = [...(unit.sources ?? []), ...writingSources(request.included)];
         attemptSpan = unit.path || adapted ? randomUUID() : spanId;
         let turn: AssistantTurn;
         try {
-          turn = await getProse(request, recoveryOrigin, adapted);
+          turn = await getProse(request, budget, used, recoveryOrigin, adapted);
         } catch (error) {
           ctx.signal.throwIfAborted();
           let origin: DraftRecovery;
@@ -602,6 +635,7 @@ export async function draftChapter(
             chapterDraftStream &&
             dispatchedSpan === attemptSpan &&
             error instanceof ProviderDeadlineError &&
+            error.reachedHeaders &&
             error.timeoutPhase !== 'headers'
           )
             origin = {
@@ -610,17 +644,26 @@ export async function draftChapter(
               reason: 'timeout',
               timeoutPhase: error.timeoutPhase,
             };
-          else throw error;
+          else {
+            if (
+              !budget.available ||
+              classified(error) === 'network' ||
+              error instanceof ProviderConnectionRetryDeadline
+            )
+              await persist(state, 'saved');
+            throw error;
+          }
           refreshAcceptedPreview();
           if (!canSplitChapterUnit(unit)) {
             if (
               chapterDraftStream &&
               dispatchedSpan === attemptSpan &&
+              budget.available &&
               !adapted &&
               error instanceof ProviderOutputLimit &&
               error.proseReasoningAdapted
             ) {
-              await checkRetry([...(unit.sources ?? []), ...writingSources(request.included)]);
+              await checkRetry(used);
               adaptedUnitId = unit.id;
               recoveryOrigin = origin;
               continue;
@@ -635,7 +678,7 @@ export async function draftChapter(
               { cause: error },
             );
           }
-          await checkRetry(writingSources(request.included));
+          await checkRetry(used);
           await split(unit, origin);
           continue;
         }
@@ -646,16 +689,12 @@ export async function draftChapter(
           throw new DiagnosticFailure('writing_size_limit', '生成正文超过上限', {
             feedback: { id: 'draftTooLarge' },
           });
-        const used = [
-          ...(unit.sources ?? []),
-          ...writingSources(request.included),
-          ...(options.guard ?? []),
-        ];
-        includeSources(used);
+        const fragmentSources = [...used, ...(options.guard ?? [])];
+        includeSources(fragmentSources);
         state.fragments.push({
           unit,
           text,
-          sources: used.map(({ type, id, revision }) => ({ type, id, revision })),
+          sources: fragmentSources.map(({ type, id, revision }) => ({ type, id, revision })),
         });
         state.pending.shift();
         acceptedText = nextText;
@@ -667,9 +706,12 @@ export async function draftChapter(
       }
       fragment = acceptedText;
     } else {
-      includeSources(writingSources(compiled.included));
-      let result = inspect(await getProse(compiled), 1);
+      const budget = new ModelDispatchBudget();
+      const used = writingSources(compiled.included);
+      includeSources(used);
+      let result = inspect(await getProse(compiled, budget, used), 1);
       if (result.issues.length) {
+        if (!budget.available) throw new InsertionQualityFailure(result.issues);
         options.onInsertionCorrection?.(result.issues);
         clearPreview();
         const correction =
@@ -680,7 +722,8 @@ export async function draftChapter(
         includeSources(writingSources(corrected.included));
         await checkRetry([]);
         trace('chapter.retry', { reason: 'insertion_quality' });
-        result = inspect(await generate(randomUUID(), corrected), 2);
+        attemptSpan = randomUUID();
+        result = inspect(await generate(corrected, budget, []), 2);
         if (result.issues.length) throw new InsertionQualityFailure(result.issues);
       }
       fragment = result.text;

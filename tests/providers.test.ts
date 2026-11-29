@@ -1022,6 +1022,269 @@ const messagesText = (res: ServerResponse, text: string) =>
     { type: 'message_stop' },
   );
 
+for (const variant of [
+  { protocol: 'chat', disconnects: 1 },
+  { protocol: 'messages', disconnects: 5 },
+  { protocol: 'responses', disconnects: 6 },
+] as const) {
+  test(`${variant.protocol} bounds headerless disconnects in one main-agent round`, async (t) => {
+    const { protocol, disconnects } = variant;
+    const trace = collectDiagnostics();
+    const receipts: ToolReceipt[] = [];
+    const control = {
+      roundLimit: () => 200,
+      budgetPurpose: () => undefined,
+      controlRecoveryStage: () => 'pre_scope' as const,
+    };
+    const run = harnessFixture(trace, {
+      signal: AbortSignal.timeout(20_000),
+      async recordTool(receipt) {
+        receipts.push(receipt);
+      },
+    });
+    run.session.bookId = 'fixture-book';
+    let received = 0;
+    let executions = 0;
+    const { profile, requests } = await fixture(t, protocol, (_body, res, req) => {
+      const n = ++received;
+      if (n <= disconnects) {
+        req.socket.destroy();
+        return;
+      }
+      if (protocol === 'chat') {
+        if (n > disconnects + 1) return sse(res, chat({ content: 'Saved.' }, 'stop'));
+        return sse(
+          res,
+          chat(
+            {
+              tool_calls: [
+                { index: 0, id: 'write-1', function: { name: 'write_file', arguments: '{}' } },
+              ],
+            },
+            'tool_calls',
+          ),
+        );
+      }
+      if (protocol === 'messages') {
+        if (n > disconnects + 1) return messagesText(res, 'Saved.');
+        return messagesCall(res, 'write-1', 'write_file');
+      }
+      return sse(res, { type: 'response.completed', response: { output: [] } });
+    });
+    const operation = runAgent(
+      run,
+      createProvider(profile, key),
+      '',
+      [],
+      'PRIVATE_MODEL_PROMPT',
+      [
+        {
+          name: 'write_file',
+          description: 'fixture',
+          schema: object({}, []),
+          async execute(_args, context) {
+            executions++;
+            context.diagnostic?.('workspace.document.committed', {
+              documentRef: 'chapter/synthetic',
+              operation: 'write',
+              revision: 'a'.repeat(64),
+            });
+            return 'saved';
+          },
+        },
+      ],
+      control,
+    );
+
+    const succeeds = disconnects < 6;
+    if (succeeds) await operation;
+    else await assert.rejects(operation, { diagnosticReason: 'network' });
+    const roundAttempts = Math.min(disconnects + 1, 6);
+    assert.equal(requests.length, roundAttempts + Number(succeeds));
+    for (const request of requests.slice(0, roundAttempts))
+      assert.deepEqual(request.body, requests[0].body);
+    const dispatched = trace.rows.filter(
+      ({ event, fields }) => event === 'model.budget_dispatched' && fields.turn === 1,
+    );
+    assert.equal(dispatched.length, roundAttempts);
+    const spans = dispatched.map(({ fields }) => fields.spanId);
+    assert.equal(new Set(spans).size, roundAttempts);
+    assert.ok(dispatched.every(({ fields }) => fields.maxTokens === dispatched[0].fields.maxTokens));
+    const replayed = trace.rows.filter(
+      ({ event, fields }) => event === 'model.connection_retry' && fields.recovery === 'dispatched',
+    );
+    assert.deepEqual(
+      replayed.map(({ fields }) => fields.spanId),
+      spans.slice(1),
+    );
+    assert.ok(replayed.every(({ fields }) => fields.connectionOriginSpanId === spans[0]));
+    assert.equal(
+      trace.rows.filter(
+        ({ event, fields }) => event === 'model.connection_retry' && fields.recovery === 'exhausted',
+      ).length,
+      Number(!succeeds),
+    );
+    assert.ok(!trace.rows.some(({ event }) => event === 'model.output_limit_recovery'));
+    assert.equal(executions, Number(succeeds));
+    assert.deepEqual(
+      receipts.map(({ commitCount }) => commitCount),
+      succeeds ? [1] : [],
+    );
+    assert.equal(
+      trace.rows.find(({ event }) => event === 'tool.started')?.fields.spanId,
+      succeeds ? spans.at(-1) : undefined,
+    );
+    assert.deepEqual(trace.rejected, []);
+    assert.doesNotMatch(
+      JSON.stringify(trace.rows),
+      /PRIVATE_MODEL_PROMPT|synthetic-only-secret-fixture/,
+    );
+  });
+}
+
+test('connection retries and bad Messages JSON draw from the same six dispatches', async (t) => {
+  const trace = collectDiagnostics();
+  let received = 0;
+  const { profile, requests } = await fixture(t, 'messages', (_body, res, req) => {
+    if (++received === 2) return malformedMessagesBatch(res, false);
+    req.socket.destroy();
+  });
+  await assert.rejects(
+    runAgent(
+      harnessFixture(trace, { signal: AbortSignal.timeout(20_000) }),
+      createProvider(profile, key),
+      '',
+      [],
+      'fixture',
+      [
+        {
+          name: 'read_file',
+          description: 'fixture',
+          schema: object({}, []),
+          async execute() {
+            assert.fail('no response carried a valid call');
+          },
+        },
+      ],
+    ),
+    { diagnosticReason: 'network' },
+  );
+  assert.equal(requests.length, 6);
+  assert.deepEqual(trace.rejected, []);
+  const malformed = trace.rows.find(({ event }) => event === 'model.messages_arguments_invalid');
+  const argumentsRetry = trace.rows.filter(({ event }) => event === 'model.arguments_retry');
+  assert.equal(argumentsRetry.length, 1);
+  assert.equal(argumentsRetry[0].fields.originalSpanId, malformed?.fields.spanId);
+  const actual = trace.rows.filter(({ event }) => event === 'model.budget_dispatched');
+  assert.equal(argumentsRetry[0].fields.spanId, actual[2].fields.spanId);
+  assert.deepEqual(
+    actual.map(({ fields }) => fields.attempt),
+    [1, 1, 2, 2, 2, 2],
+  );
+  assert.ok(!trace.rows.some(({ event }) => event === 'tool.started'));
+});
+
+test('a control request keeps its compact output-limit recovery when its connection is replayed', async (t) => {
+  const trace = collectDiagnostics();
+  let received = 0;
+  const { profile, requests } = await fixture(t, 'chat', (_body, res, req) => {
+    switch (++received) {
+      case 1:
+        req.socket.destroy();
+        return;
+      case 2:
+        return sse(res, chat({ content: 'incomplete' }, 'length'));
+      case 3:
+        req.socket.destroy();
+        return;
+      default:
+        return sse(res, chat({ content: 'Need scope.' }, 'stop'));
+    }
+  });
+  const run = harnessFixture(trace);
+  run.session.bookId = 'fixture-book';
+  await runAgent(run, createProvider(profile, key), '', [], 'fixture', [], {
+    roundLimit: () => 200,
+    budgetPurpose: () => undefined,
+    controlRecoveryStage: () => 'pre_scope',
+  });
+  assert.equal(requests.length, 4);
+  assert.deepEqual(requests[0].body, requests[1].body);
+  assert.deepEqual(requests[2].body, requests[3].body);
+  assert.notDeepEqual(requests[1].body, requests[2].body);
+  const actual = trace.rows.filter(({ event }) => event === 'model.budget_dispatched');
+  assert.deepEqual(
+    actual.map(({ fields }) => fields.purpose),
+    ['standard', 'standard', 'control-recovery', 'control-recovery'],
+  );
+  const recovery = trace.rows.filter(
+    ({ event, fields }) => event === 'model.output_limit_recovery' && fields.recovery === 'dispatched',
+  );
+  assert.equal(recovery.length, 1);
+  assert.equal(recovery[0].fields.originalSpanId, actual[1].fields.spanId);
+  assert.equal(recovery[0].fields.spanId, actual[2].fields.spanId);
+  assert.deepEqual(trace.rejected, []);
+});
+
+test('replaying the first whole-book guide handoff preserves its budget and applies it once', async (t) => {
+  const trace = collectDiagnostics();
+  const catalog = new SkillCatalog('skills');
+  const guide = await catalog.load('generate-novel');
+  let applied = 0;
+  let received = 0;
+  const { profile, requests } = await fixture(t, 'messages', (_body, res, req) => {
+    switch (++received) {
+      case 1:
+        return messagesCall(res, 'load-guide', 'skill_load', { name: 'generate-novel' });
+      case 2:
+        req.socket.destroy();
+        return;
+      default:
+        return messagesText(res, 'Ready.');
+    }
+  });
+  const run = harnessFixture(trace);
+  run.session.bookId = 'fixture-book';
+  await runAgent(
+    run,
+    createProvider(profile, key),
+    '',
+    [],
+    'fixture',
+    catalog.tools((name) => {
+      if (name === 'generate-novel') applied++;
+    }),
+    {
+      roundLimit: () => 200,
+      qualifiesForWholeGuideBudget: () => true,
+      budgetPurpose: () => (applied ? 'long-writing' : undefined),
+    },
+  );
+  assert.equal(requests.length, 3);
+  assert.deepEqual(requests[1].body, requests[2].body);
+  const sent = requests[2].body.messages
+    .flatMap(({ content }: { content: any[] }) => content)
+    .find(({ tool_use_id }: { tool_use_id?: string }) => tool_use_id === 'load-guide');
+  assert.equal(JSON.parse(sent.content).value.instructions, guide);
+  assert.equal(applied, 1);
+  const guideBudgets = trace.rows.filter(
+    ({ event, fields }) => event === 'model.budget_dispatched' && fields.turn === 2,
+  );
+  assert.equal(guideBudgets.length, 2);
+  assert.ok(guideBudgets.every(({ fields }) => fields.budgetBasis === 'first-whole-skill'));
+  assert.ok(guideBudgets.every(({ fields }) => fields.maxTokens === guideBudgets[0].fields.maxTokens));
+  const spans = guideBudgets.map(({ fields }) => fields.spanId);
+  assert.deepEqual(
+    trace.rows.filter(({ event }) => event === 'skill.applied').map(({ fields }) => fields.spanId),
+    spans,
+  );
+  assert.deepEqual(
+    trace.rows.filter(({ event }) => event === 'tool.result_sent').map(({ fields }) => fields.spanId),
+    spans,
+  );
+  assert.deepEqual(trace.rejected, []);
+});
+
 test('a Messages retry keeps the prior valid exchange and executes only its replacement, in the same round', async (t) => {
   const trace = collectDiagnostics();
   let n = 0;

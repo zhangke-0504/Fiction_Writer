@@ -2,6 +2,8 @@ import { collectDiagnostics } from './diagnostic-fixture.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { WorkspaceService } from '../electron/workspace.js';
@@ -10,6 +12,7 @@ import { Journal } from '../electron/journal.js';
 import { NovelTools } from '../electron/agent/novel-tools.js';
 import { runAgent } from '../electron/agent/loop.js';
 import {
+  createProvider,
   ProviderDeadlineError,
   ProviderError,
   ProviderOutputLimit,
@@ -23,7 +26,8 @@ import { chapterCheckpoints } from '../electron/agent/chapter-checkpoint.js';
 import { BookTaskScope } from '../electron/agent/task-scope.js';
 import { inputEstimate, planModelBudget } from '../electron/agent/context-budget.js';
 import type { ModelRequest } from '../electron/agent/model.js';
-import type { Manuscript } from '../shared/contracts.js';
+import type { ToolReceipt } from '../electron/agent/tool-receipts.js';
+import type { Manuscript, ModelProfile } from '../shared/contracts.js';
 const text = (value: string) => ({ role: 'assistant' as const, text: value, calls: [] });
 const call = (id: string, name: string, args: unknown) => ({
   ...text(''),
@@ -824,6 +828,310 @@ const reachesLimit = ({ onText }: ModelRequest) => {
   onText('不得保存的截断结果');
   throw new ProviderOutputLimit('messages_max_tokens');
 };
+
+async function chapterTransport(
+  t: import('node:test').TestContext,
+  respond: (attempt: number, request: IncomingMessage, response: ServerResponse) => void,
+  timeoutMs?: number,
+) {
+  const bodies: string[] = [];
+  const server = createServer(async (request, response) => {
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    bodies.push(body);
+    respond(bodies.length, request, response);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const profile: ModelProfile = {
+    id: 'draft-fixture',
+    name: 'Draft fixture',
+    model: 'fixture',
+    protocol: 'chat',
+    baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
+  };
+  return { bodies, provider: createProvider(profile, undefined, 'high', timeoutMs) };
+}
+
+function chapterReply(response: ServerResponse, prose: string, complete = true) {
+  response.writeHead(200, { 'content-type': 'text/event-stream' });
+  const line = (delta: object, finish_reason: 'stop' | null) =>
+    `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
+  response.write(line({ content: prose }, null));
+  response.end(complete ? line({}, 'stop') + 'data: [DONE]\n\n' : undefined);
+}
+
+for (const recovered of [true, false]) {
+  test(`chapter transport ${recovered ? 'recovers on retry five' : 'preserves its checkpoint on exhaustion'}`, async (t) => {
+    const { workspace, id, runs, session, catalog } = await fixture(t);
+    const earlier = await workspace.readDocument(id, { type: 'chapter', id: 'one' });
+    const target = await workspace.readDocument(id, chapterTwo);
+    const trace = collectDiagnostics();
+    const first = '她举起钥匙。';
+    const last = '潮声退到门外。';
+    const transport = await chapterTransport(t, (attempt, request, response) => {
+      if (attempt === 1) chapterReply(response, first);
+      else if (recovered && attempt === 7) chapterReply(response, last);
+      else request.socket.destroy();
+    });
+    const tool = 'book_generate_chapter';
+    const append = (callId: string) => call(callId, tool, { chapterId: 'two', mode: 'append' });
+    const script = new ScriptedProvider([
+      () => append('append-chapter'),
+      reachesLimit,
+      plannedBeats,
+      ...(recovered
+        ? []
+        : [
+            ({ history }: ModelRequest) => {
+              assert.match(JSON.stringify(history.at(-1)), /network/);
+              return append('replay-append');
+            },
+          ]),
+      ({ history }) => {
+        assert.match(JSON.stringify(history.at(-1)), recovered ? /"ok":true/ : /network/);
+        return text(recovered ? '已续写' : '本章待继续');
+      },
+    ]);
+    let proseRequests = 0;
+    const model = {
+      ...transport.provider,
+      turn(request: ModelRequest) {
+        return request.budgetPurpose === 'chapter-writing' && ++proseRequests > 1
+          ? transport.provider.turn(request)
+          : script.turn(request);
+      },
+    };
+    const receipts: ToolReceipt[] = [];
+    const prompt = '用约 1600 字续写第二章';
+    runs.start(
+      session.id,
+      prompt,
+      async (ctx) => {
+        await runAgent(
+          {
+            ...ctx,
+            async recordTool(receipt) {
+              receipts.push(receipt);
+              await ctx.recordTool?.(receipt);
+            },
+          },
+          model,
+          '',
+          [],
+          prompt,
+          new NovelTools(workspace, id, model, catalog, { authorPrompt: prompt }).tools(),
+        );
+      },
+      undefined,
+      trace.report,
+    );
+    await runs.wait(session.id);
+    const run = runs.get(session.id).run;
+    assert.equal(run?.status, 'completed', run?.error);
+    assert.equal(run.preview, undefined);
+    assert.equal(transport.bodies.length, 7);
+    const [completedUnit, ...retriedUnit] = transport.bodies;
+    assert.equal(new Set(retriedUnit).size, 1);
+    assert.notEqual(completedUnit, retriedUnit[0]);
+    assert.match(retriedUnit[0], /她举起钥匙/);
+    assert.doesNotMatch(retriedUnit[0], /不得保存的截断结果/);
+    assert.equal((await workspace.readDocument(id, earlier)).revision, earlier.revision);
+    const after = await workspace.readDocument(id, chapterTwo);
+    const commits = trace.rows.filter(({ event }) => event === 'workspace.document.committed');
+    const failures = trace.rows.filter(
+      ({ event, fields }) => event === 'model.finished' && fields.reason === 'network',
+    );
+    assert.equal(new Set(failures.map(({ fields }) => fields.spanId)).size, recovered ? 5 : 6);
+    const budgetSpans = trace.rows
+      .filter(({ event }) => event === 'model.budget_dispatched')
+      .map(({ fields }) => fields.spanId);
+    assert.equal(new Set(budgetSpans).size, 7);
+    const dispatchedContext = trace.rows
+      .filter(
+        ({ event, fields }) =>
+          event === 'writing.context.dispatched' && budgetSpans.includes(fields.spanId),
+      )
+      .map(({ fields }) => fields.spanId);
+    assert.deepEqual(dispatchedContext, budgetSpans);
+    assert.equal(commits.length, recovered ? 1 : 0);
+    assert.equal(receipts.length, recovered ? 1 : 2);
+    assert.ok(
+      receipts.every((receipt) => receipt.tool === tool && receipt.commitCount === (recovered ? 1 : 0)),
+    );
+    assert.equal(trace.rows.filter(({ event }) => event === 'chapter.generation.started').length, 1);
+    assert.equal(after.body, recovered ? [target.body, first, last].join('\n\n') : target.body);
+    assert.deepEqual(trace.rejected, []);
+    if (recovered) {
+      assert.equal(receipts[0].commits[0]?.revision, after.revision);
+      return;
+    }
+    const persistence = chapterCheckpoints(runs.directory, session.id, id, new AbortController().signal);
+    const checkpoint = await persistence.load('two', 'append');
+    assert.deepEqual(
+      checkpoint?.fragments.map(({ text }) => text),
+      [first],
+    );
+    assert.equal(checkpoint?.pending.length, 1);
+    assert.ok(checkpoint);
+    const resume = new ScriptedProvider([
+      ({ system }) => {
+        assert.match(system, /她举起钥匙/);
+        return text(last);
+      },
+    ]);
+    runs.start(session.id, '把待写段接着写完', async (ctx) => {
+      await draftChapter(workspace, ctx, resume, 'two', 'append', '把待写段接着写完', {
+        resumeCheckpoint: checkpoint.id,
+      });
+    });
+    await runs.wait(session.id);
+    const continued = runs.get(session.id).run;
+    assert.equal(continued?.status, 'completed', continued?.error);
+    assert.equal(
+      (await workspace.readDocument(id, chapterTwo)).body,
+      [target.body, first, last].join('\n\n'),
+    );
+    assert.equal((await workspace.readDocument(id, earlier)).revision, earlier.revision);
+  });
+}
+
+test('chapter incomplete stream recovery and connection retries share six actual dispatches', async (t) => {
+  const { workspace, id, runs, session } = await fixture(t);
+  const target = await workspace.readDocument(id, chapterTwo);
+  const trace = collectDiagnostics();
+  const transport = await chapterTransport(t, (attempt, request, response) => {
+    if (attempt === 1) chapterReply(response, '中断的临时内容', false);
+    else request.socket.destroy();
+  });
+  runs.start(
+    session.id,
+    '续写第二章',
+    async (ctx) => {
+      await draftChapter(workspace, ctx, transport.provider, 'two', 'append', '续写第二章', {
+        retryIncomplete: true,
+      });
+    },
+    undefined,
+    trace.report,
+  );
+  await runs.wait(session.id);
+  assert.equal(runs.get(session.id).run?.status, 'failed');
+  assert.equal(runs.get(session.id).run?.preview, undefined);
+  assert.equal(transport.bodies.length, 6);
+  assert.equal(new Set(transport.bodies).size, 1);
+  assert.equal(trace.rows.filter(({ event }) => event === 'chapter.retry').length, 1);
+  assert.equal(
+    trace.rows.find(({ event }) => event === 'chapter.generation.finished')?.fields.reason,
+    'network',
+  );
+  assert.equal((await workspace.readDocument(id, chapterTwo)).revision, target.revision);
+  assert.ok(!trace.rows.some(({ event }) => event === 'workspace.document.committed'));
+  assert.deepEqual(trace.rejected, []);
+});
+
+test('a whole-book draft stops when the connection retry reaches its deadline before headers', async (t) => {
+  const { workspace, id, runs, session } = await fixture(t);
+  const target = await workspace.readDocument(id, chapterTwo);
+  const trace = collectDiagnostics();
+  const transport = await chapterTransport(t, (_, request) => request.socket.destroy(), 150);
+  const prompt = '续写第二章';
+  runs.start(
+    session.id,
+    prompt,
+    async (ctx) => {
+      await draftChapter(workspace, ctx, transport.provider, 'two', 'append', prompt, {
+        whole: true,
+        budgetPurpose: 'long-writing',
+        retryIncomplete: true,
+      });
+    },
+    undefined,
+    trace.report,
+  );
+  await runs.wait(session.id);
+  assert.equal(runs.get(session.id).run?.status, 'failed');
+  assert.equal(transport.bodies.length, 1);
+  assert.ok(
+    trace.rows.some(
+      ({ event, fields }) => event === 'model.connection_retry' && fields.recovery === 'deadline',
+    ),
+  );
+  assert.ok(!trace.rows.some(({ event }) => event === 'chapter.timeout_recovery'));
+  assert.equal((await workspace.readDocument(id, chapterTwo)).revision, target.revision);
+  const pending = await chapterCheckpoints(
+    runs.directory,
+    session.id,
+    id,
+    new AbortController().signal,
+  ).load('two', 'append');
+  assert.equal(pending?.pending.length, 1);
+  assert.deepEqual(pending?.fragments, []);
+  assert.deepEqual(trace.rejected, []);
+});
+
+for (const changed of ['target', 'source', 'placement'] as const) {
+  test(`chapter connection retry rechecks changed ${changed} before another dispatch`, async (t) => {
+    const { workspace, id, runs, session } = await fixture(t);
+    const target = await workspace.readDocument(id, chapterTwo);
+    const source = await workspace.readDocument(id, { type: 'chapter', id: 'one' });
+    let mutation: ReturnType<WorkspaceService['writeChanges']> | undefined;
+    const transport = await chapterTransport(t, (attempt, request, response) => {
+      if (attempt === 1) request.socket.destroy();
+      else chapterReply(response, '这次正文不应派发');
+    });
+    const trace = collectDiagnostics();
+    runs.start(
+      session.id,
+      '续写第二章',
+      async (ctx) => {
+        await draftChapter(workspace, ctx, transport.provider, 'two', 'append', '续写第二章');
+      },
+      undefined,
+      (event, fields) => {
+        trace.report(event, fields);
+        if (event === 'model.connection_retry' && fields?.recovery === 'scheduled' && !mutation) {
+          const revised = changed === 'target' ? target : source;
+          mutation = workspace.writeChanges(id, [
+            changed === 'placement'
+              ? {
+                  type: 'chapter',
+                  id: 'new',
+                  fields: { title: '下一章', order: 3 },
+                  body: '',
+                  expect: null,
+                }
+              : { ...revised, body: '作者修订。', expect: revised.revision },
+          ]);
+        }
+      },
+    );
+    await runs.wait(session.id);
+    assert.ok(mutation);
+    assert.equal((await mutation).error, undefined);
+    const run = runs.get(session.id).run;
+    assert.equal(run?.status, 'failed');
+    assert.equal(transport.bodies.length, 1);
+    assert.equal(
+      trace.rows.find(({ event }) => event === 'chapter.generation.finished')?.fields.reason,
+      'conflict',
+    );
+    assert.ok(
+      trace.rows.some(
+        ({ event, fields }) => event === 'model.connection_retry' && fields.recovery === 'blocked',
+      ),
+    );
+    assert.ok(!trace.rows.some(({ event }) => event === 'workspace.document.committed'));
+    assert.equal(
+      (await workspace.readDocument(id, chapterTwo)).body,
+      changed === 'target' ? '作者修订。' : target.body,
+    );
+    assert.deepEqual(trace.rejected, []);
+  });
+}
 
 for (const variant of ['saved', 'still-limited', 'source-changed'] as const) {
   test(`a minimum whole-book unit retries once after real reasoning adaptation (${variant})`, async (t) => {

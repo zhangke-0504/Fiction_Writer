@@ -12,10 +12,23 @@ import {
   type UserMessage,
   validateToolArguments,
 } from '@earendil-works/pi-ai';
-import type { AssistantTurn, ModelProvider, ModelRequest, ToolSpec, Turn } from './model.js';
+import {
+  ModelDispatchBudget,
+  type AssistantTurn,
+  type ModelProvider,
+  type ModelRequest,
+  type ToolSpec,
+  type Turn,
+} from './model.js';
 import { ToolFailure, type LocalTool, type ReadToolContext } from './local-tool.js';
 import { goalChapterCount } from './novel-goal.js';
-import { MalformedMessagesArguments, ProviderError, ProviderOutputLimit } from './provider.js';
+import {
+  MalformedMessagesArguments,
+  ProviderConnectionError,
+  ProviderConnectionRetryDeadline,
+  ProviderError,
+  ProviderOutputLimit,
+} from './provider.js';
 import type { RunContext } from './runs.js';
 import type { ToolResult } from '../../shared/contracts.js';
 import { ActiveContext } from './active-context.js';
@@ -81,6 +94,7 @@ interface Candidate {
   executed?: boolean;
   previouslyVisible?: ReadonlySet<string>;
   observeDispatch?: (report: ReportDiagnostic, result: ToolResult) => void;
+  traceDispatch?: (report: ReportDiagnostic, result: ToolResult) => void;
 }
 interface Round {
   number: number;
@@ -458,9 +472,11 @@ async function runLoop<Context extends ReadToolContext>(
             callId: call?.callId,
             narrowedWriting: narrowed,
             onToolResultDispatch(
-              observe: Parameters<NonNullable<RunContext['onToolResultDispatch']>>[0],
+              ...[observe, options]: Parameters<NonNullable<RunContext['onToolResultDispatch']>>
             ) {
-              if (call) call.observeDispatch = observe;
+              if (!call) return;
+              if (options?.diagnosticOnly) call.traceDispatch = observe;
+              else call.observeDispatch = observe;
             },
             progress(value: Parameters<RunContext['progress']>[0]) {
               context.setProgress(value);
@@ -676,18 +692,28 @@ async function runLoop<Context extends ReadToolContext>(
           }
           round.narrowStep = step;
         } else wire = fit();
-        let answeredSpanId = spanId;
-        const send = (attemptId: string, attempt: 1 | 2, replan?: SplitOrigin) => {
+        const dispatchBudget = parent ? new ModelDispatchBudget() : undefined;
+        let answeredSpanId: string = spanId;
+        const send = (
+          attemptId: string,
+          attempt: 1 | 2,
+          replan?: SplitOrigin,
+          originalSpanId = replan?.spanId,
+        ) => {
           ctx.signal.throwIfAborted();
           task?.beforeRequest();
+          answeredSpanId = attemptId;
           const requestTrace = diagnosticScope(report, {
             spanId: attemptId,
             attempt,
-            originalSpanId: replan?.spanId ?? (attempt === 2 ? spanId : undefined),
+            originalSpanId,
           });
+          const dispatchedWire = wire;
+          const results = outbound.slice();
+          let firstDispatch = true;
           return provider.turn({
-            system: wire.system,
-            history: wire.history,
+            system: dispatchedWire.system,
+            history: dispatchedWire.history,
             tools: dispatchedTools,
             budgetPurpose: planned === originalPlan ? budgetPurpose : planned.purpose,
             outputTarget: planned === originalPlan ? undefined : planned.maxTokens,
@@ -702,9 +728,13 @@ async function runLoop<Context extends ReadToolContext>(
             onText: parent?.text ?? (() => {}),
             diagnostic: requestTrace,
             spanId: attemptId,
+            dispatchBudget,
             onDispatch(nextSpanId) {
+              const first = firstDispatch;
+              firstDispatch = false;
+              answeredSpanId = nextSpanId;
               if (round.narrowStep || round.control) round.narrowSpanId = nextSpanId;
-              if (replan)
+              if (first && replan)
                 recovery(
                   requestTrace,
                   'dispatched',
@@ -716,16 +746,18 @@ async function runLoop<Context extends ReadToolContext>(
                 );
               diagnosticScope(requestTrace, { spanId: nextSpanId })(
                 'context.projected',
-                wire.projection,
+                dispatchedWire.projection,
               );
               // A transport handoff, not an acknowledgement or model adoption.
-              for (const { id, candidate, result, tool } of outbound.splice(0)) {
-                const actual = wire.latest.get(id);
+              if (first) outbound.splice(0, results.length);
+              for (const { id, candidate, result, tool } of results) {
+                const actual = dispatchedWire.latest.get(id);
                 if (!actual) {
-                  candidate.report('tool.result_omitted', {
-                    spanId: nextSpanId,
-                    reason: 'context_limit',
-                  });
+                  if (first)
+                    candidate.report('tool.result_omitted', {
+                      spanId: nextSpanId,
+                      reason: 'context_limit',
+                    });
                   continue;
                 }
                 candidate.report('tool.result_sent', {
@@ -734,6 +766,9 @@ async function runLoop<Context extends ReadToolContext>(
                   delivery: actual === result ? 'full' : 'projected',
                 });
                 const sent = diagnosticScope(candidate.context, { spanId: nextSpanId, turn: number });
+                tool?.onResultDispatched?.(actual, sent);
+                if (actual.ok) candidate.traceDispatch?.(sent, actual);
+                if (!first) continue;
                 tool?.onResultSent?.(actual, sent);
                 if (id === pendingWholeSkill?.id && actual === result) {
                   wholeGuideDispatched = true;
@@ -750,29 +785,32 @@ async function runLoop<Context extends ReadToolContext>(
           answer = await send(spanId, 1, split?.origin);
         } catch (error) {
           if (!parent) throw error;
+          const failedSpanId = answeredSpanId;
           const explicitLimit = error instanceof ProviderOutputLimit;
           const interruptedControl =
             !round.narrowStep &&
             error instanceof ProviderError &&
-            (error.kind === 'timeout' || error.kind === 'network')
+            error.kind === 'timeout' &&
+            !(error instanceof ProviderConnectionRetryDeadline)
               ? currentControlStage()
               : undefined;
           if (explicitLimit || interruptedControl) {
             parent.resetText?.();
             ctx.signal.throwIfAborted();
             const trigger = explicitLimit ? 'output_limit' : classified(error);
-            recoveryOrigin = spanId;
+            recoveryOrigin = failedSpanId;
             const previous = round.narrowStep;
             const checked =
               explicitLimit && (!previous || previous.complete) ? await stepFor() : undefined;
             ctx.signal.throwIfAborted();
             if (previous?.complete && checked?.complete) {
               // The summary attempt was cut off after the writing task had already been verified.
-              recovery(report, 'completed', 'output_limit', spanId);
+              recovery(report, 'completed', 'output_limit', failedSpanId);
               round.narrowStep = undefined;
               finalAnswer = undefined;
               return;
             }
+            if (!dispatchBudget?.available) throw error;
             const newUnit = knownProgress.size > progressAtRecovery;
             progressAtRecovery = knownProgress.size;
             let step = previous && !previous.complete ? smaller(previous) : checked;
@@ -783,22 +821,30 @@ async function runLoop<Context extends ReadToolContext>(
               };
             }
             if (previous && !previous.complete && !step) {
-              recovery(report, 'repeat_limit', 'output_limit', spanId);
+              recovery(report, 'repeat_limit', 'output_limit', failedSpanId);
               throw stopped('repeatLimit', previous);
             }
             const controlStage =
               !step && !previous ? (interruptedControl ?? currentControlStage()) : undefined;
             if (controlStage) {
               round.control = { stage: controlStage, pendingGuide: !!pendingWholeSkill, trigger };
-              recovery(report, 'evaluated', trigger, spanId, undefined, undefined, controlStage);
+              recovery(report, 'evaluated', trigger, failedSpanId, undefined, undefined, controlStage);
               ctx.signal.throwIfAborted();
               if (controlAttempts.get(controlStage) === controlProgressSeen.size) {
-                recovery(report, 'no_progress', trigger, spanId, undefined, undefined, controlStage);
+                recovery(
+                  report,
+                  'no_progress',
+                  trigger,
+                  failedSpanId,
+                  undefined,
+                  undefined,
+                  controlStage,
+                );
                 throw stopped('noProgress', undefined, trigger);
               }
               controlAttempts.set(controlStage, controlProgressSeen.size);
             } else if (!step || step.complete || !step.canAdvance) {
-              recovery(report, step ? 'no_safe_step' : 'ineligible', 'output_limit', spanId);
+              recovery(report, step ? 'no_safe_step' : 'ineligible', 'output_limit', failedSpanId);
               throw stopped('initialLimit', step);
             }
             try {
@@ -809,7 +855,7 @@ async function runLoop<Context extends ReadToolContext>(
                 report,
                 'input_blocked',
                 'context_limit',
-                spanId,
+                failedSpanId,
                 undefined,
                 undefined,
                 controlStage,
@@ -823,28 +869,35 @@ async function runLoop<Context extends ReadToolContext>(
             }
             const retryId = randomUUID();
             try {
-              answer = await send(retryId, 2, { spanId, maxTokens: originalPlan.maxTokens });
-              answeredSpanId = retryId;
+              answer = await send(retryId, 2, {
+                spanId: failedSpanId,
+                maxTokens: originalPlan.maxTokens,
+              });
             } catch (retryError) {
               parent.resetText?.();
               ctx.signal.throwIfAborted();
               const outputLimited = retryError instanceof ProviderOutputLimit;
               const next = outputLimited && step ? smaller(step) : undefined;
               if (next) {
-                const origin = { spanId: retryId, maxTokens: planned.maxTokens };
+                const origin = { spanId: answeredSpanId, maxTokens: planned.maxTokens };
                 pendingSplit = { step: next, origin };
-                recoveryOrigin = retryId;
-                recovery(report, 'split', 'output_limit', retryId);
+                recoveryOrigin = answeredSpanId;
+                recovery(report, 'split', 'output_limit', answeredSpanId);
               }
               recovery(
                 report,
                 outputLimited ? 'repeat_limit' : 'failed',
                 classified(retryError),
-                spanId,
+                failedSpanId,
                 round.narrowSpanId,
                 undefined,
                 controlStage,
               );
+              if (
+                retryError instanceof ProviderConnectionError ||
+                retryError instanceof ProviderConnectionRetryDeadline
+              )
+                throw retryError;
               throw stopped(
                 outputLimited ? 'retryLimit' : 'retryFailed',
                 step,
@@ -856,16 +909,16 @@ async function runLoop<Context extends ReadToolContext>(
             // Up to this boundary no native reply or tool candidate from this round entered Pi.
             parent.resetText?.();
             ctx.signal.throwIfAborted();
+            if (!dispatchBudget?.available) throw error;
             const retryId = randomUUID();
             report('model.arguments_retry', {
               spanId: retryId,
-              originalSpanId: spanId,
+              originalSpanId: failedSpanId,
               attempt: 2,
               reason: 'invalid_json',
             });
             try {
-              answer = await send(retryId, 2);
-              answeredSpanId = retryId;
+              answer = await send(retryId, 2, undefined, failedSpanId);
             } catch (retryError) {
               parent.resetText?.();
               ctx.signal.throwIfAborted();
@@ -874,8 +927,8 @@ async function runLoop<Context extends ReadToolContext>(
                   report,
                   'attempt_used',
                   'output_limit',
-                  spanId,
-                  retryId,
+                  failedSpanId,
+                  answeredSpanId,
                   undefined,
                   currentControlStage(),
                 );
