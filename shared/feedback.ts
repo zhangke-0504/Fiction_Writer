@@ -71,6 +71,7 @@ interface FeedbackParams {
 }
 
 type TextFeedbackId =
+  | 'providerQuotaExhausted'
   | 'runNarrowGoalInactive'
   | 'draftCommitIncomplete'
   | 'runInsertionPartiallySaved'

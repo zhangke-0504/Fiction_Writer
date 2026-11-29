@@ -116,12 +116,17 @@ async function fixture(t: TestContext, body = defaultBody, allowScope = true, di
       currentEvidence?: { revision: string; quote: string };
     } = {},
   ) =>
-    scope
-      .tool(documents)
-      .execute(
-        { items: [{ operation: `${doc.type}.update`, id: doc.id, purpose: '处理资料计划态', ...mode }] },
-        ctx,
-      );
+    scope.tool(documents).execute(
+      { items: [{ operation: `${doc.type}.update`, id: doc.id, purpose: '处理资料计划态', ...mode }] },
+      {
+        ...ctx,
+        diagnostic: diagnosticScope(ctx.diagnostic!, {
+          spanId: randomUUID(),
+          callId: randomUUID(),
+          turn: 1,
+        }),
+      },
+    );
   const read = async (doc: Manuscript, offset = 0, length = doc.body.length, limit?: number) => {
     let delivery: Parameters<NonNullable<RunContext['onToolResultDispatch']>>[0] | undefined;
     const value = (await execute(

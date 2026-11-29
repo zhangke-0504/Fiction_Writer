@@ -1,7 +1,7 @@
 import { diagnosticScope, noDiagnostic, type ReportDiagnostic } from '../shared/diagnostics.js';
 import { classified, elapsed, safeReporter } from './diagnostics/trace.js';
 import { randomUUID } from 'node:crypto';
-import { watch, type FSWatcher } from 'node:fs';
+import { watch, type BigIntStats, type FSWatcher } from 'node:fs';
 import { promises as fs } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type {
@@ -71,6 +71,9 @@ interface WorkspaceOptions {
   beforeReplace?: (path: string) => void | Promise<void>;
   review?: ReviewRecorder;
 }
+type IndexedDocument = { stamp: string; document: Manuscript };
+const documentStamp = ({ dev, ino, size, mtimeNs, ctimeNs }: BigIntStats) =>
+  `${dev}/${ino}/${size}/${mtimeNs}/${ctimeNs}`;
 const itemTypes = Object.keys(itemFolders) as (keyof typeof itemFolders)[];
 const absent = (error: unknown) => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
 const refOf = ({ type, id }: DocRef): DocRef => ({ type, id });
@@ -141,6 +144,7 @@ export class WorkspaceService {
   readonly libraryRoot: string;
   private canonicalRoot: string;
   private readonly writes = new Map<string, Promise<unknown>>();
+  private readonly indexedBooks = new Map<string, Map<string, IndexedDocument>>();
   constructor(private readonly options: WorkspaceOptions) {
     this.canonicalRoot = this.libraryRoot = resolve(options.libraryRoot);
   }
@@ -233,6 +237,28 @@ export class WorkspaceService {
     signal?.throwIfAborted();
     return this.readAt(await this.checkedRoot(bookId), bookId, ref, signal);
   }
+  private async indexedDocument(
+    root: string,
+    bookId: string,
+    ref: DocRef,
+    index: Map<string, IndexedDocument>,
+    signal?: AbortSignal,
+  ) {
+    const key = docKey(ref);
+    const path = docPath(root, bookId, ref);
+    const stat = await fs.lstat(path, { bigint: true });
+    signal?.throwIfAborted();
+    const stamp = documentStamp(stat);
+    const cached = index.get(key);
+    if (stat.isFile() && cached?.stamp === stamp)
+      return { ...cached.document, fields: structuredClone(cached.document.fields) };
+    index.delete(key);
+    const document = await this.readAt(root, bookId, ref, signal);
+    const after = await fs.lstat(path, { bigint: true });
+    if (after.isFile() && documentStamp(after) === stamp)
+      index.set(key, { stamp, document: { ...document, fields: structuredClone(document.fields) } });
+    return document;
+  }
   private async load(root: string, bookId: string, signal?: AbortSignal) {
     const documents: Manuscript[] = [],
       diagnostics: ReturnType<typeof readDiagnostic>[] = [];
@@ -257,20 +283,37 @@ export class WorkspaceService {
           );
       }
     }
-    for (const ref of refs) {
+    const index = this.indexedBooks.get(bookId);
+    const read = async (ref: DocRef) => {
       signal?.throwIfAborted();
       try {
-        documents.push(await this.readAt(root, bookId, ref, signal));
+        return {
+          document: index
+            ? await this.indexedDocument(root, bookId, ref, index, signal)
+            : await this.readAt(root, bookId, ref, signal),
+        };
       } catch (e) {
         signal?.throwIfAborted();
-        diagnostics.push(
-          readDiagnostic(
+        return {
+          diagnostic: readDiagnostic(
             docKey(ref),
             e instanceof WorkspaceError ? e.message : '无法读取 Markdown 文件',
             e instanceof WorkspaceError ? e.feedback : { id: 'markdownUnreadable' },
           ),
-        );
+        };
       }
+    };
+    const width = index ? 64 : 1;
+    for (let offset = 0; offset < refs.length; offset += width) {
+      const entries = await Promise.all(refs.slice(offset, offset + width).map(read));
+      for (const { document, diagnostic } of entries) {
+        if (document) documents.push(document);
+        if (diagnostic) diagnostics.push(diagnostic);
+      }
+    }
+    if (index) {
+      const present = new Set(documents.map(docKey));
+      for (const key of index.keys()) if (!present.has(key)) index.delete(key);
     }
     documents.sort(compare);
     return { documents, diagnostics };
@@ -298,6 +341,15 @@ export class WorkspaceService {
         );
     }
     return { documents, ...diagnosticView(diagnostics) };
+  }
+  /** Reuse unchanged files during long runs while checking the current directory and file identities. */
+  async readIndexed(bookId: string, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    const index = this.indexedBooks.get(bookId) ?? new Map<string, IndexedDocument>();
+    this.indexedBooks.delete(bookId);
+    this.indexedBooks.set(bookId, index);
+    if (this.indexedBooks.size > 2) this.indexedBooks.delete(this.indexedBooks.keys().next().value!);
+    return this.readAll(bookId, signal);
   }
   async readBook(bookId: string): Promise<BookView> {
     const { documents, ...diagnostics } = await this.readAll(bookId);
@@ -400,6 +452,7 @@ export class WorkspaceService {
         const dir = await this.checkedRoot(bookId);
         operation.trace('workspace.preconditions', { outcome: 'ok', count: 1 });
         await fs.rm(dir, { recursive: true, force: false });
+        this.indexedBooks.delete(bookId);
         operation.trace('workspace.document.committed', { ...traceDocument(ref), operation: 'delete' });
         operation.finish('ok', 1, 0);
       } catch (error) {

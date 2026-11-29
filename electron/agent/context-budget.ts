@@ -33,16 +33,25 @@ export function readCheckpoint(value: unknown, lineCount: number): SessionCheckp
 export const tokens = (text: string) => Math.ceil(Buffer.byteLength(text, 'utf8') / 2);
 const outputTargets: Record<BudgetPurpose, number> = {
   standard: 8_192,
+  'control-recovery': 2_048,
+  'scoped-recovery': 4_096,
+  'scope-verification': 2_048,
+  'chapter-writing': 65_536,
   'long-writing': 65_536,
   probe: 1_024,
   compaction: 2_048,
   readback: 2_048,
   'inline-completion': 256,
 };
-export function planModelBudget(provider: ModelProvider, purpose: BudgetPurpose = 'standard') {
+export function planModelBudget(
+  provider: ModelProvider,
+  purpose: BudgetPurpose = 'standard',
+  outputTarget = Infinity,
+) {
   const capabilities: ModelCapabilities = provider.capabilities ?? genericCapabilities;
   const maxTokens = Math.min(
     outputTargets[purpose],
+    outputTarget,
     capabilities.maxOutputTokens,
     provider.outputTokenLimit ?? Infinity,
   );
@@ -171,8 +180,8 @@ export async function prepareSessionHistory(
   budget: SessionHistoryBudget,
   signal: AbortSignal,
   report?: ReportDiagnostic,
-): Promise<{ prelude: string; turns: Turn[] }> {
-  if (!source) return { prelude: '', turns: [] };
+): Promise<{ prelude: string; controlPrelude: string; turns: Turn[] }> {
+  if (!source) return { prelude: '', controlPrelude: '', turns: [] };
   const { lines } = source;
   const { spare } = budget;
   const allowance = sessionHistoryAllowance(budget);
@@ -233,8 +242,10 @@ export async function prepareSessionHistory(
   const receiptText = receipts.length
     ? `本会话近期工具回执（历史状态，续做须读现稿）：\n${excerpt(JSON.stringify(receipts), Math.min(720, Math.floor(spare * 0.09)))}`
     : '';
+  const controlPrelude = [authorities, compactText].filter(Boolean).join('\n\n');
   return {
-    prelude: [authorities, compactText, receiptText].filter(Boolean).join('\n\n'),
+    prelude: [controlPrelude, receiptText].filter(Boolean).join('\n\n'),
+    controlPrelude,
     turns: retained,
   };
 }

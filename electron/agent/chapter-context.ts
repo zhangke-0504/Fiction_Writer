@@ -6,6 +6,7 @@ import { storyVisibility } from './story-visibility.js';
 import { explicitlyRequiresEvidence, mentionsSource } from './writing-evidence.js';
 import { activeCluePhase, nextChapterBoundary, type ChapterPlan } from './chapter-boundary.js';
 import {
+  clueAnchors,
   hasStoryDescription,
   noteExcerpt,
   noteSections,
@@ -57,15 +58,28 @@ function markedSpans(body: string) {
   }));
 }
 
-function chapterOutline(spans: ReturnType<typeof markedSpans>, target: Manuscript) {
-  return spans
-    .filter(
-      ({ type, id, span }) =>
-        span &&
-        ((type === 'chapter' && id === target.id) ||
-          (type === 'beat' && id && target.fields.beatIds?.includes(id))),
-    )
-    .map(({ span }) => span!);
+function indexOutline(body: string) {
+  const sections = new Map<string, NoteExcerpt[]>();
+  let marked = false;
+  for (const { type, id, span } of markedSpans(body)) {
+    if (!type) continue;
+    marked = true;
+    if (!span) continue;
+    const key = `${type}/${id}`;
+    const entries = sections.get(key);
+    if (entries) entries.push(span);
+    else sections.set(key, [span]);
+  }
+  return { sections, marked };
+}
+function chapterOutline(
+  { sections }: ReturnType<typeof indexOutline>,
+  target: Manuscript,
+): readonly NoteExcerpt[] {
+  const chapters = sections.get(`chapter/${target.id}`) ?? [];
+  if (!target.fields.beatIds?.length) return chapters;
+  const beats = [...new Set(target.fields.beatIds)].flatMap((id) => sections.get(`beat/${id}`) ?? []);
+  return [...chapters, ...beats].sort((a, b) => a.range[0] - b.range[0]);
 }
 function assetLinks(body: string) {
   return /subjects\/|foreshadowing\//u.test(body)
@@ -76,10 +90,14 @@ function assetLinks(body: string) {
 }
 
 /** Reuse outline indexing when reconciling a whole-book catalog. */
-export function chapterAssetRequirements(documents: Manuscript[]) {
+export function chapterAssetRequirements(
+  documents: Manuscript[],
+  outline = indexOutline(documents.find((doc) => doc.type === 'outline')?.body ?? ''),
+) {
   const chapters = chaptersOf(documents);
-  const outline = markedSpans(documents.find((doc) => doc.type === 'outline')?.body ?? '');
-  const clues = documents.filter((entry) => entry.type === 'clue');
+  const clues = documents
+    .filter((entry) => entry.type === 'clue')
+    .map((doc) => ({ doc, key: docKey(doc), ...clueAnchors(doc, chapters) }));
   return (target: Manuscript, plan: ChapterPlan = {}, includeClueSubjects = true) => {
     const planned = chapterOutline(outline, target);
     const direct: DocRef[] = [
@@ -90,9 +108,19 @@ export function chapterAssetRequirements(documents: Manuscript[]) {
       ...planned.flatMap(({ text }) => assetLinks(text)),
     ];
     const refs = new Map(direct.map((ref) => [docKey(ref), ref]));
-    for (const doc of clues) {
-      if (activeCluePhase(doc, chapters, target).due || refs.has(docKey(doc))) {
-        refs.set(docKey(doc), { type: 'clue', id: doc.id });
+    for (const { doc, key, setup, payoff } of clues) {
+      const ambiguousSetup =
+        !setup && doc.fields.setupBeatId && target.fields.beatIds?.includes(doc.fields.setupBeatId);
+      const ambiguousPayoff =
+        !payoff && doc.fields.payoffBeatId && target.fields.beatIds?.includes(doc.fields.payoffBeatId);
+      if (
+        refs.has(key) ||
+        setup?.id === target.id ||
+        payoff?.id === target.id ||
+        ambiguousSetup ||
+        ambiguousPayoff
+      ) {
+        refs.set(key, { type: 'clue', id: doc.id });
         if (includeClueSubjects)
           for (const id of doc.fields.subjectIds ?? [])
             refs.set(`subject/${id}`, { type: 'subject', id });
@@ -177,11 +205,10 @@ export function chapterContext(
   const clues = documents.filter((doc) => doc.type === 'clue');
   const byKey = new Map(documents.map((doc) => [docKey(doc), doc]));
   const outline = documents.find((doc) => doc.type === 'outline');
-  const spans = markedSpans(outline?.body ?? '');
-  const planned = chapterOutline(spans, target);
+  const outlineIndex = indexOutline(outline?.body ?? '');
+  const planned = chapterOutline(outlineIndex, target);
   // An outline written before the catalog may not contain chapter markers yet.
-  const openingPlan =
-    !spans.some(({ type }) => type) && outline ? noteExcerpt(outline.body, 0, 2400) : undefined;
+  const openingPlan = !outlineIndex.marked && outline ? noteExcerpt(outline.body, 0, 2400) : undefined;
   const visibility = storyVisibility(clues, chapters, target);
   const { safe, visible } = visibility;
   const direction = [
@@ -200,7 +227,7 @@ export function chapterContext(
     explicitlyRequiresEvidence(options.author, ref, byKey.get(docKey(ref)));
   const direct = new Map<string, DocRef>();
   const add = ({ type, id }: DocRef) => direct.set(docKey({ type, id }), { type, id });
-  chapterAssetRequirements(documents)(target, plan, false).forEach(add);
+  chapterAssetRequirements(documents, outlineIndex)(target, plan, false).forEach(add);
   if (options.author) assetLinks(options.author).forEach(add);
   if (openingPlan) assetLinks(visible(openingPlan.text)).forEach(add);
   for (const doc of assetDocs) if (isRequired(doc) || mentionsSource(cues, storyLabel(doc))) add(doc);
@@ -471,7 +498,10 @@ export function chapterContext(
 
   const previous: Previous[] = [];
   let budget = precedingBudget;
-  for (let i = prior.length - 1; i >= 0; i--) {
+  // Short passages still consume request and revision-check overhead per chapter.
+  // Distant evidence comes from the book recall and targeted readback paths.
+  const recentStart = Math.max(0, prior.length - 24);
+  for (let i = prior.length - 1; i >= recentStart; i--) {
     const doc = prior[i];
     const established = visible(doc.body);
     if (!established) continue;

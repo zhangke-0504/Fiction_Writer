@@ -10,10 +10,12 @@ import {
   type Model,
   type JsonObject,
   type UserMessage,
+  validateToolArguments,
 } from '@earendil-works/pi-ai';
 import type { AssistantTurn, ModelProvider, ModelRequest, ToolSpec, Turn } from './model.js';
 import { ToolFailure, type LocalTool, type ReadToolContext } from './local-tool.js';
-import { ChatOutputLimit, MalformedMessagesArguments, MessagesOutputLimit } from './provider.js';
+import { goalChapterCount } from './novel-goal.js';
+import { MalformedMessagesArguments, ProviderError, ProviderOutputLimit } from './provider.js';
 import type { RunContext } from './runs.js';
 import type { ToolResult } from '../../shared/contracts.js';
 import { ActiveContext } from './active-context.js';
@@ -77,6 +79,7 @@ interface Candidate {
   notDispatched?: boolean;
   rejected?: boolean;
   executed?: boolean;
+  previouslyVisible?: ReadonlySet<string>;
   observeDispatch?: (report: ReportDiagnostic, result: ToolResult) => void;
 }
 interface Round {
@@ -84,6 +87,12 @@ interface Round {
   answer?: AssistantTurn;
   receipts: ToolReceipt[];
   narrowStep?: NarrowedWritingStep;
+  control?: {
+    stage: ControlRecoveryStage;
+    pendingGuide: boolean;
+    trigger: string;
+    guideDispatched?: boolean;
+  };
   narrowSpanId?: string;
   started: number;
   report: ReportDiagnostic;
@@ -120,16 +129,64 @@ export interface NarrowedWritingStep {
   readonly statusFeedback?: FeedbackMessage;
   readonly instructions: string;
   readonly toolNames?: readonly string[];
+  narrower?: () => NarrowedWritingStep | undefined;
   accepts(name: string, args: Record<string, unknown>): boolean;
 }
+type SplitOrigin = { spanId: string; maxTokens: number };
+type ControlRecoveryStage = 'pre_scope' | 'before_guide';
+type RecoveryStage = ControlRecoveryStage | 'scoped_step';
+const scopeControlTools = ['tool_search', 'skill_search', 'skill_load', 'book_task_scope'];
+const guideControlTools = ['skill_search', 'skill_load'];
 interface AgentBudget {
   roundLimit: () => number;
   budgetPurpose: () => ModelRequest['budgetPurpose'];
   qualifiesForWholeGuideBudget?: () => boolean;
+  controlRecoveryStage?: () => ControlRecoveryStage | undefined;
   narrowedWritingStep?: (
     ctx: RunContext,
     prospective?: readonly ToolResult[],
   ) => Promise<NarrowedWritingStep | undefined>;
+  executionWindowProgress?: (ctx: RunContext) => Promise<string | undefined>;
+  executionWindowContext?: () => Record<string, unknown> | undefined;
+}
+const stepIdentity = (step: NarrowedWritingStep) =>
+  JSON.stringify([step.complete, step.canAdvance, step.status, step.instructions, step.toolNames]);
+
+function controlProgress(tool: string, result: ToolResult): string | undefined {
+  if (!result.ok || !result.value || typeof result.value !== 'object') return;
+  const value = result.value as Record<string, unknown>;
+  if (tool === 'book_task_scope' && Array.isArray(value.targets) && value.targets.length) {
+    const targets = value.targets.map(({ operation, id, part, assetMode, resumeCheckpoint }) =>
+      JSON.stringify([operation, id, part, assetMode, resumeCheckpoint]),
+    );
+    return callRef(JSON.stringify([tool, targets.sort()]));
+  }
+  if (
+    tool === 'book_get_context' &&
+    Object.keys(value).length &&
+    !['changed', 'deferred', 'reference'].includes(String(value.pageState))
+  )
+    return callRef(JSON.stringify([tool, value]));
+}
+
+function discoveryProgress(
+  tool: string,
+  result: ToolResult,
+  previouslyVisible?: ReadonlySet<string>,
+): string[] {
+  if (!result.ok || !result.value || typeof result.value !== 'object') return [];
+  const value = result.value as Record<string, unknown>;
+  if (tool === 'skill_load' && typeof value.name === 'string' && typeof value.instructions === 'string')
+    return value.instructions.trim() ? [`${tool}:${value.name}`] : [];
+  if ((tool === 'tool_search' || tool === 'skill_search') && Array.isArray(value.candidates)) {
+    const field = tool === 'tool_search' ? 'id' : 'name';
+    return value.candidates.flatMap((candidate) => {
+      const name = candidate?.[field];
+      return typeof name === 'string' && !previouslyVisible?.has(name) ? [`${tool}:${name}`] : [];
+    });
+  }
+  const scope = tool === 'book_task_scope' && controlProgress(tool, result);
+  return scope ? [scope] : [];
 }
 type Discovery = { bootstrap?: string[] };
 interface TaskLoopOptions {
@@ -203,6 +260,7 @@ async function runLoop<Context extends ReadToolContext>(
   const registry = catalog?.registry ?? tools;
   const initialTools = (catalog?.visible() ?? tools).map(toToolSpec);
   const trace = diagnosticScope(safeReporter(ctx.diagnostic ?? noDiagnostic), {
+    runId,
     lane: task ? 'task' : 'agent',
   });
   const purpose = () => (typeof budget === 'number' ? undefined : budget.budgetPurpose());
@@ -234,18 +292,37 @@ async function runLoop<Context extends ReadToolContext>(
     [];
   let narrowed = false;
   let recoveryOrigin: string | undefined;
+  let progressAtRecovery = 0;
+  const controlProgressSeen = new Set<string>();
+  const controlAttempts = new Map<ControlRecoveryStage, number>();
+  const currentControlStage = () =>
+    parent?.session.bookId && typeof budget !== 'number' ? budget.controlRecoveryStage?.() : undefined;
+  let pendingSplit: { step: NarrowedWritingStep; origin: SplitOrigin } | undefined;
+  const splitSteps = new Set<string>();
+  const smaller = (step: NarrowedWritingStep) => {
+    const next = step.narrower?.();
+    if (!next?.canAdvance || next.complete || splitSteps.size >= 6) return;
+    const identity = stepIdentity(next);
+    if (identity === stepIdentity(step) || splitSteps.has(identity)) return;
+    splitSteps.add(identity);
+    return next;
+  };
   const recovery = (
     report: ReportDiagnostic,
     state: string,
     reason?: string,
     original?: string,
     span?: string,
+    limits?: { maxTokens: number; originalMaxTokens: number },
+    recoveryStage: RecoveryStage = 'scoped_step',
   ) =>
     report('model.output_limit_recovery', {
       recovery: state,
       reason,
       originalSpanId: original,
       spanId: span,
+      recoveryStage,
+      ...limits,
     });
   const stepFor = (prospective?: readonly ToolResult[]) =>
     typeof budget === 'number' || !parent?.session.bookId
@@ -282,8 +359,59 @@ async function runLoop<Context extends ReadToolContext>(
       step.status,
       step.instructions,
     ].join('\n');
+  const controlNotice = (
+    { stage, pendingGuide, trigger }: NonNullable<Round['control']>,
+    maxTokens: number,
+  ) =>
+    [
+      trigger === 'output_limit'
+        ? '输出触限后的控制阶段续接：原触限回复及其工具调用未执行。依据当前作者要求，只完成一个必要的控制动作。'
+        : '传输中止后的控制阶段续接：原回复未完成，工具调用未执行。根据本轮作者要求，只完成一个必要的控制动作。',
+      parent?.session.bookId && `本轮绑定的作品 ID：${parent.session.bookId}。`,
+      stage === 'pre_scope' &&
+        parent?.continuation &&
+        `同会话有 ${goalChapterCount(parent.continuation.task)} 章的原整书记录。仅在当前作者指向该目标时提议 novel.resume；只有明确承接历史回复时才提供可核对的 sourceQuote。`,
+      `只使用本次声明的工具，参数须简短（估算不超过 ${Math.floor(maxTokens / 8)} token）。`,
+      stage === 'pre_scope'
+        ? parent?.continuation
+          ? '已有范围登记工具时，先依据本轮作者指令提交一个必要的范围候选。讨论或指代不清时给简短答复。'
+          : '按需检索能力、加载指南或登记本轮范围。依据本轮作者写作请求才能登记。讨论或指代不清时给简短答复。'
+        : pendingGuide
+          ? '完整整书指南随本次请求提供。阅读并准备核对既有整书目标，无需重新加载或搜索指南。'
+          : '本轮整书范围已登记，请只查找或加载 generate-novel 指南。',
+    ]
+      .filter(Boolean)
+      .join('\n');
   let rounds = 0;
-  const roundLimit = () => (typeof budget === 'number' ? budget : budget.roundLimit());
+  let window = 1;
+  let windowRounds = 0;
+  let advanceWindow = false;
+  let windowExhausted = false;
+  const windowProgress = typeof budget === 'number' ? undefined : budget.executionWindowProgress;
+  const windowContext = typeof budget === 'number' ? undefined : budget.executionWindowContext;
+  const traceWindows = !!windowProgress && !!parent?.session.bookId;
+  const roundLimit = () =>
+    typeof budget === 'number' ? budget : Math.min(defaultRoundLimit, budget.roundLimit());
+  const knownProgress = new Set<string>();
+  let windowProgressStart = 0;
+  const markProgress = (key: string) => {
+    const first = !knownProgress.has(key);
+    knownProgress.add(key);
+    return first;
+  };
+  const renewWindow = async () => {
+    if (
+      !traceWindows ||
+      !parent ||
+      !windowProgress ||
+      (knownProgress.size === windowProgressStart && !pendingSplit)
+    )
+      return false;
+    ctx.signal.throwIfAborted();
+    const pending = await windowProgress(parent);
+    ctx.signal.throwIfAborted();
+    return !!pending;
+  };
   let active: Round | undefined;
   let failure: string | undefined;
   let failureFeedback: FeedbackMessage | undefined;
@@ -319,6 +447,8 @@ async function runLoop<Context extends ReadToolContext>(
       const report = call?.context ?? ctx.diagnostic;
       if (call) {
         call.executed = true;
+        if (tool.name === 'tool_search' && catalog && parent?.session.bookId)
+          call.previouslyVisible = new Set(catalog.visible().map(({ name }) => name));
         call.report('tool.started');
       }
       try {
@@ -345,6 +475,8 @@ async function runLoop<Context extends ReadToolContext>(
                 if (receipt.commits.length < commitReceiptLimit) receipt.commits.push(commit);
               }
             }
+            if (event === 'writing.checkpoint' && fields?.action === 'saved' && fields.unitId)
+              markProgress(`checkpoint:${fields.unitId}`);
             report?.(event, fields);
           },
         });
@@ -421,10 +553,12 @@ async function runLoop<Context extends ReadToolContext>(
       }
     },
   }));
+  const executable = new Map(wrapped.map((tool) => [tool.name, tool]));
   const stream: StreamFn = () => {
+    windowRounds++;
     const number = ++rounds,
       spanId = randomUUID();
-    const report = diagnosticScope(trace, { turn: number, spanId });
+    const report = diagnosticScope(trace, { turn: number, spanId, ...(traceWindows && { window }) });
     const round: Round = {
       number,
       started: performance.now(),
@@ -448,6 +582,8 @@ async function runLoop<Context extends ReadToolContext>(
     void (async () => {
       try {
         ctx.signal.throwIfAborted();
+        const split = pendingSplit;
+        pendingSplit = undefined;
         const activePurpose = purpose();
         const pendingWholeSkill =
           activePurpose !== 'long-writing' &&
@@ -459,25 +595,45 @@ async function runLoop<Context extends ReadToolContext>(
               )
             : undefined;
         const budgetPurpose = pendingWholeSkill ? 'long-writing' : activePurpose;
-        const planned = planModelBudget(provider, budgetPurpose);
+        let wholeGuideDispatched = false;
+        const originalPlan = planModelBudget(provider, budgetPurpose);
+        let planned = originalPlan;
         const visibleTools = (catalog?.visible() ?? tools).map(toToolSpec);
         let dispatchedTools = visibleTools;
-        const fit = (step?: NarrowedWritingStep) => {
+        const fit = (step?: NarrowedWritingStep, control?: NonNullable<Round['control']>) => {
+          const compactControl = !!control && !control.pendingGuide;
+          const compactStep = !!step?.toolNames && !pendingWholeSkill;
+          if (compactStep) context.keepRecentCycles();
+          planned = compactControl
+            ? planModelBudget(provider, 'control-recovery')
+            : compactStep
+              ? planModelBudget(provider, 'scoped-recovery')
+              : originalPlan;
           dispatchedTools = visibleTools;
           // A verified step may need an existing schema the Agent has not discovered yet.
           if (step?.toolNames) {
-            const visible = new Set(visibleTools.map(({ name }) => name));
             const needed = new Set(step.toolNames);
-            dispatchedTools = [
-              ...visibleTools,
-              ...tools.filter(({ name }) => needed.has(name) && !visible.has(name)).map(toToolSpec),
-            ];
+            dispatchedTools = registry.filter(({ name }) => needed.has(name)).map(toToolSpec);
+          }
+          if (control) {
+            const names =
+              control.stage === 'pre_scope'
+                ? parent?.continuation && visibleTools.some(({ name }) => name === 'book_task_scope')
+                  ? ['book_task_scope']
+                  : scopeControlTools
+                : control.pendingGuide
+                  ? ['tool_search']
+                  : guideControlTools;
+            dispatchedTools = visibleTools.filter(({ name }) => names.includes(name));
           }
           const wire = context.fit(
             planned.inputTokens,
             pendingWholeSkill,
-            step && narrowNotice(step, planned.maxTokens),
+            control
+              ? controlNotice(control, planned.maxTokens)
+              : step && narrowNotice(step, planned.maxTokens),
             dispatchedTools,
+            compactControl || compactStep ? session.controlPrelude : undefined,
           );
           history = wire.history;
           const stats = context.stats;
@@ -492,14 +648,11 @@ async function runLoop<Context extends ReadToolContext>(
             const result = wire.latest.get(id);
             return tool?.name === 'book_get_context' && result?.ok ? [result] : [];
           });
-        const sameStep = (a: NarrowedWritingStep, b: NarrowedWritingStep) =>
-          a.complete === b.complete &&
-          a.canAdvance === b.canAdvance &&
-          a.status === b.status &&
-          a.instructions === b.instructions &&
-          JSON.stringify(a.toolNames) === JSON.stringify(b.toolNames);
         let wire: ReturnType<typeof fit>;
-        if (narrowed) {
+        if (split) {
+          round.narrowStep = split.step;
+          wire = fit(split.step);
+        } else if (narrowed) {
           const readsPending = outbound.some(
             ({ tool, result }) => tool?.name === 'book_get_context' && result.ok,
           );
@@ -514,7 +667,7 @@ async function runLoop<Context extends ReadToolContext>(
             if (!readsPending) break;
             // Candidate schemas/notice have their own cost. Recheck against what will really be sent.
             const actual = await stepFor(nextReadResults(wire));
-            if (actual && sameStep(step, actual)) {
+            if (actual && stepIdentity(step) === stepIdentity(actual)) {
               step = actual;
               break;
             }
@@ -524,31 +677,43 @@ async function runLoop<Context extends ReadToolContext>(
           round.narrowStep = step;
         } else wire = fit();
         let answeredSpanId = spanId;
-        const send = (attemptId: string, attempt: 1 | 2, replan = false) => {
+        const send = (attemptId: string, attempt: 1 | 2, replan?: SplitOrigin) => {
           ctx.signal.throwIfAborted();
           task?.beforeRequest();
           const requestTrace = diagnosticScope(report, {
             spanId: attemptId,
             attempt,
-            ...(attempt === 2 && { originalSpanId: spanId }),
+            originalSpanId: replan?.spanId ?? (attempt === 2 ? spanId : undefined),
           });
           return provider.turn({
             system: wire.system,
             history: wire.history,
             tools: dispatchedTools,
-            budgetPurpose,
-            budgetBasis: pendingWholeSkill
-              ? 'first-whole-skill'
-              : activePurpose === 'long-writing'
-                ? 'active-whole-skill'
-                : undefined,
+            budgetPurpose: planned === originalPlan ? budgetPurpose : planned.purpose,
+            outputTarget: planned === originalPlan ? undefined : planned.maxTokens,
+            controlRecovery: round.control || planned.purpose === 'scoped-recovery' ? true : undefined,
+            budgetBasis:
+              pendingWholeSkill && !wholeGuideDispatched
+                ? 'first-whole-skill'
+                : activePurpose === 'long-writing' || wholeGuideDispatched
+                  ? 'active-whole-skill'
+                  : undefined,
             signal: ctx.signal,
             onText: parent?.text ?? (() => {}),
             diagnostic: requestTrace,
             spanId: attemptId,
             onDispatch(nextSpanId) {
-              if (round.narrowStep) round.narrowSpanId = nextSpanId;
-              if (replan) recovery(requestTrace, 'dispatched', 'output_limit', spanId, nextSpanId);
+              if (round.narrowStep || round.control) round.narrowSpanId = nextSpanId;
+              if (replan)
+                recovery(
+                  requestTrace,
+                  'dispatched',
+                  round.control?.trigger ?? 'output_limit',
+                  replan.spanId,
+                  nextSpanId,
+                  { maxTokens: planned.maxTokens, originalMaxTokens: replan.maxTokens },
+                  round.control?.stage,
+                );
               diagnosticScope(requestTrace, { spanId: nextSpanId })(
                 'context.projected',
                 wire.projection,
@@ -570,6 +735,11 @@ async function runLoop<Context extends ReadToolContext>(
                 });
                 const sent = diagnosticScope(candidate.context, { spanId: nextSpanId, turn: number });
                 tool?.onResultSent?.(actual, sent);
+                if (id === pendingWholeSkill?.id && actual === result) {
+                  wholeGuideDispatched = true;
+                  markProgress('whole-guide-dispatched');
+                  if (round.control?.pendingGuide) round.control.guideDispatched = true;
+                }
                 if (actual.ok) candidate.observeDispatch?.(sent, actual);
               }
             },
@@ -577,49 +747,106 @@ async function runLoop<Context extends ReadToolContext>(
         };
         let answer: AssistantTurn;
         try {
-          answer = await send(spanId, 1);
+          answer = await send(spanId, 1, split?.origin);
         } catch (error) {
           if (!parent) throw error;
-          if (error instanceof MessagesOutputLimit) {
+          const explicitLimit = error instanceof ProviderOutputLimit;
+          const interruptedControl =
+            !round.narrowStep &&
+            error instanceof ProviderError &&
+            (error.kind === 'timeout' || error.kind === 'network')
+              ? currentControlStage()
+              : undefined;
+          if (explicitLimit || interruptedControl) {
             parent.resetText?.();
             ctx.signal.throwIfAborted();
-            if (narrowed) {
-              recovery(report, 'repeat_limit', 'output_limit', recoveryOrigin);
-              throw stopped('repeatLimit', round.narrowStep);
-            }
+            const trigger = explicitLimit ? 'output_limit' : classified(error);
             recoveryOrigin = spanId;
-            const step = await stepFor();
+            const previous = round.narrowStep;
+            const checked =
+              explicitLimit && (!previous || previous.complete) ? await stepFor() : undefined;
             ctx.signal.throwIfAborted();
-            if (!step || step.complete || !step.canAdvance) {
+            if (previous?.complete && checked?.complete) {
+              // The summary attempt was cut off after the writing task had already been verified.
+              recovery(report, 'completed', 'output_limit', spanId);
+              round.narrowStep = undefined;
+              finalAnswer = undefined;
+              return;
+            }
+            const newUnit = knownProgress.size > progressAtRecovery;
+            progressAtRecovery = knownProgress.size;
+            let step = previous && !previous.complete ? smaller(previous) : checked;
+            if (!step && newUnit && previous?.canAdvance && !previous.complete) {
+              step = {
+                ...previous,
+                instructions: `${previous.instructions}\n这是有新进展后的下一项。只输出该动作必需的工具参数，省略解释、正文和非必要字段。`,
+              };
+            }
+            if (previous && !previous.complete && !step) {
+              recovery(report, 'repeat_limit', 'output_limit', spanId);
+              throw stopped('repeatLimit', previous);
+            }
+            const controlStage =
+              !step && !previous ? (interruptedControl ?? currentControlStage()) : undefined;
+            if (controlStage) {
+              round.control = { stage: controlStage, pendingGuide: !!pendingWholeSkill, trigger };
+              recovery(report, 'evaluated', trigger, spanId, undefined, undefined, controlStage);
+              ctx.signal.throwIfAborted();
+              if (controlAttempts.get(controlStage) === controlProgressSeen.size) {
+                recovery(report, 'no_progress', trigger, spanId, undefined, undefined, controlStage);
+                throw stopped('noProgress', undefined, trigger);
+              }
+              controlAttempts.set(controlStage, controlProgressSeen.size);
+            } else if (!step || step.complete || !step.canAdvance) {
               recovery(report, step ? 'no_safe_step' : 'ineligible', 'output_limit', spanId);
               throw stopped('initialLimit', step);
             }
             try {
-              wire = fit(step);
+              wire = fit(step, round.control);
             } catch (fitError) {
               if (classified(fitError) !== 'context_limit') throw fitError;
-              recovery(report, 'input_blocked', 'context_limit', spanId);
+              recovery(
+                report,
+                'input_blocked',
+                'context_limit',
+                spanId,
+                undefined,
+                undefined,
+                controlStage,
+              );
               throw stopped('inputBlocked', step);
             }
             ctx.signal.throwIfAborted();
-            narrowed = true;
-            round.narrowStep = step;
+            if (step) {
+              narrowed = true;
+              round.narrowStep = step;
+            }
             const retryId = randomUUID();
             try {
-              answer = await send(retryId, 2, true);
+              answer = await send(retryId, 2, { spanId, maxTokens: originalPlan.maxTokens });
               answeredSpanId = retryId;
             } catch (retryError) {
               parent.resetText?.();
               ctx.signal.throwIfAborted();
+              const outputLimited = retryError instanceof ProviderOutputLimit;
+              const next = outputLimited && step ? smaller(step) : undefined;
+              if (next) {
+                const origin = { spanId: retryId, maxTokens: planned.maxTokens };
+                pendingSplit = { step: next, origin };
+                recoveryOrigin = retryId;
+                recovery(report, 'split', 'output_limit', retryId);
+              }
               recovery(
                 report,
-                retryError instanceof MessagesOutputLimit ? 'repeat_limit' : 'failed',
+                outputLimited ? 'repeat_limit' : 'failed',
                 classified(retryError),
                 spanId,
                 round.narrowSpanId,
+                undefined,
+                controlStage,
               );
               throw stopped(
-                retryError instanceof MessagesOutputLimit ? 'retryLimit' : 'retryFailed',
+                outputLimited ? 'retryLimit' : 'retryFailed',
                 step,
                 classified(retryError, ctx.signal),
               );
@@ -642,8 +869,16 @@ async function runLoop<Context extends ReadToolContext>(
             } catch (retryError) {
               parent.resetText?.();
               ctx.signal.throwIfAborted();
-              if (retryError instanceof MessagesOutputLimit) {
-                recovery(report, 'attempt_used', 'output_limit', spanId, retryId);
+              if (retryError instanceof ProviderOutputLimit) {
+                recovery(
+                  report,
+                  'attempt_used',
+                  'output_limit',
+                  spanId,
+                  retryId,
+                  undefined,
+                  currentControlStage(),
+                );
                 throw stopped('invalidArgumentsLimit', round.narrowStep);
               }
               throw new DiagnosticFailure(
@@ -663,20 +898,49 @@ async function runLoop<Context extends ReadToolContext>(
         ctx.signal.throwIfAborted();
         const dispatchedNames = new Set(dispatchedTools.map(({ name }) => name));
         const step = round.narrowStep;
-        if (step) {
+        const control = round.control;
+        if (step || control) {
           const call = answer.calls[0];
-          const valid = step.complete
-            ? answer.calls.length === 0 && !!answer.text.trim()
-            : answer.calls.length === 1 &&
-              !!call &&
-              tokens(call.args) <= Math.floor(planned.maxTokens / 8) &&
-              (() => {
-                try {
-                  return step.accepts(call.name, parseArgs(call.args));
-                } catch {
-                  return false;
-                }
-              })();
+          const acceptsCall = () => {
+            if (
+              answer.calls.length !== 1 ||
+              !call ||
+              tokens(call.args) > Math.floor(planned.maxTokens / 8)
+            )
+              return false;
+            try {
+              const args = parseArgs(call.args);
+              if (step) return step.accepts(call.name, args);
+              const tool = executable.get(call.name);
+              if (!tool || !dispatchedNames.has(call.name)) return false;
+              validateToolArguments(tool, {
+                type: 'toolCall',
+                id: call.id,
+                name: call.name,
+                arguments: args,
+              });
+              if (control?.stage === 'pre_scope') return true;
+              if (control?.pendingGuide)
+                return (
+                  control.guideDispatched &&
+                  call.name === 'tool_search' &&
+                  args.query === 'book_get_context'
+                );
+              return call.name === 'skill_load'
+                ? args.name === 'generate-novel'
+                : args.query === 'generate-novel';
+            } catch {
+              return false;
+            }
+          };
+          const shortReply =
+            !answer.calls.length &&
+            !!answer.text.trim() &&
+            (step?.complete ||
+              ((control?.stage === 'pre_scope' || control?.guideDispatched) &&
+                tokens(answer.text) <= 512));
+          const valid =
+            shortReply || (!step?.complete && (!control || tokens(answer.text) <= 512) && acceptsCall());
           if (!valid) {
             parent?.resetText?.();
             for (const rejected of answer.calls.slice(0, 16)) {
@@ -688,8 +952,21 @@ async function runLoop<Context extends ReadToolContext>(
                 },
               );
             }
-            recovery(report, 'invalid_step', 'invalid_call', recoveryOrigin, answeredSpanId);
+            recovery(
+              report,
+              'invalid_step',
+              'invalid_call',
+              recoveryOrigin,
+              answeredSpanId,
+              undefined,
+              control?.stage,
+            );
             throw stopped('invalidStep', step);
+          }
+          if (control?.guideDispatched && !answer.calls.length) {
+            parent?.resetText?.();
+            finalAnswer = undefined;
+            return;
           }
         }
         const badBatch =
@@ -745,12 +1022,17 @@ async function runLoop<Context extends ReadToolContext>(
         base.stopReason = answer.calls.length ? 'toolUse' : 'stop';
       } catch (e) {
         round.failureFeedback = feedbackOf(e);
-        round.failure =
-          task && !ctx.signal.aborted && e instanceof ChatOutputLimit
-            ? 'output_limit'
-            : classified(e, ctx.signal);
+        round.failure = classified(e, ctx.signal);
         if (ctx.signal.aborted && recoveryOrigin)
-          recovery(report, 'cancelled', 'cancelled', recoveryOrigin, round.narrowSpanId);
+          recovery(
+            report,
+            'cancelled',
+            'cancelled',
+            recoveryOrigin,
+            round.narrowSpanId,
+            undefined,
+            round.control?.stage,
+          );
         base.stopReason = ctx.signal.aborted ? 'aborted' : 'error';
         base.errorMessage = safeText(e);
       } finally {
@@ -761,8 +1043,11 @@ async function runLoop<Context extends ReadToolContext>(
   };
   const message: UserMessage = { role: 'user', content: prompt, timestamp: Date.now() };
   let result: Awaited<ReturnType<typeof runAgentLoop>>;
-  try {
-    result = await runAgentLoop(
+  const reportWindow = (event: string, fields?: Parameters<ReportDiagnostic>[1]) => {
+    if (traceWindows) trace(event, { window, ...fields });
+  };
+  const runWindow = () =>
+    runAgentLoop(
       [message],
       { messages: [], tools: wrapped },
       {
@@ -779,8 +1064,11 @@ async function runLoop<Context extends ReadToolContext>(
           if (!ctx.signal.aborted)
             candidate?.report('tool.validated', { fieldCount: candidate.fieldCount });
         },
-        finishTurn({ message, toolResults }) {
+        async finishTurn({ message, toolResults }) {
           const results: Extract<Turn, { role: 'tool' }>[] = [];
+          let advanced = false;
+          const control = active?.control;
+          let controlAdvanced = !!control?.guideDispatched;
           for (const tool of toolResults) {
             const text = tool.content.find((block) => block.type === 'text')?.text ?? '';
             let detail: ToolResult;
@@ -791,8 +1079,32 @@ async function runLoop<Context extends ReadToolContext>(
               detail = { ok: !tool.isError, ...(tool.isError ? { error: text } : { value: text }) };
             }
             results.push({ role: 'tool', id: tool.toolCallId, result: detail });
+            const evidence =
+              (traceWindows || active?.narrowStep) && controlProgress(tool.toolName, detail);
+            if (evidence && markProgress(evidence)) advanced = true;
             const candidate = active?.candidates.get(tool.toolCallId);
             if (candidate) {
+              if (
+                candidate.executed &&
+                parent?.session.bookId &&
+                typeof budget !== 'number' &&
+                budget.controlRecoveryStage
+              ) {
+                for (const key of discoveryProgress(
+                  tool.toolName,
+                  detail,
+                  candidate.previouslyVisible,
+                )) {
+                  if (
+                    control?.stage === 'before_guide' &&
+                    tool.toolName === 'skill_search' &&
+                    key !== 'skill_search:generate-novel'
+                  )
+                    continue;
+                  if (!controlProgressSeen.has(key)) controlAdvanced = true;
+                  controlProgressSeen.add(key);
+                }
+              }
               if (!candidate.executed)
                 reject(candidate, ctx.signal.aborted ? 'cancelled' : 'invalid_arguments');
               candidate.report('tool.result_ready', { outcome: detail.ok ? 'ok' : 'failed' });
@@ -804,14 +1116,36 @@ async function runLoop<Context extends ReadToolContext>(
               });
             }
           }
+          if (traceWindows || active?.narrowStep)
+            for (const receipt of active?.receipts ?? [])
+              for (const commit of receipt.commits) {
+                const key = JSON.stringify([commit.type, commit.id, commit.operation, commit.revision]);
+                if (markProgress(key)) advanced = true;
+              }
+          if (advanced) splitSteps.clear();
           if (ctx.signal.aborted || message.stopReason === 'aborted') {
-            if (active?.narrowStep && message.stopReason !== 'aborted')
-              recovery(active.report, 'cancelled', 'cancelled', recoveryOrigin, active.narrowSpanId);
+            if ((active?.narrowStep || control) && message.stopReason !== 'aborted')
+              recovery(
+                active!.report,
+                'cancelled',
+                'cancelled',
+                recoveryOrigin,
+                active!.narrowSpanId,
+                undefined,
+                control?.stage,
+              );
             for (const candidate of active?.candidates.values() ?? []) reject(candidate, 'cancelled');
             finish('cancelled', 'cancelled', toolResults.length);
           } else if (message.stopReason === 'error') {
             failure = active?.failure ?? 'provider_error';
             failureFeedback = active?.failureFeedback;
+            if (pendingSplit && windowRounds >= roundLimit()) {
+              advanceWindow = await renewWindow();
+              if (!advanceWindow) {
+                pendingSplit = undefined;
+                windowExhausted = true;
+              }
+            }
             finish('failed', failure);
           } else if (receiptFailure) {
             finish('failed', 'io_failure', toolResults.length);
@@ -820,13 +1154,9 @@ async function runLoop<Context extends ReadToolContext>(
             finish('ok', 'complete', toolResults.length);
             return { action: 'end' };
           } else if (
-            active?.narrowStep &&
+            active &&
             toolResults.length &&
-            !active.receipts.some(
-              (r) =>
-                r.outcome === 'ok' &&
-                (r.commitCount > 0 || r.tool === 'book_get_context' || r.tool === 'book_task_scope'),
-            )
+            ((active.narrowStep && !advanced) || (control && !controlAdvanced))
           ) {
             recovery(
               active.report,
@@ -834,6 +1164,8 @@ async function runLoop<Context extends ReadToolContext>(
               results[0]?.result.reason,
               recoveryOrigin,
               active.narrowSpanId,
+              undefined,
+              control?.stage,
             );
             projectionFailure = stopped(
               'noProgress',
@@ -841,9 +1173,6 @@ async function runLoop<Context extends ReadToolContext>(
               results[0]?.result.reason ?? 'output_limit',
             );
             finish('failed', projectionFailure.diagnosticReason, toolResults.length);
-            return { action: 'end' };
-          } else if (rounds >= roundLimit() && toolResults.length) {
-            finish('failed', 'iteration_limit', toolResults.length);
             return { action: 'end' };
           } else {
             try {
@@ -853,15 +1182,33 @@ async function runLoop<Context extends ReadToolContext>(
               finish('failed', projectionFailure.diagnosticReason, toolResults.length);
               return { action: 'end' };
             }
-            if (active?.narrowStep)
+            const continueGuide = !!control?.guideDispatched && !toolResults.length;
+            if (active && (active.narrowStep || control))
               recovery(
                 active.report,
-                toolResults.length ? 'advanced' : 'completed',
+                toolResults.length || continueGuide ? 'advanced' : 'completed',
                 undefined,
                 recoveryOrigin,
                 active.narrowSpanId,
+                undefined,
+                control?.stage,
               );
-            finish('ok', toolResults.length ? 'continue_tools' : 'complete', toolResults.length);
+            if (windowRounds >= roundLimit() && (toolResults.length || continueGuide)) {
+              advanceWindow = await renewWindow();
+              windowExhausted = !advanceWindow;
+              finish(
+                advanceWindow ? 'ok' : 'failed',
+                advanceWindow ? 'continue_tools' : 'iteration_limit',
+                toolResults.length,
+              );
+              return { action: 'end' };
+            }
+            finish(
+              'ok',
+              toolResults.length || continueGuide ? 'continue_tools' : 'complete',
+              toolResults.length,
+            );
+            if (continueGuide) return { action: 'continue' };
           }
         },
       },
@@ -889,13 +1236,44 @@ async function runLoop<Context extends ReadToolContext>(
       ctx.signal,
       stream,
     );
+  try {
+    reportWindow('loop.window.started');
+    for (;;) {
+      failure = undefined;
+      failureFeedback = undefined;
+      result = await runWindow();
+      ctx.signal.throwIfAborted();
+      if (advanceWindow) {
+        reportWindow('loop.window.finished', {
+          outcome: 'ok',
+          reason: 'continue_tools',
+          count: windowRounds,
+        });
+        advanceWindow = false;
+        window++;
+        windowRounds = 0;
+        windowProgressStart = knownProgress.size;
+        context.renewWindow(windowContext?.());
+        reportWindow('loop.window.started');
+      } else if (!pendingSplit) break;
+    }
   } catch (error) {
     const reason = classified(error, ctx.signal);
+    failure = reason;
     for (const candidate of active?.candidates.values() ?? []) reject(candidate, reason);
     finish(reason === 'cancelled' ? 'cancelled' : 'failed', reason);
     throw error;
   } finally {
     for (const { candidate } of outbound.splice(0)) candidate.report('tool.result_omitted');
+    const reason = ctx.signal.aborted
+      ? classified(ctx.signal.reason, ctx.signal)
+      : (projectionFailure?.diagnosticReason ??
+        (receiptFailure ? 'io_failure' : windowExhausted ? 'iteration_limit' : failure));
+    reportWindow('loop.window.finished', {
+      outcome: !reason ? 'ok' : reason === 'cancelled' ? 'cancelled' : 'failed',
+      reason: reason ?? 'complete',
+      count: windowRounds,
+    });
   }
   ctx.signal.throwIfAborted();
   if (receiptFailure)
@@ -904,13 +1282,13 @@ async function runLoop<Context extends ReadToolContext>(
     });
   if (projectionFailure) throw projectionFailure;
   const last = [...result].reverse().find((message) => message.role === 'assistant');
+  if (windowExhausted)
+    throw new DiagnosticFailure('iteration_limit', '已达到模型往返上限；已提交的文件仍保留', {
+      feedback: { id: 'runIterationLimit' },
+    });
   if (last?.stopReason === 'error')
     throw new DiagnosticFailure(failure ?? 'provider_error', last.errorMessage ?? '模型请求失败', {
       feedback: last.errorMessage ? failureFeedback : { id: 'providerRequestFailed' },
-    });
-  if (last?.stopReason === 'toolUse' && rounds >= roundLimit())
-    throw new DiagnosticFailure('iteration_limit', '已达到模型往返上限；已提交的文件仍保留', {
-      feedback: { id: 'runIterationLimit' },
     });
   return finalAnswer ? [...history, finalAnswer] : history;
 }

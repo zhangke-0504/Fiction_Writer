@@ -1,6 +1,6 @@
 import type { ToolResult, WorkProgress } from '../../shared/contracts.js';
 import { DiagnosticFailure } from '../diagnostics/trace.js';
-import { contextOverflow, excerpt, inputEstimate } from './context-budget.js';
+import { contextOverflow, excerpt, inputEstimate, tokens } from './context-budget.js';
 import type { AssistantTurn, ToolSpec, Turn } from './model.js';
 import { recentReceiptLimit, type ToolReceipt } from './tool-receipts.js';
 import { projectReadResult, readIdentity, readResultBudget } from './tool-context.js';
@@ -21,7 +21,7 @@ export class ActiveContext {
   private readonly skills = new Map<string, string>();
   private readonly scope = new Map<string, unknown>();
   private snippets: string[] = [];
-  private goal?: string;
+  private goal?: Record<string, unknown>;
   private progress?: WorkProgress;
   private compacted = false;
   private removed = 0;
@@ -40,6 +40,24 @@ export class ActiveContext {
   }
   setProgress(value: WorkProgress) {
     this.progress = value;
+  }
+  renewWindow(currentGoal?: Record<string, unknown>) {
+    if (this.goal || currentGoal) {
+      const prior = this.goal ?? {};
+      const pinned = ['total', 'chapterIds', 'originalDirection', 'amendedDirection'];
+      this.goal = {
+        ...Object.fromEntries(pinned.filter((key) => key in prior).map((key) => [key, prior[key]])),
+        ...currentGoal,
+      };
+      this.compacted = true;
+    }
+    this.keepRecentCycles();
+  }
+  keepRecentCycles() {
+    if (this.cycles.length > 4) {
+      this.compacted = true;
+      for (const cycle of this.cycles.splice(0, this.cycles.length - 4)) this.summarizeCycle(cycle);
+    }
   }
   append(assistant: AssistantTurn, results: ResultTurn[], receipts: ToolReceipt[]) {
     const byId = new Map(results.map((result) => [result.id, result]));
@@ -73,17 +91,22 @@ export class ActiveContext {
       ) {
         const fields = [
           'chapterIds',
+          'registeredChapters',
+          'registrationPending',
+          'nextRegistrationOffset',
+          'chapterPage',
           'done',
           'total',
           'complete',
           'firstUnwritten',
+          'firstMissingChapter',
           'lastFailedChapterId',
           'missingChapters',
           'originalDirection',
           'amendedDirection',
         ];
-        this.goal = JSON.stringify(
-          Object.fromEntries(fields.filter((key) => key in value).map((key) => [key, value[key]])),
+        this.goal = Object.fromEntries(
+          fields.filter((key) => key in value).map((key) => [key, value[key]]),
         );
       }
     });
@@ -100,29 +123,46 @@ export class ActiveContext {
   }
   private activeSummary(limit: number) {
     if (!this.compacted) return '';
-    const committed = new Map<string, ToolReceipt['commits'][number]>();
-    for (const receipt of this.omitted)
-      for (const commit of receipt.commits)
-        committed.set(JSON.stringify([commit.type, commit.id]), commit);
-    const finished = [...committed.values()];
+    const seen = new Set<string>();
+    const finished: string[] = [];
+    let spare = Math.min(1_024, Math.floor(limit * 0.08));
+    for (let i = this.omitted.length - 1; i >= 0; i--) {
+      const { commits } = this.omitted[i];
+      for (let j = commits.length - 1; j >= 0; j--) {
+        const commit = commits[j];
+        const key = `${commit.type}/${commit.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (!spare || finished.length >= 12) continue;
+        const serialized = JSON.stringify(commit);
+        const size = tokens(serialized) + 2;
+        if (size > spare) {
+          spare = 0;
+          continue;
+        }
+        finished.push(serialized);
+        spare -= size;
+      }
+    }
+    const omitted = seen.size - finished.length;
 
     return [
       '本轮已压缩的工具历史（不重做旧操作；不确定时重新读现稿）：',
       this.progress && `当前进度：${JSON.stringify(this.progress)}`,
-      this.goal && `当前整书目标：${this.goal}`,
+      this.goal && `当前整书目标：${JSON.stringify(this.goal)}`,
       this.scope.size && `本轮已登记范围：${JSON.stringify([...this.scope.values()])}`,
       this.skills.size && `本轮已加载的 Skill：\n${[...this.skills.values()].join('\n\n')}`,
-      finished.length && `已执行回执：${JSON.stringify(finished)}`,
+      finished.length && `最近的已执行回执：[${finished.join(',')}]`,
+      omitted > 0 &&
+        `还有 ${omitted} 个近期文档回执未列出。可用 book_get_context 分页查阅目录或回读现稿。`,
       this.snippets.length &&
         `早先可见回复摘录：${excerpt(this.snippets.join('\n'), Math.min(380, limit * 0.05))}`,
     ]
       .filter(Boolean)
       .join('\n');
   }
-  private wire(limit: number, selections: ResultTurn[][], notice?: string) {
-    const system = [this.base, this.prelude, this.activeSummary(limit), notice]
-      .filter(Boolean)
-      .join('\n\n');
+  private wire(limit: number, selections: ResultTurn[][], notice?: string, prelude = this.prelude) {
+    const system = [this.base, prelude, this.activeSummary(limit), notice].filter(Boolean).join('\n\n');
     const flat = this.textHistoryInPrompt && this.past.length;
     const history: Turn[] = [
       ...(flat ? [] : this.past),
@@ -202,10 +242,18 @@ export class ActiveContext {
     };
   }
 
-  fit(limit: number, keep?: ProtectedResult, notice?: string, tools = this.tools) {
+  fit(
+    limit: number,
+    keep?: ProtectedResult,
+    notice?: string,
+    tools = this.tools,
+    controlPrelude?: string,
+  ) {
     const measure = (allowance: number) => {
-      const selection = this.select(allowance);
-      const wire = this.wire(limit, selection.selections, notice);
+      const selection = this.select(
+        controlPrelude === undefined ? allowance : Math.min(allowance, 1_024),
+      );
+      const wire = this.wire(limit, selection.selections, notice, controlPrelude);
       const latest = selection.selections.at(-1) ?? [];
       if (keep && !latest.some((row) => row.id === keep.id && row.result === keep.result))
         throw contextOverflow();
@@ -218,11 +266,11 @@ export class ActiveContext {
       this.summarizeCycle(this.cycles.shift()!);
       floor = measure(0);
     }
-    if (floor.size > limit && this.past.length) {
+    if (floor.size > limit && this.past.length && controlPrelude === undefined) {
       this.past = [];
       floor = measure(0);
     }
-    if (floor.size > limit && this.prelude) {
+    if (floor.size > limit && this.prelude && controlPrelude === undefined) {
       this.prelude = excerpt(this.prelude, Math.floor(limit * 0.09));
       floor = measure(0);
     }

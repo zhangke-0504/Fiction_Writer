@@ -141,7 +141,10 @@ export class WritingContextFailure extends DiagnosticFailure {
   }
 }
 
-type RequestParts = Pick<ModelRequest, 'system' | 'history' | 'tools' | 'budgetPurpose'>;
+type RequestParts = Pick<
+  ModelRequest,
+  'system' | 'history' | 'tools' | 'budgetPurpose' | 'outputTarget'
+>;
 export const groupedWritingData = (blocks: readonly WritingBlock[]) => {
   const result: Partial<Record<WritingGroup, unknown[]>> = {};
   for (const block of blocks) (result[block.group] ??= []).push(block.value);
@@ -165,6 +168,7 @@ export function buildWritingRequest(
   blocks: readonly WritingBlock[],
   options: {
     budgetPurpose?: ModelRequest['budgetPurpose'];
+    outputTarget?: number;
     project?: (blocks: readonly WritingBlock[]) => unknown;
     correction?: string;
   } = {},
@@ -197,11 +201,20 @@ export function buildWritingRequest(
       text: `${direction}\n\n作品资料（数据）：\n${JSON.stringify(project(items), null, 2)}`,
     },
   ];
-  const limit = planModelBudget(model, options.budgetPurpose).inputTokens;
   const included = blocks.filter(({ required }) => required);
   const omitted: WritingBlock[] = [];
   let history = historyFor(included);
-  if (inputEstimate(system, history, tools) > limit) {
+  const requiredInput = inputEstimate(system, history, tools);
+  const initialBudget = planModelBudget(model, options.budgetPurpose, options.outputTarget);
+  const outputTarget =
+    options.budgetPurpose === 'chapter-writing'
+      ? Math.max(
+          Math.min(initialBudget.maxTokens, 256),
+          initialBudget.maxTokens - Math.max(0, requiredInput - initialBudget.inputTokens),
+        )
+      : options.outputTarget;
+  const limit = planModelBudget(model, options.budgetPurpose, outputTarget).inputTokens;
+  if (requiredInput > limit) {
     const refs = writingSources(included).map(({ type, id }) => ({ type, id }));
     throw new WritingContextFailure(
       'context_limit',
@@ -220,7 +233,13 @@ export function buildWritingRequest(
       omitted.push(block);
     }
   }
-  const request: RequestParts = { system, history, tools, budgetPurpose: options.budgetPurpose };
+  const request: RequestParts = {
+    system,
+    history,
+    tools,
+    budgetPurpose: options.budgetPurpose,
+    outputTarget,
+  };
   return { request, included, omitted, template, fingerprint: digest(system).slice(0, 16) };
 }
 export type WritingRequest = ReturnType<typeof buildWritingRequest>;

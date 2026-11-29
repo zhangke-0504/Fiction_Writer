@@ -7,6 +7,7 @@ import { object, str, ToolFailure, type LocalTool, type ReadToolContext } from '
 import { runTaskAgent } from './loop.js';
 import type { ModelProvider } from './model.js';
 import type { RunContext } from './runs.js';
+import type { WritingArtifactRef } from './writing-artifacts.js';
 import { RunTasks, type TaskLimits } from './run-tasks.js';
 import {
   taskReportBudget,
@@ -107,6 +108,7 @@ export function createTaskTools(
   provider: ModelProvider,
   queries: LocalTool<ReadToolContext>[],
   limits?: Partial<TaskLimits>,
+  preserveWritingResult?: (ctx: RunContext, text: string) => Promise<WritingArtifactRef | undefined>,
 ) {
   const book = !!bookId;
   const reportSchema = object(
@@ -190,17 +192,37 @@ export function createTaskTools(
     {
       name: 'wait_tasks',
       description:
-        '等待本轮异步委派的 taskIds。有新终态即返回，不等待全部或重新运行；waitMs=0 只查询。报告延期可再次等待，已送达只返状态。',
+        '等待本轮异步委派的 taskIds。有新终态即返回，不等待全部或重新运行；waitMs=0 只查询。报告延期可再次等待，已送达只返状态。写作确需续用大批完整生成报告时可传 retainForWriting，按返回引用分页回读。',
       discovery: { purpose: '等待委派任务或查询其结果和状态', aliases: ['查看子任务报告'] },
       schema: object(
         {
           taskIds: { type: 'array', minItems: 1, maxItems: 8, items: taskId },
           waitMs: { type: 'integer', minimum: 0, maximum: 30_000 },
+          ...(preserveWritingResult && {
+            retainForWriting: { type: 'boolean' },
+          }),
         },
         ['taskIds'],
       ),
-      execute({ taskIds, waitMs = 10_000 }, ctx) {
-        return tasks.wait(taskIds, waitMs, ctx.diagnostic);
+      async execute({ taskIds, waitMs = 10_000, retainForWriting }, ctx) {
+        const result = await tasks.wait(taskIds, waitMs, ctx.diagnostic);
+        if (retainForWriting !== true || !preserveWritingResult) return result;
+        const reports = result.tasks.flatMap(({ taskId, status, report }) =>
+          status === 'completed' && report ? [{ taskId, report }] : [],
+        );
+        const text = JSON.stringify(reports);
+        if (tokens(text) <= taskReportBudget.single) return result;
+        const artifact = await preserveWritingResult(ctx, text);
+        if (!artifact) return result;
+        return {
+          ...result,
+          artifact,
+          tasks: result.tasks.map((row) => {
+            if (row.status !== 'completed' || !row.report) return row;
+            const { report: _stored, ...status } = row;
+            return { ...status, delivery: 'deferred' as const };
+          }),
+        };
       },
       onResultSent(result, report = noDiagnostic) {
         if (result.ok) tasks.observeDispatch(result.value as TaskWaitResult, report);

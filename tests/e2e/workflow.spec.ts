@@ -42,9 +42,11 @@ const title = (order: number) => `航程 ${order}`;
 const id = (order: number) => `odyssey-fixture-${order}`;
 const chapterBody = (order: number) =>
   `我从海上认出了故乡的群山。这是第 ${order} 章完整正文的测试句，记录了这一段旅程。`;
+const limitFragments = ['我从海上认出了故乡的群山。', '我望着山脚的港口，拉起船舷的绳索。'];
 type Fault = 'incomplete_stream' | 'output_limit';
 type RequestBody = {
   system: string;
+  max_tokens: number;
   tools?: { name: string }[];
   messages: {
     role: string;
@@ -65,6 +67,7 @@ async function fixture(mode: 'full' | 'single' | 'repair' | Fault) {
   const chapterIds = Array.from({ length: count }, (_, i) => id(i + 1));
   const calls: string[] = [],
     drafts: number[] = [],
+    draftLimits: number[] = [],
     errors: string[] = [];
   const requestBytes: number[] = [];
   let resumed = false,
@@ -141,6 +144,11 @@ async function fixture(mode: 'full' | 'single' | 'repair' | Fault) {
           ...(mode !== 'single' && { subjectIds: [hero.id], clueIds: [clue.id] }),
         });
       const last = body.messages.at(-1)?.content.at(-1);
+      if (body.tools?.length === 1 && body.tools[0].name === 'submit_chapter_beats')
+        return use('submit_chapter_beats', 'chapter-three-beats', {
+          first: '从海上认出故乡的山。',
+          second: '靠岸前拉起船绳。',
+        });
       if (body.tools?.length === 1 && body.tools[0].name === 'check_book_scope') {
         const { candidates } = JSON.parse(last!.text!);
         const sync = candidates.filter(({ operation }: { operation: string }) =>
@@ -248,7 +256,14 @@ async function fixture(mode: 'full' | 'single' | 'repair' | Fault) {
           else expect(last?.text).toContain('SECRET_NORTH_PASSAGE');
         } else expect(body.system).not.toContain('1200');
         drafts.push(order);
+        draftLimits.push(body.max_tokens);
         if (resumed && mode !== 'single') expect(last?.text).toContain(faultPrompt);
+        if (mode === 'output_limit' && order === 3 && body.system.includes('连续情节段')) {
+          const final = body.system.includes('本段位置 后半。');
+          if (final) expect(body.system).toContain(limitFragments[0]);
+          expect(body.system).not.toContain('UNFINISHED_PROSE_FIXTURE');
+          return reply(limitFragments[final ? 1 : 0]);
+        }
         if (order === 3 && !resumed && mode !== 'full') {
           const send = startStream(res);
           send({
@@ -649,7 +664,7 @@ async function fixture(mode: 'full' | 'single' | 'repair' | Fault) {
           expect(result.ok).toBe(true);
           return reply('只保存了第三章。');
         }
-        if (order === 3 && !resumed && mode !== 'full') {
+        if (order === 3 && !resumed && mode !== 'full' && mode !== 'output_limit') {
           expect(result).toMatchObject({ ok: false, reason: mode });
           return generate(4, 'cannot-skip');
         }
@@ -674,6 +689,7 @@ async function fixture(mode: 'full' | 'single' | 'repair' | Fault) {
     chapterIds,
     calls,
     drafts,
+    draftLimits,
     errors,
     requestBytes,
     baseUrl: `http://127.0.0.1:${port}/v1`,
@@ -943,7 +959,7 @@ test('two natural-language sends complete the Odyssey and insert a related antag
   }
 });
 
-for (const fault of ['incomplete_stream', 'output_limit'] as const) {
+for (const fault of ['incomplete_stream'] as const) {
   test(`chapter three ${fault} does not commit; the same natural-language session resumes it`, async ({}, info) => {
     const root = info.outputPath('app');
     const mock = await fixture(fault);
@@ -959,19 +975,17 @@ for (const fault of ['incomplete_stream', 'output_limit'] as const) {
       await button(page, title(3)).click();
       await expect(page.getByLabel('Markdown 编辑器')).toContainText('UNFINISHED_PROSE_FIXTURE');
       expect((await read(page, bookId, id(3))).body).toBe('');
-      if (fault === 'incomplete_stream') {
-        await button(page, '返回书库').click();
-        await openBook(page);
-        await button(page, title(3)).click();
-        await expect(page.getByLabel('Markdown 编辑器')).toContainText('UNFINISHED_PROSE_FIXTURE');
-      }
+      await button(page, '返回书库').click();
+      await openBook(page);
+      await button(page, title(3)).click();
+      await expect(page.getByLabel('Markdown 编辑器')).toContainText('UNFINISHED_PROSE_FIXTURE');
       mock.unblock();
       await expect.poll(async () => (await status(page, bookId))?.status).toBe('failed');
       const failed = (await status(page, bookId))!;
-      expect(failed.error).toMatch(fault === 'output_limit' ? /长度上限/ : /输出中断/);
+      expect(failed.error).toMatch(/输出中断/);
       expect(failed.progress).toMatchObject({ done: 2, total: 4, complete: false });
       expect(failed.preview).toBeUndefined();
-      expect(mock.drafts).toEqual(fault === 'output_limit' ? [1, 2, 3] : [1, 2, 3, 3]);
+      expect(mock.drafts).toEqual([1, 2, 3, 3]);
       expect((await read(page, bookId, id(3))).body).toBe('');
       expect((await read(page, bookId, id(4))).body).toBe('');
       const revisions = await Promise.all(
@@ -1013,7 +1027,7 @@ for (const fault of ['incomplete_stream', 'output_limit'] as const) {
       ).toBe(fault);
       expect(
         rows.filter((e) => e.event === 'chapter.retry' && e.fields.runId === failed.id),
-      ).toHaveLength(fault === 'incomplete_stream' ? 1 : 0);
+      ).toHaveLength(1);
       const resumed = rows.filter((e) => e.fields.runId === finished.id);
       expect(
         resumed.filter((e) => e.event === 'novel.chapter.reused').map((e) => e.fields.chapterIndex),
@@ -1028,6 +1042,57 @@ for (const fault of ['incomplete_stream', 'output_limit'] as const) {
     }
   });
 }
+
+test('chapter three resumes an explicit provider length stop to finish the same run', async ({}, info) => {
+  const root = info.outputPath('app');
+  const mock = await fixture('output_limit');
+  let app: ElectronApplication | undefined;
+  try {
+    app = await launch(root);
+    const page = await firstWindowInChinese(app);
+    const bookId = await setup(page, mock.baseUrl);
+    await openBook(page);
+    await openComposer(page);
+    await send(page, faultPrompt);
+    await expect.poll(async () => (await status(page, bookId))?.preview?.chapterId).toBe(id(3));
+    const active = (await status(page, bookId))!;
+    expect((await read(page, bookId, id(3))).body).toBe('');
+    mock.unblock();
+    await expect.poll(async () => (await status(page, bookId))?.status).toBe('completed');
+    const finished = (await status(page, bookId))!;
+    expect(finished.id).toBe(active.id);
+    expect(finished.progress).toMatchObject({ done: 4, total: 4, complete: true });
+    expect(mock.drafts).toEqual([1, 2, 3, 3, 3, 4]);
+    expect((await read(page, bookId, id(3))).body).toBe(limitFragments.join('\n\n'));
+    expect(mock.errors).toEqual([]);
+    await expect
+      .poll(async () =>
+        (await readDiagnostics(root, 'backend')).some(
+          ({ event, fields }) => event === 'run.finished' && fields.runId === active.id,
+        ),
+      )
+      .toBe(true);
+    const rows = await readDiagnostics(root, 'backend');
+    const run = rows.filter(({ fields }) => fields.runId === active.id);
+    expect(
+      run.filter(
+        ({ event, fields }) =>
+          event === 'model.output_limit_recovery' && fields.recovery === 'dispatched',
+      ),
+    ).toHaveLength(1);
+    const commits = run.filter(
+      ({ event, fields }) =>
+        event === 'workspace.document.committed' &&
+        fields.docType === 'chapter' &&
+        fields.lane === 'draft',
+    );
+    expect(commits.map(({ fields }) => fields.chapterIndex)).toEqual([1, 2, 3, 4]);
+    await safeDiaries(root);
+  } finally {
+    await app?.close().catch(() => {});
+    await mock.close();
+  }
+});
 
 test('single-chapter request uses the same composer, can be stopped, and never starts a whole book', async ({}, info) => {
   const root = info.outputPath('app');
@@ -1075,6 +1140,13 @@ test('single-chapter request uses the same composer, can be stopped, and never s
     ]);
     expect(mock.calls.some((call) => call.startsWith('skill_') || call.includes('whole-'))).toBe(false);
     expect(mock.drafts).toEqual([3, 3]);
+    await expect
+      .poll(async () =>
+        (await readDiagnostics(root, 'backend'))
+          .filter(({ event, fields }) => event === 'model.budget_dispatched' && fields.lane === 'draft')
+          .map(({ fields }) => [fields.purpose, fields.maxTokens]),
+      )
+      .toEqual(mock.draftLimits.map((limit) => ['chapter-writing', limit]));
     expect(mock.errors).toEqual([]);
   } finally {
     await app?.close().catch(() => {});

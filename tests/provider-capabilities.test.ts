@@ -4,7 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { ModelProfile } from '../shared/contracts.js';
-import { discoverCapabilities } from '../electron/agent/provider-capabilities.js';
+import {
+  canDiscover,
+  discoverCapabilities,
+  fallbackCapabilities,
+  savedCapabilities,
+} from '../electron/agent/provider-capabilities.js';
+import { planModelBudget } from '../electron/agent/context-budget.js';
+import { createProvider } from '../electron/agent/provider.js';
 import { ProfileStore } from '../electron/agent/profiles.js';
 
 const profile: ModelProfile = {
@@ -182,5 +189,107 @@ test('the official Zhipu Anthropic addresses select Messages for saved and exist
   for (const baseUrl of [official, official + '/v1']) {
     const saved = await store.save({ ...zhipu, baseUrl });
     assert.equal(saved.protocol, 'messages');
+  }
+});
+
+const zhipuChat: ModelProfile = {
+  id: 'official-zhipu',
+  name: 'Zhipu Chat',
+  model: 'glm-5.3',
+  protocol: 'chat',
+  baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+  providerId: 'zhipu',
+};
+const zhipuCodingChatBase = 'https://open.bigmodel.cn/api/coding/paas/v4';
+const glmFallback = {
+  contextWindow: 1_000_000,
+  maxOutputTokens: 131_072,
+  source: 'provider-fallback',
+  issue: 'not_supported',
+};
+const genericFallback = {
+  contextWindow: 64_000,
+  maxOutputTokens: 8_192,
+  source: 'generic-fallback',
+  issue: 'not_supported',
+} as const;
+
+test('documented official Zhipu Chat model limits require no credentials lookup', async () => {
+  const unexpectedLookup: typeof fetch = async () =>
+    assert.fail('no metadata endpoint for this profile');
+  const standardModels = [
+    'glm-5.2',
+    'glm-5.3',
+    'glm-5.3-flash',
+    'glm-5.3-flashx',
+    'glm-5.3-flashx-legal',
+  ];
+  for (const profile of [
+    ...standardModels.map((model) => ({ ...zhipuChat, model })),
+    ...['glm-5.4', 'glm-5.3-flash'].map((model) => ({
+      ...zhipuChat,
+      baseUrl: zhipuCodingChatBase,
+      model,
+    })),
+  ]) {
+    assert.equal(canDiscover(profile), false);
+    assert.deepEqual(fallbackCapabilities(profile), glmFallback);
+    assert.deepEqual(await discoverCapabilities(profile, key, unexpectedLookup), glmFallback);
+    assert.deepEqual(savedCapabilities(profile), glmFallback);
+  }
+  const model = createProvider(zhipuChat, undefined);
+  const ordinary = planModelBudget(model, 'standard');
+  const whole = planModelBudget(model, 'long-writing');
+  assert.deepEqual([ordinary.maxTokens, ordinary.inputTokens], [8_192, 990_608]);
+  assert.deepEqual([whole.maxTokens, whole.inputTokens], [65_536, 933_264]);
+});
+
+test('already saved official Zhipu Chat limits are derived without rewriting the profile', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'fw-zhipu-limits-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'profiles.json');
+  const oldProfile = { ...zhipuChat, cipher, capabilities: genericFallback };
+  const original = JSON.stringify([oldProfile], null, 4) + '\n';
+  await writeFile(path, original);
+  let decrypts = 0;
+  const store = new ProfileStore(
+    dir,
+    async (storedCipher) => {
+      assert.equal(storedCipher, cipher);
+      decrypts++;
+      return key;
+    },
+    async () => assert.fail('saving documented limits must not do remote discovery'),
+  );
+  await store.init();
+  assert.deepEqual(store.list(), [{ ...zhipuChat, capabilities: glmFallback }]);
+  assert.equal(decrypts, 0);
+  assert.equal(await readFile(path, 'utf8'), original);
+  const resolved = await store.resolve(zhipuChat.id);
+  assert.deepEqual(resolved.profile, { ...zhipuChat, capabilities: glmFallback });
+  assert.equal(resolved.key, key);
+  assert.equal(decrypts, 1);
+  assert.equal(await readFile(path, 'utf8'), original);
+  const saved = await store.save(zhipuChat);
+  assert.deepEqual(saved, { ...zhipuChat, capabilities: glmFallback });
+  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), [{ ...saved, cipher }]);
+  assert.equal(decrypts, 1);
+});
+
+test('Zhipu unknown models, proxies and Messages retain generic limits', async () => {
+  const unexpectedLookup: typeof fetch = async () => assert.fail('unrecognized profiles must not query');
+  for (const patch of [
+    { model: 'glm-5.3-private' },
+    { model: 'glm-5.4' },
+    { baseUrl: 'https://open.bigmodel.cn.example.invalid/api/paas/v4' },
+    { baseUrl: 'https://open.bigmodel.cn/api/anthropic/v1', protocol: 'messages' },
+    { baseUrl: zhipuCodingChatBase, model: 'glm-5.3-flashx-legal' },
+    { baseUrl: zhipuCodingChatBase, model: 'glm-5.3-private' },
+    { providerId: 'custom' },
+  ] as const) {
+    const profile = { ...zhipuChat, ...patch, capabilities: genericFallback };
+    assert.equal(canDiscover(profile), false);
+    assert.deepEqual(savedCapabilities(profile), genericFallback);
+    assert.deepEqual(await discoverCapabilities(profile, key, unexpectedLookup), genericFallback);
   }
 });

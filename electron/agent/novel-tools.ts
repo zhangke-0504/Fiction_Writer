@@ -108,11 +108,15 @@ import { diagnosticScope, noDiagnostic } from '../../shared/diagnostics.js';
 import type { FeedbackDetail } from '../../shared/feedback.js';
 import { feedbackOf } from '../feedback.js';
 import {
+  goalChapterCount,
+  goalChapterPageSize,
   goalProblem,
   goalProblemDetail,
   inspectNovelGoal,
+  legacyGoalChapterLimit,
   maxGoalAssets,
   maxGoalChapters,
+  pendingChapterRegistration,
   sameChapterIds,
   validChapterIds,
   validGoalAssets,
@@ -140,6 +144,9 @@ type CurrentInsertion = {
 type GoalRequest = {
   action: 'register' | 'resume' | 'check';
   chapterIds?: string[];
+  chapterOffset?: number;
+  offset?: number;
+  limit?: number;
   updateDirection?: boolean;
   assetRefs?: GoalAsset[];
 };
@@ -150,6 +157,7 @@ type Mutation = {
   action: 'create' | 'update' | 'delete';
   fields?: Record<string, unknown>;
   body?: string;
+  append?: string;
 };
 const editIdList = { type: 'array', maxItems: maxEditTargets, uniqueItems: true, items: idSchema };
 const editPlanSchema = object({
@@ -262,10 +270,12 @@ type BookReads = {
 export class NovelTools {
   private wholeGuideDelivered = false;
   private task?: NovelTaskState;
+  private savedGoalFingerprint?: string;
+  private windowGoal?: Record<string, unknown>;
   private goalActivationFailure?: ToolFailure;
   private inheritedDirections: string[] = [];
   private get target() {
-    return this.task?.chapterIds;
+    if (this.task && !pendingChapterRegistration(this.task)) return this.task.chapterIds;
   }
   private readonly referenceFailures = new Map<string, number>();
   private readonly chapterFailures = new Map<string, ToolFailure>();
@@ -513,15 +523,69 @@ export class NovelTools {
     return { assets, pendingSync: this.syncStatus(this.syncTargets(documents), ctx) };
   }
   qualifiesForWholeGuideBudget = () => this.editMode === 'direct' && this.wholeWork;
+  controlRecoveryStage = () => {
+    if (this.wholeWork) return this.wholeGuideDelivered ? undefined : ('before_guide' as const);
+    if (!this.input.scope?.items.length && !(this.editMode === 'confirmed' && this.edit?.hasTargets))
+      return 'pre_scope' as const;
+  };
   skillApplied(name: SkillName) {
     if (name === 'generate-novel') this.wholeGuideDelivered = true;
   }
-  // For manual acceptance, the per-run cap is uniform regardless of goal size.
   roundLimit = () => defaultRoundLimit;
   budgetPurpose = () =>
     this.wholeGuideDelivered && this.qualifiesForWholeGuideBudget()
       ? ('long-writing' as const)
       : undefined;
+  executionWindowContext = () => this.windowGoal;
+  executionWindowProgress = async (ctx: RunContext): Promise<string | undefined> => {
+    this.windowGoal = undefined;
+    if (ctx.session.bookId !== this.bookId || ctx.signal.aborted) return;
+    const view = await this.workspace.readIndexed(this.bookId, ctx.signal);
+    const local = this.localProgress(view.documents);
+    const task = this.task;
+    const goal = task && this.check(view, task);
+    const awaitingGoal = this.wholeGuideDelivered ? this.input.scope?.whole : undefined;
+    if (goal?.catalogConflict || (!goal && !awaitingGoal && (!local || local.complete))) return;
+    if (goal?.complete && (!local || local.complete)) return;
+    if (goal && task) {
+      const registrationPending = pendingChapterRegistration(task);
+      const pageSize = 16;
+      const offset = registrationPending
+        ? Math.max(0, task.chapterIds.length - pageSize)
+        : Math.max(0, goal.firstUnwritten ? task.chapterIds.indexOf(goal.firstUnwritten) : 0);
+      const chapterIds = task.chapterIds.slice(offset, offset + pageSize);
+      const nextOffset = offset + chapterIds.length;
+      const page = new Set(chapterIds);
+      this.windowGoal = {
+        chapterIds,
+        chapterPage: { offset, ...(nextOffset < task.chapterIds.length && { nextOffset }) },
+        done: goal.done,
+        total: goal.total,
+        complete: goal.complete,
+        firstMissingChapter: goal.missingChapters[0],
+        firstUnwritten: goal.firstUnwritten,
+        lastFailedChapterId: task.failedChapterId,
+        missingChapters: goal.missingChapters.filter((id) => page.has(id)),
+        registeredChapters: task.chapterIds.length,
+        registrationPending,
+        ...(registrationPending && { nextRegistrationOffset: task.chapterIds.length }),
+      };
+    }
+    const chapters = new Set(goal?.chapterIds);
+    const revisions = view.documents
+      .filter(({ type, id }) => type !== 'chapter' || chapters.has(id))
+      .map(({ type, id, revision }) => [type, id, revision]);
+    return digest(
+      JSON.stringify([
+        awaitingGoal?.operation,
+        awaitingGoal?.count,
+        this.task?.chapterIds,
+        goal?.firstUnwritten,
+        local?.summary,
+        revisions,
+      ]),
+    );
+  };
   /** Recovery uses current targets and receipts, never the truncated model output. */
   narrowedWritingStep = async (
     ctx: RunContext,
@@ -533,7 +597,7 @@ export class NovelTools {
     const scoped = !!scope?.items.length && !whole;
     if (ctx.session.bookId !== this.bookId || (!scoped && !edit && !(whole && this.wholeGuideDelivered)))
       return;
-    const view = await this.workspace.readAll(this.bookId);
+    const view = await this.workspace.readIndexed(this.bookId, ctx.signal);
     ctx.signal.throwIfAborted();
     if (view.diagnostics.length) return;
     const docs = view.documents;
@@ -552,9 +616,14 @@ export class NovelTools {
       name: string;
       hint: string;
       accepts: (args: Record<string, unknown>) => boolean;
+      smaller?: { hint: string; accepts: (args: Record<string, unknown>) => boolean };
     }[] = [];
-    const add = (name: string, hint: string, accepts: (args: Record<string, unknown>) => boolean) =>
-      options.push({ name, hint, accepts });
+    const add = (
+      name: string,
+      hint: string,
+      accepts: (args: Record<string, unknown>) => boolean,
+      smaller?: (typeof options)[number]['smaller'],
+    ) => options.push({ name, hint, accepts, smaller });
     const readKeys = new Set<string>();
     const readDoc = (key: string) => {
       const doc = byKey.get(key);
@@ -602,18 +671,26 @@ export class NovelTools {
         },
       );
     };
-    const plan = (status: FeedbackDetail, complete = false): NarrowedWritingStep => ({
+    const plan = (status: FeedbackDetail, complete = false, choices = options): NarrowedWritingStep => ({
       status: status.text,
       statusFeedback: status.feedback,
       complete,
-      canAdvance: options.length > 0,
-      instructions: options
+      canAdvance: choices.length > 0,
+      instructions: choices
         .slice(0, 8)
         .map(({ name, hint }) => `${name}：${hint}`)
         .join('；'),
       accepts: (name: string, args: Record<string, unknown>) =>
-        options.slice(0, 8).some((entry) => entry.name === name && entry.accepts(args)),
-      ...(scope && { toolNames: [...new Set(options.slice(0, 8).map(({ name }) => name))] }),
+        choices.slice(0, 8).some((entry) => entry.name === name && entry.accepts(args)),
+      ...(scope && { toolNames: [...new Set(choices.slice(0, 8).map(({ name }) => name))] }),
+      ...(choices.some(({ smaller }) => smaller) && {
+        narrower: () =>
+          plan(
+            status,
+            complete,
+            choices.flatMap(({ name, smaller }) => (smaller ? [{ name, ...smaller }] : [])),
+          ),
+      }),
     });
 
     if (scope && scoped) {
@@ -798,20 +875,41 @@ export class NovelTools {
       return plan(status);
     }
 
-    if (!this.task) {
+    if (!this.target) {
       if (!whole) return;
-      const action = whole.operation === 'novel.resume' ? 'resume' : 'register';
-      add('book_get_context', `novelGoal.${action}，沿用完整整书目标，不分批登记`, (a) => {
+      const action = !this.task && whole.operation === 'novel.resume' ? 'resume' : 'register';
+      const offset = this.task?.chapterIds.length ?? 0;
+      const paged = !!this.task || (whole.count ?? 0) > legacyGoalChapterLimit;
+      const acceptsGoal = (a: Record<string, unknown>, maxIds: number) => {
         const goal = asRecord(a.novelGoal);
         return (
           goal?.action === action &&
           !goal.updateDirection &&
+          (!paged ||
+            action !== 'register' ||
+            (goal.chapterOffset === offset &&
+              Array.isArray(goal.chapterIds) &&
+              goal.chapterIds.length > 0 &&
+              goal.chapterIds.length <= maxIds)) &&
           !a.type &&
           !a.documentId &&
           !a.index &&
           a.offset === undefined
         );
-      });
+      };
+      add(
+        'book_get_context',
+        paged && action === 'register'
+          ? `novelGoal.register，chapterOffset=${offset}，登记原整书的下一页目标 ID`
+          : `novelGoal.${action}，沿用本轮授权的完整整书目标`,
+        (a) => acceptsGoal(a, goalChapterPageSize),
+        paged && action === 'register'
+          ? {
+              hint: `novelGoal.register，chapterOffset=${offset}，仅追加下一项稳定章节 ID`,
+              accepts: (a) => acceptsGoal(a, 1),
+            }
+          : undefined,
+      );
       readIndex('chapters');
       for (const doc of docs.filter((d) => d.type === 'book' || d.type === 'outline'))
         readDoc(docKey(doc));
@@ -859,7 +957,7 @@ export class NovelTools {
       const chapters = docs.filter((d) => d.type === 'chapter');
       const present = chapters.map((d) => d.id);
       const nextOrder = Math.max(0, ...chapters.map((d) => d.fields.order ?? 0)) + 1;
-      if (sameChapterIds(present, this.task.chapterIds.slice(0, present.length)))
+      if (sameChapterIds(present, this.target.slice(0, present.length)))
         add('book_apply_changes', `仅建立目录项 ${id}，不在参数内写正文`, (a) => {
           const op =
             Array.isArray(a.operations) && a.operations.length === 1 && asRecord(a.operations[0]);
@@ -906,7 +1004,12 @@ export class NovelTools {
       !check.missingAssetRefs.some((d) => d.type === 'clue')
     )
       offerAsset('clue', undefined, 'create');
-    if (check.catalogReady && check.firstUnwritten && !this.chapterFailures.has(check.firstUnwritten)) {
+    if (
+      check.firstUnwritten &&
+      (check.catalogReady ||
+        (this.task?.expectedChapters !== undefined && byKey.has(`chapter/${check.firstUnwritten}`))) &&
+      !this.chapterFailures.has(check.firstUnwritten)
+    ) {
       add(
         'book_generate_chapter',
         `仅写下一空白章 ${check.firstUnwritten}`,
@@ -915,6 +1018,27 @@ export class NovelTools {
       readDoc(`chapter/${check.firstUnwritten}`);
     }
     if (unreadOutline) readDoc(docKey(outline));
+    if (outline?.body.trim() && this.task?.expectedChapters !== undefined) {
+      const key = docKey(outline);
+      if (
+        reads.readSet.get(key)?.revision === outline.revision ||
+        reads.sourceReads.get(key)?.revision === outline.revision
+      )
+        add('book_apply_changes', '只追加一小段与当前有序目标相关的大纲内容', (a) => {
+          const op =
+            Array.isArray(a.operations) && a.operations.length === 1 && asRecord(a.operations[0]);
+          return (
+            !!op &&
+            op.type === 'outline' &&
+            op.id === 'outline' &&
+            op.action === 'update' &&
+            op.body === undefined &&
+            typeof op.append === 'string' &&
+            !!op.append.trim()
+          );
+        });
+      else readDoc(key);
+    }
     return plan(status);
   };
   private documentReadKey(doc: Guard, offset: number) {
@@ -928,9 +1052,13 @@ export class NovelTools {
     return !!this.input.scope?.whole;
   }
   private missingGoal() {
+    if (this.task && pendingChapterRegistration(this.task))
+      return new ToolFailure('novel_goal_required', '请先登记整书剩余目标页，再开始写入。', {
+        nextRegistrationOffset: this.task.chapterIds.length,
+      });
     const action = this.input.scope?.whole?.operation === 'novel.resume' ? 'resume' : 'register';
     const goal =
-      action === 'register' ? '，chapterIds 须为完整有序目标，包含已保存的章节' : '，沿用原目标，不另建';
+      action === 'register' ? '，有序登记全部目标，长目标用 chapterOffset 分页' : '，沿用原目标，不另建';
     return new ToolFailure(
       'novel_goal_required',
       `整书目标尚未激活。${this.wholeGuideDelivered ? '' : '先加载 generate-novel；'}` +
@@ -1052,7 +1180,123 @@ export class NovelTools {
     task = this.task!,
     references = [...this.referenceFailures.keys()],
   ) {
-    return inspectNovelGoal(view, task.chapterIds, references, task.knownCatalog, task.requiredAssets);
+    const result = inspectNovelGoal(
+      view,
+      task.chapterIds,
+      references,
+      task.knownCatalog,
+      task.requiredAssets,
+    );
+    if (!pendingChapterRegistration(task)) return result;
+    const existing = view.documents.filter(({ type }) => type === 'chapter').map(({ id }) => id);
+    return Object.assign(result, {
+      total: goalChapterCount(task),
+      catalogConflict: !sameChapterIds(existing, task.knownCatalog),
+      catalogReady: false,
+      complete: false,
+      ready: false,
+    });
+  }
+  private goalPage(check: NovelCheck, task: NovelTaskState, args?: GoalRequest) {
+    const paged = task.expectedChapters !== undefined || check.total > legacyGoalChapterLimit;
+    if (!paged && args?.offset === undefined && args?.limit === undefined) return check;
+    const offset = args?.offset ?? args?.chapterOffset ?? 0;
+    const limit = args?.limit ?? goalChapterPageSize;
+    const chapterIds = check.chapterIds.slice(offset, offset + limit);
+    const ids = new Set(chapterIds);
+    const nextOffset = offset + chapterIds.length;
+    return {
+      ...check,
+      chapterIds,
+      unwritten: check.unwritten.filter((id) => ids.has(id)),
+      missingChapters: check.missingChapters.filter((id) => ids.has(id)),
+      unexpectedChapters: check.unexpectedChapters.slice(0, limit),
+      removedFromCatalog: check.removedFromCatalog.slice(0, limit),
+      rejectedReferences: check.rejectedReferences.slice(0, limit),
+      firstMissingChapter: check.missingChapters[0],
+      registeredChapters: task.chapterIds.length,
+      registrationPending: pendingChapterRegistration(task),
+      ...(pendingChapterRegistration(task) && { nextRegistrationOffset: task.chapterIds.length }),
+      chapterPage: { offset, ...(nextOffset < check.chapterIds.length && { nextOffset }) },
+    };
+  }
+  private registerGoal(
+    args: GoalRequest,
+    view: Awaited<ReturnType<WorkspaceService['readAll']>>,
+    ctx: RunContext,
+  ) {
+    const current = this.task;
+    const supplied = args.chapterIds;
+    const offset = args.chapterOffset;
+    const registration = this.input.scope?.item('novel.register', this.bookId);
+    const expected = current?.expectedChapters ?? registration?.count;
+    if (!current && ctx.continuation)
+      throw new ToolFailure(
+        'novel_goal_conflict',
+        '已有未完成整书目标；只有本轮明确续接才可登记 novel.resume 并核对原目标。',
+      );
+    if (current && supplied === undefined && offset === undefined && args.assetRefs?.length)
+      return this.withGoalAssets(current, args.assetRefs);
+    if (!validChapterIds(supplied) || ctx.authorLine === undefined)
+      throw new ToolFailure('invalid_arguments', '请提供不重复的有序目标章节 ID，并从作者请求发起。');
+    const existing = view.documents.filter(({ type }) => type === 'chapter').map(({ id }) => id);
+    let ids = supplied;
+    if (offset !== undefined) {
+      const bound = current?.expectedChapters ?? (!current ? expected : undefined);
+      if (bound === undefined)
+        throw new ToolFailure('novel_goal_required', '分页登记需要先核对并登记作者意图中的整书章数。');
+      const registered = current?.chapterIds ?? [];
+      if (
+        !Number.isSafeInteger(offset) ||
+        offset < 0 ||
+        supplied.length > goalChapterPageSize ||
+        offset + supplied.length > bound
+      )
+        throw new ToolFailure('invalid_arguments', '目标页位置或大小超出登记范围。');
+      if (
+        offset < registered.length &&
+        sameChapterIds(supplied, registered.slice(offset, offset + supplied.length))
+      )
+        return this.withGoalAssets(current!, args.assetRefs ?? []);
+      if (offset !== registered.length)
+        throw new ToolFailure(
+          'novel_goal_conflict',
+          '只能在下一个待登记位置追加目标，不得改动已有目标页。',
+          {
+            nextRegistrationOffset: registered.length,
+          },
+        );
+      if (current && !sameChapterIds(existing, current.knownCatalog))
+        throw new ToolFailure('novel_goal_conflict', '登记期间目录已变化，请核对当前章节及顺序。');
+      ids = [...registered, ...supplied];
+      if (!validChapterIds(ids))
+        throw new ToolFailure('novel_goal_conflict', '目标页含有此前已登记的章节 ID。');
+    } else {
+      if (supplied.length > legacyGoalChapterLimit)
+        throw new ToolFailure('invalid_arguments', '较长整书目标须用 chapterOffset 逐页登记。');
+      if (current && !sameChapterIds(current.chapterIds, ids))
+        throw new ToolFailure('novel_goal_conflict', '已登记的目标章范围或顺序不能在同一任务中变更。');
+      if (expected && expected !== ids.length)
+        throw new ToolFailure(
+          'novel_goal_conflict',
+          `作者指定了 ${expected} 章，不能登记 ${ids.length} 章。`,
+        );
+    }
+    const complete = offset === undefined || ids.length === expected;
+    const existingSet = new Set(existing);
+    const allocated = ids.filter((id) => existingSet.has(id));
+    if (!sameChapterIds(allocated, complete ? existing : existing.slice(0, allocated.length)))
+      throw new ToolFailure('novel_goal_conflict', '目标必须保留当前目录的章节 ID 及相对顺序。');
+    const goal = {
+      ...(current ?? {
+        originalLine: registration?.sourceAuthorLine ?? ctx.authorLine,
+        knownCatalog: existing,
+        pendingReferences: [],
+      }),
+      chapterIds: [...ids],
+      ...(offset !== undefined && { expectedChapters: expected! }),
+    };
+    return this.withGoalAssets(goal, args.assetRefs ?? []);
   }
   private async goalView(
     args: GoalRequest,
@@ -1070,47 +1314,16 @@ export class NovelTools {
         'invalid_arguments',
         '使用 register 登记本次确定要生成的主体／伏笔稳定 ID。',
       );
+    if (
+      args.action !== 'register' &&
+      (args.chapterIds !== undefined || args.chapterOffset !== undefined)
+    )
+      throw new ToolFailure('invalid_arguments', '只在 register 中提供目标章及登记页位置。');
     if (args.action === 'register') {
-      const ids = args.chapterIds;
-      if (!validChapterIds(ids) || ctx.authorLine === undefined)
-        throw new ToolFailure(
-          'invalid_arguments',
-          '请提供完整且不重复的目标章节 ID，并从作者请求发起。',
-        );
-      if (goal && !sameChapterIds(goal.chapterIds, ids))
-        throw new ToolFailure('novel_goal_conflict', '已登记的目标章范围或顺序不能在同一任务中变更。');
-      if (!goal) {
-        if (continuation)
-          throw new ToolFailure(
-            'novel_goal_conflict',
-            '已有未完成整书目标；只有本轮明确续接才可登记 novel.resume 并核对原目标。',
-          );
-        const registration = this.input.scope?.item('novel.register', this.bookId);
-        const expected = registration?.count;
-        if (expected && expected !== ids.length)
-          throw new ToolFailure(
-            'novel_goal_conflict',
-            `作者指定了 ${expected} 章，不能登记 ${ids.length} 章。`,
-          );
-        const existing = view.documents.filter((doc) => doc.type === 'chapter').map((doc) => doc.id);
-        if (
-          !sameChapterIds(
-            existing,
-            ids.filter((id) => existing.includes(id)),
-          )
-        )
-          throw new ToolFailure('novel_goal_conflict', '目标必须保留当前目录的章节 ID 及相对顺序。');
-        const historical = registration?.sourceAuthorLine;
-        const original = historical === undefined ? undefined : ctx.history?.lines[historical];
-        if (original?.role === 'user') directions = [original.text];
-        goal = {
-          chapterIds: [...ids],
-          originalLine: historical ?? ctx.authorLine,
-          knownCatalog: existing,
-          pendingReferences: [],
-        };
-      }
-      goal = this.withGoalAssets(goal, args.assetRefs ?? []);
+      goal = this.registerGoal(args, view, ctx);
+      const historical =
+        goal.originalLine === ctx.authorLine ? undefined : ctx.history?.lines[goal.originalLine];
+      if (!this.task && historical?.role === 'user') directions = [historical.text];
     } else if (args.action === 'resume' && !goal && continuation) {
       goal = {
         ...continuation.task,
@@ -1136,24 +1349,30 @@ export class NovelTools {
         text: '请核对原目录。',
         feedback: { id: 'goalCheckOriginalCatalog' } as const,
       };
-      const failure = new ToolFailure('novel_goal_conflict', detail.text, check, detail.feedback);
+      const failure = new ToolFailure(
+        'novel_goal_conflict',
+        detail.text,
+        this.goalPage(check, goal, args),
+        detail.feedback,
+      );
       if (!this.task) this.goalActivationFailure = failure;
       throw failure;
     }
-    const activated = !this.task;
+    const first = !this.task;
+    const activated = !this.target && !pendingChapterRegistration(goal);
     if (goal !== this.task) {
       ctx.signal.throwIfAborted();
       await this.saveGoal(ctx, check, goal, references);
     }
-    if (activated) {
+    if (first) {
       this.inheritedDirections = directions;
       for (const key of references) this.referenceFailures.set(key, 0);
-      this.reportReused(view.documents, ctx);
     }
+    if (activated) this.reportReused(view.documents, ctx);
     this.publish(view.documents, ctx, check);
     report();
     return {
-      ...check,
+      ...this.goalPage(check, goal, args),
       ...(args.action === 'resume' && {
         originalDirection: this.inheritedDirections[0],
         amendedDirection: this.inheritedDirections[1],
@@ -1187,17 +1406,19 @@ export class NovelTools {
     references = [...this.referenceFailures.keys()],
   ) {
     if (!goal || ctx.signal.aborted) return;
+    const missing = new Set(check.missingChapters);
     const task = {
       ...goal,
       knownCatalog: [
-        ...new Set([
-          ...goal.knownCatalog,
-          ...check.chapterIds.filter((id) => !check.missingChapters.includes(id)),
-        ]),
+        ...new Set([...goal.knownCatalog, ...check.chapterIds.filter((id) => !missing.has(id))]),
       ],
       pendingReferences: references,
     };
-    await ctx.saveNovelTask(task);
+    const fingerprint = digest(JSON.stringify(task));
+    if (fingerprint !== this.savedGoalFingerprint) {
+      await ctx.saveNovelTask(task);
+      this.savedGoalFingerprint = fingerprint;
+    }
     this.task = task;
   }
   private reportReused(documents: Manuscript[], ctx: RunContext) {
@@ -1214,13 +1435,17 @@ export class NovelTools {
       }
   }
   private reportWritingResult(view: Awaited<ReturnType<WorkspaceService['readAll']>>, ctx: RunContext) {
-    const check = this.target ? this.check(view) : undefined;
+    const check = this.task ? this.check(view) : undefined;
     const failure = check?.firstUnwritten ? this.chapterFailures.get(check.firstUnwritten) : undefined;
     const result = this.publish(
       view.documents,
       ctx,
       check,
-      failure && { text: failure.message, feedback: failure.feedback },
+      failure
+        ? { text: failure.message, feedback: failure.feedback }
+        : this.task && pendingChapterRegistration(this.task)
+          ? { text: this.missingGoal().message }
+          : undefined,
     );
     if (result) {
       const { complete, local } = result;
@@ -1289,6 +1514,7 @@ export class NovelTools {
     const { check, failure } = this.reportWritingResult(await this.workspace.readAll(this.bookId), ctx);
     if (!this.wholeWork) return;
     if (!check) throw this.goalActivationFailure ?? this.missingGoal();
+    if (this.task && pendingChapterRegistration(this.task)) throw this.missingGoal();
     if (check.complete) await ctx.saveNovelTask(null);
     else {
       const detail = failure
@@ -1324,17 +1550,24 @@ export class NovelTools {
       const { action } = args.novelGoal;
       const allowed =
         action === 'check'
-          ? !!this.target
+          ? !!this.task
           : this.input.scope?.allows(
               action === 'resume' ? 'novel.resume' : 'novel.register',
               this.bookId,
               ctx,
-            );
+            ) ||
+            (action === 'register' &&
+              this.task &&
+              this.input.scope?.allows('novel.resume', this.bookId, ctx));
       if (!allowed) {
         if (this.wholeWork) throw this.missingGoal();
         throw new ToolFailure('invalid_options', '当前没有此作品的本轮整书范围；局部任务不需激活整书。');
       }
-      return this.goalView(args.novelGoal, await this.workspace.readAll(this.bookId), ctx);
+      return this.goalView(
+        args.novelGoal,
+        await this.workspace.readIndexed(this.bookId, ctx.signal),
+        ctx,
+      );
     }
     const { value, indexKey, requestedOffset } = await readBookContext(
       this.workspace,
@@ -1998,11 +2231,9 @@ export class NovelTools {
       if (scoped.length) ctx = scope.track(ctx, scoped);
     }
     const before = await this.workspace.readAll(this.bookId);
-    if (target && this.check(before).catalogConflict)
-      throw new ToolFailure(
-        'novel_goal_conflict',
-        goalProblem(this.check(before)) ?? '该目录已变化，请核对现稿。',
-      );
+    const prior = target ? this.check(before) : undefined;
+    if (prior?.catalogConflict)
+      throw new ToolFailure('novel_goal_conflict', goalProblem(prior) ?? '该目录已变化，请核对现稿。');
     const { documents } = before;
     const existing = new Map(documents.map((doc) => [docKey(doc), doc]));
     const guards: Guard[] = [];
@@ -2011,7 +2242,7 @@ export class NovelTools {
     );
     if (outlineAndCatalog) {
       const linked = operations.flatMap((op) =>
-        op.type === 'outline' ? storyLinks(op.body ?? '') : [],
+        op.type === 'outline' ? storyLinks(op.append ?? op.body ?? '') : [],
       );
       // Guard delivered source revisions cited by the candidate, not unread or unrelated cards.
       for (const ref of new Map(linked.map(({ ref }) => [docKey(ref), ref])).values()) {
@@ -2035,14 +2266,30 @@ export class NovelTools {
     }
     let nextOrder =
       1 + Math.max(0, ...documents.filter((d) => d.type === 'chapter').map((d) => d.fields.order ?? 0));
-    const changes: Change[] = operations.map((m) => {
+    const changes = operations.flatMap<Change>((m) => {
       const ref: DocRef = { type: m.type, id: m.id };
       if (!activeTypes.includes(m.type) || !isId(m.id)) throw new Error('操作包含无效的文档身份');
       const key = docKey(ref),
         old = existing.get(key);
       if ((m.action === 'create' && old) || (m.action !== 'create' && !old))
         throw new Error(`不符合创建或更新前提：${key}`);
-      if (old && this.reads.readSet.get(key)?.revision !== old.revision)
+      if (
+        m.append !== undefined &&
+        (!target ||
+          m.type !== 'outline' ||
+          m.action !== 'update' ||
+          m.body !== undefined ||
+          !m.append.trim())
+      )
+        throw new ToolFailure(
+          'invalid_arguments',
+          'append 仅用于在活动整书目标中追加大纲，不同时传 body。',
+        );
+      if (
+        old &&
+        this.reads.readSet.get(key)?.revision !== old.revision &&
+        (m.append === undefined || this.reads.sourceReads.get(key)?.revision !== old.revision)
+      )
         throw new Error(`先读取当前版本：${key}`);
       if (m.action === 'delete') return { ...ref, expect: old!.revision, delete: true };
       if (m.type === 'chapter' && m.body !== undefined && m.body !== '')
@@ -2054,13 +2301,41 @@ export class NovelTools {
       const fields = { ...old?.fields, ...m.fields } as Fields & Record<string, unknown>;
       for (const field of Object.keys(fields)) if (fields[field] === null) delete fields[field];
       if (m.type === 'chapter' && !old && fields.order === undefined) fields.order = nextOrder++;
+      const addition = m.append?.trim();
+      let body = m.type === 'chapter' ? (old?.body ?? '') : (m.body ?? old?.body ?? '');
+      if (addition) {
+        if (`\n\n${body.trimEnd()}\n\n`.includes(`\n\n${addition}\n\n`)) return [];
+        const separator = !body || body.endsWith('\n\n') ? '' : body.endsWith('\n') ? '\n' : '\n\n';
+        body += separator + addition;
+      }
       return {
         ...ref,
         expect: old?.revision ?? null,
         fields,
-        body: m.type === 'chapter' ? (old?.body ?? '') : (m.body ?? old?.body ?? ''),
+        body,
       };
     });
+    if (
+      target &&
+      this.task?.expectedChapters !== undefined &&
+      changes.some(({ type }) => type === 'chapter')
+    ) {
+      const order = new Map(
+        documents.filter(({ type }) => type === 'chapter').map((doc) => [doc.id, doc.fields.order]),
+      );
+      for (const change of changes)
+        if (change.type === 'chapter' && !('delete' in change))
+          order.set(change.id, change.fields.order);
+      const catalog = [...order].sort((a, b) => (a[1] ?? 0) - (b[1] ?? 0));
+      if (
+        new Set(order.values()).size !== order.size ||
+        !sameChapterIds(
+          catalog.map(([id]) => id),
+          target.filter((id) => order.has(id)),
+        )
+      )
+        throw new ToolFailure('novel_goal_conflict', '目录提交须保持已登记目标的章节顺序。');
+    }
     const report = await this.workspace.writeChanges(
       this.bookId,
       changes,
@@ -2341,17 +2616,34 @@ export class NovelTools {
     let anchorKey: string | undefined;
     let guards: Guard[] = [];
     let expectedPlacement: string | undefined;
+    let goalView: Awaited<ReturnType<WorkspaceService['readAll']>> | undefined;
     if (target) {
       if (mode !== 'draft' || !target.includes(chapterId))
         throw new ToolFailure('novel_goal_conflict', '整书只能为目标中的空白章生成正文。');
-      const view = await this.workspace.readAll(this.bookId);
+      const view = (goalView = await this.workspace.readIndexed(this.bookId, ctx.signal));
       const check = this.check(view);
       const current = view.documents.find((doc) => doc.type === 'chapter' && doc.id === chapterId);
-      if (!check.catalogReady)
-        throw new ToolFailure('novel_goal_conflict', goalProblem(check) ?? '请先核对写作前提。', check);
+      const paged = this.task?.expectedChapters !== undefined;
+      const evidence = this.goalPage(check, this.task!, {
+        action: 'check',
+        offset: paged ? target.indexOf(chapterId) : undefined,
+      });
+      if (
+        !check.catalogReady &&
+        !(paged && current && !check.catalogConflict && !check.diagnostics.length)
+      )
+        throw new ToolFailure(
+          'novel_goal_conflict',
+          goalProblem(check) ?? '请先核对写作前提。',
+          evidence,
+        );
       if (current?.body.trim()) return { chapterId, revision: current.revision, reused: true };
       if (check.firstUnwritten !== chapterId)
-        throw new ToolFailure('novel_goal_conflict', `不能跳过空白章 ${check.firstUnwritten}。`, check);
+        throw new ToolFailure(
+          'novel_goal_conflict',
+          `不能跳过空白章 ${check.firstUnwritten}。`,
+          evidence,
+        );
       if (current && this.includeAssets(chapterAssetRequirements(view.documents)(current, plan)))
         await this.saveGoal(ctx, this.check(view));
       // Preserve the checked catalog across the hand-off to the renderer.
@@ -2572,6 +2864,7 @@ export class NovelTools {
       return commit;
     };
     let scene: InsertedScene | undefined;
+    const draftStatus: { reused?: true } = {};
     try {
       const saved = await draftChapter(
         this.workspace,
@@ -2608,7 +2901,16 @@ export class NovelTools {
                 )
             : undefined,
           budgetPurpose: target ? 'long-writing' : undefined,
-          directProse: !!target || mode === 'insert',
+          initialView: goalView,
+          directProse: true,
+          resumeCheckpoint:
+            scoped?.chapterCheckpointId ??
+            (scope?.whole?.operation === 'novel.resume' ? true : undefined),
+          originalAuthorLine: target ? this.task?.originalLine : undefined,
+          onSatisfied: (revision) => {
+            draftStatus.reused = true;
+            scope?.satisfyChapterDraft(operation, chapterId, ctx, revision);
+          },
           captureInsertion:
             mode === 'insert'
               ? (value) => {
@@ -2637,9 +2939,12 @@ export class NovelTools {
         const ref = { type: 'chapter' as const, id: chapterId };
         this.draftedHere.set(chapterId, write.revisions([ref])[chapterKey]);
       }
-      if (target && !ctx.signal.aborted) {
+      if (goalView && !ctx.signal.aborted) {
         if (this.task?.failedChapterId === chapterId) this.task.failedChapterId = undefined;
-        const view = await this.workspace.readAll(this.bookId);
+        const view = {
+          ...goalView,
+          documents: goalView.documents.map((doc) => (docKey(doc) === docKey(saved) ? saved : doc)),
+        };
         const check = this.check(view);
         this.publish(view.documents, ctx, check);
         await this.saveGoal(ctx, check);
@@ -2647,6 +2952,7 @@ export class NovelTools {
       return {
         chapterId,
         revision: saved.revision,
+        ...draftStatus,
         ...(mode === 'insert' && {
           inserted: true,
           outlineUpdated: !!plan.insertion?.outline,
@@ -2704,7 +3010,10 @@ export class NovelTools {
       );
       if (
         !(error instanceof WritingContextFailure) &&
-        (target || reason === 'incomplete_stream' || reason === 'output_limit')
+        (target ||
+          reason === 'incomplete_stream' ||
+          reason === 'output_limit' ||
+          reason === 'insertion_size_limit')
       )
         (insertionKey ? this.insertionFailures : this.chapterFailures).set(
           insertionKey || chapterId,
@@ -2765,7 +3074,7 @@ export class NovelTools {
       ...(this.input.scope || this.editMode === 'proposal' ? [proposalTool] : []),
       {
         name: 'book_get_context',
-        description: `${bookContextDescription}按写入要求核对有关现稿，不反复读取未变化的同版资料。仅本轮明确的整书请求用 book_task_scope 登记 novel.register 或 novel.resume，加载指南后用 novelGoal 激活；check 只核对活动目标。局部读取不传 novelGoal。`,
+        description: `${bookContextDescription}按写入要求核对有关现稿，不反复读取未变化的同版资料。仅本轮明确的整书请求用 book_task_scope 登记 novel.register 或 novel.resume，加载指南后用 novelGoal 激活；长目标按 chapterOffset 分页登记，check 用 novelGoal.offset/limit 分页核对目标。局部读取不传 novelGoal。`,
         discovery: {
           ...bookContextDiscovery,
           aliases: [...bookContextDiscovery.aliases, '激活整书目标', '核对整书目标'],
@@ -2785,9 +3094,17 @@ export class NovelTools {
                   type: 'array',
                   items: idSchema,
                   minItems: 1,
-                  maxItems: maxGoalChapters,
+                  maxItems: legacyGoalChapterLimit,
                   uniqueItems: true,
                 },
+                chapterOffset: {
+                  type: 'integer',
+                  minimum: 0,
+                  maximum: maxGoalChapters - 1,
+                  description: '长目标登记页的零基位置；从 0 开始，每页最多 64 个 ID',
+                },
+                offset: { type: 'integer', minimum: 0, maximum: maxGoalChapters },
+                limit: { type: 'integer', minimum: 1, maximum: goalChapterPageSize },
                 assetRefs: {
                   type: 'array',
                   maxItems: maxGoalAssets,
@@ -2813,7 +3130,7 @@ export class NovelTools {
       {
         name: 'book_apply_changes',
         description:
-          '提交已登记的大纲和章节目录，不接受章节正文。独立写大纲：先读取目标当前版，再按需取用主体、伏笔和前文，不必扫读全书；用真实 Markdown 链接标明采用的来源。可与已登记目录同批提交；可选关系字段用 null 清除。整书范围先激活目标；已有资料的说明走 book_generate_assets(update) 或 book_patch_asset，不在这里生成或改写。按实际提交结果汇报。',
+          '提交已登记的大纲和章节目录，不接受章节正文。独立写大纲先读取目标当前版，再按需取用主体、伏笔和前文；用真实 Markdown 链接标明来源。活动整书可用 append 按相关章节范围分段追加大纲，不同时传 body；目录可分小批提交。可选关系字段用 null 清除。已有资料的说明走 book_generate_assets(update) 或 book_patch_asset。按实际提交结果汇报。',
         discovery: {
           purpose: '提交作品大纲与章节目录变更',
           aliases: ['新建章节目录', '调整章序', '写入大纲'],
@@ -2830,6 +3147,7 @@ export class NovelTools {
                 action: { type: 'string', enum: ['create', 'update', 'delete'] },
                 fields: fieldSchema,
                 body: { type: 'string', maxLength: 110_000 },
+                append: str('仅活动整书大纲，追加一小段 Markdown。与 body 互斥。', 12_000),
               },
               ['type', 'id', 'action'],
             ),

@@ -72,7 +72,7 @@ export const shellZh = {
   maxOutput: '单次最大输出',
   limitSources: {
     provider: '来源：供应商声明',
-    'provider-fallback': '额度未识别，使用 DeepSeek 兜底值',
+    'provider-fallback': '使用供应商预置额度',
     'generic-fallback': '额度未识别，使用通用兜底值',
   },
   profileName: '名称',
@@ -152,7 +152,7 @@ export const shellEn: typeof shellZh = {
   maxOutput: 'Maximum output per request',
   limitSources: {
     provider: 'Reported by the provider',
-    'provider-fallback': 'Using fallback limits for DeepSeek',
+    'provider-fallback': 'Using preset limits for this provider',
     'generic-fallback': 'Using generic fallback limits',
   },
   profileName: 'Name',

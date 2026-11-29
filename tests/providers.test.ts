@@ -4,10 +4,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
-import { object, runAgent } from '../electron/agent/loop.js';
+import { ActiveContext } from '../electron/agent/active-context.js';
+import { DiagnosticFailure } from '../electron/diagnostics/trace.js';
+import { object, runAgent, ToolFailure } from '../electron/agent/loop.js';
 import type { RunContext } from '../electron/agent/runs.js';
 import type { ToolReceipt } from '../electron/agent/tool-receipts.js';
-import { createProvider, checkProvider } from '../electron/agent/provider.js';
+import {
+  createProvider,
+  checkProvider,
+  ProviderDeadlineError,
+  ProviderOutputLimit,
+} from '../electron/agent/provider.js';
 import type { ModelRequest } from '../electron/agent/model.js';
 import { inputEstimate, planModelBudget } from '../electron/agent/context-budget.js';
 import { buildWritingRequest } from '../electron/agent/writing-request.js';
@@ -52,6 +59,7 @@ function sse(res: ServerResponse, ...events: unknown[]) {
 const chat = (delta: object, finish_reason: string | null = null) => ({
   choices: [{ index: 0, delta, finish_reason }],
 });
+const chunk = (res: ServerResponse, event: unknown) => res.write(`data: ${JSON.stringify(event)}\n\n`);
 function fixtureStream(...events: unknown[]) {
   return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''), {
     headers: { 'content-type': 'text/event-stream' },
@@ -63,6 +71,285 @@ const ctx = (): ModelRequest => ({
   tools: [{ name: 'read_file', description: 'Fixture', schema: { type: 'object' } }],
   signal: AbortSignal.timeout(3000),
   onText: () => {},
+});
+
+for (const variant of [
+  'headers',
+  'first_payload',
+  'idle',
+  'total',
+  'cancelled',
+  'length',
+  'complete',
+] as const) {
+  test(`control streaming distinguishes ${variant} from ordinary SSE noise`, async (t) => {
+    const marker = 'PRIVATE_CONTROL_PAYLOAD';
+    const cancel = new AbortController();
+    const trace = collectDiagnostics();
+    const { profile, requests } = await fixture(t, 'chat', (_body, res) => {
+      if (variant === 'headers') return;
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      chunk(res, chat({ role: 'assistant' }));
+      if (variant === 'length') {
+        chunk(res, chat({}, 'length'));
+        res.end('data: [DONE]\n\n');
+        return;
+      }
+      if (variant === 'idle' || variant === 'cancelled') chunk(res, chat({ content: marker }));
+      let sent = 0;
+      const timer = setInterval(() => {
+        // Neither a transport heartbeat nor a parseable SSE metadata event advances the output.
+        res.write(': heartbeat\n\n');
+        chunk(res, { choices: [], usage: { completion_tokens: 0 } });
+        if (variant !== 'total' && variant !== 'complete') return;
+        chunk(res, chat({ reasoning_content: marker }));
+        if (variant === 'complete' && ++sent === 6) {
+          clearInterval(timer);
+          chunk(res, chat({ content: '请指明要接着写的章节。' }));
+          chunk(res, chat({}, 'stop'));
+          res.end('data: [DONE]\n\n');
+        }
+      }, 100);
+      res.once('close', () => clearInterval(timer));
+    });
+    const provider = createProvider(profile, key, 'high', 5_000, {
+      headersMs: 300,
+      firstPayloadMs: 375,
+      idleMs: 315,
+      totalMs: variant === 'total' ? 575 : 2_000,
+    });
+    const reply = provider.turn({
+      ...ctx(),
+      controlRecovery: true,
+      budgetPurpose: 'control-recovery',
+      signal: cancel.signal,
+      diagnostic: trace.report,
+      onText: () => {
+        if (variant === 'cancelled') cancel.abort();
+      },
+    });
+    if (variant === 'complete') assert.equal((await reply).text, '请指明要接着写的章节。');
+    else if (variant === 'cancelled') await assert.rejects(reply, { name: 'AbortError' });
+    else if (variant === 'length') await assert.rejects(reply, ProviderOutputLimit);
+    else await assert.rejects(reply, { kind: 'timeout' });
+    const terminal = trace.rows.filter(({ event }) => event === 'model.finished');
+    assert.equal(terminal.length, 1);
+    const [{ fields }] = terminal;
+    assert.equal(
+      fields.timeoutPhase,
+      variant === 'complete' || variant === 'cancelled' || variant === 'length' ? undefined : variant,
+    );
+    assert.equal(
+      fields.outcome,
+      variant === 'complete'
+        ? 'ok'
+        : variant === 'cancelled'
+          ? 'cancelled'
+          : variant === 'length'
+            ? 'failed'
+            : 'timeout',
+    );
+    if (variant === 'length') assert.equal(fields.stopSource, 'chat_length');
+    const budget = trace.rows.find(({ event }) => event === 'model.budget_dispatched')!;
+    assert.equal(budget.fields.purpose, 'control-recovery');
+    assert.equal(budget.fields.maxTokens, requests[0].body.max_tokens);
+    assert.ok(requests[0].body.max_tokens < 8192);
+    assert.equal(typeof budget.fields.effort, 'string');
+    if (variant === 'headers' || variant === 'first_payload' || variant === 'length') {
+      assert.equal(fields.payloadEvents, 0);
+      assert.equal(fields.firstPayloadMs, undefined);
+    } else {
+      assert.ok(Number(fields.payloadEvents) > 0);
+      assert.equal(typeof fields.firstPayloadMs, 'number');
+      assert.ok(Number(fields.lastPayloadMs) >= Number(fields.firstPayloadMs));
+    }
+    if (variant === 'headers') {
+      assert.equal(fields.headersMs, undefined);
+      assert.equal(fields.firstEventMs, undefined);
+    } else {
+      assert.equal(fields.httpStatus, 200);
+      assert.ok(trace.rows.some(({ event }) => event === 'model.first_event'));
+      assert.equal(typeof fields.headersMs, 'number');
+      assert.ok(Number(fields.firstEventMs) >= Number(fields.headersMs));
+    }
+    if (variant === 'total' || variant === 'complete') {
+      assert.ok(Number(fields.reasoningDeltas) >= 3);
+      assert.equal(fields.argumentDeltas, 0);
+    }
+    assert.doesNotMatch(JSON.stringify(trace.rows), new RegExp(marker));
+    assert.deepEqual(trace.rejected, []);
+  });
+}
+
+for (const protocol of ['chat', 'responses', 'messages'] as const) {
+  test(`${protocol} counts a tool argument delta as meaningful control payload before idle timeout`, async (t) => {
+    const marker = 'PRIVATE_TOOL_ARGUMENT_DELTA';
+    const trace = collectDiagnostics();
+    const { profile } = await fixture(t, protocol, (_body, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      const start = {
+        chat: chat({
+          tool_calls: [{ index: 0, id: 'partial-tool', function: { name: 'read_file', arguments: '' } }],
+        }),
+        responses: {
+          type: 'response.output_item.added',
+          output_index: 0,
+          item: {
+            id: 'partial-tool',
+            call_id: 'partial-tool',
+            type: 'function_call',
+            name: 'read_file',
+          },
+        },
+        messages: {
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'tool_use', id: 'partial-tool', name: 'read_file', input: {} },
+        },
+      };
+      const delta = `{"path":"${marker}`;
+      const args = {
+        chat: chat({ tool_calls: [{ index: 0, function: { arguments: delta } }] }),
+        responses: {
+          type: 'response.function_call_arguments.delta',
+          item_id: 'partial-tool',
+          output_index: 0,
+          delta,
+        },
+        messages: {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'input_json_delta', partial_json: delta },
+        },
+      };
+      chunk(res, start[protocol]);
+      chunk(res, args[protocol]);
+    });
+    const provider = createProvider(profile, key, 'high', 5_000, {
+      headersMs: 500,
+      firstPayloadMs: 500,
+      idleMs: 175,
+      totalMs: 1_200,
+    });
+    await assert.rejects(
+      provider.turn({
+        ...ctx(),
+        controlRecovery: true,
+        budgetPurpose: 'control-recovery',
+        diagnostic: trace.report,
+      }),
+      { kind: 'timeout' },
+    );
+    const terminal = trace.rows.find(({ event }) => event === 'model.finished')!;
+    assert.equal(terminal.fields.timeoutPhase, 'idle');
+    assert.equal(terminal.fields.argumentDeltas, 1);
+    assert.ok(Number(terminal.fields.payloadEvents) >= 1);
+    assert.doesNotMatch(JSON.stringify(trace.rows), new RegExp(marker));
+    assert.deepEqual(trace.rejected, []);
+  });
+}
+
+test('control requests use lower reasoning effort only where the provider profile supports it', async (t) => {
+  const { profile, requests } = await fixture(t, 'responses', (_body, res) =>
+    sse(
+      res,
+      { type: 'response.output_text.delta', delta: 'Reply' },
+      { type: 'response.completed', response: { output: [] } },
+    ),
+  );
+  const trace = collectDiagnostics();
+  const known = createProvider({ ...profile, model: 'gpt-5' }, key);
+  const unknown = createProvider(profile, key);
+  await known.turn({ ...ctx(), diagnostic: trace.report });
+  for (const provider of [known, unknown]) {
+    await provider.turn({
+      ...ctx(),
+      controlRecovery: true,
+      budgetPurpose: 'control-recovery',
+      diagnostic: trace.report,
+    });
+  }
+  assert.deepEqual(
+    requests.map(({ body }) => body.reasoning?.effort),
+    ['high', 'low', undefined],
+  );
+  assert.deepEqual(
+    trace.rows
+      .filter(({ event }) => event === 'model.budget_dispatched')
+      .map(({ fields }) => fields.effort),
+    [undefined, 'low', 'default'],
+  );
+  assert.deepEqual(trace.rejected, []);
+});
+
+test('long chapter drafts opt into phased stream deadlines with their original reasoning and output budget', async (t) => {
+  const marker = 'PRIVATE_CHAPTER_STREAM';
+  const trace = collectDiagnostics();
+  const { profile, requests } = await fixture(t, 'chat', (body, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    chunk(res, chat({ role: 'assistant' }));
+    if (body.messages.at(-1).content === 'Stall after starting prose.') {
+      chunk(res, chat({ content: marker }));
+      return;
+    }
+    const reasoning = setTimeout(() => chunk(res, chat({ reasoning_content: marker })), 400);
+    const completion = setTimeout(() => {
+      chunk(res, chat({ content: marker }));
+      chunk(res, chat({}, 'stop'));
+      res.end('data: [DONE]\n\n');
+    }, 525);
+    res.once('close', () => {
+      clearTimeout(reasoning);
+      clearTimeout(completion);
+    });
+  });
+  const provider = createProvider(profile, key, 'high', 300, {
+    headersMs: 600,
+    firstPayloadMs: 750,
+    idleMs: 350,
+    totalMs: 1_600,
+  });
+  const request: ModelRequest = {
+    ...ctx(),
+    history: [{ role: 'user', text: 'Write one complete scene.' }],
+    tools: [],
+    budgetPurpose: 'long-writing',
+    outputTarget: 4_096,
+    diagnostic: trace.report,
+  };
+  await assert.rejects(provider.turn(request), (error: unknown) => {
+    assert.equal(error instanceof ProviderDeadlineError, false);
+    assert.equal((error as { kind?: string }).kind, 'timeout');
+    return true;
+  });
+  const draft = { ...request, chapterDraftStream: true };
+  assert.equal((await provider.turn(draft)).text, marker);
+  await assert.rejects(
+    provider.turn({ ...draft, history: [{ role: 'user', text: 'Stall after starting prose.' }] }),
+    { kind: 'timeout', timeoutPhase: 'idle' },
+  );
+  assert.deepEqual(
+    requests.map(({ body }) => [body.max_tokens, body.reasoning_effort, body.thinking.type]),
+    Array.from({ length: 3 }, () => [4_096, 'high', 'enabled']),
+  );
+  const terminal = trace.rows.filter(({ event }) => event === 'model.finished');
+  assert.deepEqual(
+    terminal.map(({ fields }) => [
+      fields.outcome,
+      fields.timeoutPhase,
+      fields.reasoningDeltas,
+      fields.textDeltas,
+      fields.textChars,
+      fields.providerStop,
+    ]),
+    [
+      ['timeout', undefined, undefined, undefined, undefined, undefined],
+      ['ok', undefined, 1, 1, marker.length, undefined],
+      ['timeout', 'idle', 0, 1, marker.length, undefined],
+    ],
+  );
+  assert.deepEqual(trace.rejected, []);
+  assert.doesNotMatch(JSON.stringify(trace.rows), new RegExp(marker));
 });
 
 test('Chat Completions joins fragmented calls and returns tool ID plus DeepSeek reasoning in the same run', async (t) => {
@@ -525,7 +812,7 @@ test('transport loss and malformed SSE reach distinct terminal diagnoses', async
   assert.ok(!JSON.stringify(trace.rows).includes(key));
 });
 
-test('Responses leaves a rejected candidate when a finished tool item is followed by an incomplete turn', async (t) => {
+test('Responses rejects a tool item when the provider reports a non-length incomplete turn', async (t) => {
   const trace = collectDiagnostics();
   const { profile } = await fixture(t, 'responses', (_body, res) =>
     sse(
@@ -554,9 +841,10 @@ test('Responses leaves a rejected candidate when a finished tool item is followe
   );
   assert.equal(tools[0].fields.tool, 'read_file');
   assert.equal(tools[0].fields.callId, tools[1].fields.callId);
-  assert.equal(tools[1].fields.reason, 'incomplete_stream');
+  assert.equal(tools[1].fields.reason, 'provider_error');
   assert.equal(tools[1].fields.spanId, trace.rows.at(-1)?.fields.spanId);
-  assert.equal(trace.rows.at(-1)?.fields.reason, 'incomplete_stream');
+  assert.equal(trace.rows.at(-1)?.fields.reason, 'provider_error');
+  assert.equal(trace.rows.at(-1)?.fields.stopSource, 'responses_incomplete');
   assert.doesNotMatch(
     JSON.stringify(trace.rows),
     /private-item-id|private-call-id|private-argument-value/,
@@ -1233,10 +1521,314 @@ for (const variant of [
   });
 }
 
+const chatRecoveryCall = (name: string, args: object, index = 0) => ({
+  index,
+  id: `control-call-${index}`,
+  function: { name, arguments: JSON.stringify(args) },
+});
+
+for (const variant of [
+  'register',
+  'clarification',
+  'saved-clarification',
+  'repeat-limit',
+  'outside',
+  'multi',
+  'duplicate-search',
+  'invalid-arguments',
+  'denied',
+  'cancelled',
+  'dropped',
+  'first-timeout',
+  'recovery-stalled',
+  'ordinary-directory',
+] as const) {
+  test(`Chat has one bounded control recovery (${variant})`, async (t) => {
+    const marker = 'TRUNCATED_CHAT_CONTROL_PRIVATE';
+    const authorDirection = 'Use first-person narration and preserve the existing text.';
+    const previousPlan = 'THE_SELECTED_PLAN_IS_TO_FOLLOW_THE_LIGHTHOUSE';
+    const oldReceiptTarget = 'UNNEEDED_OLD_RECEIPT_TARGET';
+    const clarification = variant === 'clarification' || variant === 'saved-clarification';
+    const savedGoal =
+      variant === 'register' || variant === 'saved-clarification' || variant === 'duplicate-search';
+    const prompt = clarification ? '说说应该如何继续' : '继续';
+    const scopeName = 'book_task_scope';
+    const writeName = 'book_apply_changes';
+    const control = chatRecoveryCall(scopeName, { items: [{ operation: 'novel.resume', id: 'book' }] });
+    const outOfScope = chatRecoveryCall(writeName, { body: 'unaccepted' });
+    let networkRequests = 0;
+    const { profile, requests } = await fixture(t, 'chat', (_body, res) => {
+      networkRequests++;
+      if (networkRequests === 1 && variant === 'first-timeout') return;
+      if (networkRequests === 1 || variant === 'repeat-limit') {
+        return sse(
+          res,
+          chat({ content: marker, tool_calls: [outOfScope] }),
+          ...(variant === 'dropped' ? [] : [chat({}, 'length')]),
+        );
+      }
+      if (networkRequests === 2) {
+        if (variant === 'recovery-stalled') {
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          chunk(res, chat({ role: 'assistant' }));
+          return;
+        }
+        if (clarification) return sse(res, chat({ content: '你想继续哪一章？' }), chat({}, 'stop'));
+        if (variant === 'duplicate-search')
+          return sse(
+            res,
+            chat({
+              tool_calls: [
+                chatRecoveryCall('tool_search', { query: scopeName }),
+                chatRecoveryCall('tool_search', { query: 'book_get_context' }, 1),
+              ],
+            }),
+            chat({}, 'tool_calls'),
+          );
+        const calls =
+          variant === 'outside'
+            ? [outOfScope]
+            : variant === 'multi'
+              ? [control, chatRecoveryCall(writeName, { body: 'unaccepted' }, 1)]
+              : variant === 'invalid-arguments'
+                ? [chatRecoveryCall(scopeName, { notAnItem: true })]
+                : [control];
+        return sse(res, chat({ tool_calls: calls }), chat({}, 'tool_calls'));
+      }
+      if (networkRequests === 3 && (variant === 'register' || variant === 'first-timeout'))
+        return sse(
+          res,
+          chat({
+            tool_calls: [{ ...chatRecoveryCall(writeName, { body: 'accepted' }), id: 'final-write' }],
+          }),
+          chat({}, 'tool_calls'),
+        );
+      sse(res, chat({ content: '已处理。' }), chat({}, 'stop'));
+    });
+    let registered = false;
+    let scopeCalls = 0;
+    let writes = 0;
+    const saved: string[] = [];
+    const trace = collectDiagnostics();
+    const cancel = new AbortController();
+    const ctx = harnessFixture(trace, {
+      signal: cancel.signal,
+      session: {
+        id: randomUUID(),
+        ...(variant !== 'ordinary-directory' && { bookId: 'book' }),
+        cwd: '.',
+        label: 'fixture',
+        updated: '',
+      },
+      async line(line) {
+        saved.push(line.text);
+      },
+      ...(savedGoal && {
+        continuation: {
+          originalDirection: authorDirection,
+          task: {
+            chapterIds: ['chapter-one'],
+            expectedChapters: 600,
+            knownCatalog: ['chapter-one'],
+            originalLine: 0,
+            pendingReferences: [],
+          },
+        },
+        history: {
+          lines: [
+            { role: 'user', text: authorDirection },
+            { role: 'user', text: 'Which route did we choose?' },
+            { role: 'assistant', text: previousPlan },
+          ],
+          checkpoint: { through: 1, source: 'model', summary: 'Retain the selected route.' },
+          receipts: [
+            {
+              runId: randomUUID(),
+              round: 1,
+              callRef: 'previous-call',
+              tool: 'book_apply_changes',
+              outcome: 'ok',
+              commitCount: 1,
+              commits: [{ type: 'chapter', id: oldReceiptTarget, operation: 'write' }],
+            },
+          ],
+          async save() {},
+        },
+      }),
+      diagnostic(event, fields) {
+        trace.report(event, fields);
+        if (
+          variant === 'cancelled' &&
+          event === 'model.output_limit_recovery' &&
+          fields?.recovery === 'evaluated'
+        )
+          cancel.abort();
+      },
+    });
+    const run = runAgent(
+      ctx,
+      createProvider(profile, key, 'high', variant === 'first-timeout' ? 350 : 120_000, {
+        headersMs: 1_000,
+        firstPayloadMs: 400,
+        idleMs: 400,
+        totalMs: 2_000,
+      }),
+      '当前写作会话',
+      [],
+      prompt,
+      [
+        ...new SkillCatalog('skills').tools(),
+        {
+          name: scopeName,
+          description: 'Fixture scope registration',
+          schema: object({
+            items: {
+              type: 'array',
+              items: object({ operation: { type: 'string' }, id: { type: 'string' } }),
+            },
+          }),
+          async execute() {
+            scopeCalls++;
+            if (variant === 'denied') throw new DiagnosticFailure('invalid_options', '范围核对未通过');
+            registered = true;
+            return { targets: [{ operation: 'novel.resume', id: 'book' }] };
+          },
+        },
+        {
+          name: writeName,
+          description: 'Fixture manuscript change',
+          schema: object({ body: { type: 'string' } }),
+          async execute(args) {
+            writes++;
+            assert.equal(registered, true);
+            assert.equal(args.body, 'accepted');
+            return { saved: true };
+          },
+        },
+      ],
+      {
+        roundLimit: () => 10,
+        budgetPurpose: () => 'standard',
+        controlRecoveryStage: () => (registered ? undefined : 'pre_scope'),
+      },
+      { bootstrap: [writeName] },
+    );
+    const registeredAndWrote = variant === 'register' || variant === 'first-timeout';
+    if (registeredAndWrote || clarification) await run;
+    else if (variant === 'recovery-stalled') await assert.rejects(run, { diagnosticReason: 'timeout' });
+    else await assert.rejects(run);
+    const single = ['cancelled', 'dropped', 'ordinary-directory'].includes(variant);
+    assert.equal(requests.length, single ? 1 : registeredAndWrote ? 4 : 2);
+    assert.equal(scopeCalls, registeredAndWrote || variant === 'denied' ? 1 : 0);
+    assert.equal(writes, registeredAndWrote ? 1 : 0);
+    assert.deepEqual(trace.rejected, []);
+    assert.doesNotMatch(JSON.stringify([requests, saved, trace.rows]), new RegExp(marker));
+    const events = trace.rows.filter(({ event }) => event === 'model.output_limit_recovery');
+    if (!single) {
+      assert.deepEqual(
+        requests[1].body.tools.map((tool: any) => tool.function.name).sort(),
+        savedGoal ? [scopeName] : [scopeName, 'skill_load', 'skill_search', 'tool_search'],
+      );
+      assert.ok(requests[0].body.tools.some((tool: any) => tool.function.name === 'tool_search'));
+      assert.ok(JSON.stringify(requests[1].body.messages).includes(prompt));
+      if (variant === 'register') {
+        const original = JSON.stringify(requests[0].body.messages);
+        const retry = JSON.stringify(requests[1].body.messages);
+        assert.ok(original.includes(oldReceiptTarget));
+        assert.ok(!retry.includes(oldReceiptTarget));
+        assert.ok(retry.includes(authorDirection));
+        assert.ok(retry.includes(previousPlan));
+        assert.ok(retry.includes('600'));
+        assert.ok(requests[1].body.messages.at(-1).content.endsWith(prompt));
+      }
+      assert.ok(requests[1].body.max_tokens < requests[0].body.max_tokens);
+      assert.equal(requests[1].body.model, requests[0].body.model);
+      const retry = events.filter(({ fields }) => fields.recovery === 'dispatched');
+      const dispatched = trace.rows.filter(({ event }) => event === 'model.budget_dispatched');
+      assert.equal(retry.length, 1);
+      assert.equal(retry[0].fields.recoveryStage, 'pre_scope');
+      assert.equal(retry[0].fields.turn, dispatched[0].fields.turn);
+      assert.equal(retry[0].fields.originalSpanId, dispatched[0].fields.spanId);
+      assert.equal(retry[0].fields.spanId, dispatched[1].fields.spanId);
+      assert.equal(dispatched[0].fields.purpose, 'standard');
+      assert.equal(dispatched[1].fields.purpose, 'control-recovery');
+      assert.equal(dispatched[1].fields.maxTokens, 2048);
+      assert.equal(retry[0].fields.maxTokens, requests[1].body.max_tokens);
+      assert.equal(retry[0].fields.originalMaxTokens, requests[0].body.max_tokens);
+      if (variant === 'duplicate-search') {
+        assert.ok(events.some(({ fields }) => fields.recovery === 'invalid_step'));
+        assert.ok(!trace.rows.some(({ event }) => event === 'tool.started'));
+      }
+      if (variant === 'first-timeout') {
+        const span = trace.rows.filter(({ fields }) => fields.spanId === retry[0].fields.originalSpanId);
+        assert.ok(!span.some(({ event }) => event === 'model.http'));
+        assert.equal(span.find(({ event }) => event === 'model.finished')?.fields.reason, 'timeout');
+        assert.equal(retry[0].fields.reason, 'timeout');
+      }
+      if (variant === 'recovery-stalled') {
+        const span = trace.rows.filter(({ fields }) => fields.spanId === retry[0].fields.spanId);
+        assert.deepEqual(
+          span.filter(({ event }) => event === 'model.http').map(({ fields }) => fields.httpStatus),
+          [200],
+        );
+        assert.ok(span.some(({ event }) => event === 'model.first_event'));
+        const terminal = span.find(({ event }) => event === 'model.finished')!.fields;
+        assert.equal(terminal.reason, 'timeout');
+        assert.equal(terminal.timeoutPhase, 'first_payload');
+        assert.equal(terminal.payloadEvents, 0);
+        assert.ok(!trace.rows.some(({ event }) => event === 'tool.started'));
+      }
+    } else {
+      assert.ok(events.every(({ fields }) => fields.recovery !== 'dispatched'));
+    }
+    if (clarification) assert.deepEqual(saved, ['你想继续哪一章？']);
+  });
+}
+
 const messagesEnd = (reason: string) => [
   { type: 'message_delta', delta: { stop_reason: reason } },
   { type: 'message_stop' },
 ];
+
+test('repeating a known discovery during control recovery does not advance the Run', async (t) => {
+  let requests = 0;
+  const { profile, requests: wire } = await fixture(t, 'chat', (_body, res) => {
+    const n = ++requests;
+    if (n === 2) return sse(res, chat({}, 'length'));
+    return sse(
+      res,
+      chat({ tool_calls: [chatRecoveryCall('skill_search', { query: 'generate-novel' })] }),
+      chat({}, 'tool_calls'),
+    );
+  });
+  const trace = collectDiagnostics();
+  await assert.rejects(
+    runAgent(
+      harnessFixture(trace, {
+        session: { id: randomUUID(), bookId: 'book', cwd: '.', label: 'fixture', updated: '' },
+      }),
+      createProvider(profile, key),
+      '当前写作会话',
+      [],
+      '继续',
+      new SkillCatalog('skills').tools(),
+      {
+        roundLimit: () => 10,
+        budgetPurpose: () => 'standard',
+        controlRecoveryStage: () => 'pre_scope',
+      },
+    ),
+    { diagnosticReason: 'output_limit' },
+  );
+  assert.equal(wire.length, 3);
+  const recovery = trace.rows.filter(({ event }) => event === 'model.output_limit_recovery');
+  assert.deepEqual(
+    recovery.map(({ fields }) => fields.recovery),
+    ['evaluated', 'dispatched', 'no_progress'],
+  );
+  assert.ok(recovery.every(({ fields }) => fields.recoveryStage === 'pre_scope'));
+  assert.deepEqual(trace.rejected, []);
+});
 const messagesTool = (index: number, name: string, input: unknown) => [
   {
     type: 'content_block_start',
@@ -1251,10 +1843,196 @@ const recoveryText = (text: string) => [
   { type: 'content_block_stop', index: 0 },
 ];
 
+for (const variant of ['missing-guide', 'pending-guide', 'already-dispatched'] as const) {
+  test(`guide recovery preserves the full first whole-book handoff (${variant})`, async (t) => {
+    const trace = collectDiagnostics();
+    const catalog = new SkillCatalog('skills');
+    const guide = await catalog.load('generate-novel');
+    const marker = 'TRUNCATED_GUIDE_PRIVATE';
+    let applied = false;
+    let activated = false;
+    let requests = 0;
+    const { profile, requests: wire } = await fixture(t, 'messages', (_body, res) => {
+      requests++;
+      const length =
+        (variant === 'missing-guide' && requests === 1) ||
+        (variant === 'already-dispatched' && requests === 2);
+      if (length)
+        return sse(
+          res,
+          ...recoveryText(marker),
+          ...messagesTool(1, 'book_get_context', { novelGoal: { action: 'resume' } }),
+          ...messagesEnd('max_tokens'),
+        );
+      const load = variant === 'missing-guide' ? requests === 2 : requests === 1;
+      if (load)
+        return sse(
+          res,
+          ...messagesTool(0, 'skill_load', { name: 'generate-novel' }),
+          ...messagesEnd('tool_use'),
+        );
+      if (requests === 3)
+        return sse(
+          res,
+          ...messagesTool(1, 'book_get_context', { novelGoal: { action: 'resume' } }),
+          ...messagesEnd('tool_use'),
+        );
+      sse(res, ...recoveryText('已核对。'), ...messagesEnd('end_turn'));
+    });
+    const provider = createProvider(profile, key);
+    provider.capabilities = { contextWindow: 1_048_576, maxOutputTokens: 80_000, source: 'provider' };
+    const providerTurn = provider.turn.bind(provider);
+    let pendingFixture = variant === 'pending-guide';
+    let pendingRequest: ModelRequest | undefined;
+    t.mock.method(provider, 'turn', async (request: ModelRequest) => {
+      if (pendingFixture && request.budgetBasis === 'first-whole-skill') {
+        pendingFixture = false;
+        pendingRequest = request;
+        assert.equal(applied, false);
+        throw new ProviderOutputLimit();
+      }
+      return providerTurn(request);
+    });
+    await runAgent(
+      harnessFixture(trace, {
+        session: { id: randomUUID(), bookId: 'book', cwd: '.', label: 'fixture', updated: '' },
+      }),
+      provider,
+      '当前写作会话',
+      [],
+      '继续',
+      [
+        ...catalog.tools((name) => {
+          if (name === 'generate-novel') applied = true;
+        }),
+        {
+          name: 'book_get_context',
+          description: 'Fixture activation',
+          schema: object({ novelGoal: object({ action: { type: 'string' } }) }),
+          async execute() {
+            assert.ok(applied);
+            activated = true;
+            return { chapterIds: ['two'], total: 1, complete: true };
+          },
+        },
+      ],
+      {
+        roundLimit: () => 10,
+        qualifiesForWholeGuideBudget: () => true,
+        budgetPurpose: () => (applied ? 'long-writing' : 'standard'),
+        controlRecoveryStage: () => (applied ? undefined : 'before_guide'),
+        async narrowedWritingStep() {
+          if (!applied) return undefined;
+          return {
+            complete: activated,
+            canAdvance: !activated,
+            instructions: '核对原整书目标',
+            status: '待核对',
+            toolNames: activated ? [] : ['book_get_context'],
+            accepts: (name) => name === 'book_get_context',
+          };
+        },
+      },
+      { bootstrap: ['book_get_context'] },
+    );
+    assert.equal(applied, true);
+    assert.equal(activated, true);
+    assert.equal(requests, 4);
+    const recovery = trace.rows.filter(
+      ({ event, fields }) => event === 'model.output_limit_recovery' && fields.recovery === 'dispatched',
+    );
+    assert.equal(recovery.length, 1);
+    assert.equal(
+      recovery[0].fields.recoveryStage,
+      variant === 'already-dispatched' ? 'scoped_step' : 'before_guide',
+    );
+    if (variant === 'missing-guide') {
+      assert.deepEqual(wire[1].body.tools.map((tool: any) => tool.name).sort(), [
+        'skill_load',
+        'skill_search',
+      ]);
+      assert.ok(wire[1].body.max_tokens < wire[0].body.max_tokens);
+    }
+    const delivery = trace.rows.filter(({ event }) => event === 'skill.applied');
+    const budget = trace.rows.filter(({ event }) => event === 'model.budget_dispatched');
+    const first = budget.findIndex(({ fields }) => fields.budgetBasis === 'first-whole-skill');
+    assert.equal(delivery.length, 1);
+    assert.ok(first >= 0);
+    assert.equal(delivery[0].fields.spanId, budget[first].fields.spanId);
+    assert.equal(wire[first].body.max_tokens, 65_536);
+    const skillTurn = wire[first].body.messages.flatMap((message: any) => message.content);
+    assert.ok(skillTurn.some((item: any) => item.type === 'tool_use' && item.name === 'skill_load'));
+    const result = skillTurn.find((item: any) => item.type === 'tool_result');
+    assert.ok(result);
+    assert.deepEqual(JSON.parse(result.content).value, {
+      name: 'generate-novel',
+      instructions: guide,
+    });
+    if (variant === 'already-dispatched') {
+      assert.equal(wire[first + 1].body.max_tokens, 65_536);
+      const retryMessages = wire[first + 1].body.messages.flatMap((message: any) => message.content);
+      assert.deepEqual(
+        retryMessages.find((item: any) => item.type === 'tool_result'),
+        result,
+      );
+    }
+    if (variant === 'pending-guide') {
+      assert.ok(pendingRequest);
+      assert.equal(recovery[0].fields.originalSpanId, pendingRequest.spanId);
+      assert.equal(recovery[0].fields.spanId, delivery[0].fields.spanId);
+    }
+    assert.doesNotMatch(JSON.stringify([wire, trace.rows]), new RegExp(marker));
+    assert.deepEqual(trace.rejected, []);
+  });
+}
+
+for (const first of ['invalid-json', 'length'] as const) {
+  test(`bootstrapping shares the single Messages allowance with ${first}`, async (t) => {
+    let count = 0;
+    const { profile, requests } = await fixture(t, 'messages', (_body, res) => {
+      const invalid = ++count === 1 ? first === 'invalid-json' : first === 'length';
+      return invalid ? malformedMessagesBatch(res, false) : sse(res, ...messagesEnd('max_tokens'));
+    });
+    const trace = collectDiagnostics();
+    let calls = 0;
+    await assert.rejects(
+      runAgent(
+        harnessFixture(trace, {
+          session: { id: randomUUID(), bookId: 'book', cwd: '.', label: 'fixture', updated: '' },
+        }),
+        createProvider(profile, key),
+        '当前写作会话',
+        [],
+        '继续',
+        [
+          {
+            name: 'book_task_scope',
+            description: 'Fixture scope',
+            schema: object({}, []),
+            async execute() {
+              calls++;
+              return {};
+            },
+          },
+        ],
+        {
+          roundLimit: () => 10,
+          budgetPurpose: () => undefined,
+          controlRecoveryStage: () => 'pre_scope',
+        },
+      ),
+    );
+    assert.equal(requests.length, 2);
+    assert.equal(calls, 0);
+    assert.deepEqual(trace.rejected, []);
+  });
+}
+
 for (const variant of [
   'success',
   'second-limit',
   'later-limit',
+  'complete-summary-limit',
   'no-safe-step',
   'input-blocked',
   'cancelled',
@@ -1317,7 +2095,7 @@ for (const variant of [
           ...messagesEnd('tool_use'),
         ]);
       }
-      return variant === 'later-limit'
+      return variant === 'later-limit' || variant === 'complete-summary-limit'
         ? limit()
         : eventResponse([...recoveryText('已核对证据。'), ...messagesEnd('end_turn')]);
     });
@@ -1332,7 +2110,7 @@ for (const variant of [
       schema: object({ target: { type: 'string' } }),
       execute: async () => {
         executions++;
-        return {};
+        return { revision: 'fixture-v1' };
       },
     };
     if (variant === 'input-blocked')
@@ -1363,7 +2141,7 @@ for (const variant of [
         if (variant === 'cancelled') cancel.abort();
         return {
           canAdvance: variant !== 'no-safe-step',
-          complete: variant === 'success' && executions === 1,
+          complete: (variant === 'success' || variant === 'complete-summary-limit') && executions === 1,
           instructions: '核对指定资料',
           status: '尚留指定动作',
           accepts: (toolName, a) =>
@@ -1371,18 +2149,50 @@ for (const variant of [
         };
       },
     });
-    if (variant === 'success') await operation;
-    else await assert.rejects(operation);
+    if (variant === 'success' || variant === 'complete-summary-limit') {
+      const history = await operation;
+      if (variant === 'complete-summary-limit') {
+        assert.equal(history.at(-1)?.role, 'tool');
+        assert.ok(
+          trace.rows.some(
+            ({ event, fields }) =>
+              event === 'model.output_limit_recovery' &&
+              fields.recovery === 'completed' &&
+              fields.reason === 'output_limit',
+          ),
+        );
+        assert.deepEqual(saved, ['运行 book_get_context', 'book_get_context · 已完成']);
+      }
+    } else await assert.rejects(operation);
     const onlyFirst = ['no-safe-step', 'input-blocked', 'cancelled'].includes(variant);
-    assert.equal(bodies.length, onlyFirst ? 1 : ['success', 'later-limit'].includes(variant) ? 3 : 2);
-    assert.equal(executions, ['success', 'later-limit', 'no-progress'].includes(variant) ? 1 : 0);
+    assert.equal(
+      bodies.length,
+      onlyFirst
+        ? 1
+        : variant === 'later-limit'
+          ? 4
+          : ['success', 'complete-summary-limit'].includes(variant)
+            ? 3
+            : 2,
+    );
+    assert.equal(
+      executions,
+      ['success', 'later-limit', 'complete-summary-limit', 'no-progress'].includes(variant) ? 1 : 0,
+    );
     assert.ok(resets >= 1);
     assert.doesNotMatch(JSON.stringify([bodies, saved, trace.rows]), /SENSITIVE_PARTIAL_RESPONSE/);
     assert.ok(bodies.every((b) => b.max_tokens === 8_192));
     assert.deepEqual(trace.rejected, []);
     const events = trace.rows.filter((row) => row.event === 'model.output_limit_recovery');
     const replanned = !onlyFirst && variant !== 'json-then-limit';
-    assert.equal(events.filter((row) => row.fields.recovery === 'dispatched').length, replanned ? 1 : 0);
+    assert.equal(
+      events.filter((row) => row.fields.recovery === 'dispatched').length,
+      !replanned ? 0 : variant === 'later-limit' ? 2 : 1,
+    );
+    if (variant === 'later-limit') {
+      assert.match(bodies[3].system, /只输出该动作必需的工具参数/);
+      assert.notEqual(bodies[3].system, bodies[2].system);
+    }
     if (replanned) {
       assert.match(bodies[1].system, /逐项续接/);
       const start = trace.rows.filter((row) => row.event === 'model.budget_dispatched');
@@ -1393,6 +2203,485 @@ for (const variant of [
     }
   });
 }
+
+for (const protocol of ['chat', 'messages', 'responses'] as const) {
+  test(`${protocol} recovers a smaller step and a later output stop in the same Run`, async (t) => {
+    const name = 'book_get_context';
+    const marker = 'TRUNCATED_TOOL_PRIVATE_MARKER';
+    const executed: string[] = [];
+    const saved: string[] = [];
+    let request = 0;
+    const { profile, requests } = await fixture(t, protocol, (_body, res) => {
+      const n = ++request;
+      const limited = n === 1 || n === 2 || n === 4;
+      const done = n === 6;
+      const target = limited ? marker : n === 3 ? 'first' : 'second';
+      const args = { target };
+      if (protocol === 'chat') {
+        const outcome = done
+          ? chat({ content: '核对完成。' })
+          : chat({
+              ...(limited && { content: marker }),
+              tool_calls: [
+                { index: 0, id: 'fixture-' + n, function: { name, arguments: JSON.stringify(args) } },
+              ],
+            });
+        return sse(res, outcome, chat({}, limited ? 'length' : done ? 'stop' : 'tool_calls'));
+      }
+      if (protocol === 'messages') {
+        const outcome = done ? recoveryText('核对完成。') : messagesTool(n, name, args);
+        return sse(
+          res,
+          ...outcome,
+          ...messagesEnd(limited ? 'max_tokens' : done ? 'end_turn' : 'tool_use'),
+        );
+      }
+      const item = {
+        type: 'function_call',
+        call_id: 'fixture-' + n,
+        name,
+        arguments: JSON.stringify(args),
+      };
+      if (limited)
+        return sse(
+          res,
+          { type: 'response.output_item.done', output_index: 0, item },
+          {
+            type: 'response.incomplete',
+            response: { incomplete_details: { reason: 'max_output_tokens' } },
+          },
+        );
+      return sse(res, ...(done ? [{ type: 'response.output_text.delta', delta: '核对完成。' }] : []), {
+        type: 'response.completed',
+        response: { output: done ? [] : [item] },
+      });
+    });
+    const trace = collectDiagnostics();
+    const run = harnessFixture(trace, {
+      async line(line) {
+        saved.push(line.text);
+      },
+    });
+    run.session.bookId = 'fixture-book';
+    await runAgent(
+      run,
+      createProvider(profile, key),
+      '',
+      [],
+      '检查目前范围内的两项资料。',
+      [
+        {
+          name,
+          description: 'fixture',
+          schema: object({ target: { type: 'string' } }),
+          async execute({ target }) {
+            executed.push(target);
+            return { revision: 'revision-' + target };
+          },
+        },
+      ],
+      {
+        roundLimit: () => 200,
+        budgetPurpose: () => undefined,
+        async narrowedWritingStep() {
+          const complete = executed.length === 2;
+          const target = executed.length ? 'second' : 'first';
+          return {
+            complete,
+            canAdvance: !complete,
+            status: '核对当前资料',
+            instructions: '核对当前资料或索引。',
+            accepts: (tool, args) => tool === name && [target, 'index'].includes(String(args.target)),
+            narrower: () => ({
+              complete: false,
+              canAdvance: true,
+              status: '核对当前资料',
+              instructions: '只读取指定的 ' + target,
+              accepts: (tool, args) => tool === name && args.target === target,
+            }),
+          };
+        },
+      },
+    );
+    assert.equal(requests.length, 6);
+    assert.deepEqual(executed, ['first', 'second']);
+    assert.doesNotMatch(JSON.stringify([requests, saved, trace.rows]), new RegExp(marker));
+    assert.deepEqual(trace.rejected, []);
+    const dispatched = trace.rows.filter(({ event }) => event === 'model.budget_dispatched');
+    assert.deepEqual(
+      dispatched.map(({ fields }) => fields.turn),
+      [1, 1, 2, 3, 3, 4],
+    );
+    const stopSource = {
+      chat: 'chat_length',
+      messages: 'messages_max_tokens',
+      responses: 'responses_max_output_tokens',
+    }[protocol];
+    assert.deepEqual(
+      trace.rows
+        .filter(({ event, fields }) => event === 'model.finished' && fields.providerStop)
+        .map(({ fields }) => [fields.protocol, fields.stopSource]),
+      Array.from({ length: 3 }, () => [protocol, stopSource]),
+    );
+    const recovery = trace.rows.filter(
+      ({ event, fields }) => event === 'model.output_limit_recovery' && fields.recovery === 'dispatched',
+    );
+    assert.deepEqual(
+      recovery.map(({ fields }) => [fields.originalSpanId, fields.spanId]),
+      [0, 1, 3].map((start) => [dispatched[start].fields.spanId, dispatched[start + 1].fields.spanId]),
+    );
+  });
+}
+
+for (const mode of ['complete', 'stalled'] as const) {
+  test(`scoped recovery sends only the planned tools and a smaller budget (${mode})`, async (t) => {
+    const priorTool = 'book_generate_chapter';
+    const nextTool = 'book_get_context';
+    const chapterId = 'chapter-21';
+    const marker = 'TRUNCATED_SCOPED_CANDIDATE';
+    const native = 'RECOVERED_CHAT_REASONING';
+    const schema = object({ chapterId: { type: 'string' } });
+    const calls = (id: string, name: string, target: string) => [
+      { index: 0, id, function: { name, arguments: JSON.stringify({ chapterId: target }) } },
+    ];
+    const priorCalls = ['prior-one', 'prior-two', 'prior-three', 'prior-four', 'prior-five'];
+    const cutoffTurn = priorCalls.length + 1;
+    let requestCount = 0;
+    const { profile, requests } = await fixture(t, 'chat', (_body, res) => {
+      const number = ++requestCount;
+      const prior = priorCalls[number - 1];
+      if (prior) return sse(res, chat({ tool_calls: calls(prior, priorTool, chapterId) }, 'tool_calls'));
+      switch (number) {
+        case cutoffTurn:
+          return sse(res, chat({ tool_calls: calls('cut-off-write', priorTool, marker) }, 'length'));
+        case cutoffTurn + 1:
+          if (mode === 'stalled') {
+            res.writeHead(200, { 'content-type': 'text/event-stream' });
+            chunk(res, chat({ tool_calls: calls('unclosed-read', nextTool, chapterId) }));
+            return;
+          }
+          return sse(
+            res,
+            chat({ reasoning_content: native, tool_calls: calls('next-read', nextTool, chapterId) }),
+            chat({}, 'tool_calls'),
+          );
+        default:
+          return sse(res, chat({ content: '已核对章节资料。' }, 'stop'));
+      }
+    });
+    const trace = collectDiagnostics();
+    const receipts: ToolReceipt[] = [];
+    const run = harnessFixture(trace, {
+      async recordTool(receipt) {
+        receipts.push(receipt);
+      },
+    });
+    run.session.bookId = 'fixture-book';
+    const evidence = { chapterId, revision: 'fixture-chapter-r1' };
+    const task = runAgent(
+      run,
+      createProvider({ ...profile, model: 'fixture' }, key, 'high', 5_000, {
+        headersMs: 1_000,
+        firstPayloadMs: 1_000,
+        idleMs: 225,
+        totalMs: 2_000,
+      }),
+      'Scoped writing fixture',
+      [],
+      '继续当前章节。',
+      [
+        {
+          name: priorTool,
+          description: 'Fixture draft',
+          schema,
+          async execute() {
+            throw new ToolFailure('output_limit', '未完成的章节草稿');
+          },
+        },
+        {
+          name: nextTool,
+          description: 'Fixture evidence',
+          schema,
+          async execute(args) {
+            assert.equal(args.chapterId, chapterId);
+            return evidence;
+          },
+        },
+      ],
+      {
+        roundLimit: () => 10,
+        budgetPurpose: () => 'standard',
+        async narrowedWritingStep(_ctx, prospective) {
+          const complete = prospective?.some(({ ok }) => ok) ?? false;
+          return {
+            complete,
+            canAdvance: !complete,
+            instructions: '核对该章的已有资料。',
+            status: '核对章节资料',
+            toolNames: complete ? [] : [nextTool],
+            accepts: (name, args) => name === nextTool && args.chapterId === chapterId,
+          };
+        },
+      },
+      { bootstrap: [priorTool] },
+    );
+    if (mode === 'stalled') await assert.rejects(task, { diagnosticReason: 'timeout' });
+    else await task;
+    assert.deepEqual(
+      requests.map(({ body }) => body.tools?.map((tool: any) => tool.function.name) ?? []),
+      [
+        ...Array.from({ length: cutoffTurn }, () => ['tool_search', priorTool]),
+        [nextTool],
+        ...(mode === 'complete' ? [[]] : []),
+      ],
+    );
+    const budgets = trace.rows.filter(({ event }) => event === 'model.budget_dispatched');
+    assert.deepEqual(
+      budgets.map(({ fields }) => [fields.turn, fields.purpose, fields.maxTokens]),
+      [
+        ...Array.from({ length: cutoffTurn }, (_, index) => [index + 1, 'standard', 8192]),
+        [cutoffTurn, 'scoped-recovery', 4096],
+        ...(mode === 'complete' ? [[cutoffTurn + 1, 'scoped-recovery', 4096]] : []),
+      ],
+    );
+    assert.deepEqual(
+      requests.map(({ body }) => body.max_tokens),
+      budgets.map(({ fields }) => fields.maxTokens),
+    );
+    const [originalBudget, retryBudget] = budgets.slice(cutoffTurn - 1, cutoffTurn + 1);
+    assert.equal(retryBudget.fields.effort, 'default');
+    const retry = trace.rows.filter(
+      ({ event, fields }) => event === 'model.output_limit_recovery' && fields.recovery === 'dispatched',
+    );
+    assert.equal(retry.length, 1);
+    assert.deepEqual(
+      [
+        retry[0].fields.recoveryStage,
+        retry[0].fields.originalSpanId,
+        retry[0].fields.spanId,
+        retry[0].fields.originalMaxTokens,
+        retry[0].fields.maxTokens,
+      ],
+      ['scoped_step', originalBudget.fields.spanId, retryBudget.fields.spanId, 8192, 4096],
+    );
+    const originalTurn = requests[cutoffTurn - 1].body;
+    const retryTurn = requests[cutoffTurn].body;
+    const pairedIds = (
+      messages: { role: string; tool_call_id?: string; tool_calls?: { id: string }[] }[],
+    ) => ({
+      assistant: messages.flatMap(({ tool_calls }) => tool_calls?.map(({ id }) => id) ?? []),
+      tool: messages.filter(({ role }) => role === 'tool').map(({ tool_call_id }) => tool_call_id),
+    });
+    assert.deepEqual(pairedIds(originalTurn.messages), { assistant: priorCalls, tool: priorCalls });
+    assert.deepEqual(pairedIds(retryTurn.messages), {
+      assistant: priorCalls.slice(1),
+      tool: priorCalls.slice(1),
+    });
+    assert.deepEqual(retryTurn.tools[0].function.parameters, schema);
+    assert.doesNotMatch(JSON.stringify([requests, trace.rows]), new RegExp(marker));
+    assert.deepEqual(trace.rejected, []);
+    if (mode === 'stalled') {
+      const finish = trace.rows.find(
+        ({ event, fields }) => event === 'model.finished' && fields.spanId === retry[0].fields.spanId,
+      );
+      assert.equal(finish?.fields.timeoutPhase, 'idle');
+      assert.equal(finish?.fields.payloadEvents, 1);
+      assert.deepEqual(
+        receipts.map(({ tool, outcome }) => [tool, outcome]),
+        priorCalls.map(() => [priorTool, 'failed']),
+      );
+      return;
+    }
+    const [assistant, result] = requests[cutoffTurn + 1].body.messages.slice(-2);
+    assert.equal(assistant.role, 'assistant');
+    assert.equal(assistant.reasoning_content, native);
+    assert.deepEqual(
+      assistant.tool_calls.map(({ id }: { id: string }) => id),
+      ['next-read'],
+    );
+    assert.deepEqual(
+      [result.role, result.tool_call_id, JSON.parse(result.content)],
+      ['tool', 'next-read', { ok: true, value: evidence }],
+    );
+    assert.deepEqual(
+      receipts.map(({ tool, outcome, reason }) => [tool, outcome, reason]),
+      [...priorCalls.map(() => [priorTool, 'failed', 'output_limit']), [nextTool, 'ok', undefined]],
+    );
+    assert.equal(
+      trace.rows.some(({ fields }) => ['invalid_call', 'unknown_tool'].includes(String(fields.reason))),
+      false,
+    );
+  });
+}
+
+for (const mode of ['advance', 'no-progress', 'stop'] as const) {
+  test(`writer execution window respects verified progress and stop (${mode})`, async (t) => {
+    const cancel = new AbortController();
+    const trace = collectDiagnostics();
+    const run = harnessFixture(trace, { signal: cancel.signal });
+    run.session.bookId = 'fixture-book';
+    let checked = 0;
+    let request = 0;
+    const { profile, requests } = await fixture(t, 'messages', (_body, res) => {
+      const n = ++request;
+      if (n === 5) return sse(res, ...recoveryText('核对完成。'), ...messagesEnd('end_turn'));
+      return sse(
+        res,
+        ...messagesTool(n, 'book_get_context', { index: 'chapters' }),
+        ...messagesEnd('tool_use'),
+      );
+    });
+    const operation = runAgent(
+      run,
+      createProvider(profile, key),
+      '',
+      [],
+      '核对长篇目标。',
+      [
+        {
+          name: 'book_get_context',
+          description: 'fixture',
+          schema: object({ index: { type: 'string' } }),
+          async execute() {
+            checked++;
+            return { registeredChapters: mode === 'no-progress' ? 1 : checked };
+          },
+        },
+      ],
+      {
+        roundLimit: () => 2,
+        budgetPurpose: () => 'standard',
+        async executionWindowProgress() {
+          if (mode === 'stop') cancel.abort();
+          return 'verified-work-pending';
+        },
+      },
+    );
+    if (mode === 'advance') await operation;
+    else
+      await assert.rejects(
+        operation,
+        mode === 'no-progress' ? { diagnosticReason: 'iteration_limit' } : { name: 'AbortError' },
+      );
+    assert.equal(requests.length, mode === 'advance' ? 5 : mode === 'no-progress' ? 4 : 2);
+    assert.deepEqual(trace.rejected, []);
+    const windows = trace.rows.filter(({ event }) => event === 'loop.window.finished');
+    assert.ok(windows.every(({ fields }) => fields.runId === run.id && Number(fields.count) <= 2));
+    assert.deepEqual(
+      windows.map(({ fields }) => [fields.window, fields.reason]),
+      mode === 'advance'
+        ? [
+            [1, 'continue_tools'],
+            [2, 'continue_tools'],
+            [3, 'complete'],
+          ]
+        : mode === 'no-progress'
+          ? [
+              [1, 'continue_tools'],
+              [2, 'iteration_limit'],
+            ]
+          : [[1, 'cancelled']],
+    );
+    if (mode !== 'stop') {
+      const afterBoundary = requests[2].body.messages.at(-1);
+      assert.equal(afterBoundary.role, 'user');
+      assert.equal(afterBoundary.content[0].tool_use_id, 'call-2');
+      assert.equal(afterBoundary.content[0].type, 'tool_result');
+    }
+  });
+}
+
+test('a renewed window bounds old commit refs and shows the latest checked goal page', () => {
+  const context = new ActiveContext('fixture', '', [], '继续原任务', []);
+  const runId = randomUUID();
+  const goal = {
+    chapterIds: ['old-target'],
+    total: 1000,
+    firstUnwritten: 'old-target',
+    originalDirection: '保留作者方向',
+  };
+  context.append(
+    { role: 'assistant', text: '', calls: [{ id: 'goal', name: 'book_get_context', args: '{}' }] },
+    [{ role: 'tool', id: 'goal', result: { ok: true, value: goal } }],
+    [],
+  );
+  for (let turn = 0; turn < 9; turn++) {
+    const id = `batch-${turn}`;
+    const revision = String(turn).repeat(64);
+    const commits: ToolReceipt['commits'] = Array.from({ length: 24 }, (_, i) => ({
+      id: i === 23 ? 'revised-chapter' : `chapter-${turn}-${i}`,
+      type: 'chapter',
+      operation: 'write',
+      revision,
+    }));
+    context.append(
+      { role: 'assistant', text: '', calls: [{ id, name: 'book_apply_changes', args: '{}' }] },
+      [{ role: 'tool', id, result: { ok: true } }],
+      [
+        {
+          runId,
+          round: turn + 1,
+          callRef: id,
+          tool: 'book_apply_changes',
+          outcome: 'ok',
+          commits,
+          commitCount: commits.length,
+        },
+      ],
+    );
+  }
+  context.renewWindow({
+    chapterIds: ['checked-target'],
+    firstUnwritten: 'checked-target',
+    registeredChapters: 1000,
+  });
+  const { system } = context.fit(16_000);
+  const recent = JSON.parse(/最近的已执行回执：([^\n]+)/u.exec(system)![1]);
+  assert.equal(recent.length, 12);
+  assert.equal(recent[0].id, 'revised-chapter');
+  assert.equal(recent[0].revision, '4'.repeat(64));
+  assert.match(system, /104 个近期文档回执未列出/u);
+  assert.match(system, /书目标.*保留作者方向/u);
+  assert.match(system, /"firstUnwritten":"checked-target"/u);
+  assert.doesNotMatch(system, /old-target/u);
+});
+
+test('a structured provider input limit is distinct from output stops', async (t) => {
+  const trace = collectDiagnostics();
+  const { profile } = await fixture(t, 'chat', (_body, res) => {
+    res.writeHead(400, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: { code: 'context_length_exceeded', message: 'PRIVATE INPUT' } }));
+  });
+  await assert.rejects(createProvider(profile, key).turn({ ...ctx(), diagnostic: trace.report }), {
+    detail: 'context_limit',
+  });
+  assert.equal(trace.rows.at(-1)?.fields.stopSource, 'provider_context_limit');
+  assert.equal(trace.rows.at(-1)?.fields.providerStop, undefined);
+  assert.doesNotMatch(JSON.stringify(trace.rows), /PRIVATE INPUT/);
+  assert.deepEqual(trace.rejected, []);
+});
+
+test('a local Writer output size guard reaches model diagnostics without a provider stop', async (t) => {
+  const trace = collectDiagnostics();
+  const failure = new DiagnosticFailure('writing_size_limit', 'PRIVATE LOCAL GUARD');
+  const { profile } = await fixture(t, 'chat', (_body, res) =>
+    sse(res, chat({ content: 'SYNTHETIC PARTIAL PROSE' }), chat({}, 'stop')),
+  );
+  await assert.rejects(
+    createProvider(profile, key).turn({
+      ...ctx(),
+      diagnostic: trace.report,
+      onText() {
+        throw failure;
+      },
+    }),
+    (error) => error === failure,
+  );
+  assert.equal(trace.rows.at(-1)?.fields.reason, 'writing_size_limit');
+  assert.equal(trace.rows.at(-1)?.fields.providerStop, undefined);
+  assert.doesNotMatch(JSON.stringify(trace.rows), /PRIVATE LOCAL GUARD|SYNTHETIC PARTIAL PROSE/);
+  assert.deepEqual(trace.rejected, []);
+});
 
 test('official DeepSeek uses direct output only for eligible prose and bounded result requests', async (t) => {
   const requests: { thinking?: { type: string } }[] = [];
@@ -1777,15 +3066,20 @@ for (const stop of ['length', 'dropped', 'timeout', 'cancelled'] as const) {
       ),
     );
     assert.equal(executions, 0);
-    assert.equal(stepChecks, 0);
+    assert.equal(stepChecks, stop === 'length' ? 1 : 0);
     assert.equal(requests.length, 1);
     assert.ok(
       !trace.rows.some(
-        ({ event }) => event === 'tool.started' || event === 'model.output_limit_recovery',
+        ({ event, fields }) =>
+          event === 'tool.started' ||
+          (event === 'model.output_limit_recovery' && fields.recovery === 'dispatched'),
       ),
     );
     const result = trace.rows.find(({ event }) => event === 'model.finished')!.fields;
-    assert.equal(result.reason, stop === 'length' || stop === 'dropped' ? 'incomplete_stream' : stop);
+    assert.equal(
+      result.reason,
+      stop === 'length' ? 'output_limit' : stop === 'dropped' ? 'incomplete_stream' : stop,
+    );
     assert.equal(result.providerStop, stop === 'length' ? 'output_limit' : undefined);
     assert.doesNotMatch(JSON.stringify(trace.rows), /CHAT_STOP_PRIVATE_FIXTURE|hidden-call/);
     assert.deepEqual(trace.rejected, []);

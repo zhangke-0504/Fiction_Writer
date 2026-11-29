@@ -1,13 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { diagnosticScope, noDiagnostic, type ReportDiagnostic } from '../../shared/diagnostics.js';
-import { classified, elapsed, safeReporter } from '../diagnostics/trace.js';
+import { classified, DiagnosticFailure, elapsed, safeReporter } from '../diagnostics/trace.js';
 import type { CheckResult, Effort, ModelProfile } from '../../shared/contracts.js';
 import type { FeedbackMessage } from '../../shared/feedback.js';
 import { localOllamaMessagesBase, officialMessagesRoute } from '../../shared/model-providers.js';
 import { FeedbackError } from '../feedback.js';
 import type { AssistantTurn, ModelProvider, ModelRequest, ToolCall, ToolSpec } from './model.js';
 import { contextOverflow, inputEstimate, planModelBudget } from './context-budget.js';
-import { isOfficialDeepSeek, savedCapabilities } from './provider-capabilities.js';
+import { isOfficialDeepSeek, isOfficialZhipuChat, savedCapabilities } from './provider-capabilities.js';
 import { ModelStreamReadError, sse } from './sse.js';
 
 const operation = { chat: '/chat/completions', responses: '/responses', messages: '/messages' } as const;
@@ -16,7 +16,14 @@ export class ProviderError extends FeedbackError {
     message: string,
     readonly kind: 'auth' | 'network' | 'protocol' | 'timeout' = 'protocol',
     readonly detail?:
-      'http_error' | 'malformed_stream' | 'incomplete_stream' | 'output_limit' | 'provider_error',
+      | 'http_error'
+      | 'malformed_stream'
+      | 'incomplete_stream'
+      | 'output_limit'
+      | 'provider_error'
+      | 'quota_exhausted'
+      | 'context_limit'
+      | 'cancelled',
     feedback?: FeedbackMessage,
   ) {
     super(message, feedback);
@@ -30,20 +37,173 @@ export class MalformedMessagesArguments extends ProviderError {
     });
   }
 }
-/** A closed Messages response whose provider explicitly ran out of output tokens. */
-export class MessagesOutputLimit extends ProviderError {
-  constructor() {
-    super('Messages 输出达到模型长度上限，未取得完整结果', 'protocol', 'output_limit', {
-      id: 'messagesOutputLimit',
+type OutputStop = 'chat_length' | 'messages_max_tokens' | 'responses_max_output_tokens';
+class ProviderTerminalError extends ProviderError {
+  constructor(
+    message: string,
+    detail: ProviderError['detail'],
+    feedback: FeedbackMessage,
+    readonly stopSource:
+      | OutputStop
+      | 'responses_incomplete'
+      | 'responses_failed'
+      | 'responses_cancelled'
+      | 'provider_context_limit',
+  ) {
+    super(message, 'protocol', detail, feedback);
+  }
+}
+
+/** An accepted provider terminal event explicitly identifies the output token limit. */
+export class ProviderOutputLimit extends ProviderTerminalError {
+  /** Whether this stop changed subsequent eligible prose requests to low reasoning. */
+  proseReasoningAdapted = false;
+
+  constructor(stop: OutputStop = 'messages_max_tokens') {
+    super(
+      stop === 'messages_max_tokens'
+        ? 'Messages 输出达到模型长度上限，未取得完整结果'
+        : '模型达到输出上限，未提交响应',
+      'output_limit',
+      { id: stop === 'messages_max_tokens' ? 'messagesOutputLimit' : 'chatOutputLimit' },
+      stop,
+    );
+  }
+}
+export class MessagesOutputLimit extends ProviderOutputLimit {}
+
+const defaultRequestTimeoutMs = 120_000;
+export interface StreamDeadlines {
+  headersMs: number;
+  firstPayloadMs: number;
+  idleMs: number;
+  totalMs: number;
+}
+const defaultControlDeadlines: StreamDeadlines = {
+  headersMs: 30_000,
+  firstPayloadMs: 45_000,
+  idleMs: 45_000,
+  totalMs: 240_000,
+};
+const defaultChapterDraftDeadlines: StreamDeadlines = {
+  headersMs: 30_000,
+  firstPayloadMs: 60_000,
+  idleMs: 60_000,
+  totalMs: 300_000,
+};
+export type DeadlinePhase = 'headers' | 'first_payload' | 'idle' | 'total';
+export class ProviderDeadlineError extends ProviderError {
+  constructor(readonly timeoutPhase: DeadlinePhase) {
+    super(timeoutPhase === 'headers' ? '模型请求超时' : '模型流超时', 'timeout', undefined, {
+      id: timeoutPhase === 'headers' ? 'providerRequestTimeout' : 'providerStreamTimeout',
     });
   }
 }
-// A diagnostic distinction only: Chat deliberately keeps its existing failure/recovery behavior.
-export class ChatOutputLimit extends ProviderError {
-  constructor() {
-    super('模型达到输出上限，未提交响应', 'protocol', 'incomplete_stream', { id: 'chatOutputLimit' });
+
+type PayloadProgress = { text?: string; reasoning: boolean; args: number };
+const maxPayloadCount = 65_535;
+const minReasoningDeltasWithProse = 128;
+const maxIncompleteProseChars = 32;
+
+/** One host timer tracks the earlier of the current phase and the absolute deadline. */
+class StreamProgress {
+  private readonly controller = new AbortController();
+  private readonly totalDeadline: number;
+  private phase: DeadlinePhase = 'headers';
+  private deadline = Infinity;
+  private timer?: ReturnType<typeof setTimeout>;
+  private headersMs?: number;
+  private firstEventMs?: number;
+  private firstPayloadMs?: number;
+  private lastPayloadMs?: number;
+  private payloadEvents = 0;
+  private textDeltas = 0;
+  private textChars?: number;
+  private reasoningDeltas = 0;
+  private argumentDeltas = 0;
+
+  constructor(
+    private readonly policy: StreamDeadlines,
+    private readonly started: number,
+    countText = false,
+  ) {
+    if (countText) this.textChars = 0;
+    const now = performance.now();
+    this.totalDeadline = now + policy.totalMs;
+    this.schedule('headers', now + policy.headersMs);
+  }
+  get signal() {
+    return this.controller.signal;
+  }
+  private schedule(phase: DeadlinePhase, phaseDeadline: number) {
+    this.stop();
+    this.phase = this.totalDeadline <= phaseDeadline ? 'total' : phase;
+    this.deadline = Math.min(phaseDeadline, this.totalDeadline);
+    this.arm();
+  }
+  private arm() {
+    this.timer = setTimeout(
+      () => {
+        this.expire();
+        if (!this.signal.aborted) this.arm();
+      },
+      Math.max(1, Math.ceil(this.deadline - performance.now())),
+    );
+  }
+  private expire() {
+    if (performance.now() >= this.deadline && !this.signal.aborted)
+      this.controller.abort(new ProviderDeadlineError(this.phase));
+  }
+  private check() {
+    this.expire();
+    this.signal.throwIfAborted();
+  }
+  headers() {
+    this.check();
+    const now = performance.now();
+    this.headersMs = now - this.started;
+    this.schedule('first_payload', now + this.policy.firstPayloadMs);
+  }
+  firstEvent() {
+    this.check();
+    this.firstEventMs = elapsed(this.started);
+  }
+  observe(payload: PayloadProgress | undefined) {
+    this.check();
+    if (!payload || (!payload.text && !payload.reasoning && !payload.args)) return;
+    const now = performance.now();
+    this.firstPayloadMs ??= now - this.started;
+    this.lastPayloadMs = now - this.started;
+    this.payloadEvents = Math.min(maxPayloadCount, this.payloadEvents + 1);
+    this.textDeltas = Math.min(maxPayloadCount, this.textDeltas + Number(!!payload.text));
+    if (this.textChars !== undefined && this.textChars < maxPayloadCount && payload.text)
+      this.textChars = Math.min(
+        maxPayloadCount,
+        this.textChars + payload.text.replace(/\s/gu, '').length,
+      );
+    this.reasoningDeltas = Math.min(maxPayloadCount, this.reasoningDeltas + Number(payload.reasoning));
+    this.argumentDeltas = Math.min(maxPayloadCount, this.argumentDeltas + payload.args);
+    this.schedule('idle', now + this.policy.idleMs);
+  }
+  stop() {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+  get metrics() {
+    return {
+      headersMs: this.headersMs,
+      firstEventMs: this.firstEventMs,
+      firstPayloadMs: this.firstPayloadMs,
+      lastPayloadMs: this.lastPayloadMs,
+      payloadEvents: this.payloadEvents,
+      textDeltas: this.textDeltas,
+      textChars: this.textChars,
+      reasoningDeltas: this.reasoningDeltas,
+      argumentDeltas: this.argumentDeltas,
+    };
   }
 }
+
 const error = (message: string, feedback: FeedbackMessage, detail?: ProviderError['detail']) =>
   new ProviderError(message, 'protocol', detail, feedback);
 function reply(text: string, calls: ToolCall[], native?: unknown): AssistantTurn {
@@ -60,6 +220,66 @@ function failStatus(status: number) {
     { id: 'providerHttpFailed', params: { status } },
     'http_error',
   );
+}
+function providerContextLimit(value: unknown) {
+  if (!value || typeof value !== 'object') return;
+  const { code, type } = value as { code?: unknown; type?: unknown };
+  if (
+    code === 'context_length_exceeded' ||
+    code === 'context_window_exceeded' ||
+    type === 'context_length_exceeded' ||
+    type === 'context_window_exceeded'
+  )
+    return new ProviderTerminalError(
+      '模型报告请求超出输入上下文上限',
+      'context_limit',
+      { id: 'runContextOverflow' },
+      'provider_context_limit',
+    );
+}
+async function failedResponse(response: Response, officialZhipuChat: boolean) {
+  const contextStatus = response.status === 400 || response.status === 413;
+  const balanceStatus = officialZhipuChat && response.status === 429;
+  if (
+    !response.body ||
+    (!contextStatus && !balanceStatus) ||
+    !response.headers.get('content-type')?.toLowerCase().includes('application/json')
+  ) {
+    await response.body?.cancel().catch(() => {});
+    return failStatus(response.status);
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let size = 0;
+  let body = '';
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) {
+        const payload = JSON.parse(body + decoder.decode());
+        const upstream = payload?.error;
+        // The official API documents 1113 as account arrears, distinct from throttling on 429.
+        if (balanceStatus && (upstream?.code === '1113' || upstream?.code === 1113))
+          return error(
+            '智谱账户余额不足，请充值后重试',
+            { id: 'providerQuotaExhausted' },
+            'quota_exhausted',
+          );
+        return (
+          (contextStatus ? providerContextLimit(upstream) : undefined) ?? failStatus(response.status)
+        );
+      }
+      size += value.byteLength;
+      if (size > 8192) break;
+      body += decoder.decode(value, { stream: true });
+    }
+  } catch {
+    // A bad error envelope still has its original HTTP classification.
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  return failStatus(response.status);
 }
 function rejectCalls(
   calls: readonly Pick<ToolCall, 'name'>[],
@@ -242,10 +462,58 @@ function messagesBody(request: ModelRequest, maxTokens: number) {
   return { messages, system: request.system, max_tokens: maxTokens };
 }
 type Payload = { label: string; value: any };
+const nonempty = (value: unknown): value is string => typeof value === 'string' && value.length > 0;
+function payloadProgress(
+  protocol: ModelProfile['protocol'],
+  { label, value }: Payload,
+): PayloadProgress | undefined {
+  if (protocol === 'chat') {
+    const choices = Array.isArray(value.choices) ? value.choices : [];
+    const delta = choices.find((choice: any) => choice && (choice.index ?? 0) === 0)?.delta;
+    if (!delta) return;
+    return {
+      text: nonempty(delta.content) ? delta.content : undefined,
+      reasoning: nonempty(delta.reasoning) || nonempty(delta.reasoning_content),
+      args: Array.isArray(delta.tool_calls)
+        ? delta.tool_calls.filter((call: any) => nonempty(call?.function?.arguments)).length
+        : 0,
+    };
+  }
+  if (protocol === 'messages' && label === 'content_block_delta') {
+    const delta = value.delta;
+    return {
+      text: delta?.type === 'text_delta' && nonempty(delta.text) ? delta.text : undefined,
+      reasoning: delta?.type === 'thinking_delta' && nonempty(delta.thinking),
+      args: Number(delta?.type === 'input_json_delta' && nonempty(delta.partial_json)),
+    };
+  }
+  if (protocol === 'messages' && label === 'content_block_start') {
+    const block = value.content_block;
+    const input = block?.input;
+    return {
+      text: block?.type === 'text' && nonempty(block.text) ? block.text : undefined,
+      reasoning: block?.type === 'thinking' && nonempty(block.thinking),
+      args: Number(
+        block?.type === 'tool_use' &&
+          !!input &&
+          typeof input === 'object' &&
+          Object.keys(input).length > 0,
+      ),
+    };
+  }
+  if (protocol === 'responses' && nonempty(value.delta))
+    return {
+      text: label === 'response.output_text.delta' ? value.delta : undefined,
+      reasoning:
+        label === 'response.reasoning_text.delta' || label === 'response.reasoning_summary_text.delta',
+      args: Number(label === 'response.function_call_arguments.delta'),
+    };
+}
 async function* stream(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
   first: () => void,
+  observe?: (payload: Payload) => void,
 ): AsyncGenerator<Payload> {
   let observed = false;
   for await (const frame of sse(body, signal)) {
@@ -261,10 +529,15 @@ async function* stream(
       throw error('模型返回无法解析的流式数据', { id: 'providerStreamUnparseable' }, 'malformed_stream');
     }
     if (value?.error || value?.type === 'error' || frame.type === 'error')
-      throw error('模型在流式响应中报告错误', { id: 'providerStreamError' }, 'provider_error');
+      throw (
+        providerContextLimit(value?.error ?? value) ??
+        error('模型在流式响应中报告错误', { id: 'providerStreamError' }, 'provider_error')
+      );
     if (!value || typeof value !== 'object')
       throw error('模型返回无效流式事件', { id: 'providerStreamEventInvalid' }, 'malformed_stream');
-    yield { label: value.type ?? frame.type, value };
+    const payload = { label: value.type ?? frame.type, value };
+    observe?.(payload);
+    yield payload;
   }
 }
 async function parseChat(
@@ -301,6 +574,7 @@ async function parseChat(
         calls.set(call.index, current);
       }
       if (typeof choice.finish_reason === 'string') stop = choice.finish_reason;
+      if (stop === 'length') throw new ProviderOutputLimit('chat_length');
     }
   } catch (cause) {
     rejectObservedCalls(cause, [...calls.values()], request, report);
@@ -308,7 +582,6 @@ async function parseChat(
   const ordered = [...calls.entries()].sort(([a], [b]) => a - b).map(([, call]) => call);
   if (!['stop', 'tool_calls'].includes(stop)) {
     rejectCalls(ordered, request, report, 'incomplete_stream');
-    if (stop === 'length') throw new ChatOutputLimit();
     throw error('流式回复中断或未正常结束', { id: 'providerStreamInterrupted' }, 'incomplete_stream');
   }
   if (stop === 'tool_calls' && !ordered.length)
@@ -344,15 +617,32 @@ async function parseResponses(
       }
       if (label === 'response.output_item.done' && value.item)
         interim.set(value.output_index, value.item);
-      if (
-        label === 'response.failed' ||
-        label === 'response.incomplete' ||
-        label === 'response.cancelled'
-      )
-        throw error(
-          'Responses 输出中断或未完成',
+      if (label === 'response.incomplete') {
+        if (value.response?.incomplete_details?.reason === 'max_output_tokens')
+          throw new ProviderOutputLimit('responses_max_output_tokens');
+        throw new ProviderTerminalError(
+          'Responses 报告输出未完成',
+          'provider_error',
           { id: 'responsesOutputIncomplete' },
-          'incomplete_stream',
+          'responses_incomplete',
+        );
+      }
+      if (label === 'response.failed')
+        throw (
+          providerContextLimit(value.response?.error) ??
+          new ProviderTerminalError(
+            'Responses 报告请求失败',
+            'provider_error',
+            { id: 'responsesOutputIncomplete' },
+            'responses_failed',
+          )
+        );
+      if (label === 'response.cancelled')
+        throw new ProviderTerminalError(
+          'Responses 报告请求已取消',
+          'cancelled',
+          { id: 'responsesOutputIncomplete' },
+          'responses_cancelled',
         );
       if (label === 'response.completed') {
         ended = true;
@@ -504,9 +794,22 @@ export function createProvider(
   profile: ModelProfile,
   key: string | undefined,
   effort: Effort = 'high',
-  timeoutMs = 120_000,
+  timeoutMs = defaultRequestTimeoutMs,
+  streamDeadlines?: StreamDeadlines,
 ): ModelProvider {
   const configuration = settings(profile, effort);
+  const officialZhipuChat = isOfficialZhipuChat(profile);
+  // GLM-5.3 supports low effort but its official endpoint requires thinking to stay enabled.
+  const officialGlm53 = officialZhipuChat && /^glm-5\.3(?:-flash)?$/i.test(profile.model);
+  const lowEffort = officialGlm53
+    ? { used: 'low' as const, fields: { thinking: { type: 'enabled' }, reasoning_effort: 'low' } }
+    : settings(profile, 'low');
+  const compactConfiguration = lowEffort.used === 'low' ? lowEffort : configuration;
+  const explicitDeadlines =
+    streamDeadlines ??
+    (timeoutMs !== defaultRequestTimeoutMs
+      ? { headersMs: timeoutMs, firstPayloadMs: timeoutMs, idleMs: timeoutMs, totalMs: timeoutMs }
+      : undefined);
   const messages = profile.protocol === 'messages';
   const officialMessages = messages ? officialMessagesRoute(profile.baseUrl) : undefined;
   const ollamaMessagesBase = messages ? localOllamaMessagesBase(profile.baseUrl) : undefined;
@@ -520,6 +823,8 @@ export function createProvider(
     profile.protocol === 'messages' &&
     isOfficialDeepSeek(profile) &&
     /^deepseek-(?:flash|v4-(?:flash|pro))$/i.test(profile.model);
+  // The worker creates a fresh provider for each Run.
+  let useLowChapterReasoning = false;
   const provider: ModelProvider = {
     effort: configuration.used,
     capabilities: savedCapabilities(profile),
@@ -531,26 +836,53 @@ export function createProvider(
         profileRef: profile.id,
       });
       const started = performance.now();
+      const compactReasoning =
+        request.budgetPurpose === 'scope-verification' ||
+        (request.chapterReadback && request.budgetPurpose === 'readback') ||
+        (request.controlRecovery &&
+          (request.budgetPurpose === 'control-recovery' || request.budgetPurpose === 'scoped-recovery'));
+      const timedChapterProse =
+        request.chapterDraftStream && request.budgetPurpose === 'long-writing' && !request.tools.length;
+      const adaptableChapterDraft = officialGlm53 && timedChapterProse;
+      const requestSettings =
+        compactReasoning || (adaptableChapterDraft && useLowChapterReasoning)
+          ? compactConfiguration
+          : configuration;
       report('model.started', {
         protocol: profile.protocol,
-        effort: configuration.used,
+        effort: requestSettings.used,
         messageCount: request.history.length,
         toolCount: request.tools.length,
       });
       let httpStatus: number | undefined;
+      let progress: StreamProgress | undefined;
       try {
         const { purpose, capabilities, maxTokens, inputTokens } = planModelBudget(
           provider,
           request.budgetPurpose,
+          request.outputTarget,
         );
         const estimatedInput = inputEstimate(request.system, request.history, request.tools);
         request.signal.throwIfAborted();
         if (maxTokens < 1 || estimatedInput > inputTokens) throw contextOverflow();
         const turnTimeout =
-          deepSeekMessages && purpose === 'long-writing' && maxTokens > 8_192 && timeoutMs === 120_000
+          deepSeekMessages &&
+          purpose === 'long-writing' &&
+          maxTokens > 8_192 &&
+          timeoutMs === defaultRequestTimeoutMs
             ? 180_000
             : timeoutMs;
-        const signal = AbortSignal.any([request.signal, AbortSignal.timeout(turnTimeout)]);
+        const deadlines = request.chapterDraftStream
+          ? defaultChapterDraftDeadlines
+          : request.controlRecovery
+            ? defaultControlDeadlines
+            : undefined;
+        if (deadlines)
+          progress = new StreamProgress(explicitDeadlines ?? deadlines, started, timedChapterProse);
+        const signal = AbortSignal.any([
+          request.signal,
+          progress?.signal ?? AbortSignal.timeout(turnTimeout),
+        ]);
         const url = endpoint + operation[profile.protocol];
         const hdr: Record<string, string> = {
           'content-type': 'application/json',
@@ -571,7 +903,7 @@ export function createProvider(
           ...params,
           model: profile.model,
           stream: true,
-          ...configuration.fields,
+          ...requestSettings.fields,
           ...(officialOpenAIResponses && { include: ['reasoning.encrypted_content'] }),
           ...(deepSeekMessages &&
             ((request.directProse && !request.tools.length) ||
@@ -592,11 +924,13 @@ export function createProvider(
             maxOutputTokens: capabilities.maxOutputTokens,
             estimatedInput,
             maxTokens,
+            ...((compactReasoning || progress) && { effort: requestSettings.used }),
           });
           request.onDispatch?.(spanId);
           response = await pending;
         } catch {
           request.signal.throwIfAborted();
+          progress?.signal.throwIfAborted();
           throw new ProviderError(
             signal.aborted ? '模型请求超时' : '连接模型失败（网络、证书或重定向）',
             signal.aborted ? 'timeout' : 'network',
@@ -605,10 +939,20 @@ export function createProvider(
           );
         }
         httpStatus = response.status;
+        if (progress) {
+          request.signal.throwIfAborted();
+          progress.headers();
+        }
         report('model.http', { httpStatus, elapsedMs: elapsed(started) });
         if (!response.ok) {
-          await response.body?.cancel().catch(() => {});
-          throw failStatus(response.status);
+          const failure = await failedResponse(response, officialZhipuChat);
+          request.signal.throwIfAborted();
+          progress?.signal.throwIfAborted();
+          if (signal.aborted)
+            throw new ProviderError('模型请求超时', 'timeout', undefined, {
+              id: 'providerRequestTimeout',
+            });
+          throw failure;
         }
         if (
           !response.body ||
@@ -637,8 +981,14 @@ export function createProvider(
           if (visible) request.onText(visible);
         };
         try {
-          const events = stream(response.body, signal, () =>
-            report('model.first_event', { elapsedMs: elapsed(started) }),
+          const events = stream(
+            response.body,
+            signal,
+            () => {
+              progress?.firstEvent();
+              report('model.first_event', { elapsedMs: elapsed(started) });
+            },
+            progress && ((payload) => progress?.observe(payloadProgress(profile.protocol, payload))),
           );
           const result = await (profile.protocol === 'chat'
             ? parseChat(events, display, request, report, chatReasoningField)
@@ -646,22 +996,27 @@ export function createProvider(
               ? parseResponses(events, display, request, report)
               : parseMessages(events, display, request, report));
           request.signal.throwIfAborted();
+          progress?.signal.throwIfAborted();
           display('', true);
           if (key && JSON.stringify(result).includes(key))
             throw error('模型返回了受保护的凭据信息，已拒绝写入', { id: 'providerCredentialExposed' });
           report('model.finished', {
             outcome: 'ok',
+            protocol: profile.protocol,
             httpStatus,
             elapsedMs: elapsed(started),
             textLength: result.text.length,
             toolCount: result.calls.length,
+            ...progress?.metrics,
           });
           return result;
         } catch (cause) {
           request.signal.throwIfAborted();
+          if (progress && cause instanceof ProviderTerminalError) throw cause;
+          progress?.signal.throwIfAborted();
           if (signal.aborted)
             throw new ProviderError('模型流超时', 'timeout', undefined, { id: 'providerStreamTimeout' });
-          if (cause instanceof ProviderError) throw cause;
+          if (cause instanceof ProviderError || cause instanceof DiagnosticFailure) throw cause;
           if (cause instanceof ModelStreamReadError)
             throw error(
               '模型流读取失败或不符合所选协议',
@@ -676,14 +1031,40 @@ export function createProvider(
         }
       } catch (cause) {
         const reason = classified(cause, request.signal);
+        const metrics = progress?.metrics;
+        if (
+          !useLowChapterReasoning &&
+          adaptableChapterDraft &&
+          cause instanceof ProviderOutputLimit &&
+          reason === 'output_limit' &&
+          metrics &&
+          metrics.reasoningDeltas > 0 &&
+          (metrics.textDeltas === 0 ||
+            (metrics.reasoningDeltas >= minReasoningDeltasWithProse &&
+              metrics.textChars !== undefined &&
+              metrics.textChars <= maxIncompleteProseChars))
+        ) {
+          useLowChapterReasoning = true;
+          cause.proseReasoningAdapted = true;
+        }
         report('model.finished', {
           outcome: reason === 'cancelled' || reason === 'timeout' ? reason : 'failed',
           reason,
-          ...(cause instanceof ChatOutputLimit && { providerStop: 'output_limit' }),
+          protocol: profile.protocol,
+          ...(cause instanceof ProviderOutputLimit &&
+            reason === 'output_limit' && {
+              providerStop: 'output_limit',
+            }),
+          ...(cause instanceof ProviderTerminalError && { stopSource: cause.stopSource }),
+          ...(cause instanceof ProviderDeadlineError &&
+            reason === 'timeout' && { timeoutPhase: cause.timeoutPhase }),
           elapsedMs: elapsed(started),
           httpStatus,
+          ...metrics,
         });
         throw cause;
+      } finally {
+        progress?.stop();
       }
     },
   };

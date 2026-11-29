@@ -24,6 +24,14 @@ export type ReadPage<T, K extends string> = {
   pageState: 'partial' | 'complete' | 'deferred';
 } & Record<K, T[]>;
 export type BookHit = DocRef & { revision: string; range: [number, number]; preview: string };
+export type ArtifactPage = {
+  artifactId: string;
+  length: number;
+  range: [number, number];
+  text: string;
+  nextOffset: number | null;
+  pageState: 'partial' | 'complete' | 'deferred';
+};
 type Result = { value: unknown; cost: number };
 
 const estimate = (value: unknown) => tokens(JSON.stringify(value ?? null));
@@ -160,6 +168,42 @@ export function fitBookPage<T>(name: 'book_get_context' | 'book_search_text', va
   return (projectReadResult(name, { ok: true, value }, readResultBudget.single)?.value ?? value) as T;
 }
 
+function projectArtifact(page: ArtifactPage, limit: number): { value: ArtifactPage; cost: number } {
+  const cost = (text: string) => (text ? estimate(text) : 0);
+  const pageCost = cost(page.text);
+  if (pageCost <= limit) return { value: page, cost: pageCost };
+  const start = page.range[0];
+  let low = 1;
+  let high = page.text.length;
+  let width = 0;
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const size = charBoundary(page.text, mid);
+    if (cost(page.text.slice(0, size)) <= limit) {
+      width = size;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  const end = start + width;
+  const text = page.text.slice(0, width);
+  return {
+    value: {
+      ...page,
+      text,
+      range: [start, end],
+      pageState: width ? 'partial' : 'deferred',
+      nextOffset: end,
+    },
+    cost: cost(text),
+  };
+}
+
+export function fitArtifactPage(value: ArtifactPage): ArtifactPage {
+  return projectArtifact(value, readResultBudget.single).value;
+}
+
 /** Work on disposable model-facing data only. A structured reference is outside the elastic text quota. */
 export function projectReadResult(
   tool: string,
@@ -170,6 +214,8 @@ export function projectReadResult(
   if (!envelope.ok) return;
   const value = envelope.value;
   const row = objectValue(value);
+  if (tool === 'book_read_writing_artifact' && row && typeof row.text === 'string')
+    return projectArtifact(row as ArtifactPage, limit);
   if (tool === 'book_get_context' && row && typeof row.pageState === 'string') {
     if (row.document && Array.isArray(row.range))
       return projectDocument(row as DocumentPage, limit, historical);
@@ -213,6 +259,14 @@ export function projectReadResult(
 
 export function readIdentity(tool: string, value: unknown) {
   const row = objectValue(value);
+  if (
+    tool === 'book_read_writing_artifact' &&
+    typeof row?.artifactId === 'string' &&
+    typeof row.text === 'string' &&
+    row.text &&
+    Array.isArray(row.range)
+  )
+    return JSON.stringify([tool, row.artifactId, ...row.range]);
   if (tool !== 'book_get_context' || !row?.document || !Array.isArray(row.range)) return;
   const { type, id, revision, body } = row.document as ReadDocument;
   if (typeof body === 'string' && body.length) return JSON.stringify([type, id, revision, ...row.range]);

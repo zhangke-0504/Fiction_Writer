@@ -9,12 +9,20 @@ import { RunManager } from '../electron/agent/runs.js';
 import { Journal } from '../electron/journal.js';
 import { NovelTools } from '../electron/agent/novel-tools.js';
 import { runAgent } from '../electron/agent/loop.js';
-import { ProviderError } from '../electron/agent/provider.js';
-import { ScriptedProvider } from '../electron/agent/scripted.js';
+import {
+  ProviderDeadlineError,
+  ProviderError,
+  ProviderOutputLimit,
+} from '../electron/agent/provider.js';
+import { Gate, ScriptedProvider } from '../electron/agent/scripted.js';
 import { SkillCatalog } from '../electron/agent/skills.js';
 import { fileURLToPath } from 'node:url';
 import { chapterContext } from '../electron/agent/chapter-context.js';
 import { draftChapter } from '../electron/agent/draft.js';
+import { chapterCheckpoints } from '../electron/agent/chapter-checkpoint.js';
+import { BookTaskScope } from '../electron/agent/task-scope.js';
+import { inputEstimate, planModelBudget } from '../electron/agent/context-budget.js';
+import type { ModelRequest } from '../electron/agent/model.js';
 import type { Manuscript } from '../shared/contracts.js';
 const text = (value: string) => ({ role: 'assistant' as const, text: value, calls: [] });
 const call = (id: string, name: string, args: unknown) => ({
@@ -605,6 +613,100 @@ test('long chapter generation can retrieve a missed passage before showing prose
   assert.equal((await workspace.readDocument(id, earlier)).body, body);
 });
 
+for (const variant of ['saved', 'source-changed', 'auth', 'local'] as const) {
+  test(`optional whole-book readback handles an output stop without bypassing evidence (${variant})`, async (t) => {
+    const { workspace, id, runs, session } = await fixture(t);
+    const earlier = await workspace.readDocument(id, { type: 'chapter', id: 'one' });
+    assert.equal(
+      (
+        await workspace.writeDocument(id, {
+          ...earlier,
+          body: `开篇。\n\n${'甲'.repeat(60_000)}\n\n结尾。`,
+        })
+      ).error,
+      undefined,
+    );
+    const ref = { type: 'chapter', id: 'two' } as const;
+    const before = await workspace.readDocument(id, ref);
+    const trace = collectDiagnostics();
+    const source = { type: 'subject', id: 'key' } as const;
+    let drafts = 0;
+    const provider = new ScriptedProvider([
+      async ({ chapterReadback, budgetPurpose, tools, onText }) => {
+        assert.equal(!!chapterReadback, variant !== 'local');
+        assert.equal(budgetPurpose, 'readback');
+        assert.equal(tools[0].name, 'book_read_chapter');
+        onText('TRUNCATED_OPTIONAL_SELECTION');
+        if (variant === 'auth') throw new ProviderError('fixture authentication failed', 'auth');
+        if (variant === 'source-changed') {
+          const current = await workspace.readDocument(id, source);
+          assert.equal(
+            (await workspace.writeDocument(id, { ...current, body: '作者改正了钥匙的来源。' })).error,
+            undefined,
+          );
+        }
+        throw new ProviderOutputLimit('chat_length');
+      },
+      ({ history, tools, chapterReadback }) => {
+        drafts++;
+        assert.deepEqual(tools, []);
+        assert.equal(chapterReadback, undefined);
+        const wire = JSON.stringify(history);
+        assert.match(wire, /父亲留下。/);
+        assert.doesNotMatch(wire, /TRUNCATED_OPTIONAL_SELECTION|作者改正了钥匙的来源/);
+        return text('她把父亲的钥匙收进怀里。');
+      },
+    ]);
+    const prompt = '必须使用钥匙的既有设定继续写。';
+    const whole = variant !== 'local';
+    runs.start(
+      session.id,
+      prompt,
+      async (ctx) => {
+        await draftChapter(workspace, ctx, provider, 'two', 'append', prompt, {
+          whole,
+          budgetPurpose: whole ? 'long-writing' : undefined,
+        });
+      },
+      undefined,
+      trace.report,
+    );
+    await runs.wait(session.id);
+    const run = runs.get(session.id).run;
+    const saved = variant === 'saved';
+    const expectedFallback = saved || variant === 'source-changed';
+    assert.equal(run?.status, saved ? 'completed' : 'failed', run?.error);
+    assert.equal(drafts, expectedFallback ? 1 : 0);
+    assert.equal(
+      (await workspace.readDocument(id, ref)).body,
+      saved ? `${before.body}\n\n她把父亲的钥匙收进怀里。` : before.body,
+    );
+    const finished = trace.rows.find(({ event }) => event === 'chapter.readback.finished')?.fields;
+    assert.equal(finished?.outcome, expectedFallback ? 'skipped' : 'failed');
+    assert.equal(finished?.reason, variant === 'auth' ? 'auth' : 'output_limit');
+    assert.equal(finished?.requested, 0);
+    assert.ok(!trace.rows.some(({ event }) => event === 'chapter.readback.item'));
+    if (expectedFallback)
+      assert.ok(
+        trace.rows.some(
+          ({ event, fields }) =>
+            event === 'writing.context.source' && fields.group === 'subject' && fields.required === true,
+        ),
+      );
+    if (variant === 'source-changed')
+      assert.equal(
+        trace.rows.find(({ event }) => event === 'chapter.generation.finished')?.fields.reason,
+        'conflict',
+      );
+    assert.equal(
+      trace.rows.filter(({ event }) => event === 'workspace.document.committed').length,
+      saved ? 1 : 0,
+    );
+    assert.doesNotMatch(JSON.stringify(trace.rows), /TRUNCATED_OPTIONAL_SELECTION/);
+    assert.deepEqual(trace.rejected, []);
+  });
+}
+
 test('writing based on a reread passage rejects a later change to that source', async (t) => {
   const { workspace, id, runs, session, skills, catalog } = await fixture(t);
   const original = await workspace.readDocument(id, { type: 'chapter', id: 'one' });
@@ -705,4 +807,553 @@ test('stopping a direct chapter draft clears its preview and records no commit',
     ),
   );
   assert.doesNotMatch(JSON.stringify(trace.rows), /仅临时预览/);
+});
+
+const chapterTwo = { type: 'chapter', id: 'two' } as const;
+const plannedBeats = ({ tools }: ModelRequest) => {
+  assert.deepEqual(
+    tools.map(({ name }) => name),
+    ['submit_chapter_beats'],
+  );
+  return call('scene-plan', 'submit_chapter_beats', {
+    first: '她观察门外。',
+    second: '她在潮水前离开。',
+  });
+};
+const reachesLimit = ({ onText }: ModelRequest) => {
+  onText('不得保存的截断结果');
+  throw new ProviderOutputLimit('messages_max_tokens');
+};
+
+for (const variant of ['saved', 'still-limited', 'source-changed'] as const) {
+  test(`a minimum whole-book unit retries once after real reasoning adaptation (${variant})`, async (t) => {
+    const { workspace, id, runs, session } = await fixture(t);
+    const before = await workspace.readDocument(id, chapterTwo);
+    const trace = collectDiagnostics();
+    const firstFragment = '她握着钥匙走进门内。';
+    const finalFragment = '门后的灯照见了潮痕。';
+    const minimumRequests: ModelRequest[] = [];
+    const adaptedStop = () => {
+      const limit = new ProviderOutputLimit('chat_length');
+      limit.proseReasoningAdapted = true;
+      return limit;
+    };
+    const model = new ScriptedProvider([
+      reachesLimit,
+      plannedBeats,
+      () => text(firstFragment),
+      async (request) => {
+        minimumRequests.push(request);
+        assert.match(request.system, /约 120 字/);
+        assert.ok(request.system.includes(firstFragment));
+        request.onText('TRUNCATED_REASONING_ADAPTATION');
+        if (variant === 'source-changed') {
+          const precedent = await workspace.readDocument(id, { type: 'chapter', id: 'one' });
+          const result = await workspace.writeDocument(id, { ...precedent, body: '前章刚改了。' });
+          assert.equal(result.error, undefined);
+        }
+        throw adaptedStop();
+      },
+      (request) => {
+        minimumRequests.push(request);
+        if (variant === 'still-limited') throw adaptedStop();
+        return text(finalFragment);
+      },
+    ]);
+    const prompt = '用 240 字续写第二章';
+    runs.start(
+      session.id,
+      prompt,
+      async (ctx) => {
+        await draftChapter(workspace, ctx, model, 'two', 'append', prompt, {
+          whole: true,
+          budgetPurpose: 'long-writing',
+          retryIncomplete: true,
+        });
+      },
+      undefined,
+      trace.report,
+    );
+    await runs.wait(session.id);
+    const run = runs.get(session.id).run;
+    const saved = variant === 'saved';
+    assert.equal(run?.status, saved ? 'completed' : 'failed', run?.error);
+    assert.equal(minimumRequests.length, variant === 'source-changed' ? 1 : 2);
+    assert.equal(
+      (await workspace.readDocument(id, chapterTwo)).body,
+      saved ? [before.body, firstFragment, finalFragment].join('\n\n') : before.body,
+    );
+    if (minimumRequests.length > 1) {
+      const [origin, retry] = minimumRequests;
+      assert.notEqual(origin.spanId, retry.spanId);
+      assert.equal(origin.system, retry.system);
+      assert.deepEqual(origin.history, retry.history);
+      assert.equal(origin.outputTarget, retry.outputTarget);
+      assert.doesNotMatch(JSON.stringify(retry.history), /TRUNCATED_REASONING_ADAPTATION/);
+      const recovery = trace.rows.find(
+        ({ event, fields }) => event === 'model.output_limit_recovery' && fields.spanId === retry.spanId,
+      );
+      assert.equal(recovery?.fields.recovery, 'dispatched');
+      assert.equal(recovery?.fields.originalSpanId, origin.spanId);
+    }
+    if (!saved) {
+      const checkpoint = await chapterCheckpoints(
+        runs.directory,
+        session.id,
+        id,
+        new AbortController().signal,
+      ).load('two', 'append');
+      assert.deepEqual(
+        checkpoint?.fragments.map(({ text }) => text),
+        [firstFragment],
+      );
+      assert.equal(
+        trace.rows.find(({ event }) => event === 'chapter.generation.finished')?.fields.reason,
+        variant === 'still-limited' ? 'output_limit' : 'conflict',
+      );
+    }
+    assert.equal(
+      trace.rows.filter(({ event }) => event === 'workspace.document.committed').length,
+      saved ? 1 : 0,
+    );
+    assert.deepEqual(trace.rejected, []);
+  });
+}
+
+test('a whole-book draft splits twice after provider deadlines and commits the chapter once', async (t) => {
+  const { workspace, id, runs, session } = await fixture(t);
+  const chapter = await workspace.readDocument(id, chapterTwo);
+  assert.equal((await workspace.writeDocument(id, { ...chapter, body: '' })).error, undefined);
+  const trace = collectDiagnostics();
+  const fragmentText = ['她抬着灯，走到沙地上。', '沙地上有一串旧脚印。', '脚印通往潮线。'];
+  const requests: ModelRequest[] = [];
+  const timedOut = (phase: 'total' | 'idle') => (request: ModelRequest) => {
+    requests.push(request);
+    request.onText('TIMED_OUT_PROVISIONAL_TEXT');
+    throw new ProviderDeadlineError(phase);
+  };
+  const prose = (segment: number) => (request: ModelRequest) => {
+    requests.push(request);
+    assert.ok(!request.system.includes('TIMED_OUT_PROVISIONAL_TEXT'));
+    if (segment) assert.ok(request.system.includes(fragmentText[segment - 1]));
+    return text(fragmentText[segment]);
+  };
+  const model = Object.assign(
+    new ScriptedProvider([
+      timedOut('total'),
+      plannedBeats,
+      prose(0),
+      timedOut('idle'),
+      plannedBeats,
+      prose(1),
+      prose(2),
+    ]),
+    { capabilities: { contextWindow: 100_000, maxOutputTokens: 65_536, source: 'provider' as const } },
+  );
+  const prompt = '用约 1600 字写第二章';
+  runs.start(
+    session.id,
+    prompt,
+    async (ctx) => {
+      await draftChapter(workspace, ctx, model, 'two', 'draft', prompt, {
+        whole: true,
+        budgetPurpose: 'long-writing',
+        retryIncomplete: true,
+      });
+    },
+    undefined,
+    trace.report,
+  );
+  await runs.wait(session.id);
+  assert.equal(runs.get(session.id).run?.status, 'completed', runs.get(session.id).run?.error);
+  assert.equal((await workspace.readDocument(id, chapterTwo)).body, fragmentText.join('\n\n'));
+  assert.equal(requests.length, 5);
+  assert.ok(
+    requests.every(
+      ({ chapterDraftStream, budgetPurpose }) => chapterDraftStream && budgetPurpose === 'long-writing',
+    ),
+  );
+  assert.equal(requests[0].outputTarget, undefined);
+  assert.ok(requests[1].outputTarget && requests[1].outputTarget < 65_536);
+  assert.ok(requests[3].outputTarget && requests[3].outputTarget < requests[1].outputTarget);
+  const recovery = trace.rows.filter(({ event }) => event === 'chapter.timeout_recovery');
+  assert.deepEqual(
+    recovery.map(({ fields }) => [fields.recovery, fields.reason, fields.timeoutPhase]),
+    [
+      ['split', 'timeout', 'total'],
+      ['dispatched', 'timeout', 'total'],
+      ['split', 'timeout', 'idle'],
+      ['dispatched', 'timeout', 'idle'],
+    ],
+  );
+  assert.equal(recovery[1].fields.originalSpanId, requests[0].spanId);
+  assert.equal(recovery[1].fields.spanId, requests[1].spanId);
+  assert.equal(recovery[3].fields.originalSpanId, requests[2].spanId);
+  assert.equal(recovery[3].fields.spanId, requests[3].spanId);
+  assert.equal(trace.rows.filter(({ event }) => event === 'workspace.document.committed').length, 1);
+  assert.ok(!trace.rows.some(({ event }) => event === 'model.output_limit_recovery'));
+  assert.doesNotMatch(JSON.stringify(trace.rows), /TIMED_OUT_PROVISIONAL_TEXT/);
+  assert.deepEqual(trace.rejected, []);
+});
+
+for (const kind of ['headers', 'local', 'minimum', 'before-dispatch', 'changed-source'] as const) {
+  test(`a draft keeps ${kind} timeout terminal without replaying the same unit`, async (t) => {
+    const { workspace, id, runs, session } = await fixture(t);
+    const original = await workspace.readDocument(id, chapterTwo);
+    const trace = collectDiagnostics();
+    let requests = 0;
+    const attempt = async ({ chapterDraftStream }: ModelRequest) => {
+      requests++;
+      assert.equal(!!chapterDraftStream, kind !== 'local');
+      if (kind === 'changed-source') {
+        const previous = await workspace.readDocument(id, { type: 'chapter', id: 'one' });
+        const save = await workspace.writeDocument(id, { ...previous, body: '前章刚改了。' });
+        assert.equal(save.error, undefined);
+      }
+      throw new ProviderDeadlineError(kind === 'headers' ? 'headers' : 'idle');
+    };
+    const model =
+      kind === 'before-dispatch'
+        ? { effort: 'high' as const, turn: attempt }
+        : new ScriptedProvider([attempt]);
+    const prompt = `为第二章续写 ${kind === 'minimum' ? 120 : 1600} 字`;
+    runs.start(
+      session.id,
+      prompt,
+      async (ctx) => {
+        await draftChapter(workspace, ctx, model, 'two', 'append', prompt, {
+          whole: kind !== 'local',
+          budgetPurpose: kind === 'local' ? undefined : 'long-writing',
+          retryIncomplete: true,
+        });
+      },
+      undefined,
+      trace.report,
+    );
+    await runs.wait(session.id);
+    assert.equal(runs.get(session.id).run?.status, 'failed');
+    assert.deepEqual(await workspace.readDocument(id, chapterTwo), original);
+    const finished = trace.rows.find(({ event }) => event === 'chapter.generation.finished');
+    assert.equal(finished?.fields.reason, kind === 'changed-source' ? 'conflict' : 'timeout');
+    assert.deepEqual(
+      trace.rows
+        .filter(({ event }) => event === 'chapter.timeout_recovery')
+        .map(({ fields }) => fields.recovery),
+      kind === 'minimum' ? ['blocked'] : [],
+    );
+    assert.equal(requests, 1);
+    assert.ok(!trace.rows.some(({ event }) => event === 'workspace.document.committed'));
+  });
+}
+
+for (const mode of ['draft', 'append', 'replace'] as const) {
+  test(`a ${mode} divides repeated provider stops and publishes one ordered chapter`, async (t) => {
+    const { workspace, id, runs, session } = await fixture(t);
+    if (mode === 'draft') {
+      const chapter = await workspace.readDocument(id, chapterTwo);
+      assert.equal((await workspace.writeDocument(id, { ...chapter, body: '' })).error, undefined);
+    }
+    const prior = await workspace.readDocument(id, chapterTwo);
+    const accepted = ['她在门缝里看见一点蓝。', '潮声越过空屋。', '她朝海岬走去。'];
+    const trace = collectDiagnostics();
+    const seen: string[] = [];
+    const prose = accepted.map((line, i) => (request: ModelRequest) => {
+      assert.equal(request.budgetPurpose, 'chapter-writing');
+      assert.match(request.system, /本次只写同一章的一个连续情节段/);
+      if (i) assert.match(request.system, new RegExp(accepted[i - 1]));
+      assert.doesNotMatch(JSON.stringify(request.history), /不得保存的截断结果/);
+      seen.push(line);
+      return text(line);
+    });
+    const model = new ScriptedProvider([
+      (request) => {
+        assert.equal(request.budgetPurpose, 'chapter-writing');
+        assert.doesNotMatch(request.system, /本次只写同一章的一个连续情节段/);
+        assert.ok(
+          inputEstimate(request.system, request.history, request.tools) <=
+            planModelBudget(model, request.budgetPurpose, request.outputTarget).inputTokens,
+        );
+        return reachesLimit(request);
+      },
+      plannedBeats,
+      reachesLimit,
+      plannedBeats,
+      ...prose,
+    ]);
+    runs.start(
+      session.id,
+      '用约 1600 字写第二章',
+      async (ctx) => {
+        await draftChapter(workspace, ctx, model, 'two', mode, '用约 1600 字写第二章');
+      },
+      undefined,
+      trace.report,
+    );
+    await runs.wait(session.id);
+    assert.equal(runs.get(session.id).run?.status, 'completed', runs.get(session.id).run?.error);
+    assert.deepEqual(seen, accepted);
+    const saved = await workspace.readDocument(id, chapterTwo);
+    assert.equal(saved.body, [...(mode === 'append' ? [prior.body] : []), ...accepted].join('\n\n'));
+    assert.equal(trace.rows.filter(({ event }) => event === 'workspace.document.committed').length, 1);
+    assert.equal(
+      trace.rows.filter(
+        ({ event, fields }) =>
+          event === 'model.output_limit_recovery' && fields.recovery === 'dispatched',
+      ).length,
+      2,
+    );
+    assert.equal(
+      await chapterCheckpoints(runs.directory, session.id, id, new AbortController().signal).load(
+        'two',
+        mode,
+      ),
+      undefined,
+    );
+    assert.doesNotMatch(JSON.stringify(trace.rows), /不得保存的截断结果|潮声越过空屋/);
+  });
+}
+
+test('a stopped append resumes its exact local scope after restart using the saved fragment', async (t) => {
+  const { workspace, id, root, runs, session, catalog } = await fixture(t);
+  const before = await workspace.readDocument(id, chapterTwo);
+  let nextStarted!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    nextStarted = resolve;
+  });
+  const gate = new Gate();
+  const model = new ScriptedProvider([
+    reachesLimit,
+    plannedBeats,
+    () => text('她握紧蓝玻璃。'),
+    async ({ signal, onText }) => {
+      onText('迟到的临时内容');
+      nextStarted();
+      await gate.wait(signal);
+      return text('还未完成。');
+    },
+  ]);
+  runs.start(session.id, '用约 1600 字续写第二章，只从她的视角写', async (ctx) => {
+    await draftChapter(workspace, ctx, model, 'two', 'append', '用约 1600 字续写第二章，只从她的视角写');
+  });
+  await pending;
+  await runs.stop(session.id);
+  assert.equal(runs.get(session.id).run?.status, 'cancelled');
+  assert.deepEqual(await workspace.readDocument(id, chapterTwo), before);
+  const restarted = new RunManager(join(root, 'state'), new Journal(() => {}));
+  await restarted.init();
+  assert.equal(restarted.get(session.id).run?.status, 'cancelled');
+  assert.deepEqual(await workspace.readDocument(id, chapterTwo), before);
+  const persistence = chapterCheckpoints(
+    restarted.directory,
+    session.id,
+    id,
+    new AbortController().signal,
+  );
+  const checkpoint = await persistence.load('two', 'append');
+  assert.deepEqual(
+    checkpoint?.fragments.map(({ text }) => text),
+    ['她握紧蓝玻璃。'],
+  );
+  const trace = collectDiagnostics();
+  const resume = new ScriptedProvider([
+    ({ history, tools }) => {
+      assert.equal(tools[0].name, 'check_book_scope');
+      assert.match(JSON.stringify(history), /只从她的视角写/);
+      return call('resume-check', 'check_book_scope', { allowed: true });
+    },
+    ({ system, history }) => {
+      assert.match(system, /她握紧蓝玻璃/);
+      assert.match(JSON.stringify(history), /只从她的视角写/);
+      assert.doesNotMatch(system, /迟到的临时内容/);
+      return text('她听着潮声从门前退远。');
+    },
+  ]);
+  const author = '接着写完';
+  restarted.start(
+    session.id,
+    author,
+    async (ctx) => {
+      const scope = new BookTaskScope(ctx, author, resume);
+      await scope
+        .tool(async () => (await workspace.readAll(id)).documents)
+        .execute(
+          {
+            items: [{ operation: 'chapter.append', id: 'two', purpose: author, resumeCheckpoint: true }],
+          },
+          ctx,
+        );
+      const book = new NovelTools(workspace, id, resume, catalog, { scope, authorPrompt: author });
+      const draft = book.tools().find(({ name }) => name === 'book_generate_chapter')!;
+      await draft.execute({ chapterId: 'two', mode: 'append' }, ctx);
+      await book.assertFinished(ctx);
+    },
+    undefined,
+    trace.report,
+  );
+  await restarted.wait(session.id);
+  assert.equal(restarted.get(session.id).run?.status, 'completed', restarted.get(session.id).run?.error);
+  assert.equal(
+    (await workspace.readDocument(id, chapterTwo)).body,
+    before.body + '\n\n她握紧蓝玻璃。\n\n她听着潮声从门前退远。',
+  );
+  assert.equal(
+    trace.rows.filter(
+      ({ event, fields }) => event === 'writing.task_resume' && fields.outcome === 'reused',
+    ).length,
+    1,
+  );
+  assert.equal(await persistence.load('two', 'append'), undefined);
+});
+
+test('an already committed append is reconciled from a prepared checkpoint without a second write', async (t) => {
+  const { workspace, id, runs, root, session, catalog } = await fixture(t);
+  const first = new ScriptedProvider([() => text('她在门后放下灯。')]);
+  const initial = runs.start(session.id, '续写第二章', async (ctx) => {
+    await draftChapter(workspace, ctx, first, 'two', 'append', '续写第二章');
+    throw new Error('Simulated interrupt before the completed Run or tool receipt is saved');
+  });
+  await runs.wait(session.id);
+  assert.equal(runs.get(session.id).run?.status, 'failed');
+  const written = await workspace.readDocument(id, chapterTwo);
+  const resumed = new RunManager(join(root, 'state'), new Journal(() => {}));
+  await resumed.init();
+  const trace = collectDiagnostics();
+  const author = '接着写完第二章';
+  const model = new ScriptedProvider([
+    () => call('resume-check', 'check_book_scope', { allowed: true }),
+  ]);
+  resumed.start(
+    session.id,
+    author,
+    async (ctx) => {
+      const scope = new BookTaskScope(ctx, author, model);
+      await scope
+        .tool(async () => (await workspace.readAll(id)).documents)
+        .execute(
+          {
+            items: [{ operation: 'chapter.append', id: 'two', purpose: author, resumeCheckpoint: true }],
+          },
+          ctx,
+        );
+      const book = new NovelTools(workspace, id, model, catalog, { scope, authorPrompt: author });
+      const result = await book
+        .tools()
+        .find(({ name }) => name === 'book_generate_chapter')!
+        .execute({ chapterId: 'two', mode: 'append' }, ctx);
+      assert.deepEqual(result, { chapterId: 'two', revision: written.revision, reused: true });
+      const progress = scope.summarize((await workspace.readAll(id)).documents);
+      assert.deepEqual(progress, { total: 1, done: 1, remaining: [], noWrite: true });
+      await book.assertFinished(ctx);
+    },
+    undefined,
+    trace.report,
+  );
+  await resumed.wait(session.id);
+  assert.equal(resumed.get(session.id).run?.status, 'completed', resumed.get(session.id).run?.error);
+  assert.deepEqual(await workspace.readDocument(id, chapterTwo), written);
+  assert.ok(
+    trace.rows.some(
+      ({ event, fields }) => event === 'writing.checkpoint' && fields.action === 'satisfied',
+    ),
+  );
+  const recovered = trace.rows.find(({ event }) => event === 'writing.task_resume');
+  assert.equal(recovered?.fields.priorRunId, initial.runId);
+  assert.ok(trace.rows.every(({ event }) => event !== 'workspace.document.committed'));
+});
+
+test('a minimum chapter unit that still hits the limit remains pending without retrying it', async (t) => {
+  const { workspace, id, runs, session } = await fixture(t);
+  const before = await workspace.readDocument(id, chapterTwo);
+  const trace = collectDiagnostics();
+  const model = new ScriptedProvider([reachesLimit]);
+  runs.start(
+    session.id,
+    '用 120 字续写第二章',
+    async (ctx) => {
+      await draftChapter(workspace, ctx, model, 'two', 'append', '用 120 字续写第二章', {
+        retryIncomplete: true,
+      });
+    },
+    undefined,
+    trace.report,
+  );
+  await runs.wait(session.id);
+  const run = runs.get(session.id).run;
+  assert.equal(run?.status, 'failed');
+  assert.match(run?.error ?? '', /最小可写段仍触及模型输出上限/);
+  assert.equal(run?.preview, undefined);
+  assert.deepEqual(await workspace.readDocument(id, chapterTwo), before);
+  const saved = await chapterCheckpoints(
+    runs.directory,
+    session.id,
+    id,
+    new AbortController().signal,
+  ).load('two', 'append');
+  assert.equal(saved?.fragments.length, 0);
+  assert.equal(saved?.pending[0].length, 120);
+  assert.equal(trace.rows.filter(({ event }) => event === 'chapter.retry').length, 0);
+});
+
+test('a changed source invalidates staged prose and resume regenerates from the current revision', async (t) => {
+  const { workspace, id, runs, session } = await fixture(t);
+  const prior = { type: 'chapter', id: 'one' } as const;
+  const before = await workspace.readDocument(id, chapterTwo);
+  const original = new ScriptedProvider([
+    reachesLimit,
+    plannedBeats,
+    () => text('依据旧版的第一段。'),
+    async () => {
+      const doc = await workspace.readDocument(id, prior);
+      const save = await workspace.writeDocument(id, { ...doc, body: '前章的新修订已写出红灯。' });
+      assert.equal(save.error, undefined);
+      return text('依据旧版的第二段。');
+    },
+  ]);
+  runs.start(session.id, '续写第二章并承接前章的灯', async (ctx) => {
+    await draftChapter(workspace, ctx, original, 'two', 'append', '续写第二章并承接前章的灯');
+  });
+  await runs.wait(session.id);
+  assert.equal(runs.get(session.id).run?.status, 'failed');
+  assert.deepEqual(await workspace.readDocument(id, chapterTwo), before);
+  const checkpoint = await chapterCheckpoints(
+    runs.directory,
+    session.id,
+    id,
+    new AbortController().signal,
+  ).load('two', 'append');
+  assert.equal(checkpoint?.fragments.length, 2);
+  const trace = collectDiagnostics();
+  const current = new ScriptedProvider([
+    ({ history, system }) => {
+      assert.match(JSON.stringify(history), /前章的新修订已写出红灯/);
+      assert.doesNotMatch(system, /依据旧版的第一段/);
+      return text('她认出那是一盏红灯。');
+    },
+    ({ system }) => {
+      assert.match(system, /她认出那是一盏红灯/);
+      return text('她顺着红光走了过去。');
+    },
+  ]);
+  runs.start(
+    session.id,
+    '按最新稿件接着写',
+    async (ctx) => {
+      await draftChapter(workspace, ctx, current, 'two', 'append', '按最新稿件接着写', {
+        resumeCheckpoint: checkpoint?.id,
+      });
+    },
+    undefined,
+    trace.report,
+  );
+  await runs.wait(session.id);
+  assert.equal(runs.get(session.id).run?.status, 'completed', runs.get(session.id).run?.error);
+  assert.equal(
+    (await workspace.readDocument(id, chapterTwo)).body,
+    before.body + '\n\n她认出那是一盏红灯。\n\n她顺着红光走了过去。',
+  );
+  assert.ok(
+    trace.rows.some(
+      ({ event, fields }) => event === 'writing.task_resume' && fields.outcome === 'invalidated',
+    ),
+  );
 });

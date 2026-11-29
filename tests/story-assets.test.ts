@@ -15,7 +15,7 @@ import { Gate } from '../electron/agent/scripted.js';
 import type { Script } from '../electron/agent/scripted.js';
 import type { AssistantTurn } from '../electron/agent/model.js';
 import { captureWritingRequests, isolatedRequest } from './writing-request-fixture.js';
-import { ProviderError } from '../electron/agent/provider.js';
+import { ProviderOutputLimit } from '../electron/agent/provider.js';
 
 const send = (name: string, args: unknown): AssistantTurn => ({
   role: 'assistant',
@@ -383,7 +383,7 @@ test('normalizes an unambiguous generated heading but rejects a setup that only 
   await assert.rejects(f.workspace.readDocument(f.id, { type: 'clue', id: 'bell-riddle' }));
 });
 
-test('a length-limited asset batch suggests a smaller batch rather than repeating or saving', async (t) => {
+test('an explicit output limit splits independent assets and saves each result once', async (t) => {
   const f = await fixture(t);
   const op = f.start('新增人物阿树和阿石', [
     () =>
@@ -396,17 +396,74 @@ test('a length-limited asset batch suggests a smaller batch rather than repeatin
         ],
       }),
     () => {
-      throw new ProviderError('中断', 'protocol', 'output_limit');
+      throw new ProviderOutputLimit();
     },
     ({ history }) => {
-      assert.match(JSON.stringify(history.at(-1)), /"suggestedBatchSize":1/);
+      assert.match(JSON.stringify(history), /targetId.*tree/s);
+      assert.doesNotMatch(JSON.stringify(history), /targetId.*stone/s);
+      return propose('tree', '## 稳定设定\n阿树曾在渡口修船。');
+    },
+    ({ history }) => {
+      assert.match(JSON.stringify(history), /targetId.*stone/s);
+      assert.doesNotMatch(JSON.stringify(history), /targetId.*tree/s);
+      return propose('stone', '## 稳定设定\n阿石负责保管失物。');
+    },
+    ({ history }) => {
+      assert.match(JSON.stringify(history.at(-1)), /"ok":true.*tree.*revision.*stone.*revision/s);
       return finish();
     },
   ]);
   const outcome = await op.wait();
   assert.equal(outcome.run?.status, 'completed', outcome.run?.error);
-  assert.equal(op.requests.filter(({ lane }) => lane === 'asset').length, 1);
+  assert.equal(op.requests.filter(({ lane }) => lane === 'asset').length, 3);
+  assert.match((await f.workspace.readDocument(f.id, { type: 'subject', id: 'tree' })).body, /修船/);
+  assert.match(
+    (await f.workspace.readDocument(f.id, { type: 'subject', id: 'stone' })).body,
+    /保管失物/,
+  );
+});
+
+test('an indivisible asset limit leaves the other completed asset saved', async (t) => {
+  const f = await fixture(t);
+  const stop = () => {
+    throw new ProviderOutputLimit('responses_max_output_tokens');
+  };
+  const op = f.start('新增人物阿树和阿石', [
+    () =>
+      send('book_generate_assets', {
+        kind: 'subject',
+        action: 'create',
+        targets: [
+          { id: 'tree', fields: { name: '阿树', kind: 'character' } },
+          { id: 'stone', fields: { name: '阿石', kind: 'character' } },
+        ],
+      }),
+    stop,
+    stop,
+    (request) => {
+      assert.match(request.system, /紧凑说明/u);
+      return stop();
+    },
+    () => propose('stone', '## 稳定设定\n阿石负责保管失物。'),
+    ({ history }) => {
+      const result = history.at(-1);
+      assert.equal(result?.role, 'tool');
+      assert.equal(result.result.reason, 'output_limit');
+      assert.deepEqual(result.result.value, {
+        committed: [{ type: 'subject', id: 'stone' }],
+        refs: [{ type: 'subject', id: 'tree' }],
+        suggestedBatchSize: 1,
+      });
+      return finish();
+    },
+  ]);
+  const outcome = await op.wait();
+  assert.equal(outcome.run?.status, 'completed', outcome.run?.error);
   await assert.rejects(f.workspace.readDocument(f.id, { type: 'subject', id: 'tree' }));
+  assert.match(
+    (await f.workspace.readDocument(f.id, { type: 'subject', id: 'stone' })).body,
+    /保管失物/,
+  );
 });
 
 test('a new mid-story actor must connect to the requested number of distinct existing subjects', async (t) => {
