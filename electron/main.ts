@@ -250,6 +250,10 @@ function createWindow() {
     // Every window starts hidden; showWhenReady reveals it once its first frame and theme are ready.
     show: false,
     autoHideMenuBar: true,
+    icon:
+      process.platform === 'win32'
+        ? join(app.getAppPath(), 'electron', 'assets', 'fiction-writer.ico')
+        : undefined,
     backgroundColor: material.backgroundColor,
     ...(customTitleBar && {
       titleBarStyle: 'hidden' as const,
