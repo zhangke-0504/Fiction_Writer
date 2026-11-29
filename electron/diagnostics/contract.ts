@@ -147,7 +147,16 @@ const reason = one(
   'user',
   'unknown',
 );
-const lane = one('agent', 'asset', 'draft', 'readback', 'probe', 'compaction', 'task');
+const lane = one(
+  'agent',
+  'asset',
+  'draft',
+  'readback',
+  'probe',
+  'compaction',
+  'task',
+  'inline-completion',
+);
 const taskStatus = one('running', 'completed', 'partial', 'failed', 'timed_out', 'cancelled');
 const tool = one(
   'list_files',
@@ -425,7 +434,7 @@ const diag = new Map<string, Definition>(
       toolCount: count,
     }),
     'model.budget_dispatched': worker({
-      purpose: one('standard', 'long-writing', 'probe', 'compaction', 'readback'),
+      purpose: one('standard', 'long-writing', 'probe', 'compaction', 'readback', 'inline-completion'),
       budgetBasis: one('first-whole-skill', 'active-whole-skill'),
       capabilitySource: one('provider', 'provider-fallback', 'generic-fallback'),
       contextWindow: sequence,

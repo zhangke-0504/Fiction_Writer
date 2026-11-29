@@ -17,6 +17,7 @@ import type {
   WriteReport,
 } from '../shared/contracts.js';
 import type { DiagnosticFeedback, FeedbackMessage } from '../shared/feedback.js';
+import type { EditReviewRun } from '../shared/edit-review.js';
 import { feedbackOf } from './feedback.js';
 import {
   chapterPlacementFingerprint,
@@ -36,14 +37,47 @@ import {
 } from './documents.js';
 export { WorkspaceError } from './documents.js';
 export type Guard = DocRef & { revision: string };
+export type EditReviewOrigin = EditReviewRun & { callId: string };
+export type ReviewReferenceField = 'beatIds' | 'setupBeatId' | 'payoffBeatId';
+export type ReviewBaseline =
+  Manuscript | (Omit<Manuscript, 'body' | 'revision'> & { body: ''; revision: null });
+export interface ReviewCommitFile {
+  before: ReviewBaseline;
+  after: Manuscript;
+  beforeIdentity?: string;
+  fields: ReviewReferenceField[];
+}
+export interface ReviewCommit {
+  origin: EditReviewOrigin;
+  changeId: string;
+  files: ReviewCommitFile[];
+  coupled: boolean;
+}
+interface ReviewRecorder {
+  prepare(commit: ReviewCommit): Promise<void>;
+  confirm(commit: ReviewCommit, document: DocRef, identity?: string): Promise<void>;
+  finish(commit: ReviewCommit, committed: DocRef[]): Promise<void>;
+  interrupt(bookId: string, documents: DocRef[]): void;
+}
+interface WorkspaceWriteOptions {
+  origin?: EditReviewOrigin;
+  coupled?: boolean;
+  reviewUndo?: boolean;
+  onCommitted?: (document: DocRef) => Promise<void>;
+}
 interface WorkspaceOptions {
   libraryRoot: string;
   onChange?: (bookId: string, docs: DocRef[], changeId: string) => number | void;
   beforeReplace?: (path: string) => void | Promise<void>;
+  review?: ReviewRecorder;
 }
 const itemTypes = Object.keys(itemFolders) as (keyof typeof itemFolders)[];
 const absent = (error: unknown) => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
 const refOf = ({ type, id }: DocRef): DocRef => ({ type, id });
+async function fileIdentity(path: string) {
+  const file = await fs.lstat(path, { bigint: true }).catch(() => undefined);
+  if (file?.isFile()) return `${file.dev}:${file.ino}:${file.mtimeNs}:${file.ctimeNs}`;
+}
 const compare = (a: DocSummary, b: DocSummary) =>
   a.type === 'chapter' && b.type === 'chapter'
     ? a.fields.order! - b.fields.order! || a.id.localeCompare(b.id)
@@ -423,12 +457,18 @@ export class WorkspaceService {
       throw e;
     }
   }
-  private async replace(path: string, text: string, signal?: AbortSignal) {
+  private async replace(
+    path: string,
+    text: string,
+    signal?: AbortSignal,
+    checkRevision?: () => Promise<void>,
+  ) {
     const temp = join(dirname(path), `.${randomUUID()}.tmp`);
     try {
       await fs.writeFile(temp, text, { encoding: 'utf8', flag: 'wx', signal });
       signal?.throwIfAborted();
       await this.options.beforeReplace?.(path);
+      await checkRevision?.();
       signal?.throwIfAborted();
       await fs.rename(temp, path);
     } finally {
@@ -443,9 +483,19 @@ export class WorkspaceService {
     diagnostic = noDiagnostic,
     bindNewClues = false,
     expectedChapterPlacement?: string,
+    options?: WorkspaceWriteOptions,
   ): Promise<WriteReport> {
     return this.enqueue(bookId, () =>
-      this.commit(bookId, changes, signal, guards, diagnostic, bindNewClues, expectedChapterPlacement),
+      this.commit(
+        bookId,
+        changes,
+        signal,
+        guards,
+        diagnostic,
+        bindNewClues,
+        expectedChapterPlacement,
+        options,
+      ),
     );
   }
   private async commit(
@@ -456,10 +506,12 @@ export class WorkspaceService {
     diagnostic: ReportDiagnostic,
     bindNewClues: boolean,
     expectedChapterPlacement?: string,
+    options?: WorkspaceWriteOptions,
   ): Promise<WriteReport> {
     let pending = changes.map(refOf);
     let invalidReferences: InvalidReference[] | undefined;
     const committed: DocRef[] = [];
+    const changedDocuments: DocRef[] = [];
     if (!changes.length) return { committed, pending };
     const operation = beginCommit(
       bookId,
@@ -469,6 +521,7 @@ export class WorkspaceService {
     );
     let preconditionsPassed = false;
     let failure: string | undefined;
+    let review: ReviewCommit | undefined;
     const matchesRevision = async (
       root: string,
       ref: DocRef,
@@ -556,10 +609,25 @@ export class WorkspaceService {
       if (planned.has('outline/outline') && new Set(nextBeats).size !== nextBeats.length)
         throw new WorkspaceError('大纲里存在重复的情节点 ID', undefined, { id: 'writeDuplicateBeats' });
       const removedBeats = new Set(priorBeats.filter((id) => !nextBeats.includes(id)));
+      const addedBeats = new Set(nextBeats.filter((id) => !priorBeats.includes(id)));
+      const referenceFields = new Map<string, ReviewReferenceField[]>();
       if (removed.size || removedBeats.size)
         for (const [key, doc] of projected) {
           const cleanup = unlinkRemoved(doc, removed, removedBeats);
           if (cleanup.changed) {
+            if (options?.reviewUndo)
+              throw new WorkspaceError('撤回会修改审阅范围外的关联。', 'invalid_references', {
+                id: 'documentInvalidReferences',
+                params: { document: key, references: [...removedBeats] },
+              });
+            if (options?.origin && removedBeats.size) {
+              const fields = (['beatIds', 'setupBeatId', 'payoffBeatId'] as const).filter(
+                (field) =>
+                  JSON.stringify(doc.fields[field]) !== JSON.stringify(cleanup.fields[field]) &&
+                  JSON.stringify(original.get(key)?.fields[field]) === JSON.stringify(doc.fields[field]),
+              );
+              if (fields.length) referenceFields.set(key, fields);
+            }
             const ref = refOf(doc),
               text = renderDocument(ref, cleanup.fields, cleanup.body);
             projected.set(key, parseDocument(ref, Buffer.from(text)));
@@ -569,6 +637,22 @@ export class WorkspaceService {
               text,
             });
           }
+        }
+      if (options?.origin && addedBeats.size)
+        for (const [key, doc] of projected) {
+          const before = original.get(key);
+          if (!before || !planned.has(key)) continue;
+          const fields = (['beatIds', 'setupBeatId', 'payoffBeatId'] as const).filter((field) => {
+            const value = doc.fields[field];
+            return (
+              JSON.stringify(value) !== JSON.stringify(before.fields[field]) &&
+              (typeof value === 'string'
+                ? addedBeats.has(value)
+                : value?.some((id) => addedBeats.has(id)))
+            );
+          });
+          if (fields.length)
+            referenceFields.set(key, [...new Set([...(referenceFields.get(key) ?? []), ...fields])]);
         }
       const ordered = [...planned.values()].sort(
         (a, b) => Number(a.text === undefined) - Number(b.text === undefined),
@@ -611,6 +695,54 @@ export class WorkspaceService {
               { id: 'documentClueNeedsChapters', params: { document: docKey(item.ref) } },
             );
         }
+      if (this.options.review && options?.origin?.bookId === bookId) {
+        const requested = new Map(changes.map((change) => [docKey(change), change]));
+        const eligible = ordered.flatMap<ReviewCommitFile>(({ ref, expect, text }) => {
+          const key = docKey(ref);
+          const before = original.get(key);
+          const after = projected.get(key);
+          const change = requested.get(key);
+          const bodyChanged = change && 'body' in change && change.body !== before?.body;
+          const fields = referenceFields.get(key) ?? [];
+          if (ref.type === 'book' || text === undefined || !after) return [];
+          if (!before) {
+            // The creation itself is outside review. Only its confirmed initial description
+            // gets an empty-body baseline, with no fabricated pre-creation file revision.
+            if (
+              expect !== null ||
+              !bodyChanged ||
+              !after.body.trim() ||
+              (ref.type !== 'subject' && ref.type !== 'clue')
+            )
+              return [];
+            const baseline: ReviewBaseline = { ...after, body: '', revision: null };
+            return [{ before: baseline, after, fields: [] }];
+          }
+          if (
+            before.revision !== expect ||
+            (!fields.length && (!bodyChanged || before.body === after.body))
+          )
+            return [];
+          return [{ before, after, fields }];
+        });
+        if (eligible.some(({ before, after }) => before.body !== after.body)) {
+          review = {
+            origin: options.origin,
+            changeId: operation.changeId,
+            files: await Promise.all(
+              eligible.map(async (file) => ({
+                ...file,
+                beforeIdentity:
+                  file.before.revision === null
+                    ? undefined
+                    : await fileIdentity(docPath(root, bookId, file.before)),
+              })),
+            ),
+            coupled: !!options.coupled || referenceFields.size > 0,
+          };
+          await this.options.review.prepare(review).catch(() => undefined);
+        }
+      }
       preconditionsPassed = true;
       operation.trace('workspace.preconditions', {
         outcome: 'ok',
@@ -620,17 +752,42 @@ export class WorkspaceService {
       for (const item of ordered) {
         signal?.throwIfAborted();
         const path = docPath(root, bookId, item.ref);
-        if (!(await matchesRevision(root, item.ref, item.expect, 'replace')))
-          throw new WorkspaceError(`${docKey(item.ref)} 的文件已变化，请重新读取`, 'conflict', {
-            id: 'documentFileChanged',
-            params: { document: docKey(item.ref) },
-          });
+        const checkRevision = async () => {
+          if (!(await matchesRevision(root, item.ref, item.expect, 'replace')))
+            throw new WorkspaceError(`${docKey(item.ref)} 的文件已变化，请重新读取`, 'conflict', {
+              id: 'documentFileChanged',
+              params: { document: docKey(item.ref) },
+            });
+        };
+        const checkReviewReplacement = options?.reviewUndo
+          ? async () => {
+              await checkRevision();
+              if (item.ref.type !== 'outline' || !removedBeats.size) return;
+              // An external editor can add references while the temporary replacement is being written.
+              const current = await this.load(root, bookId);
+              for (const doc of current.documents) {
+                const key = docKey(doc);
+                const replacement = planned.get(key);
+                const next = projected.get(key);
+                const final = next && replacement?.expect === doc.revision ? next : doc;
+                if (unlinkRemoved(final, removed, removedBeats).changed)
+                  throw new WorkspaceError('撤回会修改审阅范围外的关联。', 'invalid_references', {
+                    id: 'documentInvalidReferences',
+                    params: { document: key, references: [...removedBeats] },
+                  });
+              }
+              await checkRevision();
+            }
+          : undefined;
+        await checkRevision();
         if (item.text === undefined) await fs.unlink(path);
         else {
           await this.checkFileParent(root, path, true);
-          await this.replace(path, item.text, signal);
+          await this.replace(path, item.text, signal, checkReviewReplacement);
         }
         committed.push(item.ref);
+        if (item.text === undefined || projected.get(docKey(item.ref))?.revision !== item.expect)
+          changedDocuments.push(item.ref);
         pending.shift();
         operation.trace('workspace.document.committed', {
           ...traceDocument(item.ref),
@@ -638,6 +795,11 @@ export class WorkspaceService {
           revision: item.text === undefined ? undefined : projected.get(docKey(item.ref))?.revision,
           expectedRevision: item.expect ?? undefined,
         });
+        if (review?.files.some(({ after }) => docKey(after) === docKey(item.ref)) && this.options.review)
+          await this.options.review
+            .confirm(review, item.ref, await fileIdentity(path))
+            .catch(() => undefined);
+        await options?.onCommitted?.(item.ref).catch(() => undefined);
       }
       return { committed, pending };
     } catch (e) {
@@ -662,6 +824,12 @@ export class WorkspaceService {
       // The desktop RPC copies this property onto its reply. Tool receipts keep their original JSON.
       return feedback ? Object.defineProperty(report, 'errorFeedback', { value: feedback }) : report;
     } finally {
+      if (review) await this.options.review?.finish(review, committed).catch(() => undefined);
+      const captured = new Set(review?.files.map(({ after }) => docKey(after)));
+      this.options.review?.interrupt(
+        bookId,
+        changedDocuments.filter((ref) => !captured.has(docKey(ref))),
+      );
       const outcome = !failure
         ? 'ok'
         : committed.length
@@ -725,6 +893,7 @@ export class WorkspaceService {
     signal: AbortSignal,
     expect?: string,
     diagnostic = noDiagnostic,
+    options?: WorkspaceWriteOptions,
   ) {
     let current: string | null | undefined, parsed: Manuscript;
     try {
@@ -758,6 +927,9 @@ export class WorkspaceService {
       signal,
       [],
       diagnostic,
+      false,
+      undefined,
+      options,
     );
     if (report.error)
       throw new WorkspaceError(JSON.stringify(report), report.reason, report.errorFeedback);

@@ -1,0 +1,181 @@
+## ADDED Requirements
+
+### Requirement: Attribute committed AI body changes to a review run
+
+Writer SHALL 按作品 ID、Session ID 和 Run ID 记录可审阅的 AI 正文改动。审阅涵盖全书大纲、主体说明、伏笔说明和章节正文中已经存在的文档，以及 AI 实际新建主体或伏笔时随卡片提交的非空说明。首次说明 SHALL 以空正文为基线显示为新增。审阅项 SHALL 来自绑定到该作品且可归属于明确 Run 的 Writer 受管写入，包括经受管文档路径提交的通用文件写入或编辑。审阅 SHALL 以实际提交及可核对的正文和修订为依据。文档创建、删除、独立属性变更、未提交的流式预览、无实际正文差异、提交失败的部分、作者保存、外部编辑和通用命令造成的文件变化 MUST NOT 单独成为审阅项。缺少可靠提交证据的历史 Run MUST NOT 根据当前文档或会话文字补造首次说明的审阅项。
+
+同一 Run 对同一文档在可证实相邻的连续修订上的实际提交 SHALL 在同一审阅决定边界内合并为净改动，已经自行抵销的改动不显示。修订链断开时，系统 SHALL 保留可独立归属的改动，并标明无法安全定位或撤回的部分。系统 MUST NOT 用整轮开始和结束时的文件差异把中途的作者或外部编辑纳入 AI 改动。
+
+每个 Writer 受管写入批次结算后，系统 SHALL 发布其中已提交的合格改动。已发布的待审改动 SHALL 支持查看、定位、保留和撤回，包括 Run 正在运行时。后续提交 SHALL 更新同一 Run 的审阅内容。Run 部分完成、失败、取消或中断后，已发布且仍待审的改动继续可处理。Writer 工具提交、后续读写及回执 SHALL 继续依据实际文件和修订执行，MUST NOT 等待作者审阅。审阅决策 MUST NOT 改写历史工具回执或 Run 的终态。
+
+#### Scenario: View actual commits before a whole-book run settles
+
+- **WHEN** 一轮整书写作已提交大纲以及新建主体和伏笔的说明，随后一章仍在流式生成，另一章稍后实际提交正文
+- **THEN** 作者可在 Run 运行中查看、定位、保留或撤回大纲和两类首次说明的已发布改动。章节正文提交后进入同一轮清单。流式预览不进入清单，后续工具无需等待作者决定
+
+#### Scenario: Review only the committed edits of an interrupted run
+
+- **WHEN** 一个 Run 通过专用工具更新大纲和主体说明，通过受管文件编辑更新章节正文，并在伏笔说明提交失败或仅出现流式预览后结束或中断
+- **THEN** 审阅只列出已落盘的三个文档及实际正文改动。已提交内容在审阅前可被同轮后续工具读取，失败部分和预览不会成为改动块
+
+#### Scenario: Preserve authorship across a break in the revision chain
+
+- **WHEN** AI 连续修改同一章并抵销其中一处，作者在其后的两次 AI 提交之间保存自己的一段文字
+- **THEN** 连续修订上互相抵销的改动不显示，作者保存的段落不进入审阅，不能安全定位的 AI 改动标为冲突
+
+#### Scenario: Exclude changes outside the review scope
+
+- **WHEN** 同一 Run 只重命名已有主体、创建空章节目录项或仅含属性的卡片、删除文档、用通用命令改写文件，或受管写入没有改变正文
+- **THEN** 这些操作不生成待审改动块
+
+#### Scenario: Reopen an older run without an initial-description receipt
+
+- **WHEN** 作者重开旧会话，历史回复提及生成了某个主体或伏笔，但没有可核对的首次说明提交记录
+- **THEN** 该 Run 不从当前已有说明补造审阅项，已记录且仍待处理的其他改动可以继续审阅
+
+### Requirement: Navigate a run's pending edits across manuscripts
+
+工作区 SHALL 在作者未明确选择其他待审 Run 时，以当前作品正在运行的 Run 作为编辑区的审阅对象。该 Run 结束后，仍可审阅它已发布的待处理改动。关闭 Harness 侧栏、进入会话历史或在侧栏查看其他 Session SHALL 保留当前作品编辑区的审阅能力。作者明确选择同一作品中的较早待审 Run 时，编辑区 SHALL 保留该选择。
+
+Harness SHALL 在输入框上方显示其所选 Session 的当前待审 Run 和文档清单。在该 Session 可选择较早的待审 Run，默认显示最近一轮仍有待审改动的 Run。作者在侧栏明确选择轮次或定位改动时，工作区 SHALL 同步选择对应的 Run。编辑区和侧栏审阅同一 Run 时 SHALL 同步决策结果。侧栏查看其他 Session 时 SHALL 只显示并处理该 Session 的待审改动。清单、导航、单块决定及批量决定 SHALL 始终绑定明确的作品、Session 和 Run。
+
+从待审清单或左侧导航打开带有所选 Run 待审改动的文档时，工作区 SHALL 直接显示该文档的改动，并在进入时定位到其中首个可安全定位的待审块。已打开文档收到后续提交时 SHALL 原位更新审阅内容，保留当前焦点和阅读位置。纯删除改动 SHALL 在当前正文的对应锚点展示删除前的文字。
+
+编辑区右下角 SHALL 在所选 Run 的所有可定位待审块之间，按稳定的文档及正文顺序跨文档逐块跳转，并显示所选块序号和总块数。右下角的保留和撤回 SHALL 作用于该导航所选块所属的审阅单元。点击文件定位和跳转 SHALL 更新导航所选块，手动滚动或拖动滚动条 SHALL 保留当前导航选择。编辑区右上角的保留和撤回 SHALL 始终作用于当前视口中按正文顺序第一个相交的待审块所属的审阅单元，并随滚动更新。视口中没有待审块时 SHALL 隐藏右上角的单块操作。
+
+从纯预览定位待审改动时，工作区 SHALL 临时展示可定位的源码视图，并保留用户记忆的 Markdown 模式偏好。定位 SHALL 保留该文档现有未保存草稿。草稿视图无法准确呈现已保存的改动时，SHALL 提供入口在只读的已保存正文中查看该改动。
+
+当前审阅 Run 结清且当前会话还有其他待审 Run 时，Harness SHALL 保留可用的待审清单和对应作用域。仍待决的冲突 SHALL 保持可见。侧栏所选会话的待审项全部结清后 SHALL 隐藏待审面板及完成反馈。编辑区所选 Run 的待审项结清后 SHALL 隐藏该轮的审阅标记及操作。正在运行的 Run 结清当前批次后 SHALL 继续接收该轮后续提交，出现新的待审项时 SHALL 恢复适用的审阅清单、标记和操作。
+
+#### Scenario: Review the active novel while viewing another conversation
+
+- **WHEN** 当前小说的 Run 已发布正文改动，作者关闭 Harness 侧栏，从左侧导航打开待审文档，随后进入会话历史或查看同一作品的其他 Session
+- **THEN** 编辑区仍显示当前小说正在运行的 Run 的适用审阅标记和操作。若打开其他 Session，侧栏只展示该 Session 自己的待审项。回到 Run 所属 Session 后，侧栏和编辑区共享相同所选 Run 及决定结果
+
+#### Scenario: Open a pending document from the workspace navigation
+
+- **WHEN** 作者在纯预览模式下从左侧导航打开有待审改动的主体、伏笔、大纲或章节，随后收到同一 Run 的后续提交
+- **THEN** 文档直接进入临时源码审阅并定位首个可用块。记录的模式偏好及未保存草稿保持原样，后续提交刷新差异时保留焦点及阅读位置
+
+#### Scenario: Navigate across files independently of manual scrolling
+
+- **WHEN** 所选 Run 的第一份文档有两个已发布的待审块，第二份有一个。作者从清单定位第一份的首个块，再手动滚到第二个块
+- **THEN** 右上角操作指向视口里的第二个块，右下角仍选中第一个块并显示其序号。作者点击向下跳转时，导航先选择第二个块，再进入第二份的首个块，右下角的操作随导航选择更新。滚出所有待审块时，右上角操作隐藏
+
+#### Scenario: Decide on the navigation target while a different hunk is visible
+
+- **WHEN** 同一 Run 中有两处已发布的独立待审改动，作者从清单定位第一处，拖动滚动条使第二处成为视口内第一处可见改动，再点击右下角的保留
+- **THEN** 只将导航选中的第一处标为已保留。第二处继续待审，作者可用右上角的撤回处理它
+
+#### Scenario: Inspect a deletion or choose an older run
+
+- **WHEN** 作者在当前会话中明确选择较早的待审 Run，再打开一份只有删除改动的文档，而同一作品正在运行的 Run 又发布了一批改动
+- **THEN** 编辑区保留作者明确选择的较早 Run，在删除位置显示旧文并可处理该块。同步审阅该 Session 的清单和操作仍作用于该次选择
+
+#### Scenario: Hide review controls after resolving the last pending run
+
+- **WHEN** 作者结清最近一轮的全部待审项，较早一轮仍有一处冲突，之后也处理完较早一轮
+- **THEN** 较早一轮的待审项在结清前仍可查看。当前会话的待审项全部结清后，待审清单和编辑区审阅标记及操作一起隐藏，即使已有成功操作结果
+
+#### Scenario: Show a new pending edit after clearing an active run's published changes
+
+- **WHEN** 作者在 Run 仍运行时结清已发布的所有待审项，同一 Run 随后又提交并发布一次正文改动
+- **THEN** 暂无待审项时隐藏该轮的待审面板和编辑区审阅控件。下一次发布后，该轮重新显示新的待审项并提供保留和撤回
+
+### Requirement: Keep or undo only the selected pending AI changes
+
+保留和撤回 SHALL 绑定作者操作时所见的已发布审阅版本，以及其中选中的单处审阅单元或该版本的全部待审单元。关联成员 SHALL 与所见版本一并核对。若目标或成员已经变化，系统 SHALL 提示改动已更新或显示冲突，并刷新审阅详情。后台 SHALL 持久化受理决定对应的提交边界、目标和处理结果。未包含在所见版本中的后续提交 SHALL 留在该决定范围外，继续作为待审改动处理。
+
+保留 SHALL 把所选改动标为已审阅，MUST NOT 重写稿件文件或保存作者草稿。撤回 SHALL 通过 Writer 受管提交路径对当前稿件提交所选 AI 改动的反向修改。系统 SHALL 核对目标身份、当前修订及实际受影响的范围，并保留能够无歧义定位的后续非重叠修改。遇到范围重叠、定位歧义、目标缺失或提交前修订变化时，系统 SHALL 报告对应冲突并保留待处理状态，MUST NOT 以旧快照覆盖当前文件或经撤回复活已删文件。
+
+该 Run 后续对已处理位置进行的实际改动 SHALL 作为新的待审项，使用后续写入所依据的版本作为该项的基线。作者保留一处改动后，同一 Run 再次调整该处时，安全撤回后一次改动 SHALL 恢复这次调整前已保留的正文。
+
+撤回新建主体或伏笔的首次说明 SHALL 仅移除可安全定位的 AI 说明内容，并保留已创建的卡片、属性、关联引用和作者的后续非重叠改动。
+
+对有未保存草稿的文档，系统 SHALL 保留原草稿和显式保存语义。确认草稿中的作者修改与待撤回范围无重叠时，SHALL 允许在已保存正文撤回，保留原草稿并沿用已有修订冲突处理。草稿与撤回位置重叠或无法安全判断是否重叠时，SHALL 保留草稿并报告冲突。
+
+已知必须共同保留或撤回的改动 SHALL 作为一个审阅单元，包括同一搬移的删除和新增，以及同一次受支持正文改动引发的关联引用变化。对这类审阅单元，SHALL 一并核对和处理，核对受阻时不得只撤回其中一侧。若撤回会触发未归入该审阅单元的引用或正文变化，SHALL 报告冲突并保留当前稿件。批量撤回 SHALL 处理这次受理范围内其余能够安全撤回的待处理项，分别报告实际提交、冲突和其他失败。跨文件写入发生部分失败时，SHALL 保留实际结果和未完成项，MUST NOT 把部分结果标为整组已撤回。已保留或已撤回的项 MUST NOT 再次受本轮批量操作影响。
+
+#### Scenario: Keep a published edit and undo a later replacement in the same active run
+
+- **WHEN** AI 保存一处正文改动，作者在 Run 仍运行时点击保留，随后同一 Run 再次调整并提交该处正文
+- **THEN** 后一次调整显示为新的待审项。撤回它恢复作者先前保留的正文，本轮工具仍可继续依据当前已保存的稿件和实际回执工作
+
+#### Scenario: Limit a bulk decision to the published version selected by the author
+
+- **WHEN** 作者对所见版本选择全部撤回并获受理，之后同一 Run 又发布了独立的正文提交
+- **THEN** 批量操作仅处理已受理版本的待审单位，新提交保持待审。随后发起的新决定可以处理新提交
+
+#### Scenario: Reject a stale target whose position or linked edits have changed
+
+- **WHEN** 作者从旧清单决定保留或撤回某块，而新发布内容已改变该块指向的正文或已知关联成员
+- **THEN** 系统刷新详情并显示目标已更新或冲突。旧操作没有作用到变化后的目标或因排序变化占用旧位置的其他改动
+
+#### Scenario: Respect a concurrent undo during a later tool write
+
+- **WHEN** 作者撤回已发布的正文改动，而同一 Run 的后续工具先前已读到这次撤回所改动的稿件修订
+- **THEN** 撤回提交后，工具沿用现有修订和引用核对。依赖旧修订的写入得到已有的冲突结果，合法独立写入可继续提交，审阅过程无需阻塞 Run 等待决定
+
+#### Scenario: Keep a hunk and undo the remainder without erasing a later edit
+
+- **WHEN** 作者保留一处 AI 改动，随后保存了与另一处 AI 改动无重叠的文字，再对本轮选择全部撤回
+- **THEN** 已保留的改动和作者后来保存的文字仍在，安全定位的其余待处理 AI 改动被撤回，清单按实际结果更新
+
+#### Scenario: Undo the first description of a newly created card
+
+- **WHEN** AI 创建主体和伏笔时分别提交首次说明，作者保留主体的说明并撤回伏笔的说明
+- **THEN** 主体说明保持已保存内容，伏笔说明撤回对应的 AI 正文。两份卡片、属性及关联引用均保留
+
+#### Scenario: Preserve an unsaved overlapping draft during bulk undo
+
+- **WHEN** 待撤回的一个 AI 改动与未保存草稿重叠，另一个独立改动保持可安全撤回
+- **THEN** 草稿仍可编辑且未自动保存，重叠改动保持待处理并显示冲突，独立改动实际撤回
+
+#### Scenario: Review a coupled edit as a unit
+
+- **WHEN** 同一审阅单元包含搬移的旧位置和新位置，或正文改动及其已知的关联引用变化，且其中一处发生冲突
+- **THEN** 选择任一位置均指向整个审阅单元，撤回因冲突受阻，不会只撤回其中一侧
+
+#### Scenario: Preserve a reference added after the AI edit
+
+- **WHEN** AI 增加了大纲情节点，且作者在本轮之后保存了一处关联该情节点的引用
+- **THEN** 撤回情节点时报告该引用冲突，保留情节点及后来增加的引用
+
+#### Scenario: Report a partial bulk write
+
+- **WHEN** 批量撤回已成功写入第一份文档，随后另一份文档写入失败
+- **THEN** 系统显示已完成和失败的文档及对应改动，失败部分仍待处理，已完成的撤回不会因重试再次执行
+
+### Requirement: Distinguish pending additions and deletions in both themes
+
+Harness 待审清单的「全部保留」SHALL 使用与编辑区「保留」相同的主题主操作按钮样式，夜间主题使用填充的金色强调样式。「全部撤回」SHALL 使用次要操作样式。两者均作用于选定 Run 已发布版本中的待处理范围。主按钮强调 SHALL 保持现有焦点和激活行为。
+
+编辑区 SHALL 在日间和夜间主题用清晰可辨的 `+` 和 `−` 标记区分新增行与删除行，替换涉及的新增行和删除旧文均可识别。两套主题的增删底色及符号 SHALL 与普通正文清晰可辨，当前视口内选中的改动块 SHALL 具有独立的可见强调。审阅装饰 SHALL 保持正文、复制及保存语义。
+
+Session 待审文件清单 SHALL 按文件显示当前 Run 仍待审的 Markdown 源码增删行数 `+N −M`。行级替换按变更前后的行分别计入删除和新增。计数 SHALL 基于精确编辑片段裁剪前的原始变更行范围，排除相邻未改行、独立属性和已处理的改动。可靠行范围不可用时 SHALL 省略相应计数。每次发布或处理改动后 SHALL 更新行数。编辑区右下角的跳转位置和计数 SHALL 继续使用可定位的待审改动块。
+
+#### Scenario: Count a word replacement as a line addition and deletion
+
+- **WHEN** 一份文档的一个已发布待审块只替换一行中的一个词，作者在日间与夜间主题分别打开该文档
+- **THEN** 清单为该文档显示 `+1` 和 `−1`，编辑区可区分新增行和删除旧文，右下角将它计为一个可定位的待审块。夜间主题的「全部保留」是金色填充的主操作
+
+#### Scenario: Calculate counts from remaining pending changes
+
+- **WHEN** 一份文档有两个独立待审块，作者保留第一个块，随后该 Run 又发布一次正文改动
+- **THEN** 清单先移除已保留块的行数，再按新发布的待审差异更新。右下角按当前可定位的待审块更新跳转计数
+
+### Requirement: Recover pending reviews without replaying manuscript writes
+
+后台 SHALL 持有并在本地持久化待审阅改动和处理结果，使作者可在关闭侧栏、切换页面、重载界面或重启后恢复。恢复 SHALL 按实际提交和当前修订核对状态。若提交状态缺乏可靠记录，SHALL 报告审阅信息不完整，保留实际稿件。恢复审阅记录 MUST NOT 自动重放 AI 写入或撤回。正文摘录及反向改动内容 MUST NOT 写入诊断日志。
+
+作品或其 Session 的硬删除 SHALL 清理对应审阅状态。删除处理中 SHALL 防止该作用域的审阅写入与删除交错造成内容复活。重启恢复或迟到的审阅更新 MUST NOT 重建已删除的审阅、会话或作品，且不影响其他作品的状态。
+
+#### Scenario: Resume reviewing after restarting the app
+
+- **WHEN** 作者保留一块、撤回另一块，关闭侧栏或退出并重新打开作品和会话
+- **THEN** 其余待处理块仍可定位，处理结果与磁盘一致，重新发起全部撤回只作用于尚未处理的项
+
+#### Scenario: Delete a session or book with an unresolved review
+
+- **WHEN** 作者硬删除带有未处理审阅的 Session 或作品，并在后台仍有审阅更新时重启
+- **THEN** 已删除作用域的审阅不会重新出现，审阅恢复不会重建会话或作品，其他作品的审阅仍可打开

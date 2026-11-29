@@ -10,8 +10,11 @@ import {
 } from 'react';
 import { api } from './bridge';
 import { startReload } from './diagnostics';
+import { useEditReviewMessages } from './EditReviewPanel';
 import { useLanguage } from './i18n';
 import { PaneSeparator } from './PaneSeparator';
+import { sameReviewDocument, type EditReview } from './use-edit-review';
+import type { BookInfo, Draft, Drafts } from './workspace-drafts';
 import type { WorkspaceLayout } from './workspace-layout';
 import type { UiRefreshContext } from '../shared/diagnostics';
 import { Dialog, ErrorText, Icon, errorDetails, norm, type DisplayFeedback } from './ui';
@@ -32,10 +35,8 @@ const MarkdownWorkspace = lazy(() =>
 const modes = ['source', 'split', 'preview'] as const;
 const subjectKinds = ['character', 'item', 'scene'] as const satisfies readonly SubjectKind[];
 const splitWidth = 600;
-type BookInfo = { title: string; summary: string; genre: string; style: string };
-type Draft = { base: string; text: string; info?: BookInfo };
-export type Drafts = Map<string, Draft>;
 export type ActiveChapter = { bookId: string; chapterId: string };
+export type ActiveDocument = { bookId: string; doc: DocRef };
 const icons = {
   book: 'page',
   outline: 'outline',
@@ -65,6 +66,8 @@ export function Workspace({
   layout,
   back,
   onChapter,
+  onDocument,
+  editReview,
 }: {
   bookId: string;
   refresh: UiRefreshContext;
@@ -73,8 +76,11 @@ export function Workspace({
   layout: WorkspaceLayout;
   back: () => void;
   onChapter?: (chapter: ActiveChapter | undefined) => void;
+  onDocument?: (document: ActiveDocument | undefined) => void;
+  editReview?: EditReview;
 }) {
   const { actions, workspace, feedback } = useLanguage();
+  const reviewMessages = useEditReviewMessages();
   const title = (doc?: DocSummary) => doc?.fields.title ?? doc?.fields.name ?? workspace.untitled;
   const [view, setView] = useState<BookView>(),
     [loaded, setLoaded] = useState<{
@@ -152,6 +158,80 @@ export function Workspace({
       : undefined;
   const conflict = !!draft && !!current && draft.base !== current.revision;
   const manuscriptText = live?.content ?? draft?.text ?? manuscript?.body ?? '';
+  const reviewTarget = editReview?.target;
+  const reviewResult = editReview?.result;
+  const reviewProblem = reviewResult?.stale
+    ? reviewMessages.changedSinceReview
+    : reviewResult?.failed
+      ? reviewMessages.reason.write_failed
+      : [
+          ...new Set(
+            reviewResult?.outcomes.flatMap(({ reason }) =>
+              reason ? [reviewMessages.reason[reason]] : [],
+            ),
+          ),
+        ].join(' ');
+  const pendingDocument = editReview?.detail?.documents.find(({ doc }) =>
+    sameReviewDocument(doc, selection),
+  );
+  const reviewKey =
+    pendingDocument && `${editReview?.sessionId}/${editReview?.runId}/${documentReference(selection)}`;
+  const currentJump =
+    reviewTarget && sameReviewDocument(reviewTarget.doc, selection) ? reviewTarget : undefined;
+  const [dismissedReview, setDismissedReview] = useState<{ key: string; serial?: number }>();
+  const inspection = { key: reviewKey, serial: currentJump?.serial };
+  const dismissed =
+    !!reviewKey &&
+    dismissedReview?.key === reviewKey &&
+    (!currentJump || dismissedReview.serial === currentJump.serial);
+  const reviewDocument = manuscript && !dismissed ? pendingDocument : undefined;
+  const [reviewView, setReviewView] = useState<{ key: string; serial?: number; saved: boolean }>();
+  const hasReviewDraft = !!(draft || live);
+  const inspecting =
+    !!reviewView &&
+    reviewView.key === reviewKey &&
+    (!currentJump || reviewView.serial === currentJump.serial);
+  const savedReview = !!reviewDocument && hasReviewDraft && inspecting && reviewView.saved;
+  const temporarySource = !!reviewDocument && mode === 'preview' && (!!currentJump || inspecting);
+  const inspectionMode = temporarySource ? 'source' : mode;
+  const reviewMatches = !!manuscript && reviewDocument?.revision === manuscript.revision;
+
+  useLayoutEffect(() => {
+    onDocument?.(selection.id ? { bookId, doc: selection } : undefined);
+    return () => onDocument?.(undefined);
+  }, [bookId, selection, onDocument]);
+  useLayoutEffect(() => {
+    if (!reviewTarget) return;
+    if (listType && content.current) assetListScroll.current[listType] = content.current.scrollTop;
+    setError(undefined);
+    setSelection((previous) =>
+      sameReviewDocument(previous, reviewTarget.doc) ? previous : reviewTarget.doc,
+    );
+  }, [reviewTarget, listType]);
+  useLayoutEffect(() => {
+    if (!reviewKey || !currentJump || !reviewDocument) return;
+    setReviewView((previous) =>
+      previous?.key === reviewKey && previous.serial === currentJump.serial
+        ? previous
+        : {
+            key: reviewKey,
+            serial: currentJump.serial,
+            saved: !!draft || (!!live && currentJump.explicitlyReview),
+          },
+    );
+  }, [reviewKey, currentJump, reviewDocument, draft, live]);
+  function closeReview() {
+    if (reviewKey) setDismissedReview({ ...inspection, key: reviewKey });
+  }
+  function showSavedReview() {
+    if (!reviewKey) return;
+    if (!currentJump) {
+      const first =
+        pendingDocument?.hunks.find((hunk) => hunk.from !== undefined) ?? pendingDocument?.hunks[0];
+      if (first) editReview?.reveal(selection, first.id);
+    }
+    setReviewView({ ...inspection, key: reviewKey, saved: true });
+  }
   let displayError: string | DisplayFeedback | undefined;
   if (typeof error === 'string') displayError = workspace[error];
   else if (error && 'committed' in error) {
@@ -165,6 +245,8 @@ export function Workspace({
       : { message, feedback: error.errorFeedback };
   } else displayError = error;
   const select = (ref: DocRef) => {
+    editReview?.openDocument(ref);
+    setDismissedReview(undefined);
     if (listType && content.current) assetListScroll.current[listType] = content.current.scrollTop;
     setError(undefined);
     setSelection({ type: ref.type, id: ref.id });
@@ -271,6 +353,7 @@ export function Workspace({
       view &&
       selection.id &&
       !selected &&
+      !pendingDocument?.revision &&
       ['chapter', 'subject', 'clue', 'outline'].includes(selection.type)
     ) {
       if (draft) {
@@ -292,7 +375,7 @@ export function Workspace({
           : { type: selection.type, id: '' },
       );
     }
-  }, [view, selected, selection, draft, drafts, draftKey, bookId]);
+  }, [view, selected, selection, draft, drafts, draftKey, bookId, pendingDocument?.revision]);
   function editText(text: string) {
     if (!manuscript) return;
     const pending = drafts.get(draftKey);
@@ -302,7 +385,12 @@ export function Workspace({
       (!pending || pending.base === manuscript.revision)
     )
       drafts.delete(draftKey);
-    else drafts.set(draftKey, { base: pending?.base ?? manuscript.revision, text });
+    else
+      drafts.set(draftKey, {
+        base: pending?.base ?? manuscript.revision,
+        baseText: pending?.baseText ?? manuscript.body,
+        text,
+      });
     redraw((n) => n + 1);
   }
   async function saveBody() {
@@ -313,6 +401,7 @@ export function Workspace({
       saving ||
       live ||
       mode === 'preview' ||
+      savedReview ||
       editing
     )
       return;
@@ -331,7 +420,7 @@ export function Workspace({
       if (next === pending) drafts.delete(draftKey);
       else if (next?.base === pending.base && latest.body === pending.text) {
         if (next.text === latest.body) drafts.delete(draftKey);
-        else drafts.set(draftKey, { ...next, base: latest.revision });
+        else drafts.set(draftKey, { ...next, base: latest.revision, baseText: latest.body });
       }
       setLoaded((old) => (old && matches(old.doc, manuscript) ? { doc: latest } : old));
       refreshLocal();
@@ -923,15 +1012,62 @@ export function Workspace({
                   <span>{workspace.characterCount(Array.from(manuscriptText).length)}</span>
                 </div>
                 {narrowSplit && <p className="editor-layout-note">{workspace.narrowSplit}</p>}
+                {reviewProblem && (
+                  <div className="edit-review-inspection">
+                    <span role="status">{reviewProblem}</span>
+                    <button type="button" className="text-button" onClick={editReview?.dismissResult}>
+                      {actions.close}
+                    </button>
+                  </div>
+                )}
+                {reviewDocument &&
+                  (hasReviewDraft || !reviewMatches || inspectionMode === 'preview') && (
+                    <p className="edit-review-inspection" role="status">
+                      {!reviewMatches && reviewMessages.updating}
+                      {savedReview && reviewMessages.saved}
+                      {((hasReviewDraft && !savedReview) || inspectionMode === 'preview') && (
+                        <button className="text-button" onClick={showSavedReview}>
+                          {hasReviewDraft ? reviewMessages.viewSaved : reviewMessages.viewChanges}
+                        </button>
+                      )}
+                    </p>
+                  )}
                 <Suspense fallback={<p>{workspace.editorLoading}</p>}>
                   <MarkdownWorkspace
                     key={`${manuscript.type}/${manuscript.id}`}
-                    mode={mode}
+                    mode={inspectionMode}
                     value={manuscriptText}
                     onChange={editText}
-                    readOnly={!!live}
-                    onApplied={observeVisible}
+                    hidden={savedReview}
+                    readOnly={!!live || temporarySource}
+                    completionDisabled={!!reviewDocument}
+                    onApplied={savedReview ? undefined : observeVisible}
+                    review={
+                      editReview && reviewDocument && !savedReview
+                        ? {
+                            controller: editReview,
+                            document: reviewDocument,
+                            showPositions: reviewMatches && !hasReviewDraft,
+                            close: closeReview,
+                          }
+                        : undefined
+                    }
                   />
+                  {savedReview && editReview && reviewDocument && (
+                    <MarkdownWorkspace
+                      key={`review/${manuscript.type}/${manuscript.id}`}
+                      mode={inspectionMode}
+                      value={manuscript.body}
+                      onChange={() => {}}
+                      readOnly
+                      review={{
+                        controller: editReview,
+                        document: reviewDocument,
+                        showPositions: reviewMatches,
+                        close: closeReview,
+                      }}
+                    />
+                  )}
                 </Suspense>
                 {manuscript.type === 'clue' && (
                   <div
@@ -969,7 +1105,7 @@ export function Workspace({
                     <small>{workspace.saveShortcut}</small>
                     <button
                       className="primary"
-                      disabled={saving || !draft || conflict || !!live}
+                      disabled={saving || !draft || conflict || !!live || savedReview}
                       onClick={() => void saveBody()}
                     >
                       <Icon name="check" />

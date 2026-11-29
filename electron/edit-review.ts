@@ -1,0 +1,785 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import type { Change, DocRef, Fields, Manuscript, WriteReport } from '../shared/contracts.js';
+import type {
+  EditReviewConflict,
+  EditReviewDecision,
+  EditReviewDecisionResult,
+  EditReviewDetail,
+  EditReviewDocument,
+  EditReviewDraft,
+  EditReviewOutcome,
+  EditReviewRun,
+  EditReviewScope,
+  EditReviewSnapshot,
+} from '../shared/edit-review.js';
+import { digest, docKey, isId, renderDocument } from './documents.js';
+import { mapBodyRanges } from './edit-review-diff.js';
+import {
+  reviewUnits,
+  type RecordedReviewCommit,
+  type ReviewPart,
+  type ReviewUnit,
+} from './edit-review-units.js';
+import type { ReviewBaseline, ReviewCommit, WorkspaceService } from './workspace.js';
+
+interface InverseWrite {
+  doc: DocRef;
+  before: string;
+  after: string;
+  status: 'prepared' | 'committed' | 'uncertain';
+}
+
+interface SavedRun {
+  version: 1;
+  run: EditReviewRun;
+  startedAt: string;
+  commits: RecordedReviewCommit[];
+  boundaries?: string[];
+  decisions: Record<string, { acceptedThrough?: string; kept?: boolean; undo: InverseWrite[] }>;
+  unavailable?: boolean;
+}
+
+interface ReviewProjection {
+  cutoff?: string;
+  epochs: ReviewUnit[][];
+}
+
+type Position = { from: number; to: number };
+type Location = Position | Extract<EditReviewConflict, 'changed' | 'ambiguous' | 'missing'>;
+
+const refOf = ({ type, id }: DocRef): DocRef => ({ type, id });
+const scopeOf = ({ bookId, sessionId, runId }: EditReviewRun): EditReviewRun => ({
+  bookId,
+  sessionId,
+  runId,
+});
+const sameScope = (a: EditReviewScope, b: EditReviewScope) =>
+  a.bookId === b.bookId && a.sessionId === b.sessionId;
+const absent = (error: unknown) => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
+const revision = (value: unknown): value is string =>
+  typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const temporaryReview = /^\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isRef(value: unknown): value is DocRef {
+  return (
+    isRecord(value) &&
+    isId(value.id) &&
+    (value.type === 'chapter' ||
+      value.type === 'clue' ||
+      value.type === 'subject' ||
+      (value.type === 'outline' && value.id === 'outline'))
+  );
+}
+
+function isReviewDocument(value: unknown, allowInitial = false): value is ReviewBaseline {
+  return (
+    isRef(value) &&
+    isRecord(value) &&
+    typeof value.body === 'string' &&
+    isRecord(value.fields) &&
+    (revision(value.revision) ||
+      (allowInitial &&
+        (value.type === 'subject' || value.type === 'clue') &&
+        value.revision === null &&
+        value.body === ''))
+  );
+}
+
+function isSavedRun(value: unknown, runId: string): value is SavedRun {
+  if (
+    !isRecord(value) ||
+    value.version !== 1 ||
+    typeof value.startedAt !== 'string' ||
+    !isRecord(value.run) ||
+    !isId(value.run.bookId) ||
+    !isId(value.run.sessionId) ||
+    value.run.runId !== runId ||
+    !Array.isArray(value.commits) ||
+    (value.boundaries !== undefined &&
+      (!Array.isArray(value.boundaries) || !value.boundaries.every(isId))) ||
+    !isRecord(value.decisions)
+  )
+    return false;
+  const run = value.run;
+  return (
+    value.commits.every(
+      (commit: unknown) =>
+        isRecord(commit) &&
+        isId(commit.changeId) &&
+        typeof commit.coupled === 'boolean' &&
+        (commit.published === undefined || typeof commit.published === 'boolean') &&
+        (commit.uncertain === undefined || typeof commit.uncertain === 'boolean') &&
+        isRecord(commit.origin) &&
+        commit.origin.bookId === run.bookId &&
+        commit.origin.sessionId === run.sessionId &&
+        commit.origin.runId === runId &&
+        isId(commit.origin.callId) &&
+        Array.isArray(commit.files) &&
+        commit.files.every(
+          (file: unknown) =>
+            isRecord(file) &&
+            (file.status === 'prepared' || file.status === 'committed') &&
+            isId(file.lineage) &&
+            isReviewDocument(file.before, true) &&
+            isReviewDocument(file.after) &&
+            docKey(file.before) === docKey(file.after) &&
+            Array.isArray(file.fields) &&
+            (file.before.revision !== null || (file.fields.length === 0 && !!file.after.body.trim())) &&
+            file.fields.every(
+              (field) => field === 'beatIds' || field === 'setupBeatId' || field === 'payoffBeatId',
+            ),
+        ),
+    ) &&
+    Object.entries(value.decisions).every(
+      ([key, decision]) =>
+        revision(key) &&
+        isRecord(decision) &&
+        (decision.acceptedThrough === undefined || isId(decision.acceptedThrough)) &&
+        Array.isArray(decision.undo) &&
+        decision.undo.every(
+          (write: unknown) =>
+            isRecord(write) &&
+            isRef(write.doc) &&
+            revision(write.before) &&
+            revision(write.after) &&
+            (write.status === 'prepared' ||
+              write.status === 'committed' ||
+              write.status === 'uncertain'),
+        ),
+    )
+  );
+}
+
+async function currentDocument(workspace: WorkspaceService, bookId: string, ref: DocRef) {
+  try {
+    return await workspace.readDocument(bookId, ref);
+  } catch {
+    return undefined;
+  }
+}
+
+function locateParts(
+  parts: readonly ReviewPart[],
+  current?: Manuscript,
+  lineLocations?: Map<ReviewPart, Position>,
+) {
+  const locations = new Map<ReviewPart, Location>();
+  const snapshots = new Map<Manuscript, ReviewPart[]>();
+  for (const part of parts) {
+    if (!current) locations.set(part, 'missing');
+    else if (!part.edit) locations.set(part, { from: 0, to: 0 });
+    else snapshots.set(part.after, [...(snapshots.get(part.after) ?? []), part]);
+  }
+  if (current)
+    for (const [snapshot, group] of snapshots) {
+      const ranges = group.map(({ edit }) => ({ from: edit!.fromAfter, to: edit!.toAfter }));
+      const lineRanges = lineLocations
+        ? group.flatMap((part) => {
+            const line = part.edit?.lineDiff;
+            return line ? [{ part, from: line.fromAfter, to: line.toAfter }] : [];
+          })
+        : [];
+      const mapped = mapBodyRanges(snapshot.body, current.body, [...ranges, ...lineRanges]);
+      group.forEach((part, index) => locations.set(part, mapped[index]));
+      lineRanges.forEach(({ part }, index) => {
+        const line = mapped[group.length + index];
+        const exact = locations.get(part);
+        if (
+          typeof line === 'object' &&
+          typeof exact === 'object' &&
+          line.from <= exact.from &&
+          line.to >= exact.to
+        )
+          lineLocations?.set(part, line);
+      });
+    }
+  return locations;
+}
+
+function setField(current: Fields, before: Fields, field: 'beatIds' | 'setupBeatId' | 'payoffBeatId') {
+  if (before[field] === undefined) delete current[field];
+  else if (field === 'beatIds') current[field] = before[field];
+  else current[field] = before[field];
+}
+
+function draftConflict(drafts: readonly EditReviewDraft[], current: Manuscript, ranges: Position[]) {
+  const draft = drafts.find(({ doc }) => docKey(doc) === docKey(current));
+  if (!draft || draft.baseText === draft.text || !ranges.length) return false;
+  const atBase = mapBodyRanges(current.body, draft.baseText, ranges);
+  if (atBase.some((range) => typeof range === 'string')) return true;
+  return mapBodyRanges(draft.baseText, draft.text, atBase as Position[]).some(
+    (range) => typeof range === 'string',
+  );
+}
+
+function writeConflict(report: WriteReport): EditReviewConflict {
+  if (report.reason === 'conflict') return 'changed';
+  if (report.reason === 'invalid_references') return 'references';
+  if (report.reason === 'cancelled') return 'cancelled';
+  return 'write_failed';
+}
+
+export class EditReviewStore {
+  private readonly directory: string;
+  private readonly states = new Map<string, SavedRun>();
+  private readonly projections = new WeakMap<SavedRun, ReviewProjection>();
+  private readonly writes = new Map<string, Promise<void>>();
+  private readonly decisions = new Map<string, Promise<unknown>>();
+  private readonly generations = new Map<string, string>();
+  private readonly initialGeneration = randomUUID();
+  private readFailure = false;
+
+  constructor(
+    stateRoot: string,
+    private readonly onChange: (bookId: string, sessionId: string) => void = () => {},
+  ) {
+    this.directory = join(stateRoot, 'edit-review');
+  }
+
+  async init() {
+    try {
+      await mkdir(this.directory, { recursive: true });
+      const entries = await readdir(this.directory, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isFile() && temporaryReview.test(entry.name)) {
+          await unlink(join(this.directory, entry.name)).catch((error: unknown) => {
+            if (!absent(error)) this.readFailure = true;
+          });
+          continue;
+        }
+        const runId = entry.name.slice(0, -5);
+        if (!entry.isFile() || !entry.name.endsWith('.json') || !isId(runId)) continue;
+        try {
+          const value: unknown = JSON.parse(await readFile(this.path(runId), 'utf8'));
+          if (isSavedRun(value, runId)) this.states.set(runId, value);
+          else this.readFailure = true;
+        } catch {
+          this.readFailure = true;
+        }
+      }
+    } catch {
+      this.readFailure = true;
+    }
+  }
+
+  private path(runId: string) {
+    return join(this.directory, `${runId}.json`);
+  }
+
+  private queueWrite<T>(runId: string, operation: () => Promise<T>): Promise<T> {
+    const next = (this.writes.get(runId) ?? Promise.resolve()).then(operation);
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.writes.set(runId, tail);
+    void tail.then(() => {
+      if (this.writes.get(runId) === tail) this.writes.delete(runId);
+    });
+    return next;
+  }
+
+  private async writeSnapshot(state: SavedRun) {
+    const content = JSON.stringify(state);
+    await mkdir(this.directory, { recursive: true });
+    const target = this.path(state.run.runId);
+    const temporary = join(this.directory, `.${randomUUID()}.tmp`);
+    try {
+      await writeFile(temporary, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      await rename(temporary, target);
+    } finally {
+      await unlink(temporary).catch(() => undefined);
+    }
+  }
+
+  private persist(state: SavedRun) {
+    return this.queueWrite(state.run.runId, () => this.writeSnapshot(state));
+  }
+
+  private publish(state: SavedRun) {
+    const { bookId, sessionId } = state.run;
+    this.onChange(bookId, sessionId);
+  }
+
+  private find(run: EditReviewRun) {
+    const state = this.states.get(run.runId);
+    return state && sameScope(run, state.run) ? state : undefined;
+  }
+
+  async prepare(commit: ReviewCommit) {
+    const { origin } = commit;
+    if (![origin.bookId, origin.sessionId, origin.runId, origin.callId].every(isId)) return;
+    const existing = this.states.get(origin.runId);
+    if (existing && !sameScope(existing.run, origin)) return;
+    const state: SavedRun = existing ?? {
+      version: 1,
+      run: scopeOf(origin),
+      startedAt: new Date().toISOString(),
+      commits: [],
+      decisions: {},
+    };
+    state.commits.push({
+      ...commit,
+      published: false,
+      files: commit.files.map((file) => ({
+        ...file,
+        status: 'prepared',
+        lineage:
+          this.generations.get(`${origin.bookId}/${docKey(file.before)}`) ?? this.initialGeneration,
+      })),
+    });
+    this.states.set(origin.runId, state);
+    await this.persist(state);
+  }
+
+  interrupt(bookId: string, documents: DocRef[]) {
+    for (const ref of documents) this.generations.set(`${bookId}/${docKey(ref)}`, randomUUID());
+  }
+
+  async confirm(commit: ReviewCommit, document: DocRef, identity?: string) {
+    const state = this.find(commit.origin);
+    const file = state?.commits
+      .find((entry) => entry.changeId === commit.changeId)
+      ?.files.find(({ after }) => docKey(after) === docKey(document));
+    if (!state || !file) return;
+    file.status = 'committed';
+    file.afterIdentity = identity;
+    await this.persist(state);
+  }
+
+  async finish(commit: ReviewCommit, committed: DocRef[]) {
+    const state = this.find(commit.origin);
+    if (!state) return;
+    const recorded = state.commits.find((entry) => entry.changeId === commit.changeId);
+    if (!recorded) return;
+    const actual = new Set(committed.map(docKey));
+    recorded.files = recorded.files.filter((file) => actual.has(docKey(file.after)));
+    for (const file of recorded.files) file.status = 'committed';
+    recorded.published = true;
+    state.commits = state.commits.filter(({ files }) => files.length > 0);
+    this.projections.delete(state);
+    try {
+      await this.persist(state);
+    } catch {
+      state.unavailable = true;
+    }
+    this.publish(state);
+  }
+
+  async recover(_workspace: WorkspaceService) {
+    for (const state of this.states.values()) {
+      let changed = false;
+      for (const commit of state.commits) {
+        const confirmed = commit.files.filter(({ status }) => status === 'committed');
+        if (confirmed.length !== commit.files.length) {
+          changed = true;
+          // Matching current bytes cannot establish who performed an unconfirmed replacement.
+          state.unavailable = true;
+          if (commit.coupled) commit.uncertain = true;
+        }
+        commit.files = confirmed;
+        if (commit.published === false) {
+          commit.published = true;
+          changed = true;
+        }
+      }
+      state.commits = state.commits.filter(({ files }) => files.length > 0);
+      for (const decision of Object.values(state.decisions)) {
+        for (const write of decision.undo) {
+          if (write.status === 'prepared') {
+            write.status = 'uncertain';
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        this.projections.delete(state);
+        await this.persist(state).catch(() => (state.unavailable = true));
+        this.publish(state);
+      }
+    }
+  }
+
+  private projection(state: SavedRun): ReviewProjection {
+    const cached = this.projections.get(state);
+    if (cached) return cached;
+    const published = state.commits.filter(({ published }) => published !== false);
+    const boundaries = new Set(state.boundaries);
+    const epochs: ReviewUnit[][] = [];
+    let batch: RecordedReviewCommit[] = [];
+    for (const commit of published) {
+      batch.push(commit);
+      if (boundaries.has(commit.changeId)) {
+        epochs.push(reviewUnits(batch));
+        batch = [];
+      }
+    }
+    if (batch.length) epochs.push(reviewUnits(batch));
+    const result = { cutoff: published.at(-1)?.changeId, epochs };
+    this.projections.set(state, result);
+    return result;
+  }
+
+  private remaining(state: SavedRun, unit: ReviewUnit) {
+    const decision = state.decisions[unit.id];
+    if (decision?.kept) return [];
+    const reverted = new Set(
+      decision?.undo.filter((write) => write.status === 'committed').map(({ doc }) => docKey(doc)),
+    );
+    return unit.parts.filter((part) => !reverted.has(docKey(part.after)));
+  }
+
+  private pendingProjection(state: SavedRun) {
+    const { cutoff, epochs } = this.projection(state);
+    const pending = epochs
+      .flatMap((units, epoch) =>
+        units.map((unit) => ({ epoch, unit, parts: this.remaining(state, unit) })),
+      )
+      .filter(({ parts }) => parts.length > 0);
+    const reviewVersion = digest(
+      JSON.stringify([
+        state.run,
+        cutoff,
+        state.boundaries ?? [],
+        pending.map(({ unit, parts }) => [
+          unit.id,
+          unit.unavailable,
+          parts.map(({ id, after }) => [id, after.revision]),
+        ]),
+      ]),
+    );
+    return { cutoff, pending, reviewVersion };
+  }
+
+  snapshot(scope: { bookId: string; sessionId?: string }): EditReviewSnapshot {
+    const runs = [];
+    let unavailable = this.readFailure;
+    for (const state of this.states.values()) {
+      if (
+        state.run.bookId !== scope.bookId ||
+        (scope.sessionId !== undefined && state.run.sessionId !== scope.sessionId)
+      )
+        continue;
+      unavailable ||= !!state.unavailable;
+      const pending = this.projection(state)
+        .epochs.flat()
+        .filter((unit) => this.remaining(state, unit).length > 0).length;
+      if (pending || state.unavailable) runs.push({ ...state.run, pending, startedAt: state.startedAt });
+    }
+    runs.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+    return { runs, ...(unavailable && { unavailable }) };
+  }
+
+  async detail(run: EditReviewRun, workspace: WorkspaceService): Promise<EditReviewDetail> {
+    const state = this.find(run);
+    const documents: EditReviewDocument[] = [];
+    if (!state)
+      return {
+        ...scopeOf(run),
+        pending: 0,
+        documents,
+        reviewVersion: digest(JSON.stringify(scopeOf(run))),
+        ...(this.readFailure && { unavailable: true }),
+      };
+    const byDoc = new Map<string, { document: EditReviewDocument; order: number }>();
+    const { pending: units, reviewVersion } = this.pendingProjection(state);
+    const grouped = new Map<string, ReviewPart[]>();
+    for (const { parts } of units)
+      for (const part of parts) {
+        const key = docKey(part.after);
+        const documentParts = grouped.get(key) ?? [];
+        documentParts.push(part);
+        grouped.set(key, documentParts);
+      }
+    const current = new Map(
+      await Promise.all(
+        [...grouped].map(
+          async ([key, parts]) =>
+            [key, await currentDocument(workspace, run.bookId, parts[0].after)] as const,
+        ),
+      ),
+    );
+    const lineLocations = new Map<ReviewPart, Position>();
+    const locations = new Map(
+      [...grouped].flatMap(([key, parts]) => [...locateParts(parts, current.get(key), lineLocations)]),
+    );
+    for (const { unit, parts } of units) {
+      const located = parts.map((part) => ({ part, location: locations.get(part)! }));
+      const conflict =
+        unit.unavailable || state.decisions[unit.id]?.undo.some(({ status }) => status === 'uncertain')
+          ? 'unavailable'
+          : located.find(({ location }) => typeof location === 'string')?.location;
+      for (const { part, location } of located) {
+        if (!part.edit) continue;
+        const key = docKey(part.after);
+        const doc = current.get(key);
+        const fields = doc?.fields ?? part.after.fields;
+        const line = part.edit.lineDiff;
+        let entry = byDoc.get(key);
+        if (!entry) {
+          entry = {
+            document: {
+              doc: refOf(part.after),
+              title: fields.title ?? fields.name,
+              revision: doc?.revision,
+              hunks: [],
+            },
+            order: fields.order ?? 0,
+          };
+          byDoc.set(key, entry);
+        }
+        entry.document.hunks.push({
+          id: part.hunkId ?? part.id,
+          unitId: unit.id,
+          before: part.edit.before,
+          after: part.edit.after,
+          linkedDocuments: [
+            ...new Map(
+              parts
+                .filter(({ after }) => docKey(after) !== key)
+                .map(({ after }) => [docKey(after), refOf(after)] as const),
+            ).values(),
+          ],
+          ...(typeof location === 'object' ? location : {}),
+          ...(typeof conflict === 'string' && { conflict }),
+          ...(line && {
+            lineDiff: {
+              before: line.before,
+              added: line.added,
+              removed: line.removed,
+              ...lineLocations.get(part),
+            },
+          }),
+        });
+      }
+    }
+    for (const { document } of [...byDoc.values()].sort(
+      (a, b) =>
+        a.document.doc.type.localeCompare(b.document.doc.type) ||
+        a.order - b.order ||
+        a.document.doc.id.localeCompare(b.document.doc.id),
+    )) {
+      document.hunks.sort((a, b) => (a.from ?? Infinity) - (b.from ?? Infinity));
+      if (document.hunks.every(({ lineDiff }) => lineDiff !== undefined)) {
+        document.lineCounts = document.hunks.reduce(
+          ({ added, removed }, { lineDiff }) => ({
+            added: added + lineDiff!.added,
+            removed: removed + lineDiff!.removed,
+          }),
+          { added: 0, removed: 0 },
+        );
+      }
+      documents.push(document);
+    }
+    return {
+      ...state.run,
+      startedAt: state.startedAt,
+      pending: units.length,
+      documents,
+      reviewVersion,
+      ...(state.unavailable && { unavailable: true }),
+    };
+  }
+
+  decide(
+    input: EditReviewDecision,
+    workspace: WorkspaceService,
+    signal?: AbortSignal,
+  ): Promise<EditReviewDecisionResult> {
+    const next = (this.decisions.get(input.runId) ?? Promise.resolve()).then(() =>
+      this.apply(input, workspace, signal),
+    );
+    const tail = next.catch(() => undefined);
+    this.decisions.set(input.runId, tail);
+    void tail.then(() => {
+      if (this.decisions.get(input.runId) === tail) this.decisions.delete(input.runId);
+    });
+    return next;
+  }
+
+  private async apply(
+    input: EditReviewDecision,
+    workspace: WorkspaceService,
+    signal?: AbortSignal,
+  ): Promise<EditReviewDecisionResult> {
+    const state = this.find(input);
+    const outcomes: EditReviewOutcome[] = [];
+    if (!state || signal?.aborted) return { outcomes };
+    const admission = await this.queueWrite(state.run.runId, async () => {
+      if (signal?.aborted) return { outcomes };
+      const { cutoff, pending, reviewVersion } = this.pendingProjection(state);
+      if (input.reviewVersion !== reviewVersion) return { outcomes, stale: true };
+      const selected = pending.filter(({ unit }) => !input.unitId || unit.id === input.unitId);
+      if (!cutoff || !selected.length) return input.unitId ? { outcomes, stale: true } : { outcomes };
+
+      const earlier = state.boundaries ?? [];
+      const boundaries = earlier.at(-1) === cutoff ? earlier : [...earlier, cutoff];
+      const decisions = { ...state.decisions };
+      for (const { unit } of selected) {
+        decisions[unit.id] = {
+          acceptedThrough: cutoff,
+          undo: decisions[unit.id]?.undo ?? [],
+          ...(input.action === 'keep' && { kept: true }),
+        };
+      }
+      // A failed admission must not appear in later publication/persistence of the shared state.
+      try {
+        await this.writeSnapshot({ ...state, boundaries, decisions });
+      } catch {
+        for (const { unit } of selected)
+          outcomes.push({ unitId: unit.id, status: 'failed', reason: 'unavailable' });
+        return { outcomes };
+      }
+      state.boundaries = boundaries;
+      state.decisions = decisions;
+      if (boundaries !== earlier) this.projections.delete(state);
+      return { selected };
+    });
+    if (!admission.selected) return admission;
+    const { selected } = admission;
+
+    if (input.action === 'keep') {
+      for (const { unit } of selected) outcomes.push({ unitId: unit.id, status: 'kept' });
+    } else {
+      // Later epochs may modify earlier pending text. Unwind the latest changes first.
+      for (const { unit } of [...selected].sort((a, b) => b.epoch - a.epoch)) {
+        if (signal?.aborted) outcomes.push({ unitId: unit.id, status: 'failed', reason: 'cancelled' });
+        else outcomes.push(await this.undo(state, unit, input.drafts ?? [], workspace, signal));
+      }
+    }
+    if (outcomes.length) this.publish(state);
+    return { outcomes };
+  }
+
+  private async undo(
+    state: SavedRun,
+    unit: ReviewUnit,
+    drafts: readonly EditReviewDraft[],
+    workspace: WorkspaceService,
+    signal?: AbortSignal,
+  ): Promise<EditReviewOutcome> {
+    const { id: unitId } = unit;
+    const { bookId } = state.run;
+    const conflict = (reason: EditReviewConflict): EditReviewOutcome => ({
+      unitId,
+      status: 'conflict',
+      reason,
+    });
+    const decision = state.decisions[unitId] ?? { undo: [] };
+    if (unit.unavailable || decision.undo.some(({ status }) => status !== 'committed'))
+      return conflict('unavailable');
+    const grouped = new Map<string, ReviewPart[]>();
+    for (const part of this.remaining(state, unit)) {
+      const key = docKey(part.after);
+      grouped.set(key, [...(grouped.get(key) ?? []), part]);
+    }
+    const changes: Change[] = [];
+    const inverse: InverseWrite[] = [];
+    for (const parts of grouped.values()) {
+      const current = await currentDocument(workspace, bookId, parts[0].after);
+      if (!current) return conflict('missing');
+      const fields = { ...current.fields };
+      const edits: (Position & { insert: string })[] = [];
+      const locations = locateParts(parts, current);
+      // A reference field may have been cleaned up more than once in one continuous run.
+      for (const part of [...parts].reverse()) {
+        for (const field of part.fields) {
+          if (JSON.stringify(fields[field]) !== JSON.stringify(part.after.fields[field]))
+            return conflict('references');
+          setField(fields, part.before.fields, field);
+        }
+        const location = locations.get(part)!;
+        if (typeof location === 'string') return conflict(location);
+        if (part.edit) edits.push({ ...location, insert: part.edit.before });
+      }
+      edits.sort((a, b) => b.from - a.from || b.to - a.to);
+      if (
+        edits.some(
+          (edit, i) => i > 0 && (edits[i - 1].from < edit.to || edits[i - 1].from === edit.from),
+        )
+      )
+        return conflict('ambiguous');
+      if (draftConflict(drafts, current, edits)) return conflict('draft');
+      let body = current.body;
+      for (const edit of edits) body = body.slice(0, edit.from) + edit.insert + body.slice(edit.to);
+      const ref = refOf(current);
+      changes.push({ ...ref, expect: current.revision, body, fields });
+      inverse.push({
+        doc: ref,
+        before: current.revision,
+        after: digest(renderDocument(ref, fields, body)),
+        status: 'prepared',
+      });
+    }
+
+    const previous = decision.undo;
+    decision.undo = [...previous, ...inverse];
+    state.decisions[unitId] = decision;
+    try {
+      await this.persist(state);
+    } catch {
+      decision.undo = previous;
+      return { unitId, status: 'failed', reason: 'unavailable' };
+    }
+    const report = await workspace.writeChanges(
+      bookId,
+      changes,
+      signal,
+      [],
+      undefined,
+      false,
+      undefined,
+      {
+        reviewUndo: true,
+        onCommitted: async (document) => {
+          const write = inverse.find(({ doc }) => docKey(doc) === docKey(document));
+          if (!write) return;
+          write.status = 'committed';
+          await this.persist(state);
+        },
+      },
+    );
+    const committed = new Set(report.committed.map(docKey));
+    decision.undo = [...previous, ...inverse.filter(({ doc }) => committed.has(docKey(doc)))];
+    for (const write of decision.undo) write.status = 'committed';
+    await this.persist(state).catch(() => (state.unavailable = true));
+    const reason = report.error && writeConflict(report);
+    if (!reason) return { unitId, status: 'undone', committed: report.committed };
+    if (report.committed.length || previous.length)
+      return { unitId, status: 'partial', reason, committed: report.committed, pending: report.pending };
+    return {
+      unitId,
+      status: reason === 'write_failed' || reason === 'cancelled' ? 'failed' : 'conflict',
+      reason,
+    };
+  }
+
+  private async remove(state: SavedRun) {
+    const { runId } = state.run;
+    await this.writes.get(runId);
+    await unlink(this.path(runId)).catch((error: unknown) => {
+      if (!absent(error)) throw error;
+    });
+    this.states.delete(runId);
+    this.publish(state);
+  }
+
+  async removeSession(sessionId: string) {
+    for (const state of this.states.values())
+      if (state.run.sessionId === sessionId) await this.remove(state);
+  }
+
+  async removeBook(bookId: string) {
+    for (const state of this.states.values()) if (state.run.bookId === bookId) await this.remove(state);
+  }
+
+  async pruneSessions(keep: (scope: EditReviewScope) => boolean | Promise<boolean>) {
+    for (const state of this.states.values()) if (!(await keep(state.run))) await this.remove(state);
+  }
+}

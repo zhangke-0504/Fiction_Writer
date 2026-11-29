@@ -8,6 +8,7 @@ import type { EditCommit, EditPassage } from './edit-proposal.js';
 import { object, ToolFailure } from './loop.js';
 import type { ModelProvider, Turn } from './model.js';
 import type { RunContext } from './runs.js';
+import { reviewOrigin } from './review-origin.js';
 import { clueSections, noteSections, storyPart } from './story-notes.js';
 
 export type SceneStage = EditPassage['stage'];
@@ -592,6 +593,9 @@ export async function syncStoryNote(
     ctx.signal,
     sources,
     trace,
+    false,
+    undefined,
+    { origin: reviewOrigin(ctx, bookId) },
   );
   if (report.error) throw new ToolFailure(report.reason ?? 'unknown', report.error, report);
   return {

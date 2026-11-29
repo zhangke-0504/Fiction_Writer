@@ -24,6 +24,7 @@ export class BookDeletions {
     private readonly runs: RunManager,
     private readonly changed: (bookId?: string) => void,
     private readonly diagnostic: ReportDiagnostic = noDiagnostic,
+    private readonly clearReviews?: (bookId: string) => Promise<void>,
   ) {
     this.directory = join(stateRoot, 'pending-book-deletions');
   }
@@ -61,6 +62,7 @@ export class BookDeletions {
       async () => {
         if (!(await this.workspace.bookDirectoryMissing(bookId)))
           await this.workspace.deleteBook(bookId, report);
+        await this.clearReviews?.(bookId);
       },
       report,
       {

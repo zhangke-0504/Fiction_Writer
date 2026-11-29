@@ -1,7 +1,18 @@
 import { _electron as electron, expect, test, type Locator, type Page } from '@playwright/test';
 import { access, readFile, unlink, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
-import type { BookSummary, Change, DocRef, Manuscript, WriteReport } from '../../shared/contracts';
+import type {
+  BookSummary,
+  Change,
+  DocRef,
+  Manuscript,
+  ModelProfile,
+  RuntimeView,
+  Session,
+  WriteReport,
+} from '../../shared/contracts';
 import { readDiagnostics } from './diagnostic-files';
 import { firstWindowInChinese } from './interface-language';
 
@@ -42,9 +53,9 @@ async function launchWide(root: string, language: 'zh-CN' | 'en' = 'zh-CN') {
   return { app, page };
 }
 
-async function seedBook(page: Page, outlineBody = '# 原始大纲') {
+async function seedBook(page: Page, outlineBody = '# 原始大纲', title = bookTitle) {
   const { id: bookId } = await rpc<BookSummary>(page, 'book.create', {
-    title: bookTitle,
+    title,
     summary: '测试稿件的简介。',
   });
   const savedOutline = await readDoc(page, bookId, outline);
@@ -68,7 +79,7 @@ async function seedBook(page: Page, outlineBody = '# 原始大纲') {
   const report = await rpc<WriteReport>(page, 'book.changes.write', { bookId, changes });
   expect(report.error).toBeUndefined();
   expect(report.committed).toHaveLength(changes.length);
-  await button(page, `${bookTitle}`).click();
+  await button(page, title).click();
   return bookId;
 }
 
@@ -82,6 +93,311 @@ async function openDocument(page: Page, doc: DocRef) {
   if (doc.type === 'clue') await page.getByRole('button', { name: new RegExp(`^${clueName}`) }).click();
   await expect(mode(page, '源码')).toBeVisible();
 }
+
+const suggestedText = '她悄悄推开了门。';
+const heldText = '测试迟到回复';
+
+async function completionFixture() {
+  const requests: {
+    context: { before: string; after: string };
+    wire: {
+      model?: string;
+      tools?: unknown;
+      max_tokens?: number;
+      messages: { role: string; content: string }[];
+    };
+  }[] = [];
+  let cancelled = 0;
+  let release = () => {};
+  const server = createServer(async (request, response) => {
+    if (request.method !== 'POST' || request.url !== '/v1/chat/completions') {
+      response.writeHead(404).end();
+      return;
+    }
+    let json = '';
+    for await (const bytes of request) json += bytes;
+    const wire = JSON.parse(json);
+    const context = JSON.parse(wire.messages.at(-1).content);
+    requests.push({ context, wire });
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    const complete = () => {
+      if (response.destroyed) return;
+      const event = {
+        choices: [{ index: 0, delta: { content: suggestedText }, finish_reason: 'stop' }],
+      };
+      response.end(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`);
+    };
+    if (context.before.endsWith(heldText)) {
+      response.flushHeaders();
+      response.on('close', () => {
+        if (!response.writableEnded) cancelled++;
+      });
+      release = complete;
+    } else complete();
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    requests,
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
+    cancelled: () => cancelled,
+    release: () => release(),
+    close: () => {
+      server.closeAllConnections();
+      return new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+function saveCompletionProfile(page: Page, baseUrl: string, model = 'inline-fixture') {
+  return rpc<ModelProfile>(page, 'profiles.save', {
+    name: model,
+    model,
+    baseUrl,
+    protocol: 'chat',
+    providerId: 'custom',
+    apiKey: 'synthetic-completion-key',
+  });
+}
+
+const completionToggle = (page: Page) => page.getByRole('checkbox', { name: '自动续写' });
+const harnessModel = (page: Page) => page.getByRole('combobox', { name: '模型', exact: true });
+const ghost = (page: Page) => source(page).locator('.cm-inline-writing-suggestion');
+
+async function enableCompletion(page: Page) {
+  await button(page, '设置').click();
+  const toggle = completionToggle(page);
+  await expect(toggle).not.toBeChecked();
+  await toggle.check();
+  await expect(page.getByRole('combobox', { name: '续写模型' })).toHaveCount(0);
+  await page.reload();
+  await button(page, '设置').click();
+  await expect(toggle).toBeChecked();
+  await button(page, '书库').click();
+}
+
+async function openCompletionSession(page: Page, bookId: string, sessionId: string) {
+  const panel = page.getByRole('complementary', { name: 'AI 面板' });
+  if (!(await panel.isVisible())) await button(page, 'AI').click();
+  const history = panel.getByRole('region', { name: '会话列表' });
+  await expect(history.or(harnessModel(page))).toBeVisible();
+  if (!(await history.isVisible())) await button(page, 'Session 历史').click();
+  const { sessions } = await rpc<RuntimeView>(page, 'runtime.snapshot', { bookId });
+  const position = sessions
+    .sort((a, b) => b.session.updated.localeCompare(a.session.updated))
+    .findIndex(({ session }) => session.id === sessionId);
+  expect(position).toBeGreaterThanOrEqual(0);
+  await history.locator('.session-link').nth(position).click();
+  await expect(harnessModel(page)).toBeVisible();
+}
+
+async function initializeCompletion(page: Page, bookId: string, profile: ModelProfile) {
+  const session = await rpc<Session>(page, 'session.create', { bookId });
+  await openCompletionSession(page, bookId, session.id);
+  await harnessModel(page).selectOption(profile.id);
+  await button(page, '关闭 AI 侧栏').click();
+  return session;
+}
+
+test('inline writing stays transient until accepted in each of the four document editors', async ({}, info) => {
+  test.setTimeout(60_000);
+  const { app, page } = await launchWide(info.outputPath('app'));
+  const fixture = await completionFixture();
+  try {
+    const profile = await saveCompletionProfile(page, fixture.url);
+    await enableCompletion(page);
+    const outlineBody = '# 原始大纲\n\n最后一幕发生在夜里。';
+    const bookId = await seedBook(page, outlineBody);
+    await initializeCompletion(page, bookId, profile);
+    const documents = [
+      { ref: chapter, body: chapterBody },
+      { ref: outline, body: outlineBody },
+      { ref: subject, body: subjectBody },
+      { ref: clue, body: clueBody },
+    ];
+    const editor = source(page);
+    const suggestion = editor.locator('.cm-inline-writing-suggestion');
+    for (const [index, { ref, body }] of documents.entries()) {
+      await openDocument(page, ref);
+      await mode(page, '分屏').click();
+      await expect(preview(page)).toBeVisible();
+      await editor.focus();
+      await editor.press('Control+End');
+      await editor.press('Home');
+      const marker = `作者尚未保存${index}。`;
+      await page.keyboard.insertText(marker);
+      await expect(suggestion).toHaveText(suggestedText);
+      const lineStart = body.lastIndexOf('\n') + 1;
+      const before = body.slice(0, lineStart) + marker;
+      const after = body.slice(lineStart);
+      const request = fixture.requests[index];
+      expect(request.context).toEqual({ before, after });
+      expect(request.wire.model).toBe('inline-fixture');
+      expect(request.wire.tools).toBeUndefined();
+      expect(request.wire.max_tokens).toBe(256);
+      expect(request.wire.messages.map(({ role }) => role)).toEqual(['system', 'user']);
+      await expect(preview(page)).toContainText(marker + after);
+      await expect(preview(page)).not.toContainText(suggestedText);
+      expect((await readDoc(page, bookId, ref)).body).toBe(body);
+
+      await editor.press('Tab');
+      await expect(suggestion).toHaveCount(0);
+      await expect(preview(page)).toContainText(marker + suggestedText + after);
+      expect((await readDoc(page, bookId, ref)).body).toBe(body);
+      await editor.press('Control+z');
+      await expect(preview(page)).toContainText(marker + after);
+      await expect(preview(page)).not.toContainText(suggestedText);
+      await editor.press('Control+y');
+      await expect(preview(page)).toContainText(marker + suggestedText + after);
+      await editor.press('Control+s');
+      await expect
+        .poll(async () => (await readDoc(page, bookId, ref)).body)
+        .toBe(before + suggestedText + after);
+    }
+    expect(fixture.requests).toHaveLength(4);
+  } finally {
+    await app.close();
+    await fixture.close();
+  }
+});
+
+test('inline writing cancels stale requests and yields to composition and focus navigation', async ({}, info) => {
+  test.setTimeout(60_000);
+  const { app, page } = await launchWide(info.outputPath('app'));
+  const fixture = await completionFixture();
+  try {
+    const profile = await saveCompletionProfile(page, fixture.url);
+    await enableCompletion(page);
+    const bookId = await seedBook(page);
+    await initializeCompletion(page, bookId, profile);
+    await openDocument(page, chapter);
+    const editor = source(page);
+    const suggestion = editor.locator('.cm-inline-writing-suggestion');
+    await editor.focus();
+    await editor.press('Control+End');
+    await page.keyboard.insertText(heldText);
+    await expect.poll(() => fixture.requests.length).toBe(1);
+    await editor.press('ArrowLeft');
+    await expect.poll(() => fixture.cancelled()).toBe(1);
+    fixture.release();
+    await expect(suggestion).toHaveCount(0);
+
+    await editor.press('Control+End');
+    const ime = await page.context().newCDPSession(page);
+    await ime.send('Input.imeSetComposition', { text: 'jin', selectionStart: 3, selectionEnd: 3 });
+    await expect(editor).toContainText('jin');
+    // Keep the input method open longer than the writing suggestion debounce.
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(fixture.requests).toHaveLength(1);
+    await expect(suggestion).toHaveCount(0);
+    await ime.send('Input.insertText', { text: '确认输入。' });
+    await expect(suggestion).toHaveText(suggestedText);
+    expect(fixture.requests[1].context.before).toBe(chapterBody + heldText + '确认输入。');
+    await ime.detach();
+
+    await editor.press('Escape');
+    await expect(suggestion).toHaveCount(0);
+    await page.keyboard.insertText('随后');
+    await expect(suggestion).toHaveText(suggestedText);
+    await editor.press('Control+m');
+    await page.keyboard.press('Tab');
+    await expect(editor).not.toBeFocused();
+    await expect(suggestion).toHaveCount(0);
+    await expect(editor).not.toContainText(suggestedText);
+  } finally {
+    await app.close();
+    await fixture.close();
+  }
+});
+
+test('inline writing restores each novel’s last actual session model on reentry and restart', async ({}, info) => {
+  test.setTimeout(120_000);
+  const root = info.outputPath('app');
+  let { app, page } = await launchWide(root);
+  const fixture = await completionFixture();
+  const otherTitle = '另一部 Markdown 稿件';
+  const write = async (text: string) => {
+    await openDocument(page, outline);
+    await source(page).focus();
+    await source(page).press('Control+End');
+    await page.keyboard.insertText(text);
+  };
+  const checkSuggestion = async (model: string, marker: string) => {
+    const prior = fixture.requests.length;
+    await write(marker);
+    await expect(ghost(page)).toHaveText(suggestedText);
+    expect(fixture.requests).toHaveLength(prior + 1);
+    expect(fixture.requests.at(-1)?.wire.model).toBe(model);
+    expect(fixture.requests.at(-1)?.context.before).toMatch(new RegExp(`${marker}$`));
+    await source(page).press('Escape');
+  };
+  const checkUnavailable = async (marker: string) => {
+    const prior = fixture.requests.length;
+    await write(marker);
+    // Observe a pause longer than the suggestion debounce.
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    expect(fixture.requests).toHaveLength(prior);
+    await expect(ghost(page)).toHaveCount(0);
+  };
+  try {
+    await saveCompletionProfile(page, fixture.url, 'fixture-model-one');
+    await saveCompletionProfile(page, fixture.url, 'fixture-model-two');
+    const [a, b] = await rpc<ModelProfile[]>(page, 'profiles.list');
+    expect(a.providerId).toBe(b.providerId);
+    await page.evaluate((profileId) => {
+      localStorage.setItem(
+        'fiction-writer.inline-completion',
+        JSON.stringify({ enabled: true, profileId }),
+      );
+    }, b.id);
+    await page.reload();
+    await button(page, '设置').click();
+    await expect(completionToggle(page)).toBeChecked();
+    await expect(page.getByRole('combobox', { name: '续写模型' })).toHaveCount(0);
+    await button(page, '书库').click();
+
+    const bookId = await seedBook(page);
+    await checkUnavailable('第一次尚无会话。');
+    const sessionA = await initializeCompletion(page, bookId, a);
+    const sessionB = await initializeCompletion(page, bookId, b);
+    await checkSuggestion(a.model, '第一次仍用原模型。');
+
+    // Opening an older session without editing its selection or sending a prompt must count.
+    await openCompletionSession(page, bookId, sessionA.id);
+    await expect(harnessModel(page)).toHaveValue(a.id);
+    await button(page, '关闭 AI 侧栏').click();
+    await button(page, '设置').click();
+    await button(page, '书库').click();
+    await button(page, bookTitle).click();
+    await checkSuggestion(a.model, '重新进入后仍用甲。');
+
+    await openCompletionSession(page, bookId, sessionB.id);
+    await expect(harnessModel(page)).toHaveValue(b.id);
+    await button(page, '关闭 AI 侧栏').click();
+    await checkSuggestion(a.model, '当前访问的模型保持。');
+    await button(page, '书库').click();
+    await button(page, bookTitle).click();
+    await checkSuggestion(b.model, '下一次访问改用乙。');
+    await button(page, '书库').click();
+
+    const otherId = await seedBook(page, '# 第二部原稿', otherTitle);
+    await checkUnavailable('新书不继承其他书。');
+    const otherSession = await initializeCompletion(page, otherId, a);
+    await openCompletionSession(page, otherId, otherSession.id);
+    await button(page, '新建会话').click();
+    await harnessModel(page).selectOption(b.id);
+    await app.close();
+
+    ({ app, page } = await launchWide(root));
+    await button(page, otherTitle).click();
+    await checkSuggestion(a.model, '重启后第二部仍用甲。');
+    await button(page, '书库').click();
+    await button(page, bookTitle).click();
+    await checkSuggestion(b.model, '重启后第一部仍用乙。');
+  } finally {
+    await app.close();
+    await fixture.close();
+  }
+});
 
 test('the writing interface changes language while manuscript and linked names stay intact', async ({}, info) => {
   const root = info.outputPath('app');
@@ -104,7 +420,7 @@ test('the writing interface changes language while manuscript and linked names s
     await expect(page.getByLabel('Synopsis')).toHaveValue('测试稿件的简介。');
     await expect(page.getByLabel('Search chapters')).toBeVisible();
     await novelTitle.fill(' ');
-    await button(page, 'Save Book Details').click();
+    await button(page, 'Save').click();
     await expect(page.getByRole('alert')).toHaveText('Enter a novel title and synopsis.');
     await novelTitle.fill(bookTitle);
 

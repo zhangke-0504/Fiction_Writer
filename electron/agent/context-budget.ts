@@ -37,6 +37,7 @@ const outputTargets: Record<BudgetPurpose, number> = {
   probe: 1_024,
   compaction: 2_048,
   readback: 2_048,
+  'inline-completion': 256,
 };
 export function planModelBudget(provider: ModelProvider, purpose: BudgetPurpose = 'standard') {
   const capabilities: ModelCapabilities = provider.capabilities ?? genericCapabilities;

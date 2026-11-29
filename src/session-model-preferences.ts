@@ -1,6 +1,9 @@
+type SessionModel = { sessionId: string; profileId: string };
+
 type ModelPreferences = {
   recent?: string;
   sessions: Record<string, string>;
+  lastSession?: SessionModel;
 };
 
 const prefix = 'fiction-writer.session-model.';
@@ -16,7 +19,9 @@ export function readModelPreferences(bookId: string): ModelPreferences {
     const saved = JSON.parse(localStorage.getItem(prefix + bookId) ?? 'null') as {
       recent?: unknown;
       sessions?: Record<string, unknown>;
+      lastSession?: { sessionId?: unknown; profileId?: unknown };
     } | null;
+    const lastSession = saved?.lastSession;
     preferences = {
       recent: typeof saved?.recent === 'string' ? saved.recent : undefined,
       sessions: Object.fromEntries(
@@ -24,6 +29,10 @@ export function readModelPreferences(bookId: string): ModelPreferences {
           (entry): entry is [string, string] => typeof entry[1] === 'string',
         ),
       ),
+      lastSession:
+        typeof lastSession?.sessionId === 'string' && typeof lastSession.profileId === 'string'
+          ? { sessionId: lastSession.sessionId, profileId: lastSession.profileId }
+          : undefined,
     };
   } catch {
     // An unavailable or invalid record uses the current book's defaults.
@@ -56,16 +65,31 @@ export function rememberModelProfile(
 ) {
   const prior = readModelPreferences(bookId);
   saveModelPreferences(bookId, {
+    ...prior,
     recent: explicit ? profileId : prior.recent,
     sessions: sessionId ? { ...prior.sessions, [sessionId]: profileId } : prior.sessions,
   });
 }
 
+export function rememberLastSessionModel(bookId: string, lastSession: SessionModel) {
+  const prior = readModelPreferences(bookId);
+  if (
+    prior.lastSession?.sessionId !== lastSession.sessionId ||
+    prior.lastSession.profileId !== lastSession.profileId
+  )
+    saveModelPreferences(bookId, { ...prior, lastSession });
+}
+
 export function forgetSessionModelProfile(bookId: string, sessionId: string) {
   const prior = readModelPreferences(bookId);
-  if (!Object.hasOwn(prior.sessions, sessionId)) return;
+  const wasLast = prior.lastSession?.sessionId === sessionId;
+  if (!wasLast && !Object.hasOwn(prior.sessions, sessionId)) return;
   const { [sessionId]: _, ...sessions } = prior.sessions;
-  saveModelPreferences(bookId, { ...prior, sessions });
+  saveModelPreferences(bookId, {
+    ...prior,
+    sessions,
+    lastSession: wasLast ? undefined : prior.lastSession,
+  });
 }
 
 export function forgetBookModelPreferences(bookId: string) {
