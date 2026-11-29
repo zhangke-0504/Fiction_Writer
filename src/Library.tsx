@@ -4,6 +4,7 @@ import { useLanguage } from './i18n';
 import { api } from './bridge';
 import type { UiRefreshContext } from '../shared/diagnostics';
 import { startReload } from './diagnostics';
+import { forgetBookModelPreferences } from './session-model-preferences';
 import { Dialog, ErrorText, Icon, errorDetails, norm, type DisplayFeedback } from './ui';
 import './library-actions.css';
 
@@ -147,6 +148,7 @@ export function Library({
     const reload = startReload('library', { reason: 'user' });
     try {
       const result = await api.request<LibraryView>('library.list');
+      result.completedBookDeletions?.forEach(forgetBookModelPreferences);
       setView(result);
       reload.finish('ok', { count: result.books.length, issueCount: result.diagnostics.length });
     } catch (error) {
@@ -159,7 +161,10 @@ export function Library({
     const reload = startReload('library', refresh);
     void api.request<LibraryView>('library.list').then(
       (v) => {
-        if (active) setView(v);
+        if (active) {
+          v.completedBookDeletions?.forEach(forgetBookModelPreferences);
+          setView(v);
+        }
         reload.finish(active ? 'ok' : 'superseded', {
           count: v.books.length,
           issueCount: v.diagnostics.length,
@@ -203,10 +208,13 @@ export function Library({
     setError(undefined);
     try {
       await api.request('book.delete', { bookId: id });
-      await sync();
+      forgetBookModelPreferences(id);
     } catch (e) {
       setError(errorDetails(e));
+      await sync().catch(() => {});
+      return;
     }
+    await sync().catch((e) => setError(errorDetails(e)));
   }
   async function openDirectory(id: string) {
     setError(undefined);

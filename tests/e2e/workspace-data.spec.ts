@@ -1,17 +1,17 @@
 import { test, expect, _electron as electron, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, realpath, rename, rmdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join, resolve } from 'node:path';
 import { migrateWorkspaceData } from '../../electron/workspace-migration';
 import { WorkspaceService } from '../../electron/workspace';
-import type { ModelProfile, RuntimeView, Session, Target } from '../../shared/contracts';
+import type { LibraryView, ModelProfile, RuntimeView, Session, Target } from '../../shared/contracts';
 
 const rpc = <T>(page: Page, method: string, args?: unknown) =>
   page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
 
-test('relocated sessions resume in the current library and retain unavailable history', async ({}, info) => {
+test('relocated sessions resume in the current library and are removed with their novel', async ({}, info) => {
   const documents = info.outputPath('old-documents');
   const userData = info.outputPath('old-profile');
   const dataRoot = info.outputPath('app-data');
@@ -44,6 +44,7 @@ test('relocated sessions resume in the current library and retain unavailable hi
   const ordinary = await save({ cwd: ordinaryDir });
   const absent = await save({ bookId: 'absent-book', cwd: oldBook });
   const removed = await save({ bookId, cwd: oldBook }, true);
+  const legacyMissing = await save({ bookId: 'legacy-deleted-book', cwd: oldBook }, true);
   await migrateWorkspaceData({ documents, userData, dataRoot });
   const history = join(dataRoot, 'state', 'sessions', `${active}.jsonl`);
   const original = await readFile(join(sessionsRoot, `${active}.jsonl`));
@@ -94,6 +95,10 @@ test('relocated sessions resume in the current library and retain unavailable hi
       expect(restored?.run?.status).toBe('interrupted');
       expect((await view(ordinary))?.session.cwd).toBe(ordinaryDir);
       expect((await view(removed))?.session.missing).toBe(true);
+      await expect.poll(() => view(legacyMissing)).toBeUndefined();
+      await expect(
+        access(join(dataRoot, 'state', 'sessions', `${legacyMissing}.jsonl`)),
+      ).rejects.toMatchObject({ code: 'ENOENT' });
 
       const start = (id: string, prompt: string) =>
         rpc(page, 'session.start', { id, prompt, profileId: profile.id });
@@ -111,14 +116,95 @@ test('relocated sessions resume in the current library and retain unavailable hi
       await start(active, 'Hold before deletion');
       await expect.poll(() => holding).toBe(true);
       await rpc(page, 'book.delete', { bookId });
-      expect((await view(active))?.run?.status).toBe('cancelled');
-      expect((await view(active))?.session.missing).toBe(true);
-      await expect(realpath(current)).rejects.toThrow();
+      for (const id of [active, removed]) {
+        expect(await view(id)).toBeUndefined();
+        await expect(readFile(join(dataRoot, 'state', 'sessions', `${id}.jsonl`))).rejects.toMatchObject(
+          {
+            code: 'ENOENT',
+          },
+        );
+      }
+      expect((await view(absent))?.messages).toHaveLength(1);
+      expect((await view(ordinary))?.session.cwd).toBe(ordinaryDir);
+      await expect(realpath(current)).rejects.toMatchObject({ code: 'ENOENT' });
     } finally {
       await app.close();
     }
   } finally {
     server.closeAllConnections();
     await new Promise<void>((ok) => server.close(() => ok()));
+  }
+});
+
+test('startup retries an interrupted novel deletion and reconciles completed records', async ({}, info) => {
+  const root = info.outputPath('app');
+  const launch = () =>
+    electron.launch({
+      args: [resolve('.')],
+      env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root, FW_E2E_SHOW_WINDOW: '0' },
+    });
+  const state = join(root, 'state');
+  const history = (id: string) => join(state, 'sessions', `${id}.jsonl`);
+  const marker = (bookId: string) => join(state, 'pending-book-deletions', `${bookId}.pending`);
+  const finished = randomUUID();
+  let app = await launch();
+  try {
+    let page = await app.firstWindow();
+    const createBook = (title: string) =>
+      rpc<{ id: string }>(page, 'book.create', { title, summary: 'Recovery test.' });
+    const { id: bookId } = await createBook('Interrupted novel');
+    const { id: other } = await createBook('Other novel');
+    const first = await rpc<Session>(page, 'session.create', { bookId });
+    const locked = await rpc<Session>(page, 'session.create', { bookId });
+    const keep = await rpc<Session>(page, 'session.create', { bookId: other });
+    const keptBytes = await readFile(history(keep.id));
+    const preference = `fiction-writer.session-model.${bookId}`;
+    await page.evaluate((key) => localStorage.setItem(key, '{}'), preference);
+    const original = history(locked.id) + '.saved';
+    await rename(history(locked.id), original);
+    await mkdir(history(locked.id));
+    await expect(rpc(page, 'book.delete', { bookId })).rejects.toThrow(/已删除 1 个会话/);
+    await access(marker(bookId));
+    await expect(access(history(first.id))).rejects.toMatchObject({ code: 'ENOENT' });
+
+    await app.close();
+    app = await launch();
+    page = await app.firstWindow();
+    const library = () => rpc<LibraryView>(page, 'library.list');
+    await expect
+      .poll(async () => (await library()).diagnosticFeedback?.map((item) => item?.feedback.id))
+      .toContain('bookDeleteHistoryUnreadable');
+    expect((await library()).books.map(({ id }) => id)).toEqual(expect.arrayContaining([bookId, other]));
+    await access(marker(bookId));
+    await rmdir(history(locked.id));
+    await rename(original, history(locked.id));
+    await writeFile(marker(finished), '');
+
+    await expect(rpc(page, 'test.crash')).rejects.toThrow(/后台进程已退出/);
+    await expect
+      .poll(async () => (await library()).completedBookDeletions)
+      .toEqual(expect.arrayContaining([bookId, finished]));
+    await expect(page.getByRole('button', { name: 'Other novel', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Interrupted novel', exact: true })).toHaveCount(0);
+    await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), preference)).toBeNull();
+    for (const file of [
+      marker(bookId),
+      marker(finished),
+      history(locked.id),
+      join(root, 'library', bookId),
+    ]) {
+      await expect(access(file)).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+    expect(await readFile(history(keep.id))).toEqual(keptBytes);
+
+    await app.close();
+    app = await launch();
+    page = await app.firstWindow();
+    expect((await library()).books.map(({ id }) => id)).toEqual([other]);
+    const snapshot = await rpc<RuntimeView>(page, 'runtime.snapshot');
+    expect(snapshot.sessions.map(({ session }) => session.id)).toEqual([keep.id]);
+    expect((await library()).completedBookDeletions).toBeUndefined();
+  } finally {
+    await app.close();
   }
 });

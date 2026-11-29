@@ -409,6 +409,8 @@ const diag = new Map<string, Definition>(
     ]),
     'session.created': worker({}),
     'session.deleted': worker({}),
+    'session.history_load_failed': worker({ reason }, 'warn'),
+    'session.legacy_cleanup_failed': worker({ reason }, 'warn'),
     'session.workspace_unavailable': worker({}),
     'run.rejected': worker({ reason }, 'warn'),
     'run.started': worker({ effort: one('low', 'medium', 'high', 'default') }),
@@ -720,6 +722,7 @@ const diag = new Map<string, Definition>(
       'warn',
     ),
     'workspace.notified': worker({ journalSeq: count, count, reason }),
+    'workspace.book_deletion_recovery_failed': worker({ reason }, 'warn'),
     'diagnostics.loss': main({ overflow: count, io: count, expired: count, cleanup: count }, 'warn'),
   }),
 );

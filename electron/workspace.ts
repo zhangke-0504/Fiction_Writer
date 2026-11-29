@@ -131,6 +131,20 @@ export class WorkspaceService {
       throw new WorkspaceError('作品目录不在作品库内', undefined, { id: 'bookDirectoryOutsideLibrary' });
     return canonical;
   }
+  async bookDirectoryMissing(bookId: string) {
+    const path = this.bookRoot(bookId);
+    try {
+      await fs.lstat(path);
+      return false;
+    } catch (error) {
+      if (!absent(error)) throw error;
+    }
+    // ENOENT for a child can also mean its library is currently unavailable.
+    const root = this.canonicalRoot;
+    if (!(await fs.lstat(root)).isDirectory() || relative(root, await fs.realpath(root)))
+      throw new WorkspaceError('作品库目录不可用', undefined, { id: 'bookDirectoryUnavailable' });
+    return !(await fs.readdir(root)).some((name) => !relative(path, join(root, name)));
+  }
   private async checkFileParent(root: string, path: string, create = false) {
     const dir = dirname(path);
     if (dir === root) return;

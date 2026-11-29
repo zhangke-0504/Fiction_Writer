@@ -354,6 +354,15 @@ for (const [protocol, mode] of cases) {
         expect(ends[0].logSeq).toBeLessThan(finished.logSeq);
         if (mode === 'normal-end' || mode === 'parent-error')
           expect(finished.fields.outcome).toBe(mode === 'normal-end' ? 'ok' : 'failed');
+        if (mode === 'delete-book') {
+          const snapshot = await rpc<RuntimeView>(page, 'runtime.snapshot', { bookId });
+          expect(snapshot.sessions).toEqual([]);
+          await expect(
+            readFile(join(root, 'state', 'sessions', `${session.id}.jsonl`)),
+          ).rejects.toMatchObject({
+            code: 'ENOENT',
+          });
+        }
       }
       const log = await diagnosticText(root, 'backend');
       expect(log).not.toMatch(/PRIVATE_(?:TASK|CHILD|REPORT)|notes\.txt/u);

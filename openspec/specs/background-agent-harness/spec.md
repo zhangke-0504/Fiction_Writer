@@ -73,7 +73,7 @@
 
 侧栏 SHALL 只查询、创建、切换和删除当前 `bookId` 对应的 Session，小说同名时按 ID 区分。打开侧栏时，SHALL 基于当前小说成功加载的完整会话列表判断是否为空。空历史 SHALL 直接显示「新会话」和输入区。已有历史且尚未选择视图时 SHALL 显示会话历史。关闭侧栏前正在查看的当前小说会话 SHALL 可在重新打开时恢复。历史搜索 SHALL 只按会话名称做归一化子串匹配，搜索框 SHALL 显示「按会话名称查找」。零匹配 SHALL 留在历史视图并显示「没有匹配的会话」。
 
-打开空历史的侧栏和点击顶部 `+` SHALL 使用同一个新会话输入界面。提交首条消息时 SHALL 创建持久化 Session 并用其 ID 启动本轮。创建成功但启动被拒绝时 SHALL 保留输入、参考文件和已取得的会话 ID，允许向同一会话重试。小说 Session SHALL 固定绑定创建时的作品 ID，后台 SHALL 从当前书库解析该作品的实际工作目录。运行、工具和删书时的运行清理 SHALL 使用同一个实际目录。普通目录 Session SHALL 固定绑定创建时的绝对目录。已标记作品缺失或当前作品不可用的小说 Session SHALL 保留可读历史和既有缺失标记，并在发起运行时报告作品不可用。离开编辑页 SHALL 关闭侧栏，已开始的运行由后台继续持有。旧普通目录 Session SHALL 保留后端存储。标题 SHALL 源于该 Session 第一条已保存的非空作者消息，规整并限定显示长度，后续消息不改名。
+打开空历史的侧栏和点击顶部 `+` SHALL 使用同一个新会话输入界面。提交首条消息时 SHALL 创建持久化 Session 并用其 ID 启动本轮。创建成功但启动被拒绝时 SHALL 保留输入、参考文件和已取得的会话 ID，允许向同一会话重试。小说 Session SHALL 固定绑定创建时的作品 ID，后台 SHALL 从当前书库解析该作品的实际工作目录。运行、工具和删书时的运行清理 SHALL 使用同一个实际目录。普通目录 Session SHALL 固定绑定创建时的绝对目录。待删恢复和旧会话清理由会话生命周期规则处理。其余作品不可用的小说 Session SHALL 保留可读历史和既有缺失标记，并在发起运行时报告作品不可用。书库完成小说硬删除后 SHALL 移除该小说的会话。离开编辑页 SHALL 关闭侧栏，已开始的运行由后台继续持有。旧普通目录 Session SHALL 保留后端存储。标题 SHALL 源于该 Session 第一条已保存的非空作者消息，规整并限定显示长度，后续消息不改名。
 
 发送前 SHALL 支持选择已配置模型、`low`／`medium`／`high` 思考等级及参考文件，默认 `high`。不能映射等级时 SHALL 明确显示采用模型默认值。本轮发送后模型、思考等级、目录及附件不因修改界面选项而改变。Harness SHALL 以同一个自然语言发送入口处理讨论和任务。界面及发送请求 MUST NOT 要求对话、单章、整书或继续工作流的模式参数。选中章节如传入，只作为该绑定作品的当前上下文。
 
@@ -129,13 +129,13 @@
 
 #### Scenario: Preserve ordinary and unavailable session bindings
 
-- **WHEN** 新目录加载无作品 ID 的普通目录会话，或加载已标记缺失或作品在当前书库不可用的小说会话
+- **WHEN** 新目录加载无作品 ID 的普通目录会话，或加载作品暂不可用且不满足启动清理条件的小说会话
 - **THEN** 普通目录会话仍使用原绝对路径。小说会话的历史可读，企图继续运行时报告作品不可用，即使旧路径依然存在
 
 #### Scenario: Delete a relocated book with an active session
 
 - **WHEN** 一个已搬迁的小说 Session 正在运行，用户从当前书库删除对应作品
-- **THEN** 停止该作品的活跃运行，再删除当前的作品目录并把会话标为作品缺失
+- **THEN** 停止该作品的活跃运行后硬删除全部关联会话，再删除当前作品目录。删除作用域按作品 ID 确定，仍记录搬迁前工作目录的会话也随作品清理
 
 ### Requirement: Remember the selected model configuration for each novel session
 
@@ -272,7 +272,11 @@ AI 侧栏 SHALL 在本机按 `bookId` 和 `sessionId` 记住用户选中的具�
 
 ### Requirement: Stop runs and hard-delete sessions without resurrection
 
-面板 SHALL 支持停止一轮运行并等待被管理的流、工具和写入退出。主动停止保留已提交改动，丢弃未提交生成预览。删除 Session SHALL 不要求删除确认、不归档；活跃 Session 先停止再实际移除历史。已知绑定到被删除小说的任务 SHALL 先停止后删除作品，既有 Session 历史不因此伪造一个可写工作区。
+面板 SHALL 支持停止一轮运行并等待被管理的流、工具和写入退出。主动停止保留已提交改动，丢弃未提交生成预览。删除 Session SHALL 不要求删除确认、不归档。活跃 Session 先停止再实际移除历史。书库开始删除小说后，后台 SHALL 协调该书的会话创建和运行，等待已受理的创建及活跃任务收尾，并阻止删除期间的新创建和运行。后台 SHALL 按 `bookId` 移除全部关联会话的持久历史和运行时状态，再硬删除作品目录。碰到会话清理失败时，后台 SHALL 保留作品目录供重试。普通目录和其他作品的会话历史 SHALL 保留。
+
+接受明确的删书请求后，后台 SHALL 在硬删除任何文件前持久化该 `bookId` 的待删状态。应用或后台重启后 SHALL 继续清理该作品的剩余会话和作品目录。已确认不存在的文件或目录 SHALL 计为该项已完成。全部清理完成后 SHALL 移除待删记录。暂时无法清理的作品 SHALL 保留待删记录并报告失败，以便下次启动或用户重试。恢复 SHALL 沿用原有按作品的并发保护，单个作品受阻不得阻断其他作品的正常使用。
+
+启动时，后台 SHALL 复用旧会话日志解析，只硬删除最后一条有效 Session 记录具有有效 `bookId`、明确为 `missing: true` 且能确认当前书库下对应作品目录不存在的旧会话。普通目录会话、标记不符以及存在或无法确定状态的作品所关联的会话 SHALL 保留。
 
 #### Scenario: Delete a Session while writing
 
@@ -282,12 +286,42 @@ AI 侧栏 SHALL 在本机按 `bookId` 和 `sessionId` 记住用户选中的具�
 #### Scenario: Delete an active novel
 
 - **WHEN** 用户硬删除当前被 Agent 使用的小说
-- **THEN** 在该作品的受管理任务停止后才删除目录，相关历史仍可阅读但显示目录不可用，后台不会重建已删作品
+- **THEN** 该作品的受管理任务停止后，全部关联会话及其历史文件被删除，随后删除作品目录。重启加载和迟到写入均不会恢复已删会话
 
 #### Scenario: Concurrent workspace deletion cannot restore a deleted session
 
 - **WHEN** 作品正在被删除，而用户同时硬删除该作品关联的 Session
-- **THEN** 作品删除只更新仍存在的 Session；已删除的会话文件和条目在重启后也不复活
+- **THEN** 两个删除流程协调该会话的在途清理，删除已完成的会话可直接继续。已删除的会话文件和条目在重启后也不复活
+
+#### Scenario: Serialize session creation with novel deletion
+
+- **WHEN** 新小说会话的创建与该小说删除交错
+- **THEN** 已受理的创建在停止流程前纳入删除范围，后续创建和运行请求得到作品不可用的结果。删除完成后没有该作品的会话文件
+
+#### Scenario: Preserve history outside the deleted novel
+
+- **WHEN** 用户删除一本有多个会话的小说，同时存在同名小说或路径相同的普通目录会话
+- **THEN** 只硬删除目标 `bookId` 关联的会话。同目录普通会话的运行按现有规则停止，历史记录保留
+
+#### Scenario: Retry a novel deletion after a session removal error
+
+- **WHEN** 删书时一个关联会话的历史文件因权限或占用无法删除
+- **THEN** 作品目录和待删记录保留，失败文件和对应会话仍可定位。消除错误后，下次启动或用户重试会继续清理，已清理的会话文件不会恢复
+
+#### Scenario: Complete a novel deletion interrupted while removing sessions
+
+- **WHEN** 待删记录已持久化，应用或后台在删除一部分会话后退出，作品目录仍存在
+- **THEN** 重启后仅清理该 `bookId` 的剩余会话和作品目录，完成后移除待删记录。处理期间该作品无法创建会话或启动运行，其他作品可继续使用
+
+#### Scenario: Reconcile a deletion whose files are already gone
+
+- **WHEN** 应用在所有关联会话及作品目录已移除、待删记录尚未清除时退出
+- **THEN** 重启核对磁盘后移除该记录，再次重启时已删作品和会话仍不存在
+
+#### Scenario: Clean confirmed legacy missing sessions at startup
+
+- **WHEN** 启动加载旧会话日志，其中混有明确标记缺失且作品目录确实不存在的记录、同一标记但目录仍存在或不可访问的记录、无标记的缺失目录会话及普通目录会话
+- **THEN** 只硬删除具有明确缺失标记且确认作品目录不存在的小说会话。作品目录仍在但只有 `book.md` 缺失、权限错误或挂载暂不可用时保留相应历史
 
 ### Requirement: Bounded session context and append-only checkpoints
 

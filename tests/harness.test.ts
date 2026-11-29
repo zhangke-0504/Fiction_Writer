@@ -1,11 +1,22 @@
 import { collectDiagnostics } from './diagnostic-fixture.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, appendFile, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import {
+  access,
+  appendFile,
+  mkdtemp,
+  mkdir,
+  readFile,
+  rename,
+  rm,
+  rmdir,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WorkspaceService } from '../electron/workspace.js';
+import { BookDeletions } from '../electron/book-deletions.js';
 import { Journal } from '../electron/journal.js';
 import { RunManager } from '../electron/agent/runs.js';
 import { FileTools } from '../electron/agent/files.js';
@@ -144,43 +155,192 @@ test('hard deletion waits for cleanup and old events or a restart do not resurre
   assert.equal(afterCrash.get(b.id).run?.status, 'interrupted');
 });
 
-test('deleting a workspace cannot recreate a concurrently deleted session record', async (t) => {
-  const { runs, state, dir, journal } = await fixture(t);
-  const removed = await runs.create({ cwd: dir, bookId: 'book' }, 'remove me');
-  const keep = await runs.create({ cwd: dir, bookId: 'book' }, 'preserve me');
-  runs.start(keep.id, 'preserved history', async () => {});
-  await runs.wait(keep.id);
-  let entered!: () => void;
-  let finish!: () => void;
-  const enteredRemoval = new Promise<void>((resolve) => {
-    entered = resolve;
+test('hard-deleting a novel drains pending creations and runs and preserves unrelated histories', async (t) => {
+  const { workspace, runs, state, dir, journal } = await fixture(t);
+  await workspace.init();
+  const book = await workspace.createBook({ title: 'Same name', summary: 'Delete this book.' });
+  const otherBook = await workspace.createBook({ title: 'Same name', summary: 'Keep this book.' });
+  const target = { cwd: await workspace.checkedRoot(book.id), bookId: book.id };
+  const active = await runs.create(target, 'active session');
+  const idle = await runs.create({ cwd: dir, bookId: book.id }, 'session with older cwd');
+  const ordinary = await runs.create({ cwd: target.cwd }, 'ordinary session in book folder');
+  const other = await runs.create(
+    { cwd: await workspace.checkedRoot(otherBook.id), bookId: otherBook.id },
+    'other book session',
+  );
+  const history = (id: string) => join(runs.directory, `${id}.jsonl`);
+  const otherBytes = await readFile(history(other.id));
+  const started = Promise.withResolvers<void>();
+  const stopping = Promise.withResolvers<void>();
+  const runExit = Promise.withResolvers<void>();
+  runs.start(active.id, 'test run', async ({ signal }) => {
+    signal.addEventListener('abort', () => stopping.resolve(), { once: true });
+    started.resolve();
+    await runExit.promise;
+    signal.throwIfAborted();
   });
-  const finishRemoval = new Promise<void>((resolve) => {
-    finish = resolve;
+  await started.promise;
+
+  const validating = Promise.withResolvers<void>();
+  const createFinish = Promise.withResolvers<void>();
+  const creating = runs.create(target, 'in-flight creation', undefined, async () => {
+    validating.resolve();
+    await createFinish.promise;
   });
-  const deletingBook = runs.removeTarget(dir, async () => {
-    entered();
-    await finishRemoval;
+  await validating.promise;
+  const deletingBook = runs.removeTarget(target, async () => {
+    const created = await creating;
+    for (const id of [active.id, idle.id, created.id]) {
+      await assert.rejects(access(history(id)), { code: 'ENOENT' });
+    }
+    await workspace.deleteBook(book.id);
   });
-  await enteredRemoval;
-  const path = join(runs.directory, `${removed.id}.jsonl`);
+  const deletingSession = runs.remove(active.id);
   try {
-    await runs.remove(removed.id);
-    await assert.rejects(access(path), { code: 'ENOENT' });
+    await assert.rejects(runs.create(target, 'late creation'), { diagnosticReason: 'unavailable' });
+    await stopping.promise;
+    await access(history(active.id));
+    await access(target.cwd);
+    createFinish.resolve();
+    const created = await creating;
+    assert.throws(() => runs.start(created.id, 'late run', async () => {}), {
+      diagnosticReason: 'unavailable',
+    });
   } finally {
-    finish();
-    await deletingBook;
+    createFinish.resolve();
+    runExit.resolve();
+    await Promise.all([deletingBook, deletingSession]);
   }
-  await assert.rejects(access(path), { code: 'ENOENT' });
+
+  await assert.rejects(access(target.cwd), { code: 'ENOENT' });
+  assert.deepEqual(await readFile(history(other.id)), otherBytes);
   const reopened = new RunManager(state, journal);
   await reopened.init();
-  const sessions = reopened.snapshot().sessions;
   assert.deepEqual(
-    sessions.map(({ session }) => session.id),
-    [keep.id],
+    new Set(reopened.snapshot().sessions.map(({ session }) => session.id)),
+    new Set([ordinary.id, other.id]),
   );
-  assert.equal(sessions[0].session.missing, true);
-  assert.equal(sessions[0].messages[0].text, 'preserved history');
+  assert.equal(reopened.get(ordinary.id).session.missing, true);
+  assert.equal(reopened.get(other.id).session.missing, undefined);
+});
+
+test('failed session or novel deletion reports partial results and can be retried', async (t) => {
+  const { workspace, runs } = await fixture(t);
+  await workspace.init();
+  const book = await workspace.createBook({
+    title: 'Retry fixture',
+    summary: 'Keep until deletion succeeds.',
+  });
+  const target = { cwd: await workspace.checkedRoot(book.id), bookId: book.id };
+  const first = await runs.create(target, 'first session');
+  const blocked = await runs.create(target, 'blocked session');
+  const blockedFile = join(runs.directory, `${blocked.id}.jsonl`);
+  const renamed = join(runs.directory, 'original');
+  await rename(blockedFile, renamed);
+  await mkdir(blockedFile);
+
+  const deleteBook = () => workspace.deleteBook(book.id);
+  await assert.rejects(runs.removeTarget(target, deleteBook), {
+    feedback: { id: 'bookDeleteSessionsFailed', params: { deleted: 1 } },
+  });
+  await access(join(target.cwd, 'book.md'));
+  await assert.rejects(access(join(runs.directory, `${first.id}.jsonl`)), { code: 'ENOENT' });
+  assert.deepEqual(
+    runs.snapshot(book.id).sessions.map(({ session }) => session.id),
+    [blocked.id],
+  );
+  await rmdir(blockedFile);
+  await rename(renamed, blockedFile);
+
+  await assert.rejects(
+    runs.removeTarget(target, async () => {
+      throw Object.assign(new Error('fixture: locked folder'), { code: 'EBUSY' });
+    }),
+    { feedback: { id: 'bookDeleteDirectoryFailed', params: { deleted: 1 } } },
+  );
+  await access(join(target.cwd, 'book.md'));
+  await assert.rejects(access(blockedFile), { code: 'ENOENT' });
+  assert.deepEqual(runs.snapshot(book.id).sessions, []);
+  await runs.removeTarget(target, deleteBook);
+  await assert.rejects(access(target.cwd), { code: 'ENOENT' });
+});
+
+test('deleting a novel requires a committed pending record before removing any history', async (t) => {
+  const { workspace, runs, state } = await fixture(t);
+  await workspace.init();
+  const { id: bookId } = await workspace.createBook({
+    title: 'Keep until committed',
+    summary: 'Fixture.',
+  });
+  const cwd = await workspace.checkedRoot(bookId);
+  const session = await runs.create({ cwd, bookId }, 'History');
+  const history = join(runs.directory, `${session.id}.jsonl`);
+  const before = await readFile(history);
+  const deletions = new BookDeletions(state, workspace, runs, () => {});
+  const checkedRoot = workspace.checkedRoot.bind(workspace);
+  const mock = t.mock.method(workspace, 'checkedRoot', async (id: string) => {
+    const path = await checkedRoot(id);
+    await writeFile(deletions.directory, 'Blocked before recording the deletion.');
+    return path;
+  });
+  await assert.rejects(deletions.remove(bookId), { feedback: { id: 'bookDeleteRecordWriteFailed' } });
+  assert.deepEqual(await readFile(history), before);
+  await access(join(cwd, 'book.md'));
+  mock.mock.restore();
+
+  await rm(deletions.directory);
+  await deletions.remove(bookId);
+  await assert.rejects(access(history), { code: 'ENOENT' });
+  await assert.rejects(access(cwd), { code: 'ENOENT' });
+});
+
+test('legacy cleanup uses the last valid marked book record and preserves uncertain targets', async (t) => {
+  const { workspace, runs, journal, state, dir } = await fixture(t);
+  await workspace.init();
+  const { id: present } = await workspace.createBook({ title: 'Present', summary: 'Fixture.' });
+  await rm(join(workspace.bookRoot(present), 'book.md'));
+  const missing = await runs.create({ cwd: dir, bookId: 'gone' }, 'Legacy missing');
+  const superseded = await runs.create({ cwd: dir, bookId: 'gone' }, 'Latest flag is false');
+  const unmarked = await runs.create({ cwd: dir, bookId: 'gone' }, 'No flag');
+  const ordinary = await runs.create({ cwd: dir }, 'Ordinary directory');
+  const incomplete = await runs.create({ cwd: dir, bookId: present }, 'Book metadata missing');
+  const denied = await runs.create({ cwd: dir, bookId: 'unavailable' }, 'Access uncertain');
+  const history = (id: string) => join(runs.directory, `${id}.jsonl`);
+  for (const session of [missing, superseded, ordinary, incomplete, denied])
+    await appendFile(
+      history(session.id),
+      `${JSON.stringify({ session: { ...session, missing: true } })}\n`,
+    );
+  await appendFile(history(missing.id), '{"session":');
+  await appendFile(
+    history(superseded.id),
+    `${JSON.stringify({ session: { ...superseded, missing: false } })}\n`,
+  );
+  const kept = [superseded, unmarked, ordinary, incomplete, denied];
+  const oldBytes = await Promise.all(kept.map(({ id }) => readFile(history(id))));
+
+  const restarted = new RunManager(state, journal);
+  await restarted.init((id) => workspace.bookRoot(id));
+  const movedLibrary = workspace.libraryRoot + '-unavailable';
+  await rename(workspace.libraryRoot, movedLibrary);
+  await restarted.cleanMissingBookSessions((id) => workspace.bookDirectoryMissing(id));
+  await access(history(missing.id));
+  await rename(movedLibrary, workspace.libraryRoot);
+
+  await restarted.cleanMissingBookSessions(async (id) => {
+    if (id === 'unavailable')
+      throw Object.assign(new Error('fixture access denied'), { code: 'EACCES' });
+    return workspace.bookDirectoryMissing(id);
+  });
+  await assert.rejects(access(history(missing.id)), { code: 'ENOENT' });
+  assert.deepEqual(await Promise.all(kept.map(({ id }) => readFile(history(id)))), oldBytes);
+  assert.deepEqual(
+    restarted
+      .snapshot()
+      .sessions.map(({ session }) => session.id)
+      .sort(),
+    kept.map(({ id }) => id).sort(),
+  );
 });
 
 test('the real loop records its cap and does not claim to dispatch a final tool result', async (t) => {

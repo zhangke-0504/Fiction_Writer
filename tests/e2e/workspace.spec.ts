@@ -1,5 +1,5 @@
 import { test, expect, _electron as electron, type Page } from '@playwright/test';
-import { access, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, rename, rmdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readDiagnostics } from './diagnostic-files';
 import type {
@@ -7,6 +7,7 @@ import type {
   LibraryView,
   Manuscript,
   RuntimeView,
+  Session,
   WriteReport,
 } from '../../shared/contracts';
 import { firstWindowInChinese } from './interface-language';
@@ -134,7 +135,7 @@ test('offline library search, metadata edits, three subject groups, linked clues
   }
 });
 
-test('external file writes refresh a selected chapter; deleting a live book retains read-only history', async ({}, info) => {
+test('external chapter writes refresh the editor and deleting a live book removes all its sessions', async ({}, info) => {
   const root = info.outputPath('app'),
     app = await electron.launch({
       args: ['.'],
@@ -154,17 +155,62 @@ test('external file writes refresh a selected chapter; deleting a live book reta
     await expect(editor).toBeVisible();
     await writeFile(file, (await readFile(file, 'utf8')) + '外部磁盘文本。', 'utf8');
     await expect(editor).toHaveText('外部磁盘文本。');
-    const run = await rpc<{ sessionId: string }>(page, 'test.start', { bookId, chapterId });
+    const idle = await rpc<Session>(page, 'session.create', { bookId });
+    const run = await rpc<{ sessionId: string; runId: string }>(page, 'test.start', {
+      bookId,
+      chapterId,
+    });
     await expect(page.getByText('生成中 · 未保存')).toBeVisible();
+    const preferenceKey = `fiction-writer.session-model.${bookId}`;
+    const otherPreferenceKey = 'fiction-writer.session-model.other';
+    await page.evaluate(
+      ([key, otherKey, id]) => {
+        localStorage.setItem(key, JSON.stringify({ sessions: { [id]: 'fixture-profile' } }));
+        localStorage.setItem(otherKey, '{}');
+      },
+      [preferenceKey, otherPreferenceKey, idle.id],
+    );
+
+    const history = (id: string) => join(root, 'state', 'sessions', `${id}.jsonl`);
+    const blocked = history(idle.id);
+    const savedHistory = blocked + '.original';
+    await rename(blocked, savedHistory);
+    await mkdir(blocked);
     await button(page, '返回书库').click();
-    await button(page, '实验作品 的操作').click();
-    await page.getByRole('menuitem', { name: '删除', exact: true }).click();
+    const deleteNovel = async () => {
+      await button(page, '实验作品 的操作').click();
+      await page.getByRole('menuitem', { name: '删除', exact: true }).click();
+    };
+    await deleteNovel();
+    await expect(page.getByRole('alert')).toContainText(
+      '部分会话未能删除。已删除 1 个会话，作品仍在书库中。',
+    );
+    await expect(button(page, '实验作品')).toBeVisible();
+    await access(file);
+    await expect(access(history(run.sessionId))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect
+      .poll(
+        async () =>
+          (await readDiagnostics(root, 'backend')).find(
+            (event) => event.event === 'run.finished' && event.fields.runId === run.runId,
+          )?.fields.outcome,
+      )
+      .toBe('cancelled');
+
+    await rmdir(blocked);
+    await rename(savedHistory, blocked);
+    await deleteNovel();
     await expect(button(page, '实验作品')).toHaveCount(0);
     const snap = await rpc<RuntimeView>(page, 'runtime.snapshot');
-    const history = snap.sessions.find((s) => s.session.id === run.sessionId);
-    expect(history?.run?.status).toBe('cancelled');
-    expect(history?.session.missing).toBe(true);
-    await expect(access(join(root, 'library', bookId))).rejects.toThrow();
+    expect(snap.sessions.filter(({ session }) => session.bookId === bookId)).toEqual([]);
+    await expect(access(blocked)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(access(join(root, 'library', bookId))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(
+      await page.evaluate(
+        ([key, otherKey]) => [localStorage.getItem(key), localStorage.getItem(otherKey)],
+        [preferenceKey, otherPreferenceKey],
+      ),
+    ).toEqual([null, '{}']);
   } finally {
     await app.close();
   }
