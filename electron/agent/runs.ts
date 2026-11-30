@@ -118,6 +118,7 @@ export class RunManager {
   private readonly uncertain = new Map<string, { reason: string; feedback?: FeedbackMessage }>();
   private readonly unavailable = new Set<string>();
   private readonly deletingBooks = new Set<string>();
+  private readonly targetEpochs = new Map<string, number>();
   private readonly historyUpdates = new Map<string, Promise<void>>();
   private readonly creating = new Map<Promise<Session>, Target>();
   private readonly unreadableHistories = new Set<string>();
@@ -248,7 +249,14 @@ export class RunManager {
     for (const { session } of this.states.values()) {
       if (session.missing !== true || !session.bookId || this.isDeletingTarget(session)) continue;
       try {
-        if (await bookMissing(session.bookId)) await this.remove(session.id);
+        const key = directoryKey(session.cwd);
+        const epoch = this.targetEpochs.get(key);
+        if (
+          (await bookMissing(session.bookId)) &&
+          !this.isDeletingTarget(session) &&
+          this.targetEpochs.get(key) === epoch
+        )
+          await this.remove(session.id);
       } catch (error) {
         this.sessionTrace(session)('session.legacy_cleanup_failed', { reason: classified(error) });
       }
@@ -298,6 +306,13 @@ export class RunManager {
       this.unavailable.has(directoryKey(target.cwd)) ||
       (target.bookId !== undefined && this.deletingBooks.has(target.bookId))
     );
+  }
+  targetEpoch(target: Target) {
+    if (this.isDeletingTarget(target))
+      throw new DiagnosticFailure('unavailable', '工作区不可用', {
+        feedback: { id: 'runWorkspaceUnavailable' },
+      });
+    return this.targetEpochs.get(directoryKey(target.cwd)) ?? 0;
   }
   async create(
     target: Target,
@@ -374,6 +389,7 @@ export class RunManager {
     operation: (ctx: RunContext) => Promise<void>,
     effort?: RunInfo['effort'],
     report = this.diagnostic,
+    expectedEpoch?: number,
   ) {
     const view = this.states.get(id);
     if (!view || this.deleting.has(id))
@@ -381,7 +397,11 @@ export class RunManager {
         feedback: { id: 'runSessionMissing' },
       });
     const key = directoryKey(view.session.cwd);
-    if (view.session.missing || this.isDeletingTarget(view.session))
+    if (
+      view.session.missing ||
+      this.isDeletingTarget(view.session) ||
+      (expectedEpoch !== undefined && expectedEpoch !== this.targetEpoch(view.session))
+    )
       throw new DiagnosticFailure('unavailable', '工作区不可用', {
         feedback: { id: 'runWorkspaceUnavailable' },
       });
@@ -694,22 +714,22 @@ export class RunManager {
       this.deleting.delete(id);
     }
   }
-  async removeTarget(
+  async withStoppedTarget(
     target: Target & { bookId: string },
-    remove: () => Promise<void>,
+    operation: (sessions: SessionView[]) => Promise<void>,
     report = this.diagnostic,
-    persistence?: { prepare: () => Promise<void>; complete: () => Promise<void> },
+    prepare?: () => Promise<void>,
   ) {
     const { bookId, cwd } = target;
     const key = directoryKey(cwd);
     if (this.isDeletingTarget(target))
-      throw new FeedbackError('工作区正在删除', { id: 'runWorkspaceDeleting' });
+      throw new FeedbackError('工作区正在处理', { id: 'runWorkspaceDeleting' });
     this.unavailable.add(key);
     this.deletingBooks.add(bookId);
+    this.targetEpochs.set(key, (this.targetEpochs.get(key) ?? 0) + 1);
     const affected = (session: Target) => session.bookId === bookId || directoryKey(session.cwd) === key;
     try {
-      await persistence?.prepare();
-      await this.checkHistoryOwnership();
+      await prepare?.();
       const pending = [...this.creating]
         .filter(([, session]) => affected(session))
         .map(([promise]) => promise);
@@ -720,56 +740,95 @@ export class RunManager {
       );
       const stopFailure = stops.find((result) => result.status === 'rejected');
       if (stopFailure) throw stopFailure.reason;
-
-      const linked = sessions.filter(({ session }) => session.bookId === bookId);
-      const removals = await Promise.allSettled(
-        linked.map(({ session }) => this.remove(session.id, report)),
-      );
-      const deleted = removals.filter((result) => result.status === 'fulfilled').length;
-      const removalFailure = removals.find((result) => result.status === 'rejected');
-      if (removalFailure) {
-        throw new DiagnosticFailure(
-          classified(removalFailure.reason),
-          `部分会话未能删除。已删除 ${deleted} 个会话，作品仍在书库中。`,
-          {
-            cause: removalFailure.reason,
-            feedback: { id: 'bookDeleteSessionsFailed', params: { deleted } },
-          },
-        );
-      }
-      try {
-        await remove();
-      } catch (error) {
-        throw new DiagnosticFailure(classified(error), `作品目录删除失败。已删除 ${deleted} 个会话。`, {
-          cause: error,
-          feedback: { id: 'bookDeleteDirectoryFailed', params: { deleted } },
-        });
-      }
-
-      const marked = await Promise.allSettled(
-        sessions
-          .filter(({ session }) => !session.bookId)
-          .map((state) => {
-            const id = state.session.id;
-            return this.updateHistory(id, async () => {
-              if (this.states.get(id) !== state) return;
-              state.session.missing = true;
-              this.sessionTrace(state.session, report)('session.workspace_unavailable');
-              try {
-                await this.append(state);
-              } finally {
-                this.changed(id);
-              }
-            });
-          }),
-      );
-      const failure = marked.find((result) => result.status === 'rejected');
-      if (failure?.status === 'rejected') throw failure.reason;
-      await persistence?.complete();
+      await operation(sessions);
     } finally {
       this.unavailable.delete(key);
       this.deletingBooks.delete(bookId);
     }
+  }
+  async removeTarget(
+    target: Target & { bookId: string },
+    remove: () => Promise<void>,
+    report = this.diagnostic,
+    persistence?: {
+      prepare: () => Promise<void>;
+      clearArtifacts?: () => Promise<void>;
+      complete: () => Promise<void>;
+    },
+  ) {
+    const { bookId } = target;
+    await this.withStoppedTarget(
+      target,
+      async (sessions) => {
+        const linked = sessions.filter(({ session }) => session.bookId === bookId);
+        const removals = await Promise.allSettled(
+          linked.map(({ session }) => this.remove(session.id, report)),
+        );
+        const deleted = removals.filter((result) => result.status === 'fulfilled').length;
+        const removalFailure = removals.find((result) => result.status === 'rejected');
+        if (removalFailure) {
+          throw new DiagnosticFailure(
+            classified(removalFailure.reason),
+            `部分会话未能删除。已删除 ${deleted} 个会话，清理未完成。`,
+            {
+              cause: removalFailure.reason,
+              feedback: { id: 'bookDeleteSessionsFailed', params: { deleted } },
+            },
+          );
+        }
+        try {
+          await remove();
+        } catch (error) {
+          throw new DiagnosticFailure(
+            classified(error),
+            `作品目录删除失败。已删除 ${deleted} 个会话。`,
+            {
+              cause: error,
+              feedback: { id: 'bookDeleteDirectoryFailed', params: { deleted } },
+            },
+          );
+        }
+
+        try {
+          await persistence?.clearArtifacts?.();
+        } catch (error) {
+          throw new DiagnosticFailure(
+            classified(error),
+            `作品目录已清理，关联状态清理失败。已删除 ${deleted} 个会话。`,
+            {
+              cause: error,
+              feedback: { id: 'bookDeleteArtifactsFailed', params: { deleted } },
+            },
+          );
+        }
+
+        const marked = await Promise.allSettled(
+          sessions
+            .filter(({ session }) => !session.bookId)
+            .map((state) => {
+              const id = state.session.id;
+              return this.updateHistory(id, async () => {
+                if (this.states.get(id) !== state) return;
+                state.session.missing = true;
+                this.sessionTrace(state.session, report)('session.workspace_unavailable');
+                try {
+                  await this.append(state);
+                } finally {
+                  this.changed(id);
+                }
+              });
+            }),
+        );
+        const failure = marked.find((result) => result.status === 'rejected');
+        if (failure?.status === 'rejected') throw failure.reason;
+        await persistence?.complete();
+      },
+      report,
+      async () => {
+        await persistence?.prepare();
+        await this.checkHistoryOwnership();
+      },
+    );
   }
   async stopAll() {
     for (const active of this.active.values()) active.exiting = true;

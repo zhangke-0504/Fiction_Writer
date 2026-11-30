@@ -286,7 +286,7 @@ test('failed session or novel deletion reports partial results and can be retrie
   await assert.rejects(access(target.cwd), { code: 'ENOENT' });
 });
 
-test('deleting a novel requires a committed pending record before removing any history', async (t) => {
+test('permanently deleting a novel requires a committed pending record before removing any history', async (t) => {
   const { workspace, runs, state } = await fixture(t);
   await workspace.init();
   const { id: bookId } = await workspace.createBook({
@@ -298,21 +298,23 @@ test('deleting a novel requires a committed pending record before removing any h
   const history = join(runs.directory, `${session.id}.jsonl`);
   const before = await readFile(history);
   const deletions = new BookDeletions(state, workspace, runs, () => {});
-  const checkedRoot = workspace.checkedRoot.bind(workspace);
-  const mock = t.mock.method(workspace, 'checkedRoot', async (id: string) => {
-    const path = await checkedRoot(id);
-    await writeFile(deletions.directory, 'Blocked before recording the deletion.');
+  await deletions.move(bookId);
+  const pendingDirectory = join(workspace.libraryRoot, '.trash', '.pending');
+  const checkedTrash = workspace.checkedTrashBook.bind(workspace);
+  const mock = t.mock.method(workspace, 'checkedTrashBook', async (id: string) => {
+    const path = await checkedTrash(id);
+    await writeFile(pendingDirectory, 'Blocked before recording the deletion.');
     return path;
   });
-  await assert.rejects(deletions.remove(bookId), { feedback: { id: 'bookDeleteRecordWriteFailed' } });
+  await assert.rejects(deletions.purge(bookId), { feedback: { id: 'bookDeleteRecordWriteFailed' } });
   assert.deepEqual(await readFile(history), before);
-  await access(join(cwd, 'book.md'));
+  await access(join(workspace.trashBookRoot(bookId), 'book.md'));
   mock.mock.restore();
 
-  await rm(deletions.directory);
-  await deletions.remove(bookId);
+  await rm(pendingDirectory);
+  await deletions.purge(bookId);
   await assert.rejects(access(history), { code: 'ENOENT' });
-  await assert.rejects(access(cwd), { code: 'ENOENT' });
+  await assert.rejects(access(workspace.trashBookRoot(bookId)), { code: 'ENOENT' });
 });
 
 test('legacy cleanup uses the last valid marked book record and preserves uncertain targets', async (t) => {

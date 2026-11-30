@@ -3,6 +3,8 @@ import { formatMessages } from './format';
 
 const zh = formatMessages('zh-CN');
 const en = formatMessages('en');
+const zhTrashDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
+const enTrashDate = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short' });
 
 const providerNames = {
   deepseek: 'DeepSeek',
@@ -22,6 +24,20 @@ export const shellZh = {
   resizeAi: '调整 AI 面板宽度',
   pixels: (width: number) => `${zh.number(width)} 像素`,
   personal: '个人',
+  libraryTrash: '回收站',
+  trashEmpty: '回收站为空',
+  trashEmptyHelp: '从个人书库删除的作品会显示在这里。',
+  trashRestore: '恢复',
+  trashClean: '清理',
+  trashRetry: '重试清理',
+  trashPending: '待清理',
+  trashConfirmTitle: '永久删除',
+  trashConfirmText: (title: string) => `将永久删除《${title}》的稿件和关联会话。此操作无法撤销。`,
+  trashMoved: '作品已移入回收站。',
+  trashRestored: '作品已恢复到个人书库。',
+  trashPurged: '作品已永久删除。',
+  trashMovedAt: (date: string) => `移入于 ${zhTrashDate.format(new Date(date))}`,
+  trashUnknownDate: '移入时间未知',
   personalLibrary: '个人书库',
   libraryDescription: '在这里开始故事，回到还没写完的那一页。',
   searchLibrary: '搜索书库',
@@ -102,6 +118,21 @@ export const shellEn: typeof shellZh = {
   pixels: (width) =>
     en.plural(width, { one: `${en.number(width)} pixel`, other: `${en.number(width)} pixels` }),
   personal: 'Personal',
+  libraryTrash: 'Trash',
+  trashEmpty: 'Trash is empty',
+  trashEmptyHelp: 'Novels removed from your personal library appear here.',
+  trashRestore: 'Restore',
+  trashClean: 'Clean up',
+  trashRetry: 'Retry cleanup',
+  trashPending: 'Cleanup pending',
+  trashConfirmTitle: 'Delete permanently',
+  trashConfirmText: (title) =>
+    `The manuscript and sessions for “${title}” will be permanently deleted. This cannot be undone.`,
+  trashMoved: 'Novel moved to Trash.',
+  trashRestored: 'Novel restored to your personal library.',
+  trashPurged: 'Novel permanently deleted.',
+  trashMovedAt: (date) => `Moved ${enTrashDate.format(new Date(date))}`,
+  trashUnknownDate: 'Date moved unknown',
   personalLibrary: 'Personal Library',
   libraryDescription: 'Start a story or pick up where you left off.',
   searchLibrary: 'Search library',

@@ -1,11 +1,12 @@
 import { test, expect, _electron as electron, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
-import { access, mkdir, readFile, realpath, rename, rmdir, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile, realpath, rename, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join, resolve } from 'node:path';
 import { migrateWorkspaceData } from '../../electron/workspace-migration';
 import { WorkspaceService } from '../../electron/workspace';
+import { firstWindowInChinese } from './interface-language';
 import type { LibraryView, ModelProfile, RuntimeView, Session, Target } from '../../shared/contracts';
 
 const rpc = <T>(page: Page, method: string, args?: unknown) =>
@@ -116,6 +117,13 @@ test('relocated sessions resume in the current library and are removed with thei
       await start(active, 'Hold before deletion');
       await expect.poll(() => holding).toBe(true);
       await rpc(page, 'book.delete', { bookId });
+      expect((await view(active))?.run?.status).toBe('cancelled');
+      await access(history);
+      await expect(start(active, 'Unavailable in trash')).rejects.toThrow('工作区已不存在');
+      await rpc(page, 'book.restore', { bookId });
+      expect((await view(active))?.run?.status).toBe('cancelled');
+      await rpc(page, 'book.delete', { bookId });
+      await rpc(page, 'book.purge', { bookId });
       for (const id of [active, removed]) {
         expect(await view(id)).toBeUndefined();
         await expect(readFile(join(dataRoot, 'state', 'sessions', `${id}.jsonl`))).rejects.toMatchObject(
@@ -145,7 +153,9 @@ test('startup retries an interrupted novel deletion and reconciles completed rec
     });
   const state = join(root, 'state');
   const history = (id: string) => join(state, 'sessions', `${id}.jsonl`);
-  const marker = (bookId: string) => join(state, 'pending-book-deletions', `${bookId}.pending`);
+  const marker = (bookId: string) => join(root, 'library', '.trash', '.pending', `${bookId}.pending`);
+  const legacyMarkers = join(state, 'pending-book-deletions');
+  const trash = (bookId: string) => join(root, 'library', '.trash', bookId);
   const finished = randomUUID();
   let app = await launch();
   try {
@@ -163,22 +173,35 @@ test('startup retries an interrupted novel deletion and reconciles completed rec
     const original = history(locked.id) + '.saved';
     await rename(history(locked.id), original);
     await mkdir(history(locked.id));
-    await expect(rpc(page, 'book.delete', { bookId })).rejects.toThrow(/已删除 1 个会话/);
+    await rpc(page, 'book.delete', { bookId });
+    await expect(rpc(page, 'book.purge', { bookId })).rejects.toThrow(/已删除 1 个会话/);
     await access(marker(bookId));
+    await unlink(join(trash(bookId), 'book.md'));
     await expect(access(history(first.id))).rejects.toMatchObject({ code: 'ENOENT' });
 
     await app.close();
     app = await launch();
-    page = await app.firstWindow();
+    page = await firstWindowInChinese(app);
     const library = () => rpc<LibraryView>(page, 'library.list');
     await expect
       .poll(async () => (await library()).diagnosticFeedback?.map((item) => item?.feedback.id))
       .toContain('bookDeleteHistoryUnreadable');
-    expect((await library()).books.map(({ id }) => id)).toEqual(expect.arrayContaining([bookId, other]));
+    expect((await library()).books.map(({ id }) => id)).toEqual([other]);
+    expect((await library()).trash).toEqual([
+      expect.objectContaining({ id: bookId, pendingPurge: true }),
+    ]);
+    await expect(rpc(page, 'book.restore', { bookId })).rejects.toThrow(/待清理/);
+    await page.getByRole('tab', { name: /回收站/ }).click();
+    await expect(page.locator('.book-row')).toContainText('待清理');
+    await expect(page.getByRole('button', { name: '重试清理' })).toBeVisible();
+    await expect(page.getByRole('button', { name: '恢复', exact: true })).toHaveCount(0);
+    await page.getByRole('tab', { name: /个人/ }).click();
     await access(marker(bookId));
     await rmdir(history(locked.id));
     await rename(original, history(locked.id));
-    await writeFile(marker(finished), '');
+    await mkdir(legacyMarkers, { recursive: true });
+    const legacyMarker = join(legacyMarkers, `${finished}.pending`);
+    await writeFile(legacyMarker, '');
 
     await expect(rpc(page, 'test.crash')).rejects.toThrow(/后台进程已退出/);
     await expect
@@ -189,7 +212,8 @@ test('startup retries an interrupted novel deletion and reconciles completed rec
     await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), preference)).toBeNull();
     for (const file of [
       marker(bookId),
-      marker(finished),
+      legacyMarker,
+      trash(bookId),
       history(locked.id),
       join(root, 'library', bookId),
     ]) {

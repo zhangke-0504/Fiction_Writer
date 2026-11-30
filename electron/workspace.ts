@@ -3,7 +3,7 @@ import { classified, elapsed, safeReporter } from './diagnostics/trace.js';
 import { randomUUID } from 'node:crypto';
 import { watch, type BigIntStats, type FSWatcher } from 'node:fs';
 import { promises as fs } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type {
   BookSummary,
   BookView,
@@ -14,6 +14,7 @@ import type {
   InvalidReference,
   LibraryView,
   Manuscript,
+  TrashedBook,
   WriteReport,
 } from '../shared/contracts.js';
 import type { DiagnosticFeedback, FeedbackMessage } from '../shared/feedback.js';
@@ -144,6 +145,7 @@ export class WorkspaceService {
   readonly libraryRoot: string;
   private canonicalRoot: string;
   private readonly writes = new Map<string, Promise<unknown>>();
+  private readonly locationEpochs = new Map<string, number>();
   private readonly indexedBooks = new Map<string, Map<string, IndexedDocument>>();
   constructor(private readonly options: WorkspaceOptions) {
     this.canonicalRoot = this.libraryRoot = resolve(options.libraryRoot);
@@ -159,29 +161,223 @@ export class WorkspaceService {
       throw new WorkspaceError('路径不在作品库内', undefined, { id: 'bookPathOutsideLibrary' });
     return path;
   }
-  async checkedRoot(bookId: string) {
-    const path = this.bookRoot(bookId);
+  private unavailableBook() {
+    return new WorkspaceError('作品目录不可用', 'unavailable', { id: 'bookDirectoryUnavailable' });
+  }
+  private async entryExists(path: string) {
+    try {
+      await fs.lstat(path);
+      return true;
+    } catch (error) {
+      if (!absent(error)) throw error;
+      return false;
+    }
+  }
+  private async checkedDirectory(path: string) {
     const info = await fs.lstat(path);
-    if (!info.isDirectory() || info.isSymbolicLink())
-      throw new WorkspaceError('作品目录不可用', undefined, { id: 'bookDirectoryUnavailable' });
+    if (!info.isDirectory() || info.isSymbolicLink()) throw this.unavailableBook();
     const canonical = await fs.realpath(path);
-    if (!beneath(this.canonicalRoot, canonical) || relative(path, canonical))
+    if (relative(path, canonical))
       throw new WorkspaceError('作品目录不在作品库内', undefined, { id: 'bookDirectoryOutsideLibrary' });
     return canonical;
   }
+  private async trashRoot(create = false) {
+    const root = join(this.canonicalRoot, '.trash');
+    if (create) {
+      await this.checkedDirectory(this.canonicalRoot);
+      await fs.mkdir(root, { recursive: true });
+    } else if (!(await this.entryExists(root))) return undefined;
+    return this.checkedDirectory(root);
+  }
+  async trashStateDirectory(kind: 'entries' | 'pending', create = false) {
+    const root = await this.trashRoot(create);
+    if (!root) return undefined;
+    const path = join(root, `.${kind}`);
+    if (create) await fs.mkdir(path, { recursive: true });
+    else if (!(await this.entryExists(path))) return undefined;
+    return this.checkedDirectory(path);
+  }
+  async checkedRoot(bookId: string) {
+    const path = this.bookRoot(bookId);
+    // A replacement at the old path does not acquire a recycled book's identity.
+    if (!(await this.trashDirectoryMissing(bookId))) throw this.unavailableBook();
+    const pending = await this.trashStateDirectory('pending');
+    if (pending && (await this.entryExists(join(pending, `${bookId}.pending`))))
+      throw this.unavailableBook();
+    return this.checkedDirectory(path);
+  }
   async bookDirectoryMissing(bookId: string) {
     const path = this.bookRoot(bookId);
+    if (await this.entryExists(path)) return false;
+    // ENOENT for a child can also mean its library is currently unavailable.
+    const root = await this.checkedDirectory(this.canonicalRoot);
+    return !(await fs.readdir(root)).some((name) => !relative(path, join(root, name)));
+  }
+  async trashDirectoryMissing(bookId: string) {
+    this.bookRoot(bookId);
+    const root = await this.trashRoot();
+    if (!root) {
+      await this.checkedDirectory(this.canonicalRoot);
+      return true;
+    }
+    const path = join(root, bookId);
+    if (await this.entryExists(path)) return false;
+    await this.checkedDirectory(root);
+    return true;
+  }
+  trashBookRoot(bookId: string) {
+    this.bookRoot(bookId);
+    return join(this.canonicalRoot, '.trash', bookId);
+  }
+  async checkedTrashBook(bookId: string) {
+    this.bookRoot(bookId);
+    const root = await this.trashRoot();
+    if (!root) throw this.unavailableBook();
+    const path = await this.checkedDirectory(join(root, bookId));
+    if (basename(path) !== bookId) throw this.unavailableBook();
+    return path;
+  }
+  private trashConflict() {
+    return new WorkspaceError('已有目录占用该作品的位置', 'conflict', { id: 'bookTrashConflict' });
+  }
+  private summaryOf({ id, fields: { title, author, genre }, body }: Manuscript): BookSummary {
+    return { id, title: title!, author, genre, summary: body.trim().split(/\r?\n\s*\r?\n/)[0] ?? '' };
+  }
+  private async trashMetadata(
+    bookId: string,
+  ): Promise<Pick<TrashedBook, 'trashedAt' | 'title' | 'author'> | undefined> {
+    const dir = await this.trashStateDirectory('entries');
+    if (!dir) return undefined;
+    const path = join(dir, `${bookId}.json`);
     try {
-      await fs.lstat(path);
-      return false;
+      const info = await fs.lstat(path);
+      if (!info.isFile() || info.isSymbolicLink() || info.size > maxDocBytes)
+        throw this.unavailableBook();
+      const value = JSON.parse(await fs.readFile(path, 'utf8'));
+      if (
+        typeof value?.title !== 'string' ||
+        typeof value?.trashedAt !== 'string' ||
+        !Number.isFinite(Date.parse(value.trashedAt))
+      )
+        throw this.unavailableBook();
+      return {
+        title: value.title,
+        trashedAt: value.trashedAt,
+        author: typeof value.author === 'string' ? value.author : undefined,
+      };
     } catch (error) {
       if (!absent(error)) throw error;
     }
-    // ENOENT for a child can also mean its library is currently unavailable.
-    const root = this.canonicalRoot;
-    if (!(await fs.lstat(root)).isDirectory() || relative(root, await fs.realpath(root)))
-      throw new WorkspaceError('作品库目录不可用', undefined, { id: 'bookDirectoryUnavailable' });
-    return !(await fs.readdir(root)).some((name) => !relative(path, join(root, name)));
+  }
+  async clearTrashMetadata(bookId: string) {
+    const dir = await this.trashStateDirectory('entries');
+    if (!dir) return;
+    try {
+      await fs.unlink(join(dir, `${bookId}.json`));
+    } catch (error) {
+      if (!absent(error)) throw error;
+    }
+  }
+  private locationChanged(bookId: string) {
+    const key = this.locationKey(bookId);
+    this.locationEpochs.set(key, (this.locationEpochs.get(key) ?? 0) + 1);
+    this.indexedBooks.delete(bookId);
+  }
+  moveBookToTrash(bookId: string) {
+    return this.enqueue(
+      bookId,
+      async () => {
+        const source = await this.checkedDirectory(this.bookRoot(bookId));
+        if (basename(source) !== bookId) throw this.unavailableBook();
+        const destination = join((await this.trashRoot(true))!, bookId);
+        if (await this.entryExists(destination)) throw this.trashConflict();
+        const meta = (await this.trashStateDirectory('entries', true))!;
+        const doc = await this.readAt(source, bookId, { type: 'book', id: bookId });
+        const { title, author } = this.summaryOf(doc);
+        const target = join(meta, `${bookId}.json`);
+        const temp = join(meta, `.${randomUUID()}.tmp`);
+        try {
+          await fs.writeFile(
+            temp,
+            JSON.stringify({ title, author, trashedAt: new Date().toISOString() }),
+            { flag: 'wx' },
+          );
+          await fs.rename(temp, target);
+        } finally {
+          await fs.unlink(temp).catch(() => {});
+        }
+        await this.moveDirectory(source, destination);
+        this.locationChanged(bookId);
+      },
+      true,
+    );
+  }
+  restoreTrashedBook(bookId: string) {
+    return this.enqueue(
+      bookId,
+      async () => {
+        const destination = this.bookRoot(bookId);
+        await this.checkedDirectory(this.canonicalRoot);
+        await this.moveDirectory(await this.checkedTrashBook(bookId), destination);
+        this.locationChanged(bookId);
+        // The move has committed. Orphaned metadata does not represent a trashed book.
+        await this.clearTrashMetadata(bookId).catch(() => {});
+      },
+      true,
+    );
+  }
+  private async moveDirectory(source: string, destination: string) {
+    if (await this.entryExists(destination)) throw this.trashConflict();
+    try {
+      // Windows also rejects a directory rename if an external process creates the target first.
+      await fs.rename(source, destination);
+    } catch (error) {
+      if (await this.entryExists(destination)) throw this.trashConflict();
+      throw error;
+    }
+  }
+  async listTrashedBooks(pending: ReadonlySet<string>) {
+    const books: TrashedBook[] = [];
+    const diagnostics: ReturnType<typeof readDiagnostic>[] = [];
+    const ids = new Set(pending);
+    try {
+      const root = await this.trashRoot();
+      if (root)
+        for (const dir of await fs.readdir(root, { withFileTypes: true })) {
+          if (!isId(dir.name)) continue;
+          if (dir.isDirectory() && !dir.isSymbolicLink()) ids.add(dir.name);
+          else
+            diagnostics.push(
+              readDiagnostic(dir.name, '回收站作品目录不可用', { id: 'bookDirectoryUnavailable' }),
+            );
+        }
+    } catch {
+      diagnostics.push(readDiagnostic('.trash', '无法读取回收站', { id: 'bookTrashUnreadable' }));
+    }
+    for (const id of ids) {
+      const row: TrashedBook = { id, title: id, summary: '', pendingPurge: pending.has(id) };
+      try {
+        const meta = await this.trashMetadata(id);
+        if (meta) Object.assign(row, meta);
+        else if (!row.pendingPurge) throw this.unavailableBook();
+      } catch {
+        diagnostics.push(readDiagnostic(id, '无法读取回收站作品信息', { id: 'bookTrashUnreadable' }));
+      }
+      try {
+        if (!row.pendingPurge || !(await this.trashDirectoryMissing(id))) {
+          const doc = await this.readAt(await this.checkedTrashBook(id), id, { type: 'book', id });
+          Object.assign(row, this.summaryOf(doc));
+        }
+      } catch {
+        if (!row.pendingPurge)
+          diagnostics.push(readDiagnostic(id, '无法读取作品', { id: 'bookUnreadable' }));
+      }
+      books.push(row);
+    }
+    books.sort(
+      (a, b) => (b.trashedAt ?? '').localeCompare(a.trashedAt ?? '') || a.id.localeCompare(b.id),
+    );
+    return { books, ...diagnosticView(diagnostics) };
   }
   private async checkFileParent(root: string, path: string, create = false) {
     const dir = dirname(path);
@@ -219,7 +415,7 @@ export class WorkspaceService {
   }
   private async waitForWrites(bookId: string, signal?: AbortSignal) {
     signal?.throwIfAborted();
-    const pending = this.writes.get(bookId);
+    const pending = this.writes.get(this.locationKey(bookId));
     if (!pending || !signal) return pending;
     // Cancellation can leave the wait, not a read we already started.
     await new Promise<void>((resolve, reject) => {
@@ -362,14 +558,7 @@ export class WorkspaceService {
       if (!dir.isDirectory() || dir.isSymbolicLink() || !isId(dir.name)) continue;
       try {
         const doc = await this.readDocument(dir.name, { type: 'book', id: dir.name });
-        const { title, author, genre } = doc.fields;
-        books.push({
-          id: doc.id,
-          title: title!,
-          author,
-          genre,
-          summary: doc.body.trim().split(/\r?\n\s*\r?\n/)[0] ?? '',
-        });
+        books.push(this.summaryOf(doc));
       } catch (e) {
         diagnostics.push(
           readDiagnostic(
@@ -381,7 +570,7 @@ export class WorkspaceService {
       }
     }
     books.sort((a, b) => a.title.localeCompare(b.title, 'zh-CN'));
-    return { books, ...diagnosticView(diagnostics) };
+    return { books, trash: [], ...diagnosticView(diagnostics) };
   }
   async createBook(
     input: { title: string; summary: string; genre?: string; style?: string },
@@ -430,12 +619,23 @@ export class WorkspaceService {
       throw error;
     }
   }
-  private enqueue<T>(bookId: string, issue: () => Promise<T>) {
-    const turn = (this.writes.get(bookId) ?? Promise.resolve()).then(issue);
+  private locationKey(bookId: string) {
+    if (!isId(bookId)) throw new WorkspaceError('无效作品 ID', 'invalid_id', { id: 'bookInvalidId' });
+    return process.platform === 'win32' ? bookId.toLowerCase() : bookId;
+  }
+  private enqueue<T>(bookId: string, issue: () => Promise<T>, lifecycle = false) {
+    if (!isId(bookId))
+      return Promise.reject(new WorkspaceError('无效作品 ID', 'invalid_id', { id: 'bookInvalidId' }));
+    const key = this.locationKey(bookId);
+    const epoch = this.locationEpochs.get(key);
+    const turn = (this.writes.get(key) ?? Promise.resolve()).then(() => {
+      if (!lifecycle && epoch !== this.locationEpochs.get(key)) throw this.unavailableBook();
+      return issue();
+    });
     const tail = turn.catch(() => undefined);
-    this.writes.set(bookId, tail);
+    this.writes.set(key, tail);
     void tail.then(() => {
-      if (this.writes.get(bookId) === tail) this.writes.delete(bookId);
+      if (this.writes.get(key) === tail) this.writes.delete(key);
     });
     return turn;
   }
@@ -444,23 +644,31 @@ export class WorkspaceService {
     if (typeof journalSeq === 'number')
       operation.trace('workspace.notified', { journalSeq, count: docs.length, reason: 'managed' });
   }
-  deleteBook(bookId: string, diagnostic = noDiagnostic) {
-    return this.enqueue(bookId, async () => {
-      const operation = beginCommit(bookId, diagnostic, 'delete', 1);
-      const ref = { type: 'book', id: bookId } as const;
-      try {
-        const dir = await this.checkedRoot(bookId);
-        operation.trace('workspace.preconditions', { outcome: 'ok', count: 1 });
-        await fs.rm(dir, { recursive: true, force: false });
-        this.indexedBooks.delete(bookId);
-        operation.trace('workspace.document.committed', { ...traceDocument(ref), operation: 'delete' });
-        operation.finish('ok', 1, 0);
-      } catch (error) {
-        operation.finish('failed', 0, 1, classified(error));
-        throw error;
-      }
-      this.changed(bookId, [ref], operation);
-    });
+  deleteBook(bookId: string, diagnostic = noDiagnostic, location: 'personal' | 'trash' = 'personal') {
+    return this.enqueue(
+      bookId,
+      async () => {
+        const operation = beginCommit(bookId, diagnostic, 'delete', 1);
+        const ref = { type: 'book', id: bookId } as const;
+        try {
+          const dir =
+            location === 'trash' ? await this.checkedTrashBook(bookId) : await this.checkedRoot(bookId);
+          operation.trace('workspace.preconditions', { outcome: 'ok', count: 1 });
+          await fs.rm(dir, { recursive: true, force: false });
+          this.indexedBooks.delete(bookId);
+          operation.trace('workspace.document.committed', {
+            ...traceDocument(ref),
+            operation: 'delete',
+          });
+          operation.finish('ok', 1, 0);
+        } catch (error) {
+          operation.finish('failed', 0, 1, classified(error));
+          throw error;
+        }
+        this.changed(bookId, [ref], operation);
+      },
+      true,
+    );
   }
   /** The one book-local memory sidecar shares the book's write/delete queue. */
   updateBookMemory<T>(
@@ -897,9 +1105,12 @@ export class WorkspaceService {
   async deleteDocument(bookId: string, ref: DocRef, signal?: AbortSignal, diagnostic = noDiagnostic) {
     let expect: string;
     try {
-      await this.writes.get(bookId);
+      const key = this.locationKey(bookId);
+      const epoch = this.locationEpochs.get(key);
+      await this.writes.get(key);
       const root = await this.checkedRoot(bookId),
         current = await this.revision(root, bookId, ref);
+      if (epoch !== this.locationEpochs.get(key)) throw this.unavailableBook();
       if (!current) throw new WorkspaceError('文档不存在', 'ENOENT', { id: 'documentMissing' });
       expect = current;
     } catch (error) {
@@ -950,9 +1161,12 @@ export class WorkspaceService {
   ) {
     let current: string | null | undefined, parsed: Manuscript;
     try {
+      const key = this.locationKey(bookId);
+      const epoch = this.locationEpochs.get(key);
       current = await this.revision(await this.checkedRoot(bookId), bookId, doc);
       if (expect !== undefined && current !== expect)
         throw new WorkspaceError('文件已变化，请重新读取', 'conflict', { id: 'fileChanged' });
+      if (epoch !== this.locationEpochs.get(key)) throw this.unavailableBook();
       parsed = parseDocument(doc, Buffer.from(content));
     } catch (error) {
       const operation = beginCommit(bookId, diagnostic, 'write', 1),
@@ -994,7 +1208,8 @@ export class WorkspaceService {
     try {
       watcher = watch(this.canonicalRoot, { recursive: true, persistent: false }, (_type, name) => {
         if (name?.endsWith('.tmp') || name?.startsWith('.pending-')) return;
-        const [id, folder] = name?.split(/[\\/]/) ?? [];
+        const parts = name?.split(/[\\/]/) ?? [];
+        const [id, folder] = parts[0] === '.trash' ? parts.slice(1) : parts;
         if (folder === '.fiction-writer') return;
         if (id && !isId(id)) return;
         books.add(id || '');
