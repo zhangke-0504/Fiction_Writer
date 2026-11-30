@@ -14,13 +14,14 @@ import { useEditReviewMessages } from './EditReviewPanel';
 import { useLanguage } from './i18n';
 import { PaneSeparator } from './PaneSeparator';
 import { sameReviewDocument, type EditReview } from './use-edit-review';
-import type { BookInfo, Draft, Drafts } from './workspace-drafts';
+import { bookDraftAfterCommit, type Draft, type Drafts } from './workspace-drafts';
 import type { WorkspaceLayout } from './workspace-layout';
 import type { UiRefreshContext } from '../shared/diagnostics';
 import { Dialog, ErrorText, Icon, errorDetails, norm, type DisplayFeedback } from './ui';
 import type {
   BookView,
   ChapterPreview,
+  DesktopDocumentWriteReport,
   DocRef,
   DocSummary,
   DocType,
@@ -35,6 +36,8 @@ const MarkdownWorkspace = lazy(() =>
 const modes = ['source', 'split', 'preview'] as const;
 const subjectKinds = ['character', 'item', 'scene'] as const satisfies readonly SubjectKind[];
 const splitWidth = 600;
+type EditingProperties =
+  { type: 'book'; item: Manuscript } | { type: 'subject' | 'clue' | 'chapter'; item?: Manuscript };
 export type ActiveChapter = { bookId: string; chapterId: string };
 export type ActiveDocument = { bookId: string; doc: DocRef };
 const icons = {
@@ -89,18 +92,23 @@ export function Workspace({
     }>(),
     [selection, setSelection] = useState<DocRef>({ type: 'book', id: bookId });
   const [error, setError] = useState<
-      ReturnType<typeof workspaceError> | 'missingBookInfo' | 'missingAssetName'
+      | ReturnType<typeof workspaceError>
+      | 'missingBookTitle'
+      | 'missingBookSynopsis'
+      | 'bookPropertiesConflict'
+      | 'missingAssetName'
     >(),
     [tick, setTick] = useState(0),
     [saving, setSaving] = useState(false);
   const [query, setQuery] = useState(''),
-    [editing, setEditing] = useState<{ type: 'subject' | 'clue' | 'chapter'; item?: Manuscript }>();
+    [editing, setEditing] = useState<EditingProperties>();
   const [orphan, setOrphan] = useState<Draft>(),
     [, redraw] = useState(0);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [wideEditor, setWideEditor] = useState(true);
   const writingArea = useRef<HTMLDivElement>(null);
-  const assetFormElement = useRef<HTMLFormElement>(null);
+  const propertiesFormElement = useRef<HTMLFormElement>(null);
+  const bookEditButton = useRef<HTMLButtonElement>(null);
   const writingDraftKey = useRef<string>(undefined);
   const chapterList = useRef<HTMLElement>(null);
   const content = useRef<HTMLDivElement>(null);
@@ -115,7 +123,8 @@ export function Workspace({
     clues = documents.filter((d) => d.type === 'clue');
   const selected = documents.find((d) => matches(d, selection)),
     current = doc && matches(doc, selection) ? doc : undefined;
-  const manuscript = current?.type === 'book' ? undefined : current;
+  const bookUnavailable = selection.type === 'book' && !!view && !selected;
+  const manuscript = bookUnavailable ? undefined : current;
   const markdown = !!manuscript;
   const narrowSplit = layout.mode === 'split' && !wideEditor;
   const mode = narrowSplit ? 'source' : layout.mode;
@@ -138,16 +147,6 @@ export function Workspace({
   }, [listType, selectionType, selectionId]);
   const draftKey = `${bookId}/${selection.type}/${selection.id}`,
     draft = drafts.get(draftKey);
-  const savedInfo =
-    current?.type === 'book'
-      ? {
-          title: current.fields.title ?? '',
-          summary: current.body,
-          genre: current.fields.genre ?? '',
-          style: current.fields.style ?? '',
-        }
-      : undefined;
-  const info = savedInfo ? (draft?.info ?? savedInfo) : undefined;
   const live =
     !draft &&
     current?.type === 'chapter' &&
@@ -184,7 +183,8 @@ export function Workspace({
     !!reviewKey &&
     dismissedReview?.key === reviewKey &&
     (!currentJump || dismissedReview.serial === currentJump.serial);
-  const reviewDocument = manuscript && !dismissed ? pendingDocument : undefined;
+  const reviewDocument =
+    manuscript && manuscript.type !== 'book' && !dismissed ? pendingDocument : undefined;
   const [reviewView, setReviewView] = useState<{ key: string; serial?: number; saved: boolean }>();
   const hasReviewDraft = !!(draft || live);
   const inspecting =
@@ -376,6 +376,9 @@ export function Workspace({
       );
     }
   }, [view, selected, selection, draft, drafts, draftKey, bookId, pendingDocument?.revision]);
+  useEffect(() => {
+    if (editing?.type === 'book') return () => bookEditButton.current?.focus();
+  }, [editing]);
   function editText(text: string) {
     if (!manuscript) return;
     const pending = drafts.get(draftKey);
@@ -393,6 +396,29 @@ export function Workspace({
       });
     redraw((n) => n + 1);
   }
+  async function readCommittedBook(
+    original: Manuscript,
+    committedRevision: string | undefined,
+    submittedText?: string,
+  ) {
+    const latest = await api.request<Manuscript>('book.doc.read', { bookId, doc: original });
+    const key = `${bookId}/book/${original.id}`;
+    const pending = drafts.get(key);
+    const next = bookDraftAfterCommit(pending, original, latest, committedRevision, submittedText);
+    if (next !== pending) {
+      if (next) drafts.set(key, next);
+      else drafts.delete(key);
+    }
+    setLoaded((old) =>
+      old &&
+      matches(old.doc, original) &&
+      (old.doc.revision === original.revision ||
+        old.doc.revision === committedRevision ||
+        old.doc.revision === latest.revision)
+        ? { doc: latest }
+        : old,
+    );
+  }
   async function saveBody() {
     const pending = drafts.get(draftKey);
     if (
@@ -405,16 +431,24 @@ export function Workspace({
       editing
     )
       return;
+    if (manuscript.type === 'book' && !pending.text.trim()) {
+      setError('missingBookSynopsis');
+      return;
+    }
     writingDraftKey.current = draftKey;
     setSaving(true);
     setError(undefined);
     try {
-      check(
-        await api.request<WriteReport>('book.doc.write', {
-          bookId,
-          doc: { ...manuscript, revision: pending.base, body: pending.text },
-        }),
-      );
+      const report = await api.request<DesktopDocumentWriteReport>('book.doc.write', {
+        bookId,
+        doc: { ...manuscript, revision: pending.base, body: pending.text },
+      });
+      check(report);
+      if (manuscript.type === 'book') {
+        await readCommittedBook(manuscript, report.committedRevision, pending.text);
+        refreshLocal();
+        return;
+      }
       const latest = await api.request<Manuscript>('book.doc.read', { bookId, doc: manuscript });
       const next = drafts.get(draftKey);
       if (next === pending) drafts.delete(draftKey);
@@ -435,8 +469,7 @@ export function Workspace({
   const saveRef = useRef<() => void>(() => {});
   saveRef.current = () => {
     if (saving || showDiagnostics) return;
-    if (editing) assetFormElement.current?.requestSubmit();
-    else if (current?.type === 'book') void saveInfo();
+    if (editing) propertiesFormElement.current?.requestSubmit();
     else void saveBody();
   };
   useEffect(() => {
@@ -449,58 +482,6 @@ export function Workspace({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
-  function editInfo(field: keyof BookInfo, value: string) {
-    if (!current || !savedInfo || !info) return;
-    const next = { ...info, [field]: value };
-    const base = draft?.base ?? current.revision;
-    if (
-      base === current.revision &&
-      (Object.keys(next) as (keyof BookInfo)[]).every((key) => next[key] === savedInfo[key])
-    ) {
-      drafts.delete(draftKey);
-    } else {
-      drafts.set(draftKey, { base, text: next.summary, info: next });
-    }
-    redraw((n) => n + 1);
-  }
-  async function saveInfo() {
-    if (current?.type !== 'book' || !draft?.info || saving || conflict) return;
-    const { title, summary, genre, style } = draft.info;
-    const name = title.trim(),
-      body = summary.trim();
-    if (!name || !body) {
-      setError('missingBookInfo');
-      return;
-    }
-    setSaving(true);
-    setError(undefined);
-    try {
-      check(
-        await api.request<WriteReport>('book.doc.write', {
-          bookId,
-          doc: {
-            ...current,
-            revision: draft.base,
-            fields: {
-              ...current.fields,
-              title: name,
-              genre: genre.trim() || undefined,
-              style: style.trim() || undefined,
-            },
-            body,
-          },
-        }),
-      );
-      const latest = await api.request<Manuscript>('book.doc.read', { bookId, doc: current });
-      if (drafts.get(draftKey) === draft) drafts.delete(draftKey);
-      setLoaded((old) => (old && matches(old.doc, current) ? { doc: latest } : old));
-    } catch (e) {
-      setError(workspaceError(e));
-    } finally {
-      refreshLocal();
-      setSaving(false);
-    }
-  }
   async function remove(item: DocSummary) {
     setError(undefined);
     try {
@@ -544,11 +525,54 @@ export function Workspace({
       refreshLocal();
     }
   }
-  async function assetForm(e: FormEvent<HTMLFormElement>) {
+  async function saveBookProperties(original: Manuscript, values: FormData) {
+    if (!manuscript || !matches(manuscript, original) || manuscript.revision !== original.revision) {
+      setError('bookPropertiesConflict');
+      return;
+    }
+    const title = String(values.get('name') ?? '').trim();
+    if (!title) {
+      setError('missingBookTitle');
+      return;
+    }
+    setSaving(true);
+    setError(undefined);
+    try {
+      const report = await api.request<DesktopDocumentWriteReport>('book.doc.write', {
+        bookId,
+        doc: {
+          ...original,
+          fields: {
+            ...original.fields,
+            title,
+            genre: String(values.get('genre') ?? '').trim() || undefined,
+            style: String(values.get('style') ?? '').trim() || undefined,
+          },
+        },
+      });
+      check(report);
+      setEditing(undefined);
+      await readCommittedBook(original, report.committedRevision);
+    } catch (e) {
+      setError(
+        e instanceof DocumentWriteFailure && e.report.reason === 'conflict'
+          ? 'bookPropertiesConflict'
+          : workspaceError(e),
+      );
+    } finally {
+      refreshLocal();
+      setSaving(false);
+    }
+  }
+  async function propertiesForm(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (!editing || saving) return;
-    const values = new FormData(e.currentTarget),
-      original = editing.item;
+    const values = new FormData(e.currentTarget);
+    if (editing.type === 'book') {
+      await saveBookProperties(editing.item, values);
+      return;
+    }
+    const original = editing.item;
     const id = original?.id ?? crypto.randomUUID(),
       type = editing.type;
     const text = String(values.get('name') ?? '').trim();
@@ -625,13 +649,15 @@ export function Workspace({
         : actions.workspaceNavigation[selection.type];
   const editingTitle =
     editing &&
-    (editing.item
-      ? editing.type === 'chapter'
-        ? actions.renameChapter
-        : workspace.editAssetTitle[editing.type]
-      : editing.type === 'chapter'
-        ? actions.newChapter
-        : actions.newAsset[editing.type]);
+    (editing.type === 'book'
+      ? workspace.editBookProperties
+      : editing.item
+        ? editing.type === 'chapter'
+          ? actions.renameChapter
+          : workspace.editAssetTitle[editing.type]
+        : editing.type === 'chapter'
+          ? actions.newChapter
+          : actions.newAsset[editing.type]);
   const editAction = current?.type === 'chapter' ? actions.renameChapter : actions.editAsset;
   const deleteAction = current?.type === 'chapter' ? actions.deleteChapter : actions.deleteAsset;
   return (
@@ -723,11 +749,7 @@ export function Workspace({
           max={layout.navMax}
           onResize={layout.resizeNav}
         />
-        <section
-          className="workspace-main"
-          data-view={info ? 'book-details' : undefined}
-          aria-label={workspace.writingArea}
-        >
+        <section className="workspace-main" aria-label={workspace.writingArea}>
           <div className="workspace-heading">
             <div className="workspace-title">
               {selection.type === 'chapter' && (
@@ -751,6 +773,21 @@ export function Workspace({
                   >
                     <Icon name="plus" />
                     {actions.newAsset[listType]}
+                  </button>
+                )}
+                {manuscript?.type === 'book' && (
+                  <button
+                    ref={bookEditButton}
+                    className="icon-button"
+                    aria-label={workspace.editBookProperties}
+                    title={workspace.editBookProperties}
+                    onClick={() => {
+                      if (saving) return;
+                      setError(undefined);
+                      setEditing({ type: 'book', item: manuscript });
+                    }}
+                  >
+                    <Icon name="edit" />
                   </button>
                 )}
                 {current && ['subject', 'clue', 'chapter'].includes(current.type) && (
@@ -845,6 +882,17 @@ export function Workspace({
           >
             <div className={markdown ? 'workspace-alerts scroll-region' : undefined}>
               {!editing && <ErrorText text={displayError} />}
+              {bookUnavailable && draft && (
+                <p className="notice">
+                  {workspace.bookFileUnavailable}
+                  <button
+                    className="text-button"
+                    onClick={() => void navigator.clipboard.writeText(draft.text)}
+                  >
+                    {actions.copyUnsavedText}
+                  </button>
+                </p>
+              )}
               {orphan && (
                 <p className="notice">
                   {workspace.documentRemoved}
@@ -864,15 +912,7 @@ export function Workspace({
                   {workspace.documentChanged}
                   <button
                     className="text-button"
-                    onClick={() => {
-                      const details = draft?.info;
-                      // Use the same clipboard format across interface languages.
-                      void navigator.clipboard.writeText(
-                        details
-                          ? `小说名：${details.title}\n题材：${details.genre}\n文风：${details.style}\n\n${details.summary}`
-                          : draft!.text,
-                      );
-                    }}
+                    onClick={() => void navigator.clipboard.writeText(draft!.text)}
                   >
                     {actions.copyDraft}
                   </button>
@@ -890,69 +930,6 @@ export function Workspace({
                 </p>
               )}
             </div>
-            {info && (
-              <form
-                className="book-details"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void saveInfo();
-                }}
-              >
-                <div className="book-details-row" data-field="title">
-                  <label htmlFor="book-details-title">{workspace.novelTitle}</label>
-                  <input
-                    id="book-details-title"
-                    name="title"
-                    value={info.title}
-                    required
-                    disabled={saving}
-                    onChange={(e) => editInfo('title', e.target.value)}
-                  />
-                </div>
-                <div className="book-details-row" data-field="summary">
-                  <label htmlFor="book-details-summary">{workspace.synopsis}</label>
-                  <textarea
-                    id="book-details-summary"
-                    name="summary"
-                    rows={6}
-                    value={info.summary}
-                    required
-                    disabled={saving}
-                    onChange={(e) => editInfo('summary', e.target.value)}
-                  />
-                </div>
-                <div className="book-details-row" data-field="meta">
-                  <span className="book-details-label" aria-hidden="true" />
-                  <div className="book-details-pair">
-                    <div>
-                      <label htmlFor="book-details-genre">{workspace.genre}</label>
-                      <input
-                        id="book-details-genre"
-                        name="genre"
-                        value={info.genre}
-                        disabled={saving}
-                        onChange={(e) => editInfo('genre', e.target.value)}
-                      />
-                    </div>
-                    <div>
-                      <label htmlFor="book-details-style">{workspace.writingStyle}</label>
-                      <input
-                        id="book-details-style"
-                        name="style"
-                        value={info.style}
-                        disabled={saving}
-                        onChange={(e) => editInfo('style', e.target.value)}
-                      />
-                    </div>
-                  </div>
-                </div>
-                <div className="book-details-row book-details-actions" data-field="actions">
-                  <button className="primary" disabled={!draft?.info || conflict || saving}>
-                    {actions.save}
-                  </button>
-                </div>
-              </form>
-            )}
             {assetList &&
               (selection.type === 'subject' ? (
                 <div className="asset-groups">
@@ -1002,6 +979,9 @@ export function Workspace({
             {manuscript && (
               <div className="writing-area" ref={writingArea}>
                 <div className="editor-meta">
+                  {manuscript.type === 'book' && (
+                    <span className="editor-document-label">{workspace.synopsis}</span>
+                  )}
                   <span role="status">
                     {
                       workspace.editorStatus[
@@ -1012,7 +992,7 @@ export function Workspace({
                   <span>{workspace.characterCount(Array.from(manuscriptText).length)}</span>
                 </div>
                 {narrowSplit && <p className="editor-layout-note">{workspace.narrowSplit}</p>}
-                {reviewProblem && (
+                {manuscript.type !== 'book' && reviewProblem && (
                   <div className="edit-review-inspection">
                     <span role="status">{reviewProblem}</span>
                     <button type="button" className="text-button" onClick={editReview?.dismissResult}>
@@ -1040,7 +1020,7 @@ export function Workspace({
                     onChange={editText}
                     hidden={savedReview}
                     readOnly={!!live || temporarySource}
-                    completionDisabled={!!reviewDocument}
+                    completionDisabled={manuscript.type === 'book' || !!reviewDocument}
                     onApplied={savedReview ? undefined : observeVisible}
                     review={
                       editReview && reviewDocument && !savedReview
@@ -1158,9 +1138,13 @@ export function Workspace({
             }
           }}
         >
-          <form className="form-grid" onSubmit={assetForm} ref={assetFormElement}>
+          <form className="form-grid" onSubmit={propertiesForm} ref={propertiesFormElement}>
             <label className="wide">
-              {editing.type === 'chapter' ? workspace.chapterTitle : workspace.assetName}
+              {editing.type === 'book'
+                ? workspace.novelTitle
+                : editing.type === 'chapter'
+                  ? workspace.chapterTitle
+                  : workspace.assetName}
               <input
                 name="name"
                 required
@@ -1168,6 +1152,18 @@ export function Workspace({
                 defaultValue={editing.item ? title(editing.item) : ''}
               />
             </label>
+            {editing.type === 'book' && (
+              <>
+                <label className="wide">
+                  {workspace.genre}
+                  <input name="genre" defaultValue={editing.item.fields.genre ?? ''} />
+                </label>
+                <label className="wide">
+                  {workspace.writingStyle}
+                  <input name="style" defaultValue={editing.item.fields.style ?? ''} />
+                </label>
+              </>
+            )}
             {editing.type === 'subject' && (
               <label className="wide">
                 {workspace.subjectKind}
@@ -1180,7 +1176,7 @@ export function Workspace({
                 </select>
               </label>
             )}
-            {editing.type !== 'chapter' && !editing.item && (
+            {editing.type !== 'book' && editing.type !== 'chapter' && !editing.item && (
               <label className="wide">
                 {workspace.assetDescription}
                 <textarea name="body" rows={5} />

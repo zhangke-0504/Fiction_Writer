@@ -1,14 +1,32 @@
-import type { DocRef } from '../shared/contracts';
+import type { DocRef, Manuscript } from '../shared/contracts';
 import type { EditReviewDraft } from '../shared/edit-review';
 
-export type BookInfo = { title: string; summary: string; genre: string; style: string };
 export type Draft = {
   base: string;
   text: string;
-  info?: BookInfo;
   baseText?: string;
   generation?: number;
 };
+
+export function bookDraftAfterCommit(
+  draft: Draft | undefined,
+  original: Manuscript,
+  latest: Manuscript,
+  committedRevision: string | undefined,
+  submittedText?: string,
+): Draft | undefined {
+  if (
+    !draft ||
+    draft.base !== original.revision ||
+    draft.baseText !== original.body ||
+    latest.revision !== committedRevision ||
+    latest.body !== (submittedText ?? original.body)
+  )
+    return draft;
+  if (submittedText !== undefined && draft.text === latest.body) return undefined;
+  if (draft.base === latest.revision) return draft;
+  return { ...draft, base: latest.revision, baseText: latest.body };
+}
 
 function bodyDocument(key: string) {
   const [bookId, type, id] = key.split('/');
