@@ -355,7 +355,7 @@ async function createSession(bookId?: string, cwd?: string, report = diagnostic)
     report,
   );
 }
-async function writeReply(pending: Promise<WriteReport>): Promise<WriteReport> {
+async function writeReply<T extends WriteReport>(pending: Promise<T>): Promise<T> {
   const report = await pending;
   return report.errorFeedback ? { ...report, errorFeedback: report.errorFeedback } : report;
 }
@@ -413,7 +413,7 @@ async function handle(
     case 'book.doc.read':
       return workspace.readDocument(args.bookId, args.doc as DocRef);
     case 'book.doc.write':
-      return writeReply(workspace.writeDocument(args.bookId, args.doc as Manuscript, undefined, report));
+      return writeReply(workspace.writeDesktopDocument(args.bookId, args.doc as Manuscript, report));
     case 'book.changes.write':
       return writeReply(
         workspace.writeChanges(args.bookId, args.changes as Change[], undefined, [], report),
