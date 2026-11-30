@@ -155,13 +155,8 @@ textarea {
   font-size: var(--text-lg);
 }
 .brand-icon {
-  background: var(--brand-bg);
-  color: var(--brand-ink);
-  width: 24px;
-  height: 24px;
-  border-radius: var(--radius-control);
-  display: grid;
-  place-items: center;
+  display: block;
+  flex: none;
 }
 .topbar nav {
   display: flex;
@@ -240,22 +235,6 @@ textarea {
   font-weight: 500;
   letter-spacing: 0.02em;
   margin: 0;
-}
-.tabline {
-  border-bottom: 1px solid var(--border);
-  margin-bottom: 17px;
-  display: flex;
-}
-.current-tab {
-  border-bottom: 2px solid var(--accent);
-  padding: 10px 4px 11px;
-  font-weight: 650;
-}
-.current-tab small {
-  font-size: 13px;
-  font-weight: 400;
-  color: var(--muted);
-  margin-left: 6px;
 }
 .search-box {
   max-width: 450px;

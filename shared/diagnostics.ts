@@ -19,6 +19,8 @@ export const diagnosticMethods = [
   'book.changes.write',
   'book.doc.delete',
   'book.delete',
+  'book.restore',
+  'book.purge',
   'session.create',
   'session.start',
   'session.stop',
