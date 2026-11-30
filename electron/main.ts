@@ -29,13 +29,26 @@ import {
 import { DailyDiagnosticWriter } from './diagnostics/daily.js';
 import { DiagnosticFailure, classified, elapsed, responseDiagnostic } from './diagnostics/trace.js';
 import { feedbackOf } from './feedback.js';
-import { migrateWorkspaceData } from './workspace-migration.js';
+import {
+  isProfileMigrationArgument,
+  migrateModelProfiles,
+  profileMigrationSource,
+} from './profile-migration.js';
+import {
+  isWorkspaceMigrationArgument,
+  migrateWorkspaceData,
+  workspaceMigrationSource,
+} from './workspace-migration.js';
 import { prepareWorkspacePaths, resolveWorkspacePaths } from './workspace-paths.js';
 import { themeOf, windowMaterials, windowMayShow, windowShowFallbackMs } from './window-theme.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const isTest = !app.isPackaged && process.env.FW_E2E === '1';
-const migrateData = !isTest && process.argv.includes('--migrate-data');
+const packagedWindows = app.isPackaged && process.platform === 'win32';
+const appArguments = process.argv.slice(app.isPackaged ? 1 : 2);
+const migrateData = !isTest && appArguments.some(isWorkspaceMigrationArgument);
+const migrateProfiles = !isTest && appArguments.some(isProfileMigrationArgument);
+const migrating = migrateData || migrateProfiles;
 const testRoot = isTest ? process.env.FW_TEST_ROOT : undefined;
 if (isTest && !testRoot) throw new Error('FW_E2E requires FW_TEST_ROOT');
 const hiddenTestWindow = !!testRoot && process.env.FW_E2E_SHOW_WINDOW !== '1';
@@ -46,12 +59,15 @@ if (testRoot) {
   mkdirSync(chromiumState, { recursive: true });
   app.setPath('userData', chromiumState);
 }
-const paths = resolveWorkspacePaths({
-  appPath: app.getAppPath(),
-  executablePath: app.isPackaged ? app.getPath('exe') : undefined,
-  userData: app.getPath('userData'),
-  testRoot,
-});
+function workspacePaths() {
+  return resolveWorkspacePaths({
+    appPath: app.getAppPath(),
+    executablePath: app.isPackaged ? app.getPath('exe') : undefined,
+    packagedWindows,
+    userData: app.getPath('userData'),
+    testRoot,
+  });
+}
 let node: UtilityProcess | undefined;
 let window: BrowserWindow | undefined;
 // Window display: the real window waits for its first frame and for the renderer's saved theme.
@@ -79,7 +95,7 @@ function validSender(event: IpcMainEvent | IpcMainInvokeEvent) {
 function push(event: Push) {
   if (window && !window.isDestroyed()) window.webContents.send('fw:push', event);
 }
-function startNode() {
+function startNode(paths: ReturnType<typeof workspacePaths>) {
   const currentId = randomUUID();
   if (workerId) previousWorker = { id: workerId, journalSeq };
   workerId = currentId;
@@ -90,7 +106,7 @@ function startNode() {
     [
       paths.libraryRoot,
       paths.stateRoot,
-      paths.profileRoot,
+      paths.userData,
       isTest ? 'test' : 'production',
       join(app.getAppPath(), 'skills'),
     ],
@@ -191,7 +207,7 @@ function startNode() {
     pending.clear();
     if (!quitting) {
       report('worker.restarting', { workerId: currentId, reason: 'backend_exit' });
-      node = startNode();
+      node = startNode(paths);
       push({ type: 'backend-reset', workerId });
     }
   });
@@ -410,31 +426,56 @@ async function invoke(method: string, args: unknown, requestId?: string) {
   }
   return request(method, args, requestId);
 }
+function finishMigration(message: string, code: 0 | 1) {
+  if (code) console.error(message);
+  else console.log(message);
+  // The installed GUI executable does not necessarily have an attached console.
+  if (packagedWindows) {
+    if (code) dialog.showErrorBox('Fiction Writer', message);
+    else dialog.showMessageBoxSync({ type: 'info', title: 'Fiction Writer', message });
+  }
+  app.exit(code);
+}
 if (!testRoot && !app.requestSingleInstanceLock()) {
-  if (migrateData) {
-    console.error('迁移前请关闭正在运行的 Fiction Writer。');
-    app.exit(1);
-  } else app.quit();
-} else if (migrateData) {
+  if (migrating) finishMigration('迁移前请关闭正在运行的 Fiction Writer。', 1);
+  else app.quit();
+} else if (migrating) {
   void app.whenReady().then(async () => {
     try {
+      if (migrateData && migrateProfiles) throw new Error('书库和模型配置需要分开迁入。');
+      const paths = workspacePaths();
+      if (migrateProfiles) {
+        const result = await migrateModelProfiles({
+          userData: paths.userData,
+          stateRoot: paths.stateRoot,
+          sourcePath: profileMigrationSource(appArguments),
+        });
+        finishMigration(
+          result.outcome === 'none'
+            ? '没有可迁入的旧模型配置。'
+            : `模型配置已校验并迁入：${result.target}`,
+          0,
+        );
+        return;
+      }
+      const sourceDataRoot = workspaceMigrationSource(appArguments, packagedWindows);
       const result = await migrateWorkspaceData({
         documents: app.getPath('documents'),
-        userData: app.getPath('userData'),
+        userData: paths.userData,
         dataRoot: paths.dataRoot,
+        sourceDataRoot,
       });
-      if (result.outcome === 'none') console.log('没有可迁移的旧数据。');
+      if (result.outcome === 'none') finishMigration('没有可迁移的旧数据。', 0);
       else {
-        if (result.missingLibrary) console.log('旧书库目录不存在。');
-        if (result.missingSessions) console.log('旧会话目录不存在。');
-        console.log(
+        const lines = [
+          ...(result.missingLibrary ? ['旧书库目录不存在。'] : []),
+          ...(result.missingSessions ? ['旧会话目录不存在。'] : []),
           `已校验并迁移 ${result.libraryFiles} 个书库文件和 ${result.sessionFiles} 个会话文件到 ${paths.dataRoot}`,
-        );
+        ];
+        finishMigration(lines.join('\n'), 0);
       }
-      app.exit(0);
     } catch (error) {
-      console.error(`迁移失败：${(error as Error).message}`);
-      app.exit(1);
+      finishMigration(`迁移失败：${(error as Error).message}`, 1);
     }
   });
 } else {
@@ -445,7 +486,9 @@ if (!testRoot && !app.requestSingleInstanceLock()) {
     }
   });
   app.whenReady().then(async () => {
+    let paths: ReturnType<typeof workspacePaths>;
     try {
+      paths = workspacePaths();
       await prepareWorkspacePaths(paths);
     } catch (error) {
       const message = (error as Error).message;
@@ -520,7 +563,7 @@ if (!testRoot && !app.requestSingleInstanceLock()) {
         }
       }
     });
-    node = startNode();
+    node = startNode(paths);
     createWindow();
   });
   app.on('window-all-closed', () => app.quit());

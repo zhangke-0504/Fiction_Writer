@@ -10,7 +10,33 @@ Fiction Writer is a local Markdown editor for writing novels on Windows. You can
 - **Chapter editor:** Write in Markdown one chapter at a time. Your manuscript is saved as local files.
 - **Optional AI writing assistant (Harness):** Discuss plot ideas, organize story details, or draft chapters and entire novels. Each novel has its own sessions and memory.
 
-## Quick Start (Windows)
+## Install on Windows x64
+
+Open `Fiction-Writer-Setup-1.0.0-x64.exe` and choose a writable installation root, for example `D:\FictionWriter`. Writer is installed under `app\` and starts from the desktop or Start menu shortcut. You do not need Node.js or a local web server.
+
+Writer stores novels, sessions, diagnostics, and model profiles in the sibling `data\` directory. Each root has its own `data\state\profiles.json`, which also contains encrypted API keys. Do not share or commit that file. Language and theme preferences still use Electron's user data directory. To upgrade, close Writer and run the new installer; it keeps the current root. Uninstalling leaves `data\` intact. Select the same root when reinstalling to reuse it.
+
+### Bring your existing data
+
+Close Writer and back up your old data outside the program directory. To import both a workspace and model profiles into a new root, **import the workspace first**, before starting Writer normally. Skip the workspace command if you are only importing profiles or the destination already has a workspace you intend to keep.
+
+```powershell
+$writer = 'D:\FictionWriter\app\Fiction Writer.exe'
+$oldData = 'D:\Backup\FictionWriter\data'
+Start-Process -FilePath $writer -ArgumentList ('--migrate-data --from-data "{0}"' -f $oldData) -Wait
+Start-Process -FilePath $writer -ArgumentList '--migrate-profiles' -Wait
+```
+
+The profile command copies the old Electron `userData\profiles.json` without overwriting the destination or deleting the original. To copy from another root instead, pass an absolute path with `--from-profiles`:
+
+```powershell
+$oldProfiles = 'D:\PreviousWriter\data\state\profiles.json'
+Start-Process -FilePath $writer -ArgumentList ('--migrate-profiles --from-profiles "{0}"' -f $oldProfiles) -Wait
+```
+
+The installer does not move data automatically. Migration does not contact the model provider, and encrypted keys are not guaranteed to work on a different Windows account or computer. Keep the original data and back up new work before rolling back.
+
+## Run from source
 
 Install Node.js 24, then run these commands from the project directory:
 
@@ -19,7 +45,11 @@ npm ci
 npm run dev
 ```
 
-This builds and launches the Electron desktop app. No separate web server is needed.
+This builds and launches the Electron desktop app. No separate web server is needed. Source runs use the checkout's own `data/`. To copy the previous Electron model profiles there, close Writer and run `npm run migrate:profiles`; an existing profile file is not replaced.
+
+Maintainers can build and check the [Windows installer](docs/windows-release.md) from a clean checkout.
+
+## Start writing
 
 Writer defaults to English. Choose your interface language in **Settings** → **Language**. The change takes effect immediately and Writer remembers your choice.
 

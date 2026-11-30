@@ -8,7 +8,7 @@
 
 ### Requirement: Local daily append-only diagnostic files
 
-应用 SHALL 在当前应用根目录的 `data/state/logs/` 为 renderer 和后端分别追加 UTF-8 JSONL 日文件 `frontend-YYYY-MM-DD.jsonl` 和 `backend-YYYY-MM-DD.jsonl`。后端文件包含主进程与后台 worker，须区分来源。E2E SHALL 写入其临时根下的 `state/logs/`。日文件按接纳事件时的本地日期选择，不随 UI 切页、重启或后台重启而清空，也不上传。正常启动须写后端启动和前端就绪记录。未就绪时须避免生成前端就绪记录。记录的时间、启动标识和来源应能区分同日多个应用运行实例。
+应用 SHALL 在当前数据根的 `state/logs/` 为 renderer 和后端分别追加 UTF-8 JSONL 日文件 `frontend-YYYY-MM-DD.jsonl` 和 `backend-YYYY-MM-DD.jsonl`。后端文件包含主进程与后台 worker，须区分来源。普通源码启动 SHALL 写入项目根的 `data/state/logs/`；Windows 安装版 SHALL 写入安装向导所选根的 `<所选根>/data/state/logs/`；E2E SHALL 写入其临时根下的 `state/logs/`。日文件按接纳事件时的本地日期选择，不随 UI 切页、重启或后台重启而清空，也不上传。正常启动须写后端启动和前端就绪记录。未就绪时须避免生成前端就绪记录。记录的时间、启动标识和来源应能区分同日多个应用运行实例。
 
 #### Scenario: Append distinct startups to the same day's files
 
@@ -17,8 +17,8 @@
 
 #### Scenario: Use the actual application data directory
 
-- **WHEN** 普通源码启动或 Windows 安装版启动，旧的 Electron 日志目录仍存在，且工作目录可以与应用根不同
-- **THEN** 本次的两类日文件分别追加到项目根或已安装 EXE 所在目录下的 `data/state/logs/`，写入范围限于该诊断目录
+- **WHEN** 普通源码启动，或 Windows 安装版在用户选择的根下从另一工作目录启动，且旧日志路径仍存在
+- **THEN** 本次的两类日文件只在当前数据根的 `state/logs/` 下追加；安装版不写入 `<所选根>/app/` 或旧的 Electron 日志目录
 
 #### Scenario: Isolate desktop test logs
 
