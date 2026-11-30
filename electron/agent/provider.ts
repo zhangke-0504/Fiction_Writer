@@ -186,6 +186,7 @@ export class ProviderOutputLimit extends ProviderTerminalError {
 export class MessagesOutputLimit extends ProviderOutputLimit {}
 
 const defaultRequestTimeoutMs = 120_000;
+const wholeBookTurnTimeoutMs = 600_000;
 export interface StreamDeadlines {
   headersMs: number;
   firstPayloadMs: number;
@@ -213,6 +214,14 @@ export class ProviderDeadlineError extends ProviderError {
     super(reachedHeaders ? '模型流超时' : '模型请求超时', 'timeout', undefined, {
       id: reachedHeaders ? 'providerStreamTimeout' : 'providerRequestTimeout',
     });
+  }
+}
+export class ProviderWholeBookDeadline extends ProviderDeadlineError {
+  constructor(
+    reachedHeaders: boolean,
+    readonly successfulSse: boolean,
+  ) {
+    super('total', reachedHeaders);
   }
 }
 export class ProviderConnectionRetryDeadline extends ProviderDeadlineError {
@@ -980,6 +989,7 @@ export function createProvider(
       };
       report('model.started', { ...startedFields, ...connectionFields() });
       let httpStatus: number | undefined;
+      let successfulSse = false;
       let progress: StreamProgress | undefined;
       let failureStage: 'before_dispatch' | 'before_headers' | 'http' | 'before_payload' | 'stream' =
         'before_dispatch';
@@ -1023,6 +1033,7 @@ export function createProvider(
               : failureStage,
           elapsedMs: elapsed(started),
           httpStatus,
+          ...(request.wholeBookTurn && { successfulSse }),
           ...metrics,
         });
         failureReported = true;
@@ -1037,12 +1048,13 @@ export function createProvider(
         request.signal.throwIfAborted();
         if (maxTokens < 1 || estimatedInput > inputTokens) throw contextOverflow();
         const turnTimeout =
-          deepSeekMessages &&
-          purpose === 'long-writing' &&
-          maxTokens > 8_192 &&
-          timeoutMs === defaultRequestTimeoutMs
-            ? 180_000
-            : timeoutMs;
+          timeoutMs !== defaultRequestTimeoutMs
+            ? timeoutMs
+            : request.wholeBookTurn && purpose === 'long-writing'
+              ? wholeBookTurnTimeoutMs
+              : deepSeekMessages && purpose === 'long-writing' && maxTokens > 8_192
+                ? 180_000
+                : timeoutMs;
         const defaults = request.chapterDraftStream
           ? defaultChapterDraftDeadlines
           : request.controlRecovery
@@ -1114,6 +1126,7 @@ export function createProvider(
           const reachedHeaders = httpStatus !== undefined;
           if (retrying) throw new ProviderConnectionRetryDeadline(reachedHeaders);
           if (deadlines) throw new ProviderDeadlineError('total', reachedHeaders);
+          if (request.wholeBookTurn) throw new ProviderWholeBookDeadline(reachedHeaders, successfulSse);
           throw new ProviderError(reachedHeaders ? '模型流超时' : '模型请求超时', 'timeout', undefined, {
             id: reachedHeaders ? 'providerStreamTimeout' : 'providerRequestTimeout',
           });
@@ -1138,6 +1151,7 @@ export function createProvider(
                 ...budgetFields,
                 ...connectionFields(),
                 dispatchCount: budget?.count,
+                totalTimeoutMs: totalMs,
               });
               if (connectionAttempt > 1) reportRetry('dispatched', 'network');
               request.onDispatch?.(spanId);
@@ -1213,6 +1227,7 @@ export function createProvider(
           await response.body?.cancel().catch(() => {});
           throw error('接口没有返回 SSE 流，请核对协议', { id: 'providerStreamMissing' });
         }
+        successfulSse = true;
         failureStage = 'before_payload';
         let pending = '';
         const display = (delta: string, final = false) => {
@@ -1265,6 +1280,7 @@ export function createProvider(
             elapsedMs: elapsed(started),
             textLength: result.text.length,
             toolCount: result.calls.length,
+            ...(request.wholeBookTurn && { successfulSse }),
             ...progress?.metrics,
           });
           return result;

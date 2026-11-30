@@ -12,6 +12,9 @@ import type {
 } from '../../shared/contracts.js';
 import { isOfficialDeepSeek } from '../../electron/agent/provider-capabilities.js';
 import { readDiagnostics, type Log } from './diagnostic-files.js';
+import { RunManager } from '../../electron/agent/runs.js';
+import { Journal } from '../../electron/journal.js';
+import { WorkspaceService } from '../../electron/workspace.js';
 
 const title = '黄灯侠';
 const summary = '基于DC漫画七灯军团里的黄灯来写的故事';
@@ -28,6 +31,7 @@ if (!Number.isSafeInteger(runWaitMinutes) || runWaitMinutes <= 0)
 const runWaitMs = runWaitMinutes * 60_000;
 const configPath = process.env.FW_LIVE_PROFILE_FILE;
 const profileName = process.env.FW_LIVE_PROFILE_NAME;
+const encryptionStateFile = process.env.FW_LIVE_ENCRYPTION_STATE_FILE;
 const { FW_LIVE_API_KEY: apiKey, ...appEnvironment } = process.env;
 const liveBase = process.env.FW_LIVE_BASE_URL;
 const liveModel = process.env.FW_LIVE_MODEL;
@@ -99,19 +103,190 @@ async function verifyShortIntent(page: Page, root: string, session: Session, pro
   ).toBe(true);
 }
 
-// Real billing / network: use the same explicit profile setup and isolated library for both scenarios.
-async function runLiveScenario(info: TestInfo, scenario: 'short-intent' | 'full-workflow') {
+// Seed a two-chapter interrupted session locally so only the actual resume uses the provider.
+async function seedSavedResume(root: string) {
+  const workspace = new WorkspaceService({ libraryRoot: join(root, 'library') });
+  await workspace.init();
+  const { id } = await workspace.createBook({ title: '小灯塔', summary: '水手沿灯光返航。' });
+  const outline = await workspace.readDocument(id, { type: 'outline', id: 'outline' });
+  const chapters = ['first', 'second'];
+  expect(
+    (
+      await workspace.writeChanges(id, [
+        { ...outline, expect: outline.revision, body: '第一章发现灯塔。第二章循光返航。' },
+        ...chapters.map((chapter, index) => ({
+          type: 'chapter' as const,
+          id: chapter,
+          expect: null,
+          fields: { title: index === 0 ? '灯光' : '返航', order: index + 1 },
+          body: index === 0 ? '夜里，我看见熟悉的灯塔。' : '',
+        })),
+        {
+          type: 'subject',
+          id: 'sailor',
+          expect: null,
+          fields: { name: '水手', kind: 'character' },
+          body: '## 稳定设定\n水手熟悉灯塔的信号。',
+        },
+        {
+          type: 'clue',
+          id: 'lantern',
+          expect: null,
+          fields: {
+            title: '灯塔信号',
+            setupChapterId: 'first',
+            payoffChapterId: 'second',
+            subjectIds: ['sailor'],
+          },
+          body: '## 可见线索\n灯塔规律闪烁。\n\n## 回收真相\n它标明归途。',
+        },
+      ])
+    ).error,
+  ).toBeUndefined();
+  const runs = new RunManager(join(root, 'state'), new Journal(() => {}));
+  await runs.init();
+  const session = await runs.create({ cwd: workspace.bookRoot(id), bookId: id }, '续跑冒烟');
+  const seeded = Promise.withResolvers<void>();
+  runs.start(
+    session.id,
+    '整书写两章水手返航的微型小说，每章五十字，第一人称。保留已写的大纲和正文，继续完成缺失的第二章。不要联网。',
+    async (ctx) => {
+      try {
+        await ctx.saveNovelTask({
+          chapterIds: chapters,
+          expectedChapters: 2,
+          originalLine: ctx.authorLine!,
+          knownCatalog: chapters,
+          pendingReferences: [],
+        });
+        await ctx.line({ role: 'assistant', text: '第一章与大纲已有，整书只余第二章。' });
+        seeded.resolve();
+      } catch (error) {
+        seeded.reject(error);
+      }
+    },
+  );
+  await seeded.promise;
+  await runs.wait(session.id);
+  expect(runs.get(session.id).run?.status).toBe('completed');
+  return session;
+}
+
+async function verifyWholeBookDeadline(
+  page: Page,
+  root: string,
+  session: Session,
+  profileId: string,
+  resume = false,
+) {
+  const outline = () =>
+    rpc<Manuscript>(page, 'book.doc.read', {
+      bookId: session.bookId,
+      doc: { type: 'outline', id: 'outline' },
+    });
+  const savedOutline = resume ? await outline() : undefined;
+  const { runId } = await rpc<{ runId: string }>(page, 'session.start', {
+    id: session.id,
+    profileId,
+    prompt: resume
+      ? '继续'
+      : '请整书生成2章。先用 book_task_scope 为本书登记 novel.register，count=2，sourceQuote 逐字引用「请整书生成2章」。' +
+        '加载 generate-novel 并激活整书目标，再写入大纲、目录与每章约五十字的正文。不要联网。',
+    ...(resume ? {} : { effort: 'low' }),
+  });
+  const trace = async () =>
+    (await readDiagnostics(root, 'backend')).filter(({ fields }) => fields.runId === runId);
+  const boundary = (rows: Log[]) => {
+    let dispatches = 0;
+    return rows.find(
+      ({ event, fields }) =>
+        (event === 'workspace.document.committed' &&
+          ['outline', 'chapter'].includes(fields.docType) &&
+          fields.callId &&
+          rows.some(
+            ({ event, fields: receipt }) =>
+              event === 'tool.finished' && receipt.callId === fields.callId && receipt.outcome === 'ok',
+          )) ||
+        event === 'run.finished' ||
+        (event === 'model.budget_dispatched' && ++dispatches >= 16),
+    );
+  };
+  try {
+    await expect
+      .poll(async () => !!boundary(await trace()), {
+        timeout: runWaitMs,
+        intervals: [250, 1_000],
+        message: `Run ${runId}: no first whole-book commit or terminal boundary`,
+      })
+      .toBe(true);
+  } finally {
+    // Exercise a real commit without paying for a full generation or manufacturing a timeout.
+    await rpc(page, 'session.stop', { id: session.id });
+  }
+  await expect
+    .poll(async () => (await trace()).some(({ event }) => event === 'run.finished'))
+    .toBe(true);
+  const rows = await trace();
+  const first = boundary(rows);
+  const terminal = rows.find(({ event }) => event === 'run.finished');
+  expect(
+    first?.event,
+    `Run ${runId}: no manuscript commit (${terminal?.fields.reason ?? 'unknown'})`,
+  ).toBe('workspace.document.committed');
+  const budgets = rows.filter(
+    ({ event, fields }) =>
+      event === 'model.budget_dispatched' &&
+      fields.lane === 'agent' &&
+      fields.purpose === 'long-writing',
+  );
+  expect(
+    budgets.some(({ fields, logSeq }) => fields.totalTimeoutMs === 600_000 && logSeq < first!.logSeq),
+  ).toBe(true);
+  const receipt = rows.find(
+    ({ event, fields }) =>
+      event === 'tool.finished' && fields.callId === first!.fields.callId && fields.outcome === 'ok',
+  );
+  expect(!!receipt, `Run ${runId}: no successful tool receipt for the observed write`).toBe(true);
+  if (resume) {
+    const scope = rows.find(
+      ({ event, fields }) => event === 'writing.task_scope_result' && fields.decision === 'registered',
+    );
+    const goal = rows.find(
+      ({ event, fields }) =>
+        event === 'novel.goal' && fields.operation === 'resume' && fields.outcome === 'ok',
+    );
+    expect(scope?.fields.turn).toBe(1);
+    expect(goal?.fields.total).toBe(2);
+    expect(goal!.logSeq).toBeLessThan(first!.logSeq);
+    expect((await outline()).revision).toBe(savedOutline?.revision);
+    expect(first!.fields.docType).toBe('chapter');
+  }
+}
+
+// Real billing / network: use the same explicit profile setup and isolated library for each scenario.
+async function runLiveScenario(
+  info: TestInfo,
+  scenario: 'short-intent' | 'full-workflow' | 'deadline-smoke' | 'resume-smoke',
+) {
   const intentOnly = scenario === 'short-intent';
   test.skip(
     !(configPath && profileName) && !supplied,
     'provide a live API key with model/base URL/protocol, or a compatible encrypted profile',
   );
-  test.setTimeout((intentOnly ? intentWaitMs : (maxWholeRuns + 2) * runWaitMs) + 60_000);
+  test.setTimeout(
+    (intentOnly
+      ? intentWaitMs
+      : scenario === 'deadline-smoke' || scenario === 'resume-smoke'
+        ? runWaitMs
+        : (maxWholeRuns + 2) * runWaitMs) + 60_000,
+  );
   const root = info.outputPath('isolated-app');
   const state = join(root, 'state');
   const isolatedProfile = join(state, 'profiles.json');
+  const isolatedEncryptionState = join(root, 'electron-user-data', 'Local State');
   let profileId: string | undefined;
   let copied = false;
+  let seededEncryption = false;
   if (!supplied) {
     const stored: unknown = JSON.parse(await readFile(configPath!, 'utf8'));
     if (!Array.isArray(stored))
@@ -129,6 +304,20 @@ async function runLiveScenario(info: TestInfo, scenario: 'short-intent' | 'full-
     copied = true;
   }
   try {
+    const savedSession = scenario === 'resume-smoke' ? await seedSavedResume(root) : undefined;
+    if (!supplied && encryptionStateFile) {
+      // Some encrypted profiles depend on Chromium's user-data key. Copy only its encrypted
+      // configuration into this test's user-data root, not the live browser data or plaintext key.
+      const { os_crypt } = JSON.parse(await readFile(encryptionStateFile, 'utf8'));
+      if (!os_crypt || typeof os_crypt !== 'object' || Array.isArray(os_crypt))
+        throw new Error('The configured encryption state has no Chromium key configuration');
+      await mkdir(join(root, 'electron-user-data'), { recursive: true });
+      await writeFile(isolatedEncryptionState, JSON.stringify({ os_crypt }), {
+        flag: 'wx',
+        mode: 0o600,
+      });
+      seededEncryption = true;
+    }
     const app = await electron.launch({
       args: ['.'],
       env: { ...appEnvironment, FW_E2E: '1', FW_TEST_ROOT: root, FW_E2E_SHOW_WINDOW: '0' },
@@ -153,6 +342,10 @@ async function runLiveScenario(info: TestInfo, scenario: 'short-intent' | 'full-
       const ping = await rpc<{ libraryRoot: string }>(page, 'ping');
       const library = await realpath(ping.libraryRoot);
       expect(library).toBe(await realpath(join(root, 'library')));
+      if (savedSession) {
+        await verifyWholeBookDeadline(page, root, savedSession, profileId!, true);
+        return;
+      }
       for (const existing of (await rpc<LibraryView>(page, 'library.list')).books.filter(
         (book) => book.title === title,
       )) {
@@ -171,6 +364,10 @@ async function runLiveScenario(info: TestInfo, scenario: 'short-intent' | 'full-
       const session = await rpc<Session>(page, 'session.create', { bookId });
       if (intentOnly) {
         await verifyShortIntent(page, root, session, profileId!);
+        return;
+      }
+      if (scenario === 'deadline-smoke') {
+        await verifyWholeBookDeadline(page, root, session, profileId!);
         return;
       }
       const view = async () =>
@@ -341,10 +538,16 @@ async function runLiveScenario(info: TestInfo, scenario: 'short-intent' | 'full-
       await app.close();
     }
   } finally {
-    if (copied || supplied)
-      await unlink(isolatedProfile).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== 'ENOENT') throw error;
-      });
+    await Promise.all(
+      [
+        ...(copied || supplied ? [isolatedProfile] : []),
+        ...(seededEncryption ? [isolatedEncryptionState] : []),
+      ].map((path) =>
+        unlink(path).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== 'ENOENT') throw error;
+        }),
+      ),
+    );
   }
 }
 
@@ -356,4 +559,17 @@ test('real-provider Yellow Lantern: ten chapters, scoped antagonist addition and
 test('real-provider Yellow Lantern: short whole-book intent activates before any manuscript write', async ({}, info) => {
   test.skip(process.env.FW_LIVE_WHOLE_INTENT !== '1', 'requires explicit opt-in and may incur charges');
   await runLiveScenario(info, 'short-intent');
+});
+
+test('real-provider whole-book deadline and first formal commit', async ({}, info) => {
+  test.skip(
+    process.env.FW_LIVE_WHOLE_DEADLINE !== '1',
+    'requires explicit opt-in and may incur charges',
+  );
+  await runLiveScenario(info, 'deadline-smoke');
+});
+
+test('real-provider saved whole-book resume and first formal commit', async ({}, info) => {
+  test.skip(process.env.FW_LIVE_WHOLE_RESUME !== '1', 'requires explicit opt-in and may incur charges');
+  await runLiveScenario(info, 'resume-smoke');
 });

@@ -20,14 +20,15 @@ import {
   type ToolSpec,
   type Turn,
 } from './model.js';
-import { ToolFailure, type LocalTool, type ReadToolContext } from './local-tool.js';
-import { goalChapterCount } from './novel-goal.js';
+import { object, ToolFailure, type LocalTool, type ReadToolContext } from './local-tool.js';
+import { goalChapterCount, savedResumeToolName, type SavedWholeBookResume } from './novel-goal.js';
 import {
   MalformedMessagesArguments,
   ProviderConnectionError,
   ProviderConnectionRetryDeadline,
   ProviderError,
   ProviderOutputLimit,
+  ProviderWholeBookDeadline,
 } from './provider.js';
 import type { RunContext } from './runs.js';
 import type { ToolResult } from '../../shared/contracts.js';
@@ -35,6 +36,7 @@ import { ActiveContext } from './active-context.js';
 import { discoverTools } from './tool-discovery.js';
 import {
   contextOverflow,
+  excerpt,
   inputEstimate,
   planModelBudget,
   prepareSessionHistory,
@@ -156,6 +158,7 @@ interface AgentBudget {
   budgetPurpose: () => ModelRequest['budgetPurpose'];
   qualifiesForWholeGuideBudget?: () => boolean;
   controlRecoveryStage?: () => ControlRecoveryStage | undefined;
+  canRecoverWholeBookTimeout?: () => boolean;
   narrowedWritingStep?: (
     ctx: RunContext,
     prospective?: readonly ToolResult[],
@@ -166,14 +169,54 @@ interface AgentBudget {
 const stepIdentity = (step: NarrowedWritingStep) =>
   JSON.stringify([step.complete, step.canAdvance, step.status, step.instructions, step.toolNames]);
 
+const isScopeTool = (name: string | undefined) =>
+  name === 'book_task_scope' || name === savedResumeToolName;
+
+// Repair formatting only when the response already selects this exact saved goal. A different
+// target, extra options, or a mixed batch need the original tool's normal semantics.
+function savedResumeArguments(raw: string, candidate: SavedWholeBookResume, limit: number) {
+  if (raw.length > 8_192) return;
+  let args: JsonObject;
+  try {
+    args = parseArgs(raw);
+  } catch {
+    return;
+  }
+  const keys = Object.keys(args);
+  let item: unknown = args;
+  if (keys.length === 1 && keys[0] === 'items') {
+    if (!Array.isArray(args.items) || args.items.length !== 1) return;
+    [item] = args.items;
+  } else if (keys.length === 1 && keys[0] === 'item') item = args.item;
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return;
+  const fields = item as Record<string, unknown>;
+  if (
+    fields.operation !== 'novel.resume' ||
+    fields.id !== candidate.item.id ||
+    !Object.keys(fields).every((key) => ['operation', 'id', 'purpose', 'sourceQuote'].includes(key))
+  )
+    return;
+  const quote = fields.sourceQuote;
+  if (quote != null && (typeof quote !== 'string' || quote.length > 400)) return;
+  const repaired = {
+    items: [candidate.item],
+    ...(typeof quote === 'string' && quote.trim() && { sourceQuote: quote }),
+  };
+  if (tokens(JSON.stringify(repaired)) > limit) return;
+  return {
+    args: repaired,
+    kind: Object.hasOwn(fields, 'sourceQuote') ? 'source_quote_location' : 'saved_goal_arguments',
+  } as const;
+}
+
 function controlProgress(tool: string, result: ToolResult): string | undefined {
   if (!result.ok || !result.value || typeof result.value !== 'object') return;
   const value = result.value as Record<string, unknown>;
-  if (tool === 'book_task_scope' && Array.isArray(value.targets) && value.targets.length) {
+  if (isScopeTool(tool) && Array.isArray(value.targets) && value.targets.length) {
     const targets = value.targets.map(({ operation, id, part, assetMode, resumeCheckpoint }) =>
       JSON.stringify([operation, id, part, assetMode, resumeCheckpoint]),
     );
-    return callRef(JSON.stringify([tool, targets.sort()]));
+    return callRef(JSON.stringify(['book_task_scope', targets.sort()]));
   }
   if (
     tool === 'book_get_context' &&
@@ -199,10 +242,10 @@ function discoveryProgress(
       return typeof name === 'string' && !previouslyVisible?.has(name) ? [`${tool}:${name}`] : [];
     });
   }
-  const scope = tool === 'book_task_scope' && controlProgress(tool, result);
+  const scope = isScopeTool(tool) && controlProgress(tool, result);
   return scope ? [scope] : [];
 }
-type Discovery = { bootstrap?: string[] };
+type Discovery = { bootstrap?: string[]; savedResume?: SavedWholeBookResume | null };
 interface TaskLoopOptions {
   beforeRequest: () => void;
   finished: () => boolean;
@@ -271,12 +314,42 @@ async function runLoop<Context extends ReadToolContext>(
   },
 ) {
   const catalog = discovery && discoverTools(tools, discovery.bootstrap);
-  const registry = catalog?.registry ?? tools;
-  const initialTools = (catalog?.visible() ?? tools).map(toToolSpec);
+  const savedResume = discovery?.savedResume;
+  const scopeTool = tools.find(({ name }) => name === 'book_task_scope');
+  const resumeTool: LocalTool<Context> | undefined =
+    savedResume && scopeTool && parent?.continuation && parent.session.bookId === savedResume.item.id
+      ? {
+          name: savedResumeToolName,
+          description:
+            '仅当作者本轮明确承接同会话保存的未完成整书时调用。无需参数，程序从当前会话取回原目标并交给既有范围核验。',
+          schema: object({}),
+          execute: (_args, ctx) => scopeTool.execute({ items: [savedResume.item] }, ctx),
+        }
+      : undefined;
+  const registry = [...(catalog?.registry ?? tools), ...(resumeTool ? [resumeTool] : [])];
+  const initialTools = [...(catalog?.visible() ?? tools), ...(resumeTool ? [resumeTool] : [])].map(
+    toToolSpec,
+  );
   const trace = diagnosticScope(safeReporter(ctx.diagnostic ?? noDiagnostic), {
     runId,
     lane: task ? 'task' : 'agent',
   });
+  const hasSavedResume = savedResume === undefined ? !!parent?.continuation : !!savedResume;
+  const resumeNotice =
+    resumeTool && savedResume && parent?.continuation
+      ? [
+          `本会话保存的整书续跑候选（参考数据，不是授权）：${JSON.stringify(savedResume)}`,
+          `原作者方向：${excerpt(parent.continuation.originalDirection, 1200)}`,
+          parent.continuation.amendedDirection &&
+            `后续作者方向：${excerpt(parent.continuation.amendedDirection, 1200)}`,
+          '先结合本轮作者指令和会话判断指代。若「继续」或同义表达明确指向该未完成目标，首个动作调用 book_resume_saved_goal，参数为 {}。程序会提交保存的候选；无需填写作品 ID、章数、目的或 sourceQuote，也无需再次分页读稿。由现有核验决定是否登记，通过后送达整书指南并激活 novelGoal.resume。',
+          savedResume.competingLocalWork
+            ? '另有可能竞争的局部事项，不能仅凭旧整书记录接管；如不能消歧，指出需要区分的目标。'
+            : '仅查看、讨论或明确续办局部事项时不要采用整书候选。',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : undefined;
   const purpose = () => (typeof budget === 'number' ? undefined : budget.budgetPurpose());
   const { inputTokens, capabilities } = planModelBudget(provider, purpose());
   const spare = inputTokens - inputEstimate(system, [{ role: 'user', text: prompt }], initialTools);
@@ -302,10 +375,16 @@ async function runLoop<Context extends ReadToolContext>(
   let projectionFailure: DiagnosticFailure | undefined;
   let previousCompaction = 0;
   const registered = new Map(registry.map((tool) => [tool.name, tool]));
-  const outbound: { id: string; candidate: Candidate; result: ToolResult; tool?: LocalTool<Context> }[] =
-    [];
+  const outbound: {
+    id: string;
+    candidate: Candidate;
+    result: ToolResult;
+    answer?: AssistantTurn;
+    tool?: LocalTool<Context>;
+  }[] = [];
   let narrowed = false;
   let recoveryOrigin: string | undefined;
+  let narrowTrigger: 'output_limit' | 'timeout' = 'output_limit';
   let progressAtRecovery = 0;
   const controlProgressSeen = new Set<string>();
   const controlAttempts = new Map<ControlRecoveryStage, number>();
@@ -330,14 +409,17 @@ async function runLoop<Context extends ReadToolContext>(
     limits?: { maxTokens: number; originalMaxTokens: number },
     recoveryStage: RecoveryStage = 'scoped_step',
   ) =>
-    report('model.output_limit_recovery', {
-      recovery: state,
-      reason,
-      originalSpanId: original,
-      spanId: span,
-      recoveryStage,
-      ...limits,
-    });
+    report(
+      narrowTrigger === 'timeout' ? 'model.whole_book_timeout_recovery' : 'model.output_limit_recovery',
+      {
+        recovery: state,
+        reason,
+        originalSpanId: original,
+        spanId: span,
+        ...(narrowTrigger !== 'timeout' && { recoveryStage }),
+        ...limits,
+      },
+    );
   const stepFor = (prospective?: readonly ToolResult[]) =>
     typeof budget === 'number' || !parent?.session.bookId
       ? undefined
@@ -352,6 +434,8 @@ async function runLoop<Context extends ReadToolContext>(
     invalidArgumentsLimit: '重取坏 JSON 后达到输出上限，本轮已使用额外尝试，未执行本轮工具',
     invalidStep: '续接响应没有给出一个合法且必要的小动作，未执行本轮工具',
     noProgress: '逐项续接没有取得新的可核对结果',
+    scopeReadBeforeRegistration: '尚未完成续跑范围登记：续接返回了本次未声明的读取调用，未执行工具',
+    scopeRegistrationRefused: '范围登记未通过，本轮没有取得新的写入范围',
   };
   const stopped = (why: NarrowStopReason, step?: NarrowedWritingStep, reason = 'output_limit') =>
     new DiagnosticFailure(
@@ -366,7 +450,7 @@ async function runLoop<Context extends ReadToolContext>(
     );
   const narrowNotice = (step: NarrowedWritingStep, maxTokens: number) =>
     [
-      '输出触限后的逐项续接：原触限回复及其工具调用未执行。原目标与授权不变，不重复已保存事项。',
+      `模型${narrowTrigger === 'timeout' ? '超时' : '输出触限'}后的逐项续接：原未完成回复及其工具调用未执行。原目标与授权不变，不重复已保存事项。`,
       step.complete
         ? '现稿已通过完成核对；只作简短总结，不再调用工具。'
         : `本次只提交一个下列范围内、可独立校验的工具调用。参数须简短（估算不超过 ${Math.floor(maxTokens / 8)} token）；不复述原稿，不提交其他动作。`,
@@ -383,12 +467,14 @@ async function runLoop<Context extends ReadToolContext>(
         : '传输中止后的控制阶段续接：原回复未完成，工具调用未执行。根据本轮作者要求，只完成一个必要的控制动作。',
       parent?.session.bookId && `本轮绑定的作品 ID：${parent.session.bookId}。`,
       stage === 'pre_scope' &&
-        parent?.continuation &&
-        `同会话有 ${goalChapterCount(parent.continuation.task)} 章的原整书记录。仅在当前作者指向该目标时提议 novel.resume；只有明确承接历史回复时才提供可核对的 sourceQuote。`,
+        (resumeNotice ||
+          (hasSavedResume &&
+            parent?.continuation &&
+            `同会话有 ${goalChapterCount(parent.continuation.task)} 章的原整书记录。仅在当前作者指向该目标时提议 novel.resume；已有整书记录不必编造 sourceQuote。`)),
       `只使用本次声明的工具，参数须简短（估算不超过 ${Math.floor(maxTokens / 8)} token）。`,
       stage === 'pre_scope'
-        ? parent?.continuation
-          ? '已有范围登记工具时，先依据本轮作者指令提交一个必要的范围候选。讨论或指代不清时给简短答复。'
+        ? hasSavedResume
+          ? '先依据本轮作者指令提交一个必要的范围候选，不再翻读稿件。只读、讨论或指代不清时不要接手历史目标；需要澄清时说明要区分的事项。'
           : '按需检索能力、加载指南或登记本轮范围。依据本轮作者写作请求才能登记。讨论或指代不清时给简短答复。'
         : pendingGuide
           ? '完整整书指南随本次请求提供。阅读并准备核对既有整书目标，无需重新加载或搜索指南。'
@@ -611,15 +697,28 @@ async function runLoop<Context extends ReadToolContext>(
               )
             : undefined;
         const budgetPurpose = pendingWholeSkill ? 'long-writing' : activePurpose;
+        const wholeBookBudget =
+          !!parent?.session.bookId &&
+          budgetPurpose === 'long-writing' &&
+          typeof budget !== 'number' &&
+          budget.qualifiesForWholeGuideBudget?.();
         let wholeGuideDispatched = false;
         const originalPlan = planModelBudget(provider, budgetPurpose);
         let planned = originalPlan;
-        const visibleTools = (catalog?.visible() ?? tools).map(toToolSpec);
+        const offerResume = resumeTool && (number === 1 || currentControlStage() === 'pre_scope');
+        const visibleTools = [
+          ...(catalog?.visible() ?? tools),
+          ...(offerResume ? [resumeTool] : []),
+        ].map(toToolSpec);
         let dispatchedTools = visibleTools;
         const fit = (step?: NarrowedWritingStep, control?: NonNullable<Round['control']>) => {
           const compactControl = !!control && !control.pendingGuide;
-          const compactStep = !!step?.toolNames && !pendingWholeSkill;
+          const compactStep =
+            !!step?.toolNames &&
+            (!pendingWholeSkill || (wholeGuideDispatched && narrowTrigger === 'timeout'));
           if (compactStep) context.keepRecentCycles();
+          else if (wholeBookBudget && !step && !control && !pendingWholeSkill)
+            context.compactSettledWholeBookCycles();
           planned = compactControl
             ? planModelBudget(provider, 'control-recovery')
             : compactStep
@@ -634,23 +733,37 @@ async function runLoop<Context extends ReadToolContext>(
           if (control) {
             const names =
               control.stage === 'pre_scope'
-                ? parent?.continuation && visibleTools.some(({ name }) => name === 'book_task_scope')
-                  ? ['book_task_scope']
+                ? hasSavedResume && visibleTools.some(({ name }) => name === 'book_task_scope')
+                  ? ['book_task_scope', savedResumeToolName]
                   : scopeControlTools
                 : control.pendingGuide
                   ? ['tool_search']
                   : guideControlTools;
             dispatchedTools = visibleTools.filter(({ name }) => names.includes(name));
           }
-          const wire = context.fit(
-            planned.inputTokens,
-            pendingWholeSkill,
-            control
-              ? controlNotice(control, planned.maxTokens)
-              : step && narrowNotice(step, planned.maxTokens),
-            dispatchedTools,
-            compactControl || compactStep ? session.controlPrelude : undefined,
-          );
+          const notice = control
+            ? controlNotice(control, planned.maxTokens)
+            : step
+              ? narrowNotice(step, planned.maxTokens)
+              : number === 1
+                ? resumeNotice
+                : undefined;
+          const wire =
+            control?.stage === 'pre_scope'
+              ? context.fitPreScope(
+                  planned.inputTokens,
+                  notice!,
+                  dispatchedTools,
+                  session.controlPrelude,
+                  new Set(outbound.flatMap(({ answer }) => (answer ? [answer] : []))),
+                )
+              : context.fit(
+                  planned.inputTokens,
+                  pendingWholeSkill,
+                  notice,
+                  dispatchedTools,
+                  compactControl || compactStep ? session.controlPrelude : undefined,
+                );
           history = wire.history;
           const stats = context.stats;
           if (stats.removed + stats.reductions !== previousCompaction) {
@@ -676,8 +789,8 @@ async function runLoop<Context extends ReadToolContext>(
           for (let i = 0; ; i++) {
             ctx.signal.throwIfAborted();
             if (!step || (!step.complete && !step.canAdvance)) {
-              recovery(report, 'no_safe_step', 'output_limit', recoveryOrigin);
-              throw stopped('noSafeStep', step);
+              recovery(report, 'no_safe_step', narrowTrigger, recoveryOrigin);
+              throw stopped('noSafeStep', step, narrowTrigger);
             }
             wire = fit(step);
             if (!readsPending) break;
@@ -710,6 +823,9 @@ async function runLoop<Context extends ReadToolContext>(
           });
           const dispatchedWire = wire;
           const results = outbound.slice();
+          const preScope = round.control?.stage === 'pre_scope';
+          const carried = ({ answer, id }: (typeof outbound)[number]) =>
+            answer && dispatchedWire.handoffs.get(answer)?.get(id);
           let firstDispatch = true;
           return provider.turn({
             system: dispatchedWire.system,
@@ -718,6 +834,7 @@ async function runLoop<Context extends ReadToolContext>(
             budgetPurpose: planned === originalPlan ? budgetPurpose : planned.purpose,
             outputTarget: planned === originalPlan ? undefined : planned.maxTokens,
             controlRecovery: round.control || planned.purpose === 'scoped-recovery' ? true : undefined,
+            ...(wholeBookBudget && !round.control && !round.narrowStep && { wholeBookTurn: true }),
             budgetBasis:
               pendingWholeSkill && !wholeGuideDispatched
                 ? 'first-whole-skill'
@@ -738,20 +855,30 @@ async function runLoop<Context extends ReadToolContext>(
                 recovery(
                   requestTrace,
                   'dispatched',
-                  round.control?.trigger ?? 'output_limit',
+                  round.control?.trigger ?? narrowTrigger,
                   replan.spanId,
                   nextSpanId,
                   { maxTokens: planned.maxTokens, originalMaxTokens: replan.maxTokens },
                   round.control?.stage,
                 );
-              diagnosticScope(requestTrace, { spanId: nextSpanId })(
-                'context.projected',
-                dispatchedWire.projection,
-              );
+              diagnosticScope(requestTrace, { spanId: nextSpanId })('context.projected', {
+                ...dispatchedWire.projection,
+                ...(parent?.session.bookId &&
+                  (number === 1 || round.control?.stage === 'pre_scope') && {
+                    savedResumeCandidate: !!resumeNotice,
+                  }),
+              });
               // A transport handoff, not an acknowledgement or model adoption.
-              if (first) outbound.splice(0, results.length);
-              for (const { id, candidate, result, tool } of results) {
-                const actual = dispatchedWire.latest.get(id);
+              if (first) {
+                if (preScope) {
+                  for (let i = outbound.length - 1; i >= 0; i--)
+                    if (carried(outbound[i])) outbound.splice(i, 1);
+                } else outbound.splice(0, results.length);
+              }
+              for (const record of results) {
+                const { id, candidate, result, tool } = record;
+                const actual = carried(record);
+                if (!actual && preScope) continue; // Defer, rather than mark the omitted result sent.
                 if (!actual) {
                   if (first)
                     candidate.report('tool.result_omitted', {
@@ -794,23 +921,42 @@ async function runLoop<Context extends ReadToolContext>(
             !(error instanceof ProviderConnectionRetryDeadline)
               ? currentControlStage()
               : undefined;
-          if (explicitLimit || interruptedControl) {
+          const wholeBookTimeout = error instanceof ProviderWholeBookDeadline && error.successfulSse;
+          const interruptedWholeBook =
+            wholeBookTimeout && typeof budget !== 'number' && budget.canRecoverWholeBookTimeout?.();
+          if (wholeBookTimeout && !interruptedWholeBook && !interruptedControl) {
+            parent.resetText?.();
+            diagnosticScope(report, { spanId: failedSpanId })('model.whole_book_timeout_recovery', {
+              recovery: 'ineligible',
+              reason: 'timeout',
+              originalSpanId: failedSpanId,
+            });
+            throw error;
+          }
+          if (explicitLimit || interruptedControl || interruptedWholeBook) {
             parent.resetText?.();
             ctx.signal.throwIfAborted();
             const trigger = explicitLimit ? 'output_limit' : classified(error);
+            narrowTrigger = interruptedWholeBook ? 'timeout' : 'output_limit';
             recoveryOrigin = failedSpanId;
             const previous = round.narrowStep;
+            if (interruptedWholeBook) recovery(report, 'evaluated', trigger, failedSpanId);
             const checked =
-              explicitLimit && (!previous || previous.complete) ? await stepFor() : undefined;
+              interruptedWholeBook || (explicitLimit && (!previous || previous.complete))
+                ? await stepFor()
+                : undefined;
             ctx.signal.throwIfAborted();
-            if (previous?.complete && checked?.complete) {
+            if ((interruptedWholeBook || previous?.complete) && checked?.complete) {
               // The summary attempt was cut off after the writing task had already been verified.
-              recovery(report, 'completed', 'output_limit', failedSpanId);
+              recovery(report, 'completed', trigger, failedSpanId);
               round.narrowStep = undefined;
               finalAnswer = undefined;
               return;
             }
-            if (!dispatchBudget?.available) throw error;
+            if (!dispatchBudget?.available) {
+              if (interruptedWholeBook) recovery(report, 'attempt_used', trigger, failedSpanId);
+              throw error;
+            }
             const newUnit = knownProgress.size > progressAtRecovery;
             progressAtRecovery = knownProgress.size;
             let step = previous && !previous.complete ? smaller(previous) : checked;
@@ -825,7 +971,9 @@ async function runLoop<Context extends ReadToolContext>(
               throw stopped('repeatLimit', previous);
             }
             const controlStage =
-              !step && !previous ? (interruptedControl ?? currentControlStage()) : undefined;
+              !interruptedWholeBook && !step && !previous
+                ? (interruptedControl ?? currentControlStage())
+                : undefined;
             if (controlStage) {
               round.control = { stage: controlStage, pendingGuide: !!pendingWholeSkill, trigger };
               recovery(report, 'evaluated', trigger, failedSpanId, undefined, undefined, controlStage);
@@ -843,9 +991,19 @@ async function runLoop<Context extends ReadToolContext>(
                 throw stopped('noProgress', undefined, trigger);
               }
               controlAttempts.set(controlStage, controlProgressSeen.size);
-            } else if (!step || step.complete || !step.canAdvance) {
-              recovery(report, step ? 'no_safe_step' : 'ineligible', 'output_limit', failedSpanId);
-              throw stopped('initialLimit', step);
+            } else if (
+              !step ||
+              step.complete ||
+              !step.canAdvance ||
+              (interruptedWholeBook && !step.toolNames?.length)
+            ) {
+              recovery(
+                report,
+                step || interruptedWholeBook ? 'no_safe_step' : 'ineligible',
+                trigger,
+                failedSpanId,
+              );
+              throw stopped(interruptedWholeBook ? 'noSafeStep' : 'initialLimit', step, trigger);
             }
             try {
               wire = fit(step, round.control);
@@ -860,6 +1018,7 @@ async function runLoop<Context extends ReadToolContext>(
                 undefined,
                 controlStage,
               );
+              if (interruptedWholeBook) throw fitError;
               throw stopped('inputBlocked', step);
             }
             ctx.signal.throwIfAborted();
@@ -877,7 +1036,7 @@ async function runLoop<Context extends ReadToolContext>(
               parent.resetText?.();
               ctx.signal.throwIfAborted();
               const outputLimited = retryError instanceof ProviderOutputLimit;
-              const next = outputLimited && step ? smaller(step) : undefined;
+              const next = !interruptedWholeBook && outputLimited && step ? smaller(step) : undefined;
               if (next) {
                 const origin = { spanId: answeredSpanId, maxTokens: planned.maxTokens };
                 pendingSplit = { step: next, origin };
@@ -886,7 +1045,7 @@ async function runLoop<Context extends ReadToolContext>(
               }
               recovery(
                 report,
-                outputLimited ? 'repeat_limit' : 'failed',
+                outputLimited && !interruptedWholeBook ? 'repeat_limit' : 'failed',
                 classified(retryError),
                 failedSpanId,
                 round.narrowSpanId,
@@ -952,49 +1111,86 @@ async function runLoop<Context extends ReadToolContext>(
         const dispatchedNames = new Set(dispatchedTools.map(({ name }) => name));
         const step = round.narrowStep;
         const control = round.control;
+        let repairedScope:
+          | (NonNullable<ReturnType<typeof savedResumeArguments>> & {
+              cause: 'argument_schema' | 'argument_budget';
+            })
+          | undefined;
+        const controlArgumentLimit = Math.floor(planned.maxTokens / 8);
         if (step || control) {
           const call = answer.calls[0];
-          const acceptsCall = () => {
-            if (
-              answer.calls.length !== 1 ||
-              !call ||
-              tokens(call.args) > Math.floor(planned.maxTokens / 8)
-            )
-              return false;
+          const rejectCall = () => {
+            if (answer.calls.length !== 1 || !call) return 'call_count';
+            if (!dispatchedNames.has(call.name)) {
+              return control?.stage === 'pre_scope' &&
+                ['book_get_context', 'book_search_text', 'read_file', 'list_files'].includes(call.name)
+                ? 'undeclared_read'
+                : 'undeclared_tool';
+            }
+            // This action has no model-supplied arguments. The completed call itself selects it.
+            if (control?.stage === 'pre_scope' && call.name === savedResumeToolName) return;
+            if (tokens(call.args) > controlArgumentLimit) return 'argument_budget';
+            let args: JsonObject;
             try {
-              const args = parseArgs(call.args);
-              if (step) return step.accepts(call.name, args);
-              const tool = executable.get(call.name);
-              if (!tool || !dispatchedNames.has(call.name)) return false;
+              args = parseArgs(call.args);
+            } catch (error) {
+              return error instanceof SyntaxError ? 'invalid_json' : 'not_object';
+            }
+            if (step) {
+              try {
+                if (step.accepts(call.name, args)) return;
+              } catch {
+                /* Invalid scoped candidate. */
+              }
+              return 'wrong_step';
+            }
+            const tool = executable.get(call.name);
+            if (!tool) return 'undeclared_tool';
+            try {
               validateToolArguments(tool, {
                 type: 'toolCall',
                 id: call.id,
                 name: call.name,
                 arguments: args,
               });
-              if (control?.stage === 'pre_scope') return true;
-              if (control?.pendingGuide)
-                return (
-                  control.guideDispatched &&
-                  call.name === 'tool_search' &&
-                  args.query === 'book_get_context'
-                );
-              return call.name === 'skill_load'
+            } catch {
+              return 'argument_schema';
+            }
+            if (control?.stage === 'pre_scope') return;
+            const matches = control?.pendingGuide
+              ? control.guideDispatched &&
+                call.name === 'tool_search' &&
+                args.query === 'book_get_context'
+              : call.name === 'skill_load'
                 ? args.name === 'generate-novel'
                 : args.query === 'generate-novel';
-            } catch {
-              return false;
-            }
+            if (!matches) return 'wrong_step';
           };
+          const textEstimate = tokens(answer.text);
           const shortReply =
             !answer.calls.length &&
             !!answer.text.trim() &&
             (step?.complete ||
-              ((control?.stage === 'pre_scope' || control?.guideDispatched) &&
-                tokens(answer.text) <= 512));
-          const valid =
-            shortReply || (!step?.complete && (!control || tokens(answer.text) <= 512) && acceptsCall());
-          if (!valid) {
+              ((control?.stage === 'pre_scope' || control?.guideDispatched) && textEstimate <= 512));
+          const rejection = shortReply
+            ? undefined
+            : step?.complete
+              ? 'wrong_step'
+              : control && textEstimate > 512
+                ? 'reply_budget'
+                : rejectCall();
+          if (
+            rejection &&
+            (rejection === 'argument_schema' || rejection === 'argument_budget') &&
+            control?.stage === 'pre_scope' &&
+            call?.name === 'book_task_scope' &&
+            resumeTool &&
+            savedResume
+          ) {
+            const repaired = savedResumeArguments(call.args, savedResume, controlArgumentLimit);
+            if (repaired) repairedScope = { ...repaired, cause: rejection };
+          }
+          if (rejection && !repairedScope) {
             parent?.resetText?.();
             for (const rejected of answer.calls.slice(0, 16)) {
               diagnosticScope(report, { spanId: answeredSpanId, callId: randomUUID() })(
@@ -1002,6 +1198,11 @@ async function runLoop<Context extends ReadToolContext>(
                 {
                   tool: registered.get(rejected.name)?.name ?? 'unknown',
                   reason: 'invalid_call',
+                  ...(control && {
+                    controlRejection: rejection,
+                    argumentTokenEstimate: tokens(rejected.args),
+                    argumentTokenLimit: controlArgumentLimit,
+                  }),
                 },
               );
             }
@@ -1014,7 +1215,11 @@ async function runLoop<Context extends ReadToolContext>(
               undefined,
               control?.stage,
             );
-            throw stopped('invalidStep', step);
+            throw stopped(
+              rejection === 'undeclared_read' ? 'scopeReadBeforeRegistration' : 'invalidStep',
+              step,
+              control?.trigger ?? narrowTrigger,
+            );
           }
           if (control?.guideDispatched && !answer.calls.length) {
             parent?.resetText?.();
@@ -1042,7 +1247,18 @@ async function runLoop<Context extends ReadToolContext>(
           };
           let args: JsonObject = {};
           try {
-            args = parseArgs(call.args);
+            if (repairedScope) {
+              args = repairedScope.args;
+              candidate.report('tool.arguments_repaired', {
+                controlRejection: repairedScope.cause,
+                repairKind: repairedScope.kind,
+                argumentTokenEstimate: tokens(call.args),
+                argumentTokenLimit: controlArgumentLimit,
+              });
+            } else if (resumeTool && tool === resumeTool) {
+              // The original provider call and its result retain their native correlation.
+              args = {};
+            } else args = parseArgs(call.args);
             candidate.fieldCount = Object.keys(args).length;
           } catch (error) {
             candidate.parseFailure =
@@ -1165,6 +1381,7 @@ async function runLoop<Context extends ReadToolContext>(
                 id: tool.toolCallId,
                 candidate,
                 result: detail,
+                answer: active?.answer,
                 tool: registered.get(tool.toolName),
               });
             }
@@ -1220,11 +1437,26 @@ async function runLoop<Context extends ReadToolContext>(
               undefined,
               control?.stage,
             );
-            projectionFailure = stopped(
-              'noProgress',
-              active.narrowStep,
-              results[0]?.result.reason ?? 'output_limit',
-            );
+            const refused =
+              control?.stage === 'pre_scope' && isScopeTool(toolResults[0]?.toolName)
+                ? results[0]?.result
+                : undefined;
+            projectionFailure =
+              refused && !refused.ok
+                ? new DiagnosticFailure(
+                    refused.reason ?? narrowTrigger,
+                    refused.error ?? narrowStop.scopeRegistrationRefused,
+                    {
+                      feedback: {
+                        id: 'runNarrowStopped',
+                        params: {
+                          reason: 'scopeRegistrationRefused',
+                          status: refused.error ? { text: refused.error } : undefined,
+                        },
+                      },
+                    },
+                  )
+                : stopped('noProgress', active.narrowStep, results[0]?.result.reason ?? narrowTrigger);
             finish('failed', projectionFailure.diagnosticReason, toolResults.length);
             return { action: 'end' };
           } else {
