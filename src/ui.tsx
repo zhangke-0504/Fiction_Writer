@@ -4,7 +4,6 @@ import { useEffect, useId, useRef, type ReactNode } from 'react';
 import { DesktopRequestError } from './bridge';
 import { useLanguage } from './i18n';
 const icons = {
-  logo: 'M4 5.5C7 4 9.7 4.1 12 6v14c-2.3-1.9-5-2-8-.5V5.5ZM20 5.5C17 4 14.3 4.1 12 6m0 14c2.3-1.9 5-2 8-.5V5.5M16 3v6m-3-3h6',
   book: 'M4 5.5c3-1.5 5.7-1.4 8 .5 2.3-1.9 5-2 8-.5v13c-3-1.5-5.7-1.4-8 .5-2.3-1.9-5-2-8-.5v-13ZM12 6v13',
   sliders: 'M4 6h16M4 12h16M4 18h16M8 4v4m8 2v4m-6 2v4',
   language: 'M3 6h12m-6-3v3m3 0C11 11 8 14 4 16m2-7c1.5 3 3.6 5.3 6 7m1 4 4-9 4 9m-6.7-3h5.4',

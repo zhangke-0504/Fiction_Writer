@@ -22,6 +22,8 @@ import { Workspace, type ActiveChapter, type ActiveDocument } from './Workspace'
 import { Harness } from './Harness';
 import { PaneSeparator } from './PaneSeparator';
 import { Icon } from './ui';
+import darkBrand from './assets/brand/fiction-writer-brand-dark.svg?no-inline';
+import lightBrand from './assets/brand/fiction-writer-brand-light.svg?no-inline';
 import { useEditReview } from './use-edit-review';
 import { Drafts } from './workspace-drafts';
 import { readModelPreferences, rememberLastSessionModel } from './session-model-preferences';
@@ -207,9 +209,14 @@ function App({
     <div className="app">
       <header className="topbar">
         <button className="brand text-button" onClick={back}>
-          <span className="brand-icon">
-            <Icon name="logo" size={15} />
-          </span>
+          <img
+            className="brand-icon"
+            src={display.theme === 'dark' ? darkBrand : lightBrand}
+            width={24}
+            height={24}
+            alt=""
+            draggable={false}
+          />
           <strong>Fiction Writer</strong>
         </button>
         <nav aria-label={shell.mainNavigation}>

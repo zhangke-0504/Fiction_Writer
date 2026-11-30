@@ -1,4 +1,4 @@
-import { test, _electron as electron } from '@playwright/test';
+import { test, expect, _electron as electron } from '@playwright/test';
 import { execFile } from 'node:child_process';
 import { resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -45,35 +45,63 @@ public static class WindowIconCheck {
             try {
                 using (var expectedIcon = Icon.FromHandle(assetIcon))
                 using (var expected = expectedIcon.ToBitmap()) {
-                    int left = actual.Width, right = -1;
                     for (int y = 0; y < actual.Height; y++) {
                         for (int x = 0; x < actual.Width; x++) {
-                            var pixel = actual.GetPixel(x, y);
-                            if (pixel.ToArgb() != expected.GetPixel(x, y).ToArgb())
+                            if (actual.GetPixel(x, y).ToArgb() != expected.GetPixel(x, y).ToArgb())
                                 throw new InvalidOperationException("The window icon differs from the Fiction Writer ICO.");
-                            if (pixel.A >= 128) {
-                                left = Math.Min(left, x);
-                                right = Math.Max(right, x);
-                            }
                         }
                     }
-                    int visibleWidth = Math.Max(0, right - left + 1);
-                    if (visibleWidth * 100 < actual.Width * 95)
-                        throw new InvalidOperationException(String.Format(
-                            "The window icon spans {0} of {1} pixels. Expected at least 95% of the frame width.",
-                            visibleWidth, actual.Width));
+                    CheckSilhouette(actual);
                 }
             } finally {
                 DestroyIcon(assetIcon);
             }
         }
     }
+
+    public static void CheckSmallFrame(string iconPath, int size) {
+        const uint IMAGE_ICON = 1, LR_LOADFROMFILE = 0x0010;
+        var handle = LoadImage(IntPtr.Zero, iconPath, IMAGE_ICON, size, size, LR_LOADFROMFILE);
+        if (handle == IntPtr.Zero)
+            throw new InvalidOperationException("Windows could not load the small quill icon.");
+        try {
+            using (var icon = Icon.FromHandle(handle))
+            using (var bitmap = icon.ToBitmap()) {
+                if (bitmap.Width != size || bitmap.Height != size)
+                    throw new InvalidOperationException("Windows loaded an unexpected icon size.");
+                CheckSilhouette(bitmap);
+            }
+        } finally {
+            DestroyIcon(handle);
+        }
+    }
+
+    private static void CheckSilhouette(Bitmap icon) {
+        int left = icon.Width, top = icon.Height, right = -1, bottom = -1, clear = 0;
+        for (int y = 0; y < icon.Height; y++) {
+            for (int x = 0; x < icon.Width; x++) {
+                var alpha = icon.GetPixel(x, y).A;
+                if (alpha == 0) clear++;
+                if (alpha < 128) continue;
+                left = Math.Min(left, x);
+                right = Math.Max(right, x);
+                top = Math.Min(top, y);
+                bottom = Math.Max(bottom, y);
+            }
+        }
+        // The diagonal quill should reach across most of the frame without a solid tile behind it.
+        if (clear * 100 < icon.Width * icon.Height * 55 ||
+            (right - left + 1) * 100 < icon.Width * 85 || (bottom - top + 1) * 100 < icon.Height * 85)
+            throw new InvalidOperationException("Expected a large quill on a mostly transparent canvas.");
+    }
 }
 '@
 [WindowIconCheck]::Check([long]$env:FW_ICON_TEST_HWND, $env:FW_ICON_TEST_PATH)
+[WindowIconCheck]::CheckSmallFrame($env:FW_ICON_TEST_PATH, 16)
+[WindowIconCheck]::CheckSmallFrame($env:FW_ICON_TEST_PATH, 24)
 `;
 
-test('the Fiction Writer icon fills the Windows icon frame', async ({}, testInfo) => {
+test('the Windows quill icon fills the frame without a background tile', async ({}, testInfo) => {
   test.skip(process.platform !== 'win32', 'Checks the native Windows window icon');
 
   const app = await electron.launch({
@@ -98,6 +126,35 @@ test('the Fiction Writer icon fills the Windows icon frame', async ({}, testInfo
       timeout: 10_000,
       windowsHide: true,
     });
+  } finally {
+    await app.close();
+  }
+});
+
+test('the header loads the corresponding quill icon when the theme changes', async ({}, testInfo) => {
+  const app = await electron.launch({
+    args: ['.'],
+    env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: testInfo.outputPath('app') },
+  });
+  try {
+    const page = await app.firstWindow();
+    const brand = page.getByRole('button', { name: 'Fiction Writer', exact: true });
+    const icon = brand.locator('img');
+    const expectIcon = async (theme: 'light' | 'dark') => {
+      await expect(icon).toHaveAttribute('src', new RegExp(`fiction-writer-brand-${theme}-.+[.]svg$`));
+      await expect(icon).toHaveCSS('width', '24px');
+      await expect(icon).toHaveCSS('height', '24px');
+      await expect.poll(() => icon.evaluate((img) => img.naturalWidth)).toBe(24);
+    };
+
+    await expectIcon('light');
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    await page.getByRole('button', { name: 'Theme', exact: true }).click();
+    const themes = page.getByRole('group', { name: 'Interface theme' });
+    await themes.getByRole('button', { name: 'Dark', exact: true }).click();
+    await expectIcon('dark');
+    await themes.getByRole('button', { name: 'Light', exact: true }).click();
+    await expectIcon('light');
   } finally {
     await app.close();
   }
