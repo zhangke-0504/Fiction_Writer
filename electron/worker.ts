@@ -224,6 +224,7 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
           '\n较大的独立只读调查可用 tool_search 发现 start_task、wait_tasks；只传必要约束和引用。启动后可推进独立工作，需要结果时再等；子报告不算你已读原文或已获得写入范围。';
       let tools = files.tools();
       let novel: NovelTools | undefined;
+      let savedResume: ReturnType<NovelTools['savedResumeCandidate']> | null = null;
       let writingScope: BookTaskScope | undefined;
       if (selectedChapterId) system += `\n本轮开始时作者选中的章节 ID：${selectedChapterId}。`;
       if (referenceContext)
@@ -259,8 +260,9 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
           selectedChapterId,
           scope,
         });
-        const documents = (await workspace.readAll(bookId)).documents;
-        novel.captureStart(documents);
+        const view = await workspace.readAll(bookId, ctx.signal);
+        novel.captureStart(view.documents);
+        savedResume = novel.savedResumeCandidate(ctx, view, !!chapterDrafts?.length) ?? null;
         const bookTools = novel;
         tools = [
           ...tools,
@@ -314,6 +316,7 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
           novel,
           {
             bootstrap: ['book_task_scope'],
+            savedResume,
           },
         ).finally(tasks?.close);
       } catch (error) {
@@ -466,6 +469,11 @@ async function handle(
       journal.emit({ type: 'profiles-change' });
       return profile;
     }
+    case 'profiles.delete':
+      await ensureProfiles();
+      await profiles.remove(args.id);
+      journal.emit({ type: 'profiles-change' });
+      return profiles.list();
     case 'profiles.check': {
       await ensureProfiles();
       const { profile, key } = await (args.draft

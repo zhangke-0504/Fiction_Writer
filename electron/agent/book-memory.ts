@@ -454,8 +454,9 @@ export function bookMemoryTools(workspace: WorkspaceService, bookId: string): Lo
             trigger: 'tool',
             report: ctx.diagnostic,
             captureDispatch: (observe) =>
-              ctx.onToolResultDispatch?.((report, result) =>
-                observe(report, result.value as BookRecall),
+              ctx.onToolResultDispatch?.(
+                (report, result) => observe(report, result.value as BookRecall),
+                { diagnosticOnly: true },
               ),
           },
         }),

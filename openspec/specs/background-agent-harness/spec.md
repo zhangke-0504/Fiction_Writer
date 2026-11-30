@@ -34,7 +34,7 @@
 
 #### Scenario: Test the current model configuration before saving
 
-- **WHEN** 用户编辑现有配置或填写新配置，并在保存前点击「测试连接与工具」
+- **WHEN** 用户编辑现有配置或填写新配置，并在保存前点击「测试连接」
 - **THEN** 应用测试表单当前的地址、模型、协议和适用密钥，不保存配置。已保存的 Key 只用于同源地址，换源时可使用本次显式录入的 Key。表单后续修改会清除旧结果
 
 #### Scenario: Reuse one saved profile across novels
@@ -66,6 +66,22 @@
 
 - **WHEN** Gemini 的 OpenAI 兼容接口在流式工具调用中返回接续所需的签名
 - **THEN** Writer 在同一轮运行的后续请求中为对应工具调用原样回传签名；签名仅保留在该运行的协议状态中
+
+### Requirement: Hard-delete one saved model profile
+
+应用 SHALL 按配置 ID 从本地持久化存储移除目标配置及其保存的加密 API Key，不保留软删除记录或撤销入口。删除 SHALL 保留其余配置及顺序；MUST NOT 请求供应商、移除会话或改写其历史。只有持久化成功后 SHALL 报告成功并更新配置列表。持久化失败时配置与其凭据 SHALL 仍可使用。
+
+已启动的 Harness Run SHALL 继续使用启动时解析的配置。删除成功后的新请求 MUST NOT 解析或使用已删 ID。AI 侧栏 SHALL 继续按已有的会话模型回退规则展示可用配置，自动续写 SHALL 继续按小说最近会话的规则决定是否可用，不因删除自行换用全局默认模型。
+
+#### Scenario: Remove only the requested profile and its credential
+
+- **WHEN** 用户删除同一供应商的两条已保存配置中的一条，然后重启应用
+- **THEN** 按各自 ID 区分配置；本地存储中不再有目标记录及其加密 Key，另一条仍可使用，已删除 ID 不能再用于发起请求
+
+#### Scenario: Delete a profile used by a session or active run
+
+- **WHEN** 用户删除被已有会话记住、且已启动的 Run 正在使用的配置
+- **THEN** 会话历史保留，在途 Run 不因删除而停止；AI 侧栏后续不再列出该配置，并依现有规则选择可用项或显示无模型；自动续写不为已删配置发起请求，也不自动改用全局默认项
 
 ### Requirement: Global panel, directory-bound sessions and run options
 
@@ -438,9 +454,32 @@ Harness SHALL 为实际模型请求估算输入预算，对旧文本和完整的
 - **WHEN** 作者表示只看建议或明确不写某一类内容，或者工具试图使用已被替代的方案或另一作品／会话的记录
 - **THEN** 不执行被限制或未被确认的作品修改；无需让作者为了普通直接指令先进入提案模式
 
+### Requirement: Recover transient model connection failures before response headers
+
+主 Agent 和写章正文请求遇到已分类的响应头前暂态连接故障时，Harness SHALL 在同一 Run 使用原模型和原出站请求补发，覆盖 Chat Completions、Messages、Responses 及其适用的供应商或兼容端点。暂态连接故障包括由稳定底层代码确认的暂态 DNS、底层建连超时及套接字中断，区别于证书、永久 DNS、未知连接原因和应用内部异常。Writer 自己的请求时限、作者取消、重定向、HTTP 状态响应、响应头后的流故障、输入超限、输出触限和坏工具参数 SHALL 由各自的路径处理。重定向 MUST 被拒绝。
+
+同一主 Agent 逻辑轮或同一待写单元 SHALL 合计最多进行五次额外实际派发，计入首发至多六次。持续在响应头前发生符合条件的故障且时限和前提均有效时，SHALL 允许五次连接补发。已有的同轮或同单元恢复占用该总额，并继续受各自的资格及次数约束。连接补发耗尽 SHALL 结束受阻步骤。只有按现有工作流确定的新独立动作或新待写单元可以开始新的计数。边界按实际出站计算，尚在退避或派发前被取消、到期或阻塞的请求不扣派发次数。
+
+补发 SHALL 使用可取消的有界退避，并遵守该出站请求首次派发的绝对截止时间和各次适用的阶段时限。补发复用首次实际派发的模型、有效上下文、工具定义、预算及原生工具结果配对，含首次派发携带的完整整书指引。已有工具交接的业务状态只更新一次；只有完整有效的回复才能产生新的工具执行。失败后 SHALL 报告终止原因并保留已核对进度。
+
+#### Scenario: Apply five connection retries uniformly
+
+- **WHEN** 主 Agent 使用任一支持协议遇到五次连续的已分类响应头前暂态故障，时限和前提允许第六次实际派发，随后返回完整有效响应
+- **THEN** 同一 Run 和逻辑轮共派发六次，使用相同的模型和请求内容，只有成功响应的有效工具调用执行一次。若第六次也同类失败，则报告额度耗尽，保留既有提交
+
+#### Scenario: Preserve the shared allowance across different failures
+
+- **WHEN** 同一逻辑轮内连接补发、坏 JSON 或输出触限续接先后需要派发，或控制阶段的续接请求本身遇到响应头前故障
+- **THEN** 每次实际派发使用同一总额，坏 JSON、输出触限或控制阶段中断仍合计最多发起一次同轮恢复。同一逻辑轮实际派发最多六次，成功工具只执行一次，已达次数边界时报告实际终态
+
+#### Scenario: Stop at the applicable retry boundary
+
+- **WHEN** 退避中取消、原绝对截止时间到达、响应头已到达后流中断，或请求遭遇证书错误、重定向拒绝、永久 DNS、未知连接原因或内部回调故障
+- **THEN** 连接补发的新增派发数为零。终态保留实际阶段与原因，重定向目标的访问次数为零，已有结果保持可续接
+
 ### Requirement: Recover a malformed Messages tool batch before execution once
 
-外层主 Agent 的 Messages 响应达到可接受的消息结束状态，但有工具参数不能解析为 JSON 且本轮没有工具执行时，系统 SHALL 拒绝整批；若同一逻辑轮尚未使用额外尝试额度，SHALL 在同一 Run、同一逻辑轮从最后的合法上下文重取一次。此轮额度与输出触限续接共享，任一重取都不得接着触发另一种重取。不得猜补参数、部分执行坏批次、回传损坏原生块或重做先前工具动作；失败尝试的临时流式文字不得进入后续请求或持久对话。重取成功按既有校验执行，取消则终止，重取仍失败 SHALL 报告可定位的原因与已保留进度，不自动重开全书。断流、输出触限、鉴权失败和合法 JSON 的 Schema 错误不适用本规则；保留现有上下文预算、取消与往返上限。
+外层主 Agent 的 Messages 响应达到可接受的消息结束状态，但有工具参数不能解析为 JSON 且本轮没有工具执行时，系统 SHALL 拒绝整批；若同一逻辑轮尚有额外派发额度、且尚未按坏 JSON、明确输出触限或控制阶段中断续接，SHALL 在同一 Run、同一逻辑轮从最后的合法上下文重取一次。坏 JSON 重取、输出触限与控制阶段续接共享一次机会；实际派发计入本轮额外派发总额。该请求若在响应头前发生符合条件的暂态连接故障，按连接规则使用本轮剩余额度。不得猜补参数、部分执行坏批次、回传损坏原生块或重做先前工具动作；失败尝试的临时流式文字不得进入后续请求或持久对话。重取成功按既有校验执行，取消则终止，重取仍失败 SHALL 报告可定位的原因与已保留进度，不自动重开全书。断流、输出触限、鉴权失败和合法 JSON 的 Schema 错误不适用本规则；保留现有上下文预算、取消与往返上限。
 
 #### Scenario: A completed Messages response contains invalid tool JSON
 
@@ -450,7 +489,7 @@ Harness SHALL 为实际模型请求估算输入预算，对旧文本和完整的
 #### Scenario: The single retry also fails or the author stops the run
 
 - **WHEN** 已经重取一次仍未取得合法参数，或作者在重取前／中点击停止
-- **THEN** 不发出第三次尝试或新 Run，坏批次从未执行，保留原有提交和可核对的进度；区分失败与取消
+- **THEN** 恢复在达到续接上限或收到取消时结束。坏批次执行数为零，保留原有提交和可核对的进度，并区分失败与取消
 
 #### Scenario: Other model or tool failures do not trigger this recovery
 
@@ -489,7 +528,7 @@ Harness SHALL 为实际模型请求估算输入预算，对旧文本和完整的
 
 #### Scenario: Save provider-declared limits without a second action
 
-- **WHEN** 已选 DeepSeek 且地址与协议匹配，用户手填模型 ID 并点「保存配置」，官方查询返回多条模型中的匹配条目及有效额度
+- **WHEN** 已选 DeepSeek 且地址与协议匹配，用户手填模型 ID 并点「保存」，官方查询返回多条模型中的匹配条目及有效额度
 - **THEN** 配置保存该模型的上下文窗口、最大输出及供应商来源并在设置页显示，不使用列表第一项替代、不生成正文、不额外要求测试连接
 
 #### Scenario: Resolve documented limits locally for official Zhipu Chat profiles
@@ -566,13 +605,13 @@ Harness SHALL 识别已正常收到的供应商触限终态，将 Chat Completio
 
 绑定小说的主 Agent 在任一支持协议收到明确的供应商输出触限、且本次有效范围内还有可缩小的工作时，Harness SHALL 以最后有效的上下文、实际回执和当前 `BookTaskScope` 续接。触限响应的整批工具 MUST NOT 执行，包括看似完整的调用。该尝试的暂态文字、原生块及参数不得写入持久对话或回传，不得猜补参数或伪造回执。每次续接 SHALL 使用新的请求身份，在同一 Run 内请求一个可独立核对的小动作，按原用途及模型能力装配输入与输出，沿用原有工具执行规则。Agent SHALL 从当前授权内选择动作；候选无须整书 Skill、旧确认流程或关键词门槛。
 
-绑定小说的主 Agent 收到同样的明确触限，且因尚未登记本轮范围或已登记整书范围而指引尚未送达，无法选择已授权的下一步时，Harness SHALL 在同一 Run、同一逻辑轮从最后有效的上下文提供一次控制阶段续接。请求 SHALL 保留当前作者指令及适用的有效引用，用原模型和新请求身份，按单个控制动作实际需要拟定适用的输入和输出额度，只声明适用的现有控制工具。实发输出额度 SHALL 使用同一有效预算，首次指南送达按既有规则处理。保留的原生往返须配对，必要的前文证据和约束须保留。范围尚未登记时，Agent 可选择一个有必要的工具或 Skill 检索、Skill 加载或 `book_task_scope` 登记调用，也可在作者只讨论或指代不清时给出简短回复。整书范围已登记时，控制动作只用于补足 `generate-novel` 的发现、加载或送达。当完整加载结果已等待派发时，SHALL 复用该结果和匹配的工具往返，按首次实际送达规则选用预算并记录派发。仅加载或检索不等于送达。
+绑定小说的主 Agent 收到同样的明确触限，且因尚未登记本轮范围或已登记整书范围而指引尚未送达，无法选择已授权的下一步时，Harness SHALL 在同一 Run、同一逻辑轮从最后有效的上下文提供一次控制阶段续接。请求 SHALL 保留当前作者指令及适用的有效引用，用原模型和新请求身份，按单个控制动作实际需要拟定适用的输入和输出额度，只声明适用的现有控制工具。实发输出额度 SHALL 使用同一有效预算，首次指南送达按既有规则处理。保留的原生往返须配对，必要的前文证据和约束须保留。范围尚未登记时，Agent 可选择一个有必要的工具或 Skill 检索、Skill 加载、`book_task_scope` 登记调用，或选中适用的 `book_resume_saved_goal`，也可在作者只讨论或指代不清时给出简短回复。整书范围已登记时，控制动作只用于补足 `generate-novel` 的发现、加载或送达。当完整加载结果已等待派发时，SHALL 复用该结果和匹配的工具往返，按首次实际送达规则选用预算并记录派发。仅加载或检索不等于送达。
 
-控制阶段每个响应 SHALL 至多执行一个本次实际声明的控制调用。包含未声明工具、写入工具、多个调用或无效参数的批次 MUST NOT 部分执行。范围登记 SHALL 沿用当前作者指令与有效引用的既有核对，Agent 自行选择是否登记和登记内容。历史目标、私有断点和半截响应均不能授予权限。控制动作取得有效结果后 SHALL 返回正常循环，沿用现有登记、指引送达、目标激活和写入条件。控制阶段的简短答复可处理讨论或澄清，不能结清仍未满足的写作交付。
+控制阶段每个响应 SHALL 至多执行一个本次实际声明的控制调用。包含未声明工具、写入工具、多个调用或无法按同一保存目标的既有规则修复的无效参数的批次 MUST NOT 部分执行。范围登记 SHALL 沿用当前作者指令与有效引用的既有核对；Agent 自行选择是否登记及要登记的动作，选中已保存整书目标时由宿主组装候选参数。历史目标、私有断点和半截响应均不能授予权限。控制动作取得有效结果后 SHALL 返回正常循环，沿用现有登记、指引送达、目标激活和写入条件。控制阶段的简短答复可处理讨论或澄清，不能结清仍未满足的写作交付。
 
-同一逻辑轮最多一次额外尝试，与 Messages 坏 JSON 恢复共享。已授权工作再次触限时，只有存在可定位且确实更小的独立动作才可进入另一逻辑轮。控制阶段在同一状态再次触限、重复检索已有结果、候选被拒或无法推进时 SHALL 有界停止。只有新的有效控制进展才可为随后不同阶段提供恢复机会。Harness SHALL 对同一工作单位实施有限的缩小和无进展边界，不能通过更换轮次或窗口重复等价请求，且不自动提额或更换模型。范围不足时不执行写入。无法定位适用的受限动作、必要输入无法装入、取消或持续无进展时，停止受阻工作并保留已提交内容、已核对进度和具体原因。普通目录、委派任务、Writer 本地篇幅保护、控制续接以外的断流、鉴权失败及输入超限沿用各自路径。直接写章或资料生成的明确触限由对应写作工具处理。
+同一逻辑轮最多一次由输出触限、符合条件的整书总时限终止、控制阶段中断或 Messages 坏 JSON 恢复发起的额外请求。该请求及符合连接重试规则的每次补发都计入同轮额外派发总额。已授权工作再次触限时，只有存在可定位且确实更小的独立动作才可进入另一逻辑轮。控制阶段在同一状态再次触限、重复检索已有结果、候选被拒或无法推进时 SHALL 有界停止。只有新的有效控制进展才可为随后不同阶段提供恢复机会。Harness SHALL 对同一工作单位实施有限的缩小和无进展边界，不能通过更换轮次或窗口重复等价请求，且不自动提额或更换模型。范围不足时不执行写入。无法定位适用的受限动作、必要输入无法装入、取消或持续无进展时，停止受阻工作并保留已提交内容、已核对进度和具体原因。普通目录、委派任务、Writer 本地篇幅保护、控制续接以外的断流、鉴权失败及输入超限沿用各自路径。直接写章或资料生成的明确触限由对应写作工具处理。
 
-控制续接 SHALL 区分等待响应头、等待首个有效载荷、有效载荷后的停滞和绝对总时限。只有协议认可的内容或工具流推进可刷新空闲时限。任一请求都受有界总时限和原取消信号约束。已具备控制续接资格且尚未执行工具的请求遇到经分类的暂态传输中止时，可使用同轮剩余的额外尝试。恢复应缩小请求或按故障类型使用有界退避，保持范围、版本和提交约束。已用完同轮额度、鉴权失败、已知额度耗尽、作者取消或状态冲突时，SHALL 报告实际终态并保留已核对进度。
+控制续接 SHALL 区分等待响应头、等待首个有效载荷、有效载荷后的停滞和绝对总时限。只有协议认可的内容或工具流推进可刷新空闲时限。任一请求都受有界总时限和原取消信号约束。已具备控制续接资格且尚未执行工具的请求遇到适用的本地阶段时限终止时，可使用同轮剩余的控制续接机会，并保留范围、版本和提交约束。响应头前的暂态连接故障 SHALL 走连接补发路径；连接补发耗尽、证书失败、重定向拒绝、未知连接原因、鉴权失败、已知额度耗尽、作者取消或状态冲突时，SHALL 报告实际终态并保留已核对进度。
 
 #### Scenario: Continue an eligible truncated response from the last valid tool results
 
@@ -582,7 +621,7 @@ Harness SHALL 识别已正常收到的供应商触限终态，将 Chat Completio
 #### Scenario: Repeated output limits or mixed failures do not chain attempts
 
 - **WHEN** 同一逻辑轮先坏 JSON 后触限、先触限后坏 JSON，或恢复尝试再次触限且没有可独立核对的更小动作
-- **THEN** 不发第三次同轮请求，不以重复派发掩盖实际终态，原有成功提交保留
+- **THEN** 同轮按坏 JSON、触限或控制阶段续接的额外请求至多一次，报告实际终态，保留原有成功提交
 
 #### Scenario: Do not dispatch a narrower continuation when its prerequisites are absent
 
@@ -597,12 +636,12 @@ Harness SHALL 识别已正常收到的供应商触限终态，将 Chat Completio
 #### Scenario: A saved continuation already has a visible scope tool
 
 - **WHEN** 整书目标已保存在本会话，范围登记工具已可见，主 Agent 在范围登记前触限
-- **THEN** 紧凑续接只声明已可用的 `book_task_scope`，仍允许简短澄清并核对本轮作者证据。任何多调用或未声明批次均由原有校验拒绝。其他会话可用适用的既有发现和控制工具。
+- **THEN** 紧凑续接只声明适用的登记工具：已可用的 `book_task_scope` 及有可用保存目标时的 `book_resume_saved_goal`。仍允许简短澄清并核对本轮作者证据。任何多调用或未声明批次均由原有校验拒绝。其他会话可用适用的既有发现和控制工具。
 
 #### Scenario: Distinguish a progressing control stream from a stalled retry
 
 - **WHEN** 同轮控制续接收到 HTTP 200 和首个事件，一例以有效载荷持续推进并在总时限内提供完整结果，另一例只收到元数据、心跳或不再推进，第三例推进至总时限仍无终态
-- **THEN** 完整结果沿用正常工具校验和执行，未完成用例按实际首段、空闲或总时限终止。无效工具参数和部分回复均未执行或持久化。这些续接已用掉本轮额外尝试，Harness 保留已核对进度并给出实际失败原因。
+- **THEN** 完整结果沿用正常工具校验和执行，未完成用例按实际首段、空闲或总时限终止。无效工具参数和部分回复均未执行或持久化。这些续接已用掉本轮的控制续接机会及一个额外派发名额。Harness 保留已核对进度并给出实际失败原因。
 
 #### Scenario: Recover a whole-book request before the guide is delivered
 
@@ -612,7 +651,7 @@ Harness SHALL 识别已正常收到的供应商触限终态，将 Chat Completio
 #### Scenario: Keep control recovery bounded and free of manuscript writes
 
 - **WHEN** 控制阶段的额外尝试再次明确触限、与坏 JSON 混合失败、在派发或执行前取消、重复无进展，或返回含写入工具、未声明工具或多个调用的批次。对照场景是作者要求讨论或指代不清
-- **THEN** 对无效批次零执行，无第三次同轮尝试、未经授权的写入或旧参数重放。讨论或澄清可以收到简短回复，旧目标及稿件保持原状，未交付事项不计为完成
+- **THEN** 对无效批次零执行，按控制阶段中断、触限或坏 JSON 发起的同轮续接至多一次。已有授权仍决定写入范围。讨论或澄清可以收到简短回复，旧目标及稿件保持原状，未交付事项不计为完成
 
 #### Scenario: A scoped follow-up resumes without a whole-book skill or legacy confirmation
 
@@ -983,3 +1022,63 @@ The AI sidebar SHALL retain reachable header controls and, when a conversation i
 
 - **WHEN** the author types an unsent message in the AI sidebar, attaches a file, adjusts the width, and closes and reopens the sidebar at the minimum supported window size
 - **THEN** the same session, draft and attachment are available, with the sidebar header, composer and send action reachable. Scrolling the feed leaves the workspace and root document fixed
+
+### Requirement: Allow a ten-minute total deadline for regular whole-book agent requests
+
+按现有整书资格使用 `long-writing` 预算的常规主 Agent 请求 SHALL 使用自该出站链首次派发起 600 秒的单一绝对总时限；符合整书预算条件的完整指南正常首送使用同一时限。响应头、SSE 元数据、心跳或有效载荷 MUST NOT 重置总时限。适用的连接补发 SHALL 共享首次派发的绝对截止与原有派发额度；作者取消 SHALL 立即传递。常规整书请求 MUST NOT 因本变更新增响应头、首个有效载荷或空闲分阶段时限。已缩小的续接、控制续接、直接写章、核验和其它非整书常规请求 SHALL 沿用各自的时限策略。
+
+#### Scenario: A complete reply after two minutes still arrives on time
+
+- **WHEN** 支持的协议在一次适用的常规整书请求开始 120 秒后但 600 秒前返回完整有效的回复
+- **THEN** Harness 不以旧时限终止此请求，按原路径处理完整回复；对未在 600 秒边界前完成的对照请求报告本地总时限 `timeout`，心跳和持续输出都不能延后截止
+
+#### Scenario: Keep cancellation and other request deadlines intact
+
+- **WHEN** 作者在适用的整书请求完成前取消，或 Harness 派发一个普通对话、缩小续接、控制续接、直接写章或核验请求
+- **THEN** 取消按原路径终止且不续接；对照请求继续使用各自已有的总时限和适用阶段时限
+
+### Requirement: Continue a locally timed-out whole-book agent round once from verified work
+
+整书常规主 Agent 请求已经收到成功的 SSE 响应、随后达到明确的本地总时限，且失败逻辑轮尚未执行工具时，Harness SHALL 在当前 Run 有效整书范围、完整指南已经实际送达、可推进动作和剩余派发额度均成立时进入同一逻辑轮的逐项续接。已核对任务完整完成时 SHALL 从已核对状态收尾，不派发不必要动作。未完整终止的回复 MUST NOT 成为工具调用、已保存回复或写入依据。
+
+本续接 SHALL 与输出触限、控制恢复和 Messages 坏参数恢复共享同轮一次应用层恢复机会，并计入既有实际派发总额；使用现有逐项续接预算、工具范围、提交与取消语义。没有可推进动作、必要输入无法装入、续接再次超时或失败、出现冲突或未取得进展时，SHALL 有界停止并保留已提交成果和实际终止原因。更换窗口 MUST NOT 为同一个无进展动作增加尝试。连接补发截止、普通断流或协议失败、供应商输出触限、其它请求时限和作者取消 SHALL 保持原分类和处理路径。
+
+#### Scenario: A prior commit is not executed again after a timed-out stream
+
+- **WHEN** 大纲已提交，随后的合资格逻辑轮收到 HTTP 200 和不完整工具增量并达到本地总时限，且有一项经核对的后续动作
+- **THEN** 未完成调用不执行；Harness 在相同 Run 和逻辑轮只派发一次按现稿规划的缩小续接，不原样重发请求、不再次执行已提交的大纲调用，并且仅完整有效的一项动作可以继续
+
+#### Scenario: Stop without a qualifying continuation
+
+- **WHEN** 没有当前有效整书范围、指南未送达、无可推进的动作、额度已用完、存在冲突、作者已取消或缩小续接再次超时
+- **THEN** 不从本路径再次派发；Run 保留可核对成果，失败、取消或受阻原因按实际情况报告，不宣称整书已交付
+
+### Requirement: Proactively reduce settled history in regular whole-book requests
+
+不等待供应商上下文窗口将耗尽，符合整书资格的后续常规主 Agent 请求 SHALL 主动缩减过往已结算的大型或重复往返。已结算的旧目标分页、查询或批量工具往返 SHALL 按完整协议单元处理，使用有界状态和回执替代可移除的详细历史；保留必要原始作者指令、完整目标及其定位、适用指南、当前动作证据、本次待派发工具结果与所需的近期原生配对。压缩 MUST NOT 重写已保存会话或工具回执、新建摘要模型请求、产生不配对的原生调用/结果，或把必要上下文静默截断以通过输入预算。
+
+#### Scenario: Reduce real request input even under a wide context window
+
+- **WHEN** 受支持协议的常规整书请求有多个已结算的旧登记、搜索和批量工具往返，且未瘦身输入也能装入供应商窗口
+- **THEN** 实发请求输入估算低于同一历史未瘦身的对照，最新待交接结果及其原生调用仍正确配对，保留原目标和下一步依赖的证据，不额外调用摘要模型
+
+### Requirement: Focus a pre-scope continuation on the pending control action
+
+绑定作品的主 Agent 在 `pre_scope` 进入既有控制续接时，Harness SHALL 为该次派发单独投影登记所需的输入：本轮作者指令、必要作者证据和约束、绑定作品、适用的原目标信息及必要工具交接。与登记无关且已结算的读稿、搜索和工具往返 MUST NOT 随该投影派发。保留的原生调用与结果 SHALL 完整配对；未派发结果不得被记为已经交接。投影 MUST NOT 改写原会话、已读证据或写入状态。适用的工具声明与本步指令 SHALL 一致；按现有恢复次数、额度、阶段时限和取消规则处理，不得执行未声明调用或因此原样重试。
+
+该阶段受阻时 SHALL 呈现实际失败阶段和原因，区分未声明读取动作、真正的范围拒绝、指代不清与供应商触限或本地时限；不得把未执行范围登记报告为已核验，或把尚未满足的写作报告为交付。
+
+#### Scenario: Discard settled reading context before asking for a scope candidate
+
+- **WHEN** 同会话有未完成整书目标，主 Agent 在多轮已交接回读后于登记前触限，进入只声明适用登记动作的控制续接
+- **THEN** 实发续接只保留登记所需信息及完整的必要往返，不携带无关回读轨迹，且不新增摘要请求或改变已读事实；合格候选进入既有核验
+
+#### Scenario: Report an off-tool answer before scope verification
+
+- **WHEN** 紧凑的登记续接仍返回一个未声明的 `book_get_context` 调用，或真正的范围候选已执行但核验拒绝
+- **THEN** 前者不执行工具、不进入范围核验，并明确说明登记前的续接返回了未声明的读取动作；后者报告实际核验结果。两者都保留进度，不越权写入，不自动重放同一尝试
+
+#### Scenario: Recover a malformed registration candidate for the same saved goal
+
+- **WHEN** 紧凑续接给出一个完整的 `book_task_scope` 调用，其中参数因包装、字段或长度被拒，但能从该单项明确识别出 `novel.resume` 和同一个保存目标，且无其他动作或选项
+- **THEN** Harness SHALL 在同轮用宿主保存的候选补齐登记参数，将动作交给现有范围核验。放错层级的可用 `sourceQuote` SHALL 保留并在正确字段交给原核验，空引用按省略处理。修复代码不得猜测无法解析的动作、目标或额外选项。支持选中保存目标的无参数动作，它通过同一个范围核验，并保留原生调用和结果配对

@@ -51,6 +51,15 @@ export interface NovelContinuation {
   originalDirection: string;
   amendedDirection?: string;
 }
+/** Model-facing reference only; the scope tool still verifies the current author's intent. */
+export const savedResumeToolName = 'book_resume_saved_goal';
+export interface SavedWholeBookResume {
+  item: { operation: 'novel.resume'; id: string; purpose: string };
+  total: number;
+  registered: number;
+  done: number;
+  competingLocalWork: boolean;
+}
 export function readNovelTask(input: unknown, messages: ChatLine[]): NovelTaskState | undefined {
   if (!input || typeof input !== 'object') return undefined;
   const task = input as NovelTaskState;

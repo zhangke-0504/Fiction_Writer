@@ -430,7 +430,17 @@ test('scope rejection remains traceable when first-round Chat recovery withholds
         controlRecoveryStage: () => 'pre_scope',
       },
     ),
-    { diagnosticReason: 'invalid_options', message: /没有取得新的可核对结果/u },
+    {
+      diagnosticReason: 'invalid_options',
+      message: /找不到唯一的同会话引用/u,
+      feedback: {
+        id: 'runNarrowStopped',
+        params: {
+          reason: 'scopeRegistrationRefused',
+          status: { text: '找不到唯一的同会话引用，请先核对所承接的内容。' },
+        },
+      },
+    },
   );
   const [result, ...duplicates] = trace.rows.filter(
     ({ event }) => event === 'writing.task_scope_result',

@@ -49,7 +49,7 @@ test('settings defaults to models, keeps the model draft, and scrolls inside the
     await expect(model).toHaveValue('unsaved-model');
 
     await page.getByText('高级选项', { exact: true }).click();
-    const save = button(page, '保存配置');
+    const save = button(page, '保存');
     await save.scrollIntoViewIfNeeded();
     await expect(save).toBeInViewport({ ratio: 1 });
     const details = page.getByRole('region', { name: '设置详情' });
@@ -198,9 +198,9 @@ test('Writer starts in English and restores changed language and theme preferenc
     expect(await modelCategory.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
     await page.getByRole('button', { name: /Custom Profile/ }).click();
     await expect(page.getByLabel('Model ID')).toBeVisible();
-    await button(page, 'Save Profile').scrollIntoViewIfNeeded();
-    await expect(button(page, 'Test Connection and Tools')).toBeInViewport({ ratio: 1 });
-    await expect(button(page, 'Save Profile')).toBeInViewport({ ratio: 1 });
+    await button(page, 'Save').scrollIntoViewIfNeeded();
+    await expect(button(page, 'Test Connection')).toBeInViewport({ ratio: 1 });
+    await expect(button(page, 'Save')).toBeInViewport({ ratio: 1 });
     await button(page, 'Library').click();
     await expect(page.getByPlaceholder('Search by title or author')).toBeVisible();
     await expect(page.getByText('1 novel', { exact: true })).toBeVisible();

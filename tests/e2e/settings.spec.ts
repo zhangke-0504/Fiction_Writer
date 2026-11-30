@@ -1,6 +1,6 @@
 import { test, expect, _electron as electron } from '@playwright/test';
 import { createServer } from 'node:http';
-import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ModelProfile, RuntimeView, Session } from '../../shared/contracts';
 import { firstWindowInChinese } from './interface-language';
@@ -102,7 +102,7 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     await page.getByLabel('模型 ID').fill('test-a');
     await page.getByLabel('API Key').fill(key);
     await page.getByLabel('API 请求地址').fill(`http://127.0.0.1:${port}/one/v1`);
-    await page.getByRole('button', { name: '保存配置' }).click();
+    await page.getByRole('button', { name: '保存', exact: true }).click();
     await expect(page.getByText('配置已保存', { exact: true })).toBeVisible();
     await expect(page.getByLabel('API Key')).toHaveValue('');
     await page.getByRole('button', { name: '新建配置' }).click();
@@ -113,9 +113,9 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     await page.getByLabel('API 请求地址').fill(`http://127.0.0.1:${port}/two/v1`);
     await page.getByText('高级选项', { exact: true }).click();
     await page.getByLabel('上游协议').selectOption('messages');
-    await page.getByRole('button', { name: '保存配置' }).click();
+    await page.getByRole('button', { name: '保存', exact: true }).click();
     await expect(page.getByText('配置已保存', { exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: /测试供应商 B/ }).locator('img')).toBeVisible();
+    await expect(page.getByRole('button', { name: /^测试供应商 B/ }).locator('img')).toBeVisible();
     let profiles = await request<ModelProfile[]>('profiles.list');
     const a = profiles.find((p) => p.model === 'test-a')!,
       b = profiles.find((p) => p.model === 'test-b')!;
@@ -137,7 +137,7 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     await page.getByLabel('API 请求地址').fill(`http://127.0.0.1:${port}/draft/v1`);
     await page.getByText('高级选项', { exact: true }).click();
     await page.getByLabel('上游协议').selectOption('chat');
-    await page.getByRole('button', { name: '测试连接与工具' }).click();
+    await page.getByRole('button', { name: '测试连接', exact: true }).click();
     await expect(page.getByText('已连接 · 流式工具往返通过', { exact: true })).toBeVisible();
     expect(draftRequests).toEqual(Array(3).fill({ model: 'draft-b', authorized: true }));
     expect(await request<ModelProfile[]>('profiles.list')).toEqual(profiles);
@@ -267,5 +267,68 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     await app.close();
     server.closeAllConnections();
     await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test('model settings hard-delete saved rows without discarding unrelated drafts', async ({}, info) => {
+  const root = info.outputPath('app');
+  const app = await electron.launch({
+    args: ['.'],
+    env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root },
+  });
+  try {
+    const page = await firstWindowInChinese(app);
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const model = page.getByLabel('模型 ID');
+    const profileFile = join(root, 'state', 'profiles.json');
+    const backup = join(root, 'state', 'profiles-before-failure.json');
+    const ids = await page.evaluate(async () => {
+      const ids: string[] = [];
+      for (const name of ['配置甲', '配置乙', '配置丙']) {
+        const { id } = await window.fw.request<ModelProfile>('profiles.save', {
+          name,
+          model: `fixture-${ids.length}`,
+          baseUrl: 'http://127.0.0.1:9/v1',
+          protocol: 'chat',
+          providerId: 'deepseek',
+          apiKey: `synthetic-delete-key-${ids.length}`,
+        });
+        ids.push(id);
+      }
+      return ids;
+    });
+    await button('设置').click();
+    await expect(page.getByRole('heading', { name: '配置甲', exact: true })).toBeVisible();
+    await model.fill('unsaved-model');
+    const removeB = button('删除配置 配置乙');
+    await expect(removeB).toBeVisible();
+    await removeB.press('Enter');
+    await expect(removeB).toHaveCount(0);
+    await expect(model).toHaveValue('unsaved-model');
+    const remaining = JSON.parse(await readFile(profileFile, 'utf8')) as { id: string }[];
+    expect(remaining.map(({ id }) => id)).toEqual([ids[0], ids[2]]);
+
+    await rename(profileFile, backup);
+    await mkdir(profileFile);
+    try {
+      await button('删除配置 配置甲').click();
+      await expect(page.getByRole('alert')).toHaveText('无法删除模型配置，请检查数据目录后重试。');
+      await expect(button('删除配置 配置甲')).toBeEnabled();
+      await expect(model).toHaveValue('unsaved-model');
+    } finally {
+      await rmdir(profileFile);
+      await rename(backup, profileFile);
+    }
+    await button('删除配置 配置甲').click();
+    await expect(button('删除配置 配置甲')).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: '配置丙', exact: true })).toBeVisible();
+    await expect(model).toHaveValue('fixture-2');
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await button('删除配置 配置丙').click();
+    await expect(page.getByRole('heading', { name: '选择供应商' })).toBeVisible();
+    await expect(page.getByRole('button', { name: /^删除配置 / })).toHaveCount(0);
+    expect(await readFile(profileFile, 'utf8')).toBe('[]');
+  } finally {
+    await app.close();
   }
 });

@@ -39,6 +39,8 @@ const narrowStopZh: Record<NarrowStopReason, string> = {
   invalidArgumentsLimit: '重取坏 JSON 后达到输出上限，本轮已使用额外尝试，未执行本轮工具',
   invalidStep: '续接响应没有给出一个合法且必要的小动作，未执行本轮工具',
   noProgress: '逐项续接没有取得新的可核对结果',
+  scopeReadBeforeRegistration: '尚未完成续跑范围登记：续接返回了本次未声明的读取调用，未执行工具',
+  scopeRegistrationRefused: '范围登记未通过，本轮没有取得新的写入范围',
 };
 const narrowStopEn: Record<NarrowStopReason, string> = {
   noSafeStep: 'The next action could not be selected safely, so automatic continuation stopped',
@@ -53,6 +55,9 @@ const narrowStopEn: Record<NarrowStopReason, string> = {
   invalidStep:
     'The continuation did not provide a valid, necessary small action. This round’s tools did not run',
   noProgress: 'Single-step continuation produced no new results that could be verified',
+  scopeReadBeforeRegistration:
+    'The resume scope was not registered: the model returned a read call that was not offered, so no tool ran',
+  scopeRegistrationRefused: 'Scope registration did not pass, so no new writing scope was granted',
 };
 
 const goalAssetsZh: Record<GoalAssetKind, string> = {
@@ -168,6 +173,7 @@ export const feedbackZh: FeedbackResource = {
   profileAddressInvalid: '请输入有效的 API 请求地址',
   profileAddressBase: 'API 请求地址必须是无凭据、查询或片段的 HTTP(S) 基地址',
   profileFileUnreadable: '模型配置文件无法读取',
+  profileDeleteFailed: '无法删除模型配置，请检查数据目录后重试。',
   profileSelectSaved: '请先选择一个已保存的模型配置',
   profileRequired: '请选择已保存的模型配置',
   profileFieldsInvalid: '请填写有效的配置名称和模型 ID',
@@ -241,7 +247,13 @@ export const feedbackZh: FeedbackResource = {
   messagesBlockOrderInvalid: 'Messages 内容块顺序无效',
   messagesOutputIncomplete: 'Messages 输出中断或缺少有效的结束状态',
   providerRequestTimeout: '模型请求超时',
-  providerConnectionFailed: '连接模型失败（网络、证书或重定向）',
+  providerConnectionFailed: '模型连接在收到 HTTP 响应头前失败，原因未识别',
+  providerConnectionInterrupted: '模型连接在收到 HTTP 响应头前中断',
+  providerConnectionRetryExhausted: '模型连接在收到 HTTP 响应头前中断，已用完重试额度',
+  providerDnsFailed: '无法解析模型服务的域名，请核对服务地址',
+  providerCertificateFailed: '无法验证模型服务的证书，请核对连接配置',
+  providerRedirectRefused: '模型服务返回重定向，请核对服务地址',
+  providerDispatchFailed: '应用未能完成模型请求的派发处理',
   providerStreamMissing: '接口没有返回 SSE 流，请核对协议',
   providerCredentialExposed: '模型返回了受保护的凭据信息，已拒绝写入',
   providerStreamTimeout: '模型流超时',
@@ -357,6 +369,7 @@ export const feedbackEn: FeedbackResource = {
   profileAddressInvalid: 'Enter a valid API address.',
   profileAddressBase: 'Enter an HTTP(S) base URL without credentials, a query, or a fragment.',
   profileFileUnreadable: 'Could not read the model configuration file.',
+  profileDeleteFailed: 'Could not delete the model configuration. Check the data folder and try again.',
   profileSelectSaved: 'Select a saved model configuration first.',
   profileRequired: 'Select a saved model configuration.',
   profileFieldsInvalid: 'Enter a valid configuration name and model ID.',
@@ -432,7 +445,15 @@ export const feedbackEn: FeedbackResource = {
   messagesOutputIncomplete: 'The Messages output was interrupted or ended without a valid stop state.',
   providerRequestTimeout: 'The model request timed out.',
   providerConnectionFailed:
-    'Could not connect to the model because of a network, certificate, or redirect issue.',
+    'The model connection failed before HTTP response headers for an unknown reason.',
+  providerConnectionInterrupted: 'The model connection closed before HTTP response headers arrived.',
+  providerConnectionRetryExhausted:
+    'The model connection closed before HTTP response headers arrived. The retries are exhausted.',
+  providerDnsFailed: 'Could not resolve the model service domain. Check the service address.',
+  providerCertificateFailed:
+    'Could not verify the model service certificate. Check the connection settings.',
+  providerRedirectRefused: 'The model service redirected the request. Check the service address.',
+  providerDispatchFailed: 'The app could not finish dispatching the model request.',
   providerStreamMissing: 'The endpoint did not return an SSE stream. Check the protocol.',
   providerCredentialExposed: 'The model returned protected credentials. The write was blocked.',
   providerStreamTimeout: 'The model stream timed out.',

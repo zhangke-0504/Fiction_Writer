@@ -19,6 +19,7 @@ import {
   storyLinks,
 } from '../documents.js';
 import { draftChapter, DraftCommitFailure, InsertionQualityFailure } from './draft.js';
+import { ProviderConnectionError, ProviderConnectionRetryDeadline } from './provider.js';
 import type { ChapterPlan } from './chapter-boundary.js';
 import {
   insertionAnchor,
@@ -123,6 +124,7 @@ import {
   type GoalAsset,
   type NovelCheck,
   type NovelTaskState,
+  type SavedWholeBookResume,
 } from './novel-goal.js';
 
 const asRecord = (value: unknown): Record<string, unknown> | undefined =>
@@ -312,6 +314,23 @@ export class NovelTools {
     this.populatedAtStart ??= new Set(
       documents.filter((d) => d.type === 'chapter' && d.body.trim()).map((d) => d.id),
     );
+  }
+  savedResumeCandidate(
+    ctx: RunContext,
+    view: Awaited<ReturnType<WorkspaceService['readAll']>>,
+    hasChapterDrafts: boolean,
+  ): SavedWholeBookResume | undefined {
+    const task = ctx.continuation?.task;
+    if (!task || ctx.session.bookId !== this.bookId) return;
+    const check = this.check(view, task, task.pendingReferences);
+    if (check.complete || check.catalogConflict || check.diagnostics.length) return;
+    return {
+      item: { operation: 'novel.resume', id: this.bookId, purpose: '承接已保存整书目标的未完成工作' },
+      total: goalChapterCount(task),
+      registered: task.chapterIds.length,
+      done: check.done,
+      competingLocalWork: !!ctx.previousLocalWork || !!ctx.bookEdit || hasChapterDrafts,
+    };
   }
   /** Compatibility entry for legacy fixtures; real sessions use captureStart and BookTaskScope. */
   prepareEdit(ctx: RunContext, documents: Manuscript[]) {
@@ -523,6 +542,8 @@ export class NovelTools {
     return { assets, pendingSync: this.syncStatus(this.syncTargets(documents), ctx) };
   }
   qualifiesForWholeGuideBudget = () => this.editMode === 'direct' && this.wholeWork;
+  canRecoverWholeBookTimeout = () =>
+    this.qualifiesForWholeGuideBudget() && this.wholeGuideDelivered && !!this.input.scope?.whole;
   controlRecoveryStage = () => {
     if (this.wholeWork) return this.wholeGuideDelivered ? undefined : ('before_guide' as const);
     if (!this.input.scope?.items.length && !(this.editMode === 'confirmed' && this.edit?.hasTargets))
@@ -3011,6 +3032,8 @@ export class NovelTools {
       if (
         !(error instanceof WritingContextFailure) &&
         (target ||
+          error instanceof ProviderConnectionError ||
+          error instanceof ProviderConnectionRetryDeadline ||
           reason === 'incomplete_stream' ||
           reason === 'output_limit' ||
           reason === 'insertion_size_limit')

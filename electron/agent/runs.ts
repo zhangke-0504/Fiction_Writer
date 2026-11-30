@@ -76,8 +76,11 @@ export interface RunContext {
     whole?: boolean,
   ) => void;
   recordTool?: (receipt: ToolReceipt) => Promise<void>;
-  /** Observe only the tool result actually sent, after handoff to transport. */
-  onToolResultDispatch?: (observe: (report: ReportDiagnostic, result: ToolResult) => void) => void;
+  /** Observe the result after handoff. Diagnostic observers also see connection replays. */
+  onToolResultDispatch?: (
+    observe: (report: ReportDiagnostic, result: ToolResult) => void,
+    options?: { diagnosticOnly: true },
+  ) => void;
   continuation?: NovelContinuation;
   previousLocalWork?: LocalWritingProgress;
   bookEdit?: BookEdit;

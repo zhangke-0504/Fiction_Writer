@@ -18,6 +18,8 @@ export type NarrowStopReason =
   | 'retryFailed'
   | 'invalidArgumentsLimit'
   | 'invalidStep'
+  | 'scopeReadBeforeRegistration'
+  | 'scopeRegistrationRefused'
   | 'noProgress';
 
 export type GoalAssetKind = 'outline' | 'subjectDescription' | 'cluePlacement';
@@ -117,6 +119,7 @@ type TextFeedbackId =
   | 'profileAddressInvalid'
   | 'profileAddressBase'
   | 'profileFileUnreadable'
+  | 'profileDeleteFailed'
   | 'profileSelectSaved'
   | 'profileRequired'
   | 'profileFieldsInvalid'
@@ -191,6 +194,12 @@ type TextFeedbackId =
   | 'messagesOutputIncomplete'
   | 'providerRequestTimeout'
   | 'providerConnectionFailed'
+  | 'providerConnectionInterrupted'
+  | 'providerConnectionRetryExhausted'
+  | 'providerDnsFailed'
+  | 'providerCertificateFailed'
+  | 'providerRedirectRefused'
+  | 'providerDispatchFailed'
   | 'providerStreamMissing'
   | 'providerCredentialExposed'
   | 'providerStreamTimeout'
