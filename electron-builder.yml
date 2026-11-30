@@ -1,0 +1,36 @@
+appId: org.fictionwriter.desktop
+# Keep productName in the installer config, not package.json: the app keeps its fiction-writer userData.
+productName: Fiction Writer
+asar: true
+directories:
+  output: release
+files:
+  - dist/**
+  - dist-electron/**
+  - '!dist-electron/**/*.map'
+  - skills/generate-novel/SKILL.md
+  - skills/story-consistency/SKILL.md
+  - skills/write-chapter/SKILL.md
+  - electron/assets/fiction-writer.ico
+extraResources:
+  - from: src/assets/fonts
+    to: licenses/fonts
+    filter:
+      - LICENSE-Inter.txt
+      - LICENSE-NotoSansSC.txt
+win:
+  icon: electron/assets/fiction-writer.ico
+  target:
+    - target: nsis
+      arch: x64
+nsis:
+  artifactName: Fiction-Writer-Setup-${version}-${arch}.${ext}
+  oneClick: false
+  script: installer/windows.nsi
+  installerLanguages: [en_US, zh_CN]
+  perMachine: false
+  packElevateHelper: false
+  runAfterFinish: false
+  deleteAppDataOnUninstall: false
+  installerIcon: electron/assets/fiction-writer.ico
+  uninstallerIcon: electron/assets/fiction-writer.ico

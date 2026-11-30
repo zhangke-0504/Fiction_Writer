@@ -48,8 +48,8 @@ import {
 } from './diagnostics/trace.js';
 const port = process.parentPort;
 if (!port) throw new Error('Missing Electron parent port');
-const [libraryRoot, stateRoot, profileRoot, mode, skillsPath] = process.argv.slice(2);
-if (!libraryRoot || !stateRoot || !profileRoot || !skillsPath) throw new Error('Missing worker roots');
+const [libraryRoot, stateRoot, userData, mode, skillsPath] = process.argv.slice(2);
+if (!libraryRoot || !stateRoot || !userData || !skillsPath) throw new Error('Missing worker roots');
 const test = mode === 'test';
 function post(message: unknown) {
   port!.postMessage(message);
@@ -112,7 +112,7 @@ function decrypt(cipher: string, requestId?: string) {
     post({ secretTicket: ticket, cipher, requestId });
   });
 }
-const profiles = new ProfileStore(profileRoot, decrypt);
+const profiles = new ProfileStore(stateRoot, decrypt);
 function invalidate(reason: 'watcher' | 'command' | 'recovery', bookId?: string, report = diagnostic) {
   const changeId = randomUUID();
   const journalSeq = journal.emit({ type: 'book-change', bookId, changeId });
@@ -122,7 +122,7 @@ const files = new FileTools(
   workspace,
   stateRoot,
   (report) => invalidate('command', undefined, report),
-  profileRoot,
+  userData,
 );
 const bookDeletions = new BookDeletions(
   stateRoot,

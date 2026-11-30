@@ -24,7 +24,7 @@ Electron 主进程（管理窗口、转发请求）
 
 一场持续的对话叫**会话**（Session）；发送一条请求后，后台开展的一次工作叫**运行**（Run），其中模型和工具可以往返多轮。关掉 Harness 面板不等于停止运行；退出整个应用后，未完成的运行会标为中断，不会在下次启动时自动重做未确认完成的操作。
 
-作品在 `data/library/`，会话在 `data/state/sessions/`，诊断日志在 `data/state/logs/`。源码启动时，`data/` 在项目根目录；Windows 安装版的 `data/` 在 EXE 旁。模型配置和界面偏好另存在 Electron 的用户数据目录。详见[本地数据规格](../openspec/specs/local-workspace-data/spec.md)。
+作品在 `data/library/`，会话在 `data/state/sessions/`，诊断日志在 `data/state/logs/`，模型配置和加密的 API Key 在 `data/state/profiles.json`。源码启动时 `data/` 在项目根；Windows 安装时 `data/` 在用户选择的根下，与程序目录 `app/` 同级。界面偏好仍在原 Electron 用户数据目录。配置和书库分别显式迁入，常规启动不读旧配置。详见 [Windows 迁入说明](../README.zh-CN.md#迁入已有数据)。
 
 ## 跟着一次写章请求走
 
