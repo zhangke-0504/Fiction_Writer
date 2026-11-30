@@ -3,6 +3,7 @@ import { FeedbackError } from '../feedback.js';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { parseStoredProfiles, profileFileName, type StoredProfile } from './profile-records.js';
 import type { ModelProfile, Protocol } from '../../shared/contracts.js';
 import {
   isProviderId,
@@ -18,7 +19,6 @@ import {
 } from './provider-capabilities.js';
 
 type Settings = Omit<ModelProfile, 'id' | 'capabilities'> & { id?: string; cipher?: string };
-type Stored = ModelProfile & { cipher?: string };
 export function baseAddress(value: string) {
   let url: URL;
   try {
@@ -39,7 +39,7 @@ export function baseAddress(value: string) {
   url.pathname = url.pathname.replace(/\/+$/, '');
   return url.toString().replace(/\/$/, '');
 }
-function view({ cipher: _, ...stored }: Stored): ModelProfile {
+function view({ cipher: _, ...stored }: StoredProfile): ModelProfile {
   const protocol = officialMessagesRoute(stored.baseUrl) ? 'messages' : stored.protocol;
   const providerId =
     stored.providerId ??
@@ -56,7 +56,7 @@ function assertCredentialOrigin(savedBase: string, nextBase: string) {
 }
 
 export class ProfileStore {
-  private stored: Stored[] = [];
+  private stored: StoredProfile[] = [];
   private chain = Promise.resolve();
   private path: string;
   constructor(
@@ -64,30 +64,12 @@ export class ProfileStore {
     private decrypt: (cipher: string, requestId?: string) => Promise<string>,
     private discover = discoverCapabilities,
   ) {
-    this.path = join(folder, 'profiles.json');
+    this.path = join(folder, profileFileName);
   }
   async init() {
     await mkdir(this.folder, { recursive: true });
     try {
-      const items: unknown = JSON.parse(await readFile(this.path, 'utf8'));
-      if (
-        !Array.isArray(items) ||
-        items.some(
-          (item) =>
-            !item ||
-            typeof item.id !== 'string' ||
-            typeof item.name !== 'string' ||
-            typeof item.model !== 'string' ||
-            typeof item.baseUrl !== 'string' ||
-            (item.providerId !== undefined && !isProviderId(item.providerId)) ||
-            (item.cipher === undefined
-              ? requiresProviderKey(item.providerId ?? 'custom')
-              : typeof item.cipher !== 'string') ||
-            !['chat', 'responses', 'messages'].includes(item.protocol),
-        )
-      )
-        throw new Error();
-      this.stored = items;
+      this.stored = parseStoredProfiles(await readFile(this.path, 'utf8'));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
         throw new FeedbackError('模型配置文件无法读取', { id: 'profileFileUnreadable' });
@@ -155,7 +137,7 @@ export class ProfileStore {
     );
     return next;
   }
-  private async persist(records: Stored[]) {
+  private async persist(records: StoredProfile[]) {
     const temp = this.path + '.' + randomUUID() + '.tmp';
     try {
       await writeFile(temp, JSON.stringify(records, null, 2), { encoding: 'utf8', flag: 'wx' });
