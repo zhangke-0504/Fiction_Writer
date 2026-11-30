@@ -27,11 +27,13 @@ Writer 默认使用英文。打开 **Settings** → **Language**，选择「简�
 
 **想试用 AI 助手？** 打开「设置」→「模型配置」→「新建配置」，选择供应商预设或「自定义配置」，按需填写「名称」「模型 ID」「API Key」和「API 请求地址」。请填写基地址，Writer 会自动追加相应的请求路径（如 `/chat/completions`）。点击「保存配置」后，进入小说工作区，按 `Ctrl+Alt+I` 打开 Harness，例如输入「根据大纲写第一章」。
 
+想了解编辑器和 Harness 怎样工作，或者试着写自己的 Tool 和 Skill？看[技术导览](docs/architecture.md)。
+
 开发与贡献说明见 [AGENTS.md](AGENTS.md)。
 
 ## 致谢
 
-感谢以下开源项目的维护者和贡献者：
+感谢以下项目的维护者和贡献者。Fiction Writer 使用或参考了他们的成果：
 
 - [Pi](https://github.com/earendil-works/pi)：Harness 的 Agent 循环使用 Pi SDK；也参考了它用摘要衔接旧会话上下文、保留近期消息，以及不执行被截断的工具调用的做法。
 - [OpenCode](https://github.com/anomalyco/opencode)：早期 Harness 设计参考了它对运行状态和事件的划分。
@@ -39,9 +41,8 @@ Writer 默认使用英文。打开 **Settings** → **Language**，选择「简�
 - [OpenClaw](https://github.com/openclaw/openclaw)：书级记忆参考了它把候选证据与已确认的长期记忆分开处理的做法；输出触限恢复也参考了它对有限续接和原样重发的区分。
 - [OpenAI Codex](https://github.com/openai/codex)：Harness 参考了它区分未完成的模型响应与传输失败重试、为工具结果单独分配上下文预算，以及按需等待子任务的做法。
 - [CC Switch](https://github.com/farion1231/cc-switch)：新增模型配置的界面参考了它的供应商分组和两步流程：先选预设或自定义，再填写配置。
-- [VS Code](https://github.com/microsoft/vscode)：Writer 参考了它的 Markdown 并排预览、按源码行同步源码与预览滚动的做法，以及拖动分隔条调整侧栏宽度的交互。
-- [Inter](https://github.com/rsms/inter)：内置的拉丁界面字体，按 SIL Open Font License 1.1 分发。
-- [Noto Sans SC](https://github.com/notofonts/noto-cjk)：内置的简体中文界面字体，按 SIL Open Font License 1.1 分发。
+- [VS Code](https://github.com/microsoft/vscode)：Writer 参考了它的 Markdown 并排预览、按源码行同步源码与预览滚动的做法，以及拖动分隔条调整侧栏宽度的交互。AI 改动审阅也参考了它的聊天编辑器：逐处跳转，以及在助手继续生成时保留或撤回已经写入的改动。
+- [GitHub Copilot](https://code.visualstudio.com/docs/editing/ai-powered-suggestions)：Writer 的行内续写参考了 Copilot 将光标前后的文本纳入补全请求的做法。
 
 ## 请我喝杯咖啡
 
