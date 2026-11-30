@@ -58,7 +58,7 @@ async function resize(app: ElectronApplication, page: Page, size: readonly [numb
 async function seedBook(page: Page) {
   const { id: bookId } = await rpc<BookSummary>(page, 'book.create', {
     title,
-    summary: '窗口验收数据。',
+    summary: longBody,
   });
   const outline = { type: 'outline', id: 'outline' } as const;
   const doc = await rpc<Manuscript>(page, 'book.doc.read', { bookId, doc: outline });
@@ -290,7 +290,7 @@ test('long chapter, subject, clue and outline regions scroll independently withi
       }
 
       await button(page, 'AI').click();
-      for (const name of ['大纲', '测试章节 28']) {
+      for (const name of ['基本信息', '大纲', '测试章节 28']) {
         await button(page, name).click();
         await expect(heading(name)).toBeVisible();
         await button(page, '分屏').click();
@@ -318,8 +318,8 @@ test('long chapter, subject, clue and outline regions scroll independently withi
     expect(await scrollTop(preview)).toBe(readingTop);
 
     await button(page, '基本信息').click();
-    await button(page, '保存').scrollIntoViewIfNeeded();
-    await expect(button(page, '保存')).toBeInViewport({ ratio: 1 });
+    await expect(preview).toBeVisible();
+    await expect(button(page, '保存')).toHaveCount(0);
     await expectRootFixed(page);
   } finally {
     await app.close();

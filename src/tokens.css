@@ -81,8 +81,6 @@
   --action-bg: #111111;
   --action-hover: #000000;
   --action-ink: #ffffff;
-  --brand-bg: var(--accent);
-  --brand-ink: var(--accent-ink);
   --profile-mark: var(--soft);
   --danger: #b3261e;
   --danger-bg: #fbecea;

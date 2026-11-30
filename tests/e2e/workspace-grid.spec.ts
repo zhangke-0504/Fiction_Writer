@@ -82,6 +82,23 @@ async function seed(page: Page) {
   await button(page, title).click();
 }
 
+async function synopsisGeometry(page: Page) {
+  await expect(page.locator('.markdown-workspace')).toBeVisible();
+  return page.evaluate(() => {
+    const content = document.querySelector('.workspace-content')!;
+    const style = getComputedStyle(content);
+    const rect = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
+    const editor = rect('.markdown-workspace');
+    return {
+      innerRight: content.getBoundingClientRect().right - parseFloat(style.paddingRight),
+      heading: rect('.workspace-heading h1').left,
+      left: editor.left,
+      right: editor.right,
+      width: editor.width,
+    };
+  });
+}
+
 test('workspace content fills the document area on a grid', async ({}, info) => {
   test.setTimeout(150_000);
   const app = await launch(info.outputPath('app'));
@@ -90,32 +107,16 @@ test('workspace content fills the document area on a grid', async ({}, info) => 
     await resize(app, page, 1320, 900);
     await seed(page);
 
-    // Basic information: rules run across the document area, labels share the title's left edge.
+    // Basic information uses the same full-width workspace as other Markdown details.
     await button(page, '基本信息').click();
-    await expect(page.getByLabel('小说名')).toBeVisible();
-    const form = await page.evaluate(() => {
-      const content = document.querySelector('.workspace-content')!;
-      const box = content.getBoundingClientRect();
-      const style = getComputedStyle(content);
-      const innerRight = box.right - parseFloat(style.paddingRight) - parseFloat(style.borderRightWidth);
-      const rect = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
-      return {
-        innerRight,
-        rules: [...document.querySelectorAll('.book-details-row')].map((row) => {
-          const line = row.getBoundingClientRect();
-          return line.right;
-        }),
-        heading: rect('.workspace-heading h1').left,
-        label: rect('.book-details-row > label').left,
-        field: rect('.book-details-row > input').right,
-      };
-    });
-    expect(new Set(form.rules).size).toBe(1);
-    expect(form.rules[0]).toBeGreaterThanOrEqual(form.innerRight - 1);
-    expect(Math.abs(form.label - form.heading)).toBeLessThanOrEqual(1);
-    expect(form.field).toBeGreaterThanOrEqual(form.heading + (form.innerRight - form.heading) / 2);
-    await expect(page.getByLabel('题材')).toBeVisible();
-    await expect(page.getByLabel('文风')).toBeVisible();
+    const synopsis = await synopsisGeometry(page);
+    expect(Math.abs(synopsis.left - synopsis.heading)).toBeLessThanOrEqual(1);
+    expect(Math.abs(synopsis.right - synopsis.innerRight)).toBeLessThanOrEqual(1);
+    await expect(button(page, '分屏')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByRole('textbox', { name: 'Markdown 编辑器' })).toBeVisible();
+    await expect(page.getByRole('region', { name: 'Markdown 预览' })).toBeVisible();
+    await expect(button(page, '编辑基本信息')).toBeVisible();
+    await expect(page.getByLabel('小说名')).toHaveCount(0);
 
     // Subjects: the first group flows into several columns and reaches the right edge.
     await button(page, '主体').click();
@@ -160,38 +161,13 @@ test('workspace content fills the document area on a grid', async ({}, info) => 
     await expect(page.getByRole('button', { name: /^线\s*未设回收点$/ })).toBeVisible();
     await expect(page.getByRole('button', { name: /^珍珠项链\s*已有回收点$/ })).toBeVisible();
 
-    // A wide document area keeps the form in one centered column and widens its cells.
-    await resize(app, page, 1320, 900);
-    await button(page, '基本信息').click();
-    await expect(page.getByLabel('简介')).toBeVisible();
-    const defaultWidth = await page.evaluate(
-      () => document.querySelector('#book-details-title')!.getBoundingClientRect().width,
-    );
+    // On a wider window, the synopsis uses the added width rather than retaining a form column.
     await resize(app, page, 1600, 1000);
-    await expect(page.getByLabel('简介')).toBeVisible();
-    const wide = await page.evaluate(() => {
-      const content = document.querySelector('.workspace-content')!;
-      const style = getComputedStyle(content);
-      const box = (selector: string) => document.querySelector(selector)!.getBoundingClientRect();
-      return {
-        paddingLeft: parseFloat(style.paddingLeft),
-        paddingRight: parseFloat(style.paddingRight),
-        heading: box('.workspace-heading h1').left,
-        label: box('.book-details-row > label').left,
-        title: box('#book-details-title'),
-        summary: box('#book-details-summary'),
-        save: box('.book-details-actions > button'),
-      };
-    });
-    // The column is centered with equal margins, and the cells take the extra width.
-    expect(Math.abs(wide.paddingLeft - wide.paddingRight)).toBeLessThanOrEqual(1);
-    expect(wide.paddingLeft).toBeGreaterThan(24);
-    expect(wide.title.width).toBeGreaterThan(defaultWidth + 100);
-    // The heading, the labels and the save action share the column's edges.
-    expect(Math.abs(wide.label - wide.heading)).toBeLessThanOrEqual(1);
-    expect(Math.abs(wide.save.right - wide.title.right)).toBeLessThanOrEqual(1);
-    // Still one column, so the synopsis stays under the meta row.
-    expect(wide.summary.top).toBeGreaterThan(wide.title.bottom);
+    await button(page, '基本信息').click();
+    const wide = await synopsisGeometry(page);
+    expect(wide.width).toBeGreaterThan(synopsis.width + 100);
+    expect(Math.abs(wide.left - wide.heading)).toBeLessThanOrEqual(1);
+    expect(Math.abs(wide.right - wide.innerRight)).toBeLessThanOrEqual(1);
     await resize(app, page, 1320, 900);
 
     // With the AI sidebar open at the minimum window, rows fall back to one column.
@@ -213,23 +189,28 @@ test('workspace content fills the document area on a grid', async ({}, info) => 
     await expect(page.getByLabel('查找章节')).toBeInViewport({ ratio: 1 });
     await expectRootFixed(page);
     await button(page, '基本信息').click();
-    await expect(page.getByLabel('小说名')).toBeVisible();
-    const stacked = await page.evaluate(() => {
-      const label = document.querySelector('.book-details-row > label')!.getBoundingClientRect();
-      const field = document.querySelector('.book-details-row > input')!.getBoundingClientRect();
-      return field.top - label.bottom;
-    });
-    expect(stacked).toBeGreaterThanOrEqual(0);
-    const save = button(page, '保存');
-    await save.scrollIntoViewIfNeeded();
-    await expect(save).toBeInViewport({ ratio: 1 });
+    await expect(button(page, '源码')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByText('空间不足，暂以源码显示')).toBeVisible();
+    await expect(page.getByRole('textbox', { name: 'Markdown 编辑器' })).toBeInViewport();
+    for (const label of ['源码', '分屏', '预览', '保存'])
+      await expect(button(page, label)).toBeInViewport({ ratio: 1 });
+    const edit = button(page, '编辑基本信息');
+    await expect(edit).toBeInViewport({ ratio: 1 });
+    await edit.press('Enter');
+    const dialog = page.getByRole('dialog', { name: '编辑基本信息' });
+    for (const label of ['小说名', '题材', '文风'])
+      await expect(dialog.getByRole('textbox', { name: label })).toBeInViewport({ ratio: 1 });
+    await expect(dialog.getByRole('button', { name: '保存' })).toBeInViewport({ ratio: 1 });
+    await dialog.getByRole('button', { name: '取消' }).click();
+    await expect(edit).toBeFocused();
     await expectRootFixed(page);
+    await button(page, '关闭 AI 侧栏').click();
+    await resize(app, page, 1320, 900);
+    await expect(button(page, '分屏')).toHaveAttribute('aria-pressed', 'true');
 
     // Chapter numbers stay above chapter titles; the navigation header returns to the library.
     await button(page, '第一章').click();
     await expect(page.locator('.workspace-heading .eyebrow')).toHaveText('章节 1');
-    await button(page, '关闭 AI 侧栏').click();
-    await resize(app, page, 1320, 900);
     await button(page, '返回书库').click();
     const search = page.getByPlaceholder('搜索小说名或作者');
     await expect(search).toBeVisible();

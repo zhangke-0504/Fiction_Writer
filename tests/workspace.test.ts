@@ -5,6 +5,8 @@ import { mkdtemp, readFile, writeFile, mkdir, rm } from 'node:fs/promises';
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { digest, renderDocument } from '../electron/documents.js';
+import { bookDraftAfterCommit, Drafts } from '../src/workspace-drafts.js';
 import { WorkspaceError, WorkspaceService } from '../electron/workspace.js';
 
 async function setup() {
@@ -23,6 +25,68 @@ test('creates and rebuilds a Markdown book without a database', async () => {
   const library = await restarted.listBooks();
   assert.equal(library.books[0]?.title, '潮汐之后');
   assert.match(await readFile(join(root, 'library', created.id, 'book.md'), 'utf8'), /title: 潮汐之后/);
+});
+test('desktop book writes report the committed revision without changing ordinary write receipts', async (t) => {
+  const { root, service } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { id } = await service.createBook({ title: 'A', summary: 'S' });
+  const original = await service.readDocument(id, { type: 'book', id });
+  const file = join(root, 'library', id, 'book.md');
+  const written = await service.writeDesktopDocument(id, { ...original, body: '  ## 简介\n' });
+  assert.equal(written.error, undefined);
+  assert.equal(written.committedRevision, digest(await readFile(file)));
+  assert.notEqual(written.committedRevision, original.revision);
+  const stale = await service.writeDesktopDocument(id, { ...original, body: '不应覆盖' });
+  assert.equal(stale.reason, 'conflict');
+  assert.equal(Object.hasOwn(stale, 'committedRevision'), false);
+  const latest = await service.readDocument(id, original);
+  const ordinary = await service.writeDocument(id, { ...latest, body: 'SD' });
+  assert.deepEqual(JSON.parse(JSON.stringify(ordinary)), {
+    committed: [{ type: 'book', id }],
+    pending: [],
+  });
+});
+test('an external metadata write before readback cannot become a synopsis draft baseline', async (t) => {
+  const { root, service } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { id } = await service.createBook({ title: 'A', summary: '已保存简介' });
+  const ref = { type: 'book' as const, id };
+  const original = await service.readDocument(id, ref);
+  const draft = { base: original.revision, baseText: original.body, text: '未保存的简介' };
+  const drafts = new Drafts();
+  drafts.set(`${id}/book/${id}`, draft);
+  assert.deepEqual(drafts.snapshot(id), []);
+
+  const renamed = { ...original, fields: { ...original.fields, title: 'B' } };
+  const written = await service.writeDesktopDocument(id, renamed);
+  assert.ok(written.committedRevision);
+  assert.equal(written.error, undefined);
+  // The external edit lands after the rename commits, but before readback, with the very same body.
+  await writeFile(
+    join(root, 'library', id, 'book.md'),
+    renderDocument(ref, { ...renamed.fields, style: '外部编辑' }, original.body),
+  );
+  const latest = await service.readDocument(id, ref);
+  assert.equal(latest.body, original.body);
+  assert.notEqual(latest.revision, written.committedRevision);
+  assert.equal(bookDraftAfterCommit(draft, original, latest, written.committedRevision), draft);
+  assert.equal(bookDraftAfterCommit(draft, original, latest, undefined), draft);
+
+  const report = await service.writeDesktopDocument(id, { ...original, body: draft.text });
+  assert.equal(report.reason, 'conflict');
+  assert.equal((await service.readDocument(id, ref)).fields.style, '外部编辑');
+  const submitted = '提交中的简介';
+  const saved = await service.writeDesktopDocument(id, { ...latest, body: submitted });
+  const readback = await service.readDocument(id, ref);
+  const inFlight = { ...draft, base: latest.revision, text: '保存期间继续编辑' };
+  assert.deepEqual(
+    bookDraftAfterCommit(inFlight, latest, readback, saved.committedRevision, submitted),
+    {
+      base: readback.revision,
+      baseText: submitted,
+      text: inFlight.text,
+    },
+  );
 });
 test('stable ids survive edits and revision conflicts refuse writes', async () => {
   const { service } = await setup();
