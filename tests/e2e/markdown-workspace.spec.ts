@@ -84,6 +84,7 @@ async function seedBook(page: Page, outlineBody = '# 原始大纲', title = book
 }
 
 async function openDocument(page: Page, doc: DocRef) {
+  if (doc.type === 'book') await button(page, '基本信息').click();
   if (doc.type === 'subject' || doc.type === 'clue') {
     await button(page, doc.type === 'subject' ? '主体' : '伏笔').click();
   }
@@ -427,14 +428,18 @@ test('the writing interface changes language while manuscript and linked names s
     const manuscriptFiles = () => Promise.all(files.map((file) => readFile(join(directory, file))));
     const before = await manuscriptFiles();
 
-    const novelTitle = page.getByLabel('Novel title');
-    await expect(novelTitle).toHaveValue(bookTitle);
-    await expect(page.getByLabel('Synopsis')).toHaveValue('测试稿件的简介。');
+    await expect(page.getByText('Synopsis', { exact: true })).toBeVisible();
+    await expect(page.getByLabel('Markdown editor', { exact: true })).toHaveText('测试稿件的简介。');
     await expect(page.getByLabel('Search chapters')).toBeVisible();
+    await button(page, 'Edit Basic Information').click();
+    const properties = page.getByRole('dialog', { name: 'Edit Basic Information' });
+    const novelTitle = properties.getByLabel('Novel title');
+    await expect(novelTitle).toHaveValue(bookTitle);
+    await expect(properties.getByLabel('Synopsis')).toHaveCount(0);
     await novelTitle.fill(' ');
-    await button(page, 'Save').click();
-    await expect(page.getByRole('alert')).toHaveText('Enter a novel title and synopsis.');
-    await novelTitle.fill(bookTitle);
+    await properties.getByRole('button', { name: 'Save', exact: true }).click();
+    await expect(properties.getByRole('alert')).toHaveText('Enter a novel title.');
+    await properties.getByRole('button', { name: 'Cancel', exact: true }).click();
 
     await button(page, 'Subjects').click();
     await expect(page.getByRole('heading', { name: 'Items', exact: true })).toBeVisible();
@@ -485,20 +490,21 @@ test('the writing interface changes language while manuscript and linked names s
   }
 });
 
-test('all four documents share modes and live drafts while restart restores only the mode', async ({}, info) => {
+test('all five documents share modes and live drafts while restart restores only the mode', async ({}, info) => {
   test.setTimeout(90_000);
   const root = info.outputPath('app');
   const { app, page } = await launchWide(root);
-  const documents = [
-    { ref: chapter, heading: '章回草稿', saved: chapterBody },
-    { ref: outline, heading: '大纲草稿', saved: '# 原始大纲' },
-    { ref: subject, heading: '主体草稿', saved: subjectBody },
-    { ref: clue, heading: '伏笔草稿', saved: clueBody },
-  ];
   const editor = source(page);
   const references = page.getByRole('region', { name: '伏笔关系' });
   try {
     const bookId = await seedBook(page);
+    const documents: { ref: DocRef; heading: string; saved: string }[] = [
+      { ref: { type: 'book', id: bookId }, heading: '简介草稿', saved: '测试稿件的简介。' },
+      { ref: chapter, heading: '章回草稿', saved: chapterBody },
+      { ref: outline, heading: '大纲草稿', saved: '# 原始大纲' },
+      { ref: subject, heading: '主体草稿', saved: subjectBody },
+      { ref: clue, heading: '伏笔草稿', saved: clueBody },
+    ];
     for (const { ref, heading, saved } of documents) {
       await openDocument(page, ref);
       await expect(editor).toBeEditable();
@@ -506,7 +512,7 @@ test('all four documents share modes and live drafts while restart restores only
       const body = `# ${heading}\n\n有一段新稿。`;
       await editor.fill(body);
       await expect(previewHeading(page, heading)).toBeVisible();
-      if (ref.type === 'chapter') {
+      if (ref.type === 'chapter' || ref.type === 'book') {
         await editor.press('Control+End');
         await editor.press('Shift+ArrowLeft');
         await expect.poll(() => page.evaluate(() => window.getSelection()?.toString())).toBe('。');
@@ -524,11 +530,11 @@ test('all four documents share modes and live drafts while restart restores only
       await mode(page, '源码').click();
       await expect(preview(page)).toBeHidden();
       await expect(editor).toContainText(heading);
-      if (ref.type === 'chapter') {
+      if (ref.type === 'chapter' || ref.type === 'book') {
         await editor.focus();
         await expect.poll(() => page.evaluate(() => window.getSelection()?.toString())).toBe('。');
         await editor.press('Control+z');
-        await expect(editor).toContainText('原稿标题');
+        await expect(editor).toContainText(ref.type === 'book' ? saved : '原稿标题');
         await editor.press('Control+y');
         await expect(editor).toContainText(heading);
       }
@@ -552,6 +558,8 @@ test('all four documents share modes and live drafts while restart restores only
   const reopened = await launchWide(root);
   try {
     await button(reopened.page, `${bookTitle}`).click();
+    await expect(preview(reopened.page)).toHaveText('测试稿件的简介。');
+    await expect(source(reopened.page)).toBeHidden();
     await openDocument(reopened.page, chapter);
     await expect(source(reopened.page)).toBeHidden();
     await expect(previewHeading(reopened.page, '原稿标题')).toBeVisible();

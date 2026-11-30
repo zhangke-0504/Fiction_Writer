@@ -647,53 +647,6 @@ textarea {
 .workspace-diagnostics {
   align-self: flex-start;
 }
-/* Basic information: label on the left, field on the right, a rule across every row. */
-.book-details-row {
-  display: grid;
-  grid-template-columns: 8rem minmax(0, 1fr);
-  align-items: start;
-  column-gap: 24px;
-  padding: 16px 0;
-}
-.book-details-row > label,
-.book-details-label {
-  font-weight: 500;
-  line-height: 40px;
-}
-.book-details-row > :is(input, textarea) {
-  margin: 0;
-}
-.book-details-pair {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px 24px;
-}
-.book-details-pair > div {
-  min-width: 0;
-}
-.book-details-pair label {
-  display: block;
-  font-weight: 500;
-}
-.book-details-pair :is(input, textarea, select) {
-  margin-top: 8px;
-}
-.book-details-actions {
-  justify-items: end;
-  padding-top: 20px;
-}
-/* The action ends the field column, so it aligns with the fields' right edge above it. */
-.book-details-actions > button {
-  grid-column: 2;
-}
-/* A wide document area keeps the form in one centered column; the cells take the extra width,
-   and the heading shares the column's left edge. */
-@container (min-width: 1200px) {
-  .workspace-main[data-view='book-details'] :is(.workspace-heading, .workspace-content) {
-    padding-inline: max(24px, calc((100cqw - 1200px) / 2));
-  }
-}
-
 /* Asset lists: each group spans the content area; its rows flow into columns. */
 .asset-groups {
   display: grid;
@@ -752,21 +705,6 @@ textarea {
   margin: 4px 0 0 12px;
 }
 @container (max-width: 560px) {
-  .book-details-row {
-    grid-template-columns: minmax(0, 1fr);
-    row-gap: 6px;
-    padding: 12px 0;
-  }
-  .book-details-row > label,
-  .book-details-label {
-    line-height: 1.4;
-  }
-  .book-details-pair {
-    gap: 12px;
-  }
-  .book-details-actions > button {
-    grid-column: 1;
-  }
   .asset-grid {
     margin: 0 -8px;
   }
@@ -807,6 +745,13 @@ textarea {
   color: var(--muted);
   font-size: 12px;
   gap: 8px;
+}
+.editor-document-label {
+  color: var(--ink);
+  font-weight: 550;
+}
+.editor-document-label + span {
+  margin-inline-end: auto;
 }
 .markdown-editor {
   background: var(--editor-bg);

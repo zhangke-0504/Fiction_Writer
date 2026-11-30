@@ -15,6 +15,7 @@ import type {
   LibraryView,
   Manuscript,
   TrashedBook,
+  DesktopDocumentWriteReport,
   WriteReport,
 } from '../shared/contracts.js';
 import type { DiagnosticFeedback, FeedbackMessage } from '../shared/feedback.js';
@@ -64,7 +65,7 @@ interface WorkspaceWriteOptions {
   origin?: EditReviewOrigin;
   coupled?: boolean;
   reviewUndo?: boolean;
-  onCommitted?: (document: DocRef) => Promise<void>;
+  onCommitted?: (document: DocRef, revision?: string) => Promise<void>;
 }
 interface WorkspaceOptions {
   libraryRoot: string;
@@ -1047,20 +1048,20 @@ export class WorkspaceService {
           await this.replace(path, item.text, signal, checkReviewReplacement);
         }
         committed.push(item.ref);
-        if (item.text === undefined || projected.get(docKey(item.ref))?.revision !== item.expect)
-          changedDocuments.push(item.ref);
+        const revision = item.text === undefined ? undefined : projected.get(docKey(item.ref))?.revision;
+        if (item.text === undefined || revision !== item.expect) changedDocuments.push(item.ref);
         pending.shift();
         operation.trace('workspace.document.committed', {
           ...traceDocument(item.ref),
           operation: item.text === undefined ? 'delete' : 'write',
-          revision: item.text === undefined ? undefined : projected.get(docKey(item.ref))?.revision,
+          revision,
           expectedRevision: item.expect ?? undefined,
         });
         if (review?.files.some(({ after }) => docKey(after) === docKey(item.ref)) && this.options.review)
           await this.options.review
             .confirm(review, item.ref, await fileIdentity(path))
             .catch(() => undefined);
-        await options?.onCommitted?.(item.ref).catch(() => undefined);
+        await options?.onCommitted?.(item.ref, revision).catch(() => undefined);
       }
       return { committed, pending };
     } catch (e) {
@@ -1135,6 +1136,29 @@ export class WorkspaceService {
       [],
       diagnostic,
     );
+  }
+  async writeDesktopDocument(
+    bookId: string,
+    doc: Manuscript,
+    diagnostic = noDiagnostic,
+  ): Promise<DesktopDocumentWriteReport> {
+    if (doc.type !== 'book') return this.writeDocument(bookId, doc, undefined, diagnostic);
+    let committedRevision: string | undefined;
+    const report = await this.writeChanges(
+      bookId,
+      [{ ...refOf(doc), expect: doc.revision || null, fields: doc.fields, body: doc.body }],
+      undefined,
+      [],
+      diagnostic,
+      false,
+      undefined,
+      {
+        onCommitted: async (_, revision) => {
+          committedRevision = revision;
+        },
+      },
+    );
+    return committedRevision === undefined ? report : { ...report, committedRevision };
   }
   managedPath(path: string): { bookId: string; doc: DocRef } | undefined {
     const parts = relative(this.canonicalRoot, path).split(sep),

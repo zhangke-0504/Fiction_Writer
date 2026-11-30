@@ -38,10 +38,11 @@ test('create, edit and reopen a novel without configuring a model', async ({}, t
     await page.getByLabel('简介').fill('一个发生在潮间带的故事。');
     await page.getByRole('button', { name: '创建小说' }).click();
     await page.getByRole('button', { name: '潮汐之后', exact: true }).click();
-    await expect(page.getByLabel('简介')).toHaveValue('一个发生在潮间带的故事。');
+    await expect(page.getByLabel('Markdown 编辑器')).toHaveText('一个发生在潮间带的故事。');
     await page.getByRole('button', { name: '新建章节' }).click();
     await page.getByLabel('章节名').fill('涨潮');
     await page.getByRole('button', { name: '创建', exact: true }).click();
+    await expect(page.getByRole('heading', { name: '涨潮', exact: true })).toBeVisible();
     const editor = page.getByLabel('Markdown 编辑器');
     await editor.fill('## 海水上涨');
     await page.getByRole('button', { name: '返回书库' }).click();
@@ -80,6 +81,7 @@ test('the same run stays live across books and a page reload; buffers stay separ
     await page.getByRole('button', { name: '新建章节' }).click();
     await page.getByLabel('章节名').fill('归潮');
     await page.getByRole('button', { name: '创建', exact: true }).click();
+    await expect(page.getByRole('heading', { name: '涨潮', exact: true })).toBeVisible();
     const editor = page.getByLabel('Markdown 编辑器');
     await expect(editor).toBeVisible();
     const bookId = (await call<import('../../shared/contracts').LibraryView>('library.list')).books[0]
