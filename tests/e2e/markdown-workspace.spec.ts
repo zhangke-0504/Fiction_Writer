@@ -393,6 +393,18 @@ test('inline writing restores each novel’s last actual session model on reentr
     await button(page, '书库').click();
     await button(page, bookTitle).click();
     await checkSuggestion(b.model, '重启后第一部仍用乙。');
+
+    await button(page, '设置').click();
+    const remove = button(page, `删除配置 ${b.name}`);
+    await remove.click();
+    await expect(remove).toHaveCount(0);
+    await button(page, '书库').click();
+    await button(page, bookTitle).click();
+    await checkUnavailable('乙已删除，不能擅自换用甲。');
+    await openCompletionSession(page, bookId, sessionB.id);
+    await expect(harnessModel(page)).toHaveValue(a.id);
+    await button(page, '关闭 AI 侧栏').click();
+    await checkSuggestion(a.model, '打开已有会话后使用实际配置。');
   } finally {
     await app.close();
     await fixture.close();

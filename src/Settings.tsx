@@ -43,6 +43,7 @@ export function Settings({
   setCategory,
   profiles,
   refresh,
+  removeProfile,
   display,
   setDisplay,
   completion,
@@ -52,6 +53,7 @@ export function Settings({
   setCategory: (category: SettingsCategory) => void;
   profiles: ModelProfile[];
   refresh: () => void;
+  removeProfile: (id: string) => Promise<ModelProfile[]>;
   display: InterfacePreferences;
   setDisplay: (preferences: InterfacePreferences) => void;
   completion: CompletionPreferences;
@@ -89,6 +91,7 @@ export function Settings({
           <ModelSettings
             profiles={profiles}
             refresh={refresh}
+            removeProfile={removeProfile}
             completion={completion}
             setCompletion={setCompletion}
           />
@@ -165,11 +168,13 @@ function ProviderMark({ id, name }: { id?: ProviderId; name: string }) {
 function ModelSettings({
   profiles,
   refresh,
+  removeProfile,
   completion,
   setCompletion,
 }: {
   profiles: ModelProfile[];
   refresh: () => void;
+  removeProfile: (id: string) => Promise<ModelProfile[]>;
   completion: CompletionPreferences;
   setCompletion: (preferences: CompletionPreferences) => void;
 }) {
@@ -180,6 +185,8 @@ function ModelSettings({
     [result, setResult] = useState<CheckResult>(),
     [checking, setChecking] = useState(false),
     [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<DisplayFeedback>();
   const [reveal, setReveal] = useState(false);
   const [adding, setAdding] = useState<'pick' | ProviderId>();
   const [justSaved, setJustSaved] = useState<ModelProfile>();
@@ -193,10 +200,11 @@ function ModelSettings({
   const providerId = edited?.providerId ?? preset?.id ?? 'custom';
   const keyRequired = !edited && requiresProviderKey(providerId);
   const capabilities = edited?.capabilities;
-  const disabled = checking || saving;
+  const disabled = checking || saving || deleting;
   const issue = feedback(result?.issueFeedback, result?.issue);
   function select(id: string | null, next?: 'pick' | ProviderId) {
     setActive(id);
+    setDeleteError(undefined);
     setAdding(next);
     setJustSaved(undefined);
     setStatus(false);
@@ -268,6 +276,19 @@ function ModelSettings({
       setChecking(false);
     }
   }
+  async function remove(id: string) {
+    if (disabled) return;
+    setDeleting(true);
+    setDeleteError(undefined);
+    try {
+      const remaining = await removeProfile(id);
+      if (edited?.id === id) select(remaining[0]?.id ?? null);
+    } catch (e) {
+      setDeleteError(errorDetails(e));
+    } finally {
+      setDeleting(false);
+    }
+  }
   return (
     <div className="settings-page page-container">
       <div className="page-heading">
@@ -291,30 +312,53 @@ function ModelSettings({
         </label>
         <small>{shell.inlineCompletionHelp}</small>
       </div>
+      <ErrorText text={deleteError} />
       <div className="settings-layout surface">
         <aside aria-label={shell.providerProfiles} className="settings-nav">
           <p className="eyebrow">{shell.savedProfiles}</p>
-          {profiles.map((p) => (
-            <button
-              key={p.id}
-              disabled={checking || saving}
-              className={`nav-item ${edited?.id === p.id ? 'selected' : ''}`}
-              onClick={() => select(p.id)}
-            >
-              <ProviderMark id={p.providerId} name={p.name} />
-              <span>
-                <strong>{p.name}</strong>
-                <small>{p.model}</small>
-              </span>
-            </button>
-          ))}
+          {profiles.map((p) => {
+            const isSelected = edited?.id === p.id;
+            const deleteLabel = actions.deleteProfile(p.name);
+            return (
+              <div className={`settings-profile-row${isSelected ? ' selected' : ''}`} key={p.id}>
+                <button
+                  type="button"
+                  className="nav-item"
+                  disabled={disabled}
+                  aria-current={isSelected || undefined}
+                  onClick={() => select(p.id)}
+                >
+                  <ProviderMark id={p.providerId} name={p.name} />
+                  <span>
+                    <strong>{p.name}</strong>
+                    <small>{p.model}</small>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="icon-button destructive"
+                  disabled={disabled}
+                  aria-label={deleteLabel}
+                  title={deleteLabel}
+                  onClick={() => void remove(p.id)}
+                >
+                  <Icon name="trash" size={15} />
+                </button>
+              </div>
+            );
+          })}
           {!profiles.length && <p className="empty-mini">{shell.noProfiles}</p>}
         </aside>
         <div className="settings-body">
           {current === 'pick' ? (
             <section aria-labelledby="provider-picker-heading">
               <h2 id="provider-picker-heading">{shell.chooseProvider}</h2>
-              <button type="button" className="provider-choice" onClick={() => select(null, 'custom')}>
+              <button
+                type="button"
+                className="provider-choice"
+                disabled={disabled}
+                onClick={() => select(null, 'custom')}
+              >
                 <span className="profile-icon">
                   <Icon name="sliders" />
                 </span>
@@ -331,6 +375,7 @@ function ModelSettings({
                     key={entry.id}
                     type="button"
                     className="provider-choice"
+                    disabled={disabled}
                     onClick={() => select(null, entry.id)}
                   >
                     <ProviderMark id={entry.id} name={shell.modelProviderNames[entry.id]} />
@@ -471,11 +516,11 @@ function ModelSettings({
                     disabled={disabled}
                     onClick={(e) => void check(e.currentTarget.form)}
                   >
-                    {checking ? actions.testingConnection : actions.testConnectionAndTools}
+                    {checking ? actions.testingConnection : actions.testConnection}
                   </button>
                   <button className="primary" disabled={disabled}>
                     <Icon name="check" size={15} />
-                    {saving ? actions.savingProfile : actions.saveProfile}
+                    {saving ? actions.savingProfile : actions.save}
                   </button>
                 </div>
               </form>

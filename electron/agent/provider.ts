@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as wait } from 'node:timers/promises';
 import { diagnosticScope, noDiagnostic, type ReportDiagnostic } from '../../shared/diagnostics.js';
 import { classified, DiagnosticFailure, elapsed, safeReporter } from '../diagnostics/trace.js';
 import type { CheckResult, Effort, ModelProfile } from '../../shared/contracts.js';
@@ -29,6 +30,118 @@ export class ProviderError extends FeedbackError {
     super(message, feedback);
   }
 }
+
+type ConnectionFailure =
+  | 'dns_temporary'
+  | 'dns_permanent'
+  | 'connect_timeout'
+  | 'socket'
+  | 'certificate'
+  | 'redirect'
+  | 'dispatch_callback'
+  | 'unknown';
+
+const connectionFeedback = {
+  dns_temporary: ['模型连接在收到 HTTP 响应头前中断', 'providerConnectionInterrupted'],
+  connect_timeout: ['模型连接在收到 HTTP 响应头前中断', 'providerConnectionInterrupted'],
+  socket: ['模型连接在收到 HTTP 响应头前中断', 'providerConnectionInterrupted'],
+  dns_permanent: ['无法解析模型服务的域名，请核对服务地址', 'providerDnsFailed'],
+  certificate: ['无法验证模型服务的证书，请核对连接配置', 'providerCertificateFailed'],
+  redirect: ['模型服务返回重定向，请核对服务地址', 'providerRedirectRefused'],
+  dispatch_callback: ['应用未能完成模型请求的派发处理', 'providerDispatchFailed'],
+  unknown: ['模型连接在收到 HTTP 响应头前失败，原因未识别', 'providerConnectionFailed'],
+} as const;
+
+export class ProviderConnectionError extends ProviderError {
+  constructor(
+    readonly connectionFailure: ConnectionFailure,
+    exhausted = false,
+  ) {
+    const [message, id] = connectionFeedback[connectionFailure];
+    const detail =
+      connectionFailure === 'redirect'
+        ? 'http_error'
+        : connectionFailure === 'dispatch_callback'
+          ? 'provider_error'
+          : undefined;
+    super(
+      exhausted ? '模型连接在收到 HTTP 响应头前中断，已用完重试额度' : message,
+      detail ? 'protocol' : 'network',
+      detail,
+      { id: exhausted ? 'providerConnectionRetryExhausted' : id },
+    );
+  }
+  get retryable() {
+    return ['dns_temporary', 'connect_timeout', 'socket'].includes(this.connectionFailure);
+  }
+}
+
+function connectionFailureFrom(error: unknown): ConnectionFailure {
+  const seen = new Set<unknown>();
+  const queue = [error];
+  let transient: ConnectionFailure | undefined;
+  while (queue.length && seen.size < 8) {
+    const current = queue.shift();
+    if (!current || typeof current !== 'object' || seen.has(current)) continue;
+    seen.add(current);
+    const { code, cause } = current as { code?: unknown; cause?: unknown };
+    if (typeof code === 'string' && code) {
+      if (
+        /^(?:ERR_TLS_CERT_|CERT_|SELF_SIGNED_CERT_|DEPTH_ZERO_SELF_SIGNED_CERT$|UNABLE_TO_(?:GET|VERIFY)_)/u.test(
+          code,
+        )
+      )
+        return 'certificate';
+      if (code === 'ENOTFOUND' || code === 'EAI_NONAME') return 'dns_permanent';
+      if (code === 'EAI_AGAIN') transient ??= 'dns_temporary';
+      else if (code === 'UND_ERR_CONNECT_TIMEOUT') transient ??= 'connect_timeout';
+      else if (code === 'UND_ERR_SOCKET' || code === 'ECONNRESET' || code === 'EPIPE')
+        transient ??= 'socket';
+      else return 'unknown';
+    }
+    if (cause) queue.push(cause);
+    if (current instanceof AggregateError) queue.push(...current.errors.slice(0, 8));
+  }
+  return queue.length ? 'unknown' : (transient ?? 'unknown');
+}
+
+const redirectStatuses = new Set([301, 302, 303, 307, 308]);
+const connectionBackoffs = [250, 500, 1_000, 2_000, 4_000];
+
+async function fetchModel(
+  url: string,
+  headers: Record<string, string>,
+  body: string,
+  signal: AbortSignal,
+  assertTime: () => void,
+  dispatched: () => void,
+): Promise<Response> {
+  const cleanup = new AbortController();
+  const requestSignal = AbortSignal.any([signal, cleanup.signal]);
+  let pending: Promise<Response>;
+  try {
+    pending = fetch(url, { method: 'POST', headers, redirect: 'manual', body, signal: requestSignal });
+  } catch {
+    assertTime();
+    throw new ProviderConnectionError('unknown');
+  }
+  try {
+    dispatched();
+  } catch {
+    cleanup.abort();
+    const delivered = await pending.catch(() => undefined);
+    await delivered?.body?.cancel().catch(() => {});
+    assertTime();
+    throw new ProviderConnectionError('dispatch_callback');
+  }
+  try {
+    return await pending;
+  } catch (cause) {
+    assertTime();
+    throw new ProviderConnectionError(connectionFailureFrom(cause));
+  }
+}
+
 /** The provider never exposes this batch to a tool executor. Only the outer loop can retry it. */
 export class MalformedMessagesArguments extends ProviderError {
   constructor() {
@@ -73,6 +186,7 @@ export class ProviderOutputLimit extends ProviderTerminalError {
 export class MessagesOutputLimit extends ProviderOutputLimit {}
 
 const defaultRequestTimeoutMs = 120_000;
+const wholeBookTurnTimeoutMs = 600_000;
 export interface StreamDeadlines {
   headersMs: number;
   firstPayloadMs: number;
@@ -93,10 +207,26 @@ const defaultChapterDraftDeadlines: StreamDeadlines = {
 };
 export type DeadlinePhase = 'headers' | 'first_payload' | 'idle' | 'total';
 export class ProviderDeadlineError extends ProviderError {
-  constructor(readonly timeoutPhase: DeadlinePhase) {
-    super(timeoutPhase === 'headers' ? '模型请求超时' : '模型流超时', 'timeout', undefined, {
-      id: timeoutPhase === 'headers' ? 'providerRequestTimeout' : 'providerStreamTimeout',
+  constructor(
+    readonly timeoutPhase: DeadlinePhase,
+    readonly reachedHeaders = timeoutPhase !== 'headers',
+  ) {
+    super(reachedHeaders ? '模型流超时' : '模型请求超时', 'timeout', undefined, {
+      id: reachedHeaders ? 'providerStreamTimeout' : 'providerRequestTimeout',
     });
+  }
+}
+export class ProviderWholeBookDeadline extends ProviderDeadlineError {
+  constructor(
+    reachedHeaders: boolean,
+    readonly successfulSse: boolean,
+  ) {
+    super('total', reachedHeaders);
+  }
+}
+export class ProviderConnectionRetryDeadline extends ProviderDeadlineError {
+  constructor(reachedHeaders: boolean) {
+    super('total', reachedHeaders);
   }
 }
 
@@ -108,7 +238,6 @@ const maxIncompleteProseChars = 32;
 /** One host timer tracks the earlier of the current phase and the absolute deadline. */
 class StreamProgress {
   private readonly controller = new AbortController();
-  private readonly totalDeadline: number;
   private phase: DeadlinePhase = 'headers';
   private deadline = Infinity;
   private timer?: ReturnType<typeof setTimeout>;
@@ -125,12 +254,11 @@ class StreamProgress {
   constructor(
     private readonly policy: StreamDeadlines,
     private readonly started: number,
+    private readonly totalDeadline: number,
     countText = false,
   ) {
     if (countText) this.textChars = 0;
-    const now = performance.now();
-    this.totalDeadline = now + policy.totalMs;
-    this.schedule('headers', now + policy.headersMs);
+    this.schedule('headers', started + policy.headersMs);
   }
   get signal() {
     return this.controller.signal;
@@ -152,9 +280,9 @@ class StreamProgress {
   }
   private expire() {
     if (performance.now() >= this.deadline && !this.signal.aborted)
-      this.controller.abort(new ProviderDeadlineError(this.phase));
+      this.controller.abort(new ProviderDeadlineError(this.phase, this.headersMs !== undefined));
   }
-  private check() {
+  check() {
     this.expire();
     this.signal.throwIfAborted();
   }
@@ -830,12 +958,17 @@ export function createProvider(
     capabilities: savedCapabilities(profile),
     textHistoryInPrompt: profile.protocol === 'chat' && /^deepseek-v4-/i.test(profile.model),
     async turn(request) {
-      const spanId = request.spanId ?? randomUUID();
-      const report = diagnosticScope(safeReporter(request.diagnostic ?? noDiagnostic), {
-        spanId,
+      const originalSpanId = request.spanId ?? randomUUID();
+      const budget = request.dispatchBudget;
+      const profileReport = diagnosticScope(safeReporter(request.diagnostic ?? noDiagnostic), {
         profileRef: profile.id,
       });
-      const started = performance.now();
+      let spanId = originalSpanId;
+      let connectionAttempt = 1;
+      let report = diagnosticScope(profileReport, { spanId });
+      const connectionFields = () =>
+        budget ? { connectionOriginSpanId: originalSpanId, connectionAttempt } : {};
+      let started = performance.now();
       const compactReasoning =
         request.budgetPurpose === 'scope-verification' ||
         (request.chapterReadback && request.budgetPurpose === 'readback') ||
@@ -848,14 +981,63 @@ export function createProvider(
         compactReasoning || (adaptableChapterDraft && useLowChapterReasoning)
           ? compactConfiguration
           : configuration;
-      report('model.started', {
+      const startedFields = {
         protocol: profile.protocol,
         effort: requestSettings.used,
         messageCount: request.history.length,
         toolCount: request.tools.length,
-      });
+      };
+      report('model.started', { ...startedFields, ...connectionFields() });
       let httpStatus: number | undefined;
+      let successfulSse = false;
       let progress: StreamProgress | undefined;
+      let failureStage: 'before_dispatch' | 'before_headers' | 'http' | 'before_payload' | 'stream' =
+        'before_dispatch';
+      let failureReported = false;
+      const finishFailure = (cause: unknown) => {
+        const reason = classified(cause, request.signal);
+        const metrics = progress?.metrics;
+        if (
+          !useLowChapterReasoning &&
+          adaptableChapterDraft &&
+          cause instanceof ProviderOutputLimit &&
+          reason === 'output_limit' &&
+          metrics &&
+          metrics.reasoningDeltas > 0 &&
+          (metrics.textDeltas === 0 ||
+            (metrics.reasoningDeltas >= minReasoningDeltasWithProse &&
+              metrics.textChars !== undefined &&
+              metrics.textChars <= maxIncompleteProseChars))
+        ) {
+          useLowChapterReasoning = true;
+          cause.proseReasoningAdapted = true;
+        }
+        report('model.finished', {
+          ...connectionFields(),
+          outcome: reason === 'cancelled' || reason === 'timeout' ? reason : 'failed',
+          reason,
+          protocol: profile.protocol,
+          ...(cause instanceof ProviderOutputLimit &&
+            reason === 'output_limit' && {
+              providerStop: 'output_limit',
+            }),
+          ...(cause instanceof ProviderTerminalError && { stopSource: cause.stopSource }),
+          ...(cause instanceof ProviderDeadlineError &&
+            reason === 'timeout' && { timeoutPhase: cause.timeoutPhase }),
+          ...(cause instanceof ProviderConnectionError && {
+            connectionFailure: cause.connectionFailure,
+          }),
+          failureStage:
+            cause instanceof ProviderConnectionError && cause.connectionFailure === 'dispatch_callback'
+              ? 'dispatch_callback'
+              : failureStage,
+          elapsedMs: elapsed(started),
+          httpStatus,
+          ...(request.wholeBookTurn && { successfulSse }),
+          ...metrics,
+        });
+        failureReported = true;
+      };
       try {
         const { purpose, capabilities, maxTokens, inputTokens } = planModelBudget(
           provider,
@@ -866,23 +1048,19 @@ export function createProvider(
         request.signal.throwIfAborted();
         if (maxTokens < 1 || estimatedInput > inputTokens) throw contextOverflow();
         const turnTimeout =
-          deepSeekMessages &&
-          purpose === 'long-writing' &&
-          maxTokens > 8_192 &&
-          timeoutMs === defaultRequestTimeoutMs
-            ? 180_000
-            : timeoutMs;
-        const deadlines = request.chapterDraftStream
+          timeoutMs !== defaultRequestTimeoutMs
+            ? timeoutMs
+            : request.wholeBookTurn && purpose === 'long-writing'
+              ? wholeBookTurnTimeoutMs
+              : deepSeekMessages && purpose === 'long-writing' && maxTokens > 8_192
+                ? 180_000
+                : timeoutMs;
+        const defaults = request.chapterDraftStream
           ? defaultChapterDraftDeadlines
           : request.controlRecovery
             ? defaultControlDeadlines
             : undefined;
-        if (deadlines)
-          progress = new StreamProgress(explicitDeadlines ?? deadlines, started, timedChapterProse);
-        const signal = AbortSignal.any([
-          request.signal,
-          progress?.signal ?? AbortSignal.timeout(turnTimeout),
-        ]);
+        const deadlines = defaults && (explicitDeadlines ?? defaults);
         const url = endpoint + operation[profile.protocol];
         const hdr: Record<string, string> = {
           'content-type': 'application/json',
@@ -912,46 +1090,134 @@ export function createProvider(
             }),
           ...(request.tools.length ? { tools: toolDefinitions(request.tools, profile.protocol) } : {}),
         });
-        let response: Response;
-        try {
-          signal.throwIfAborted();
-          const pending = fetch(url, { method: 'POST', headers: hdr, redirect: 'error', body, signal });
-          report('model.budget_dispatched', {
-            purpose,
-            budgetBasis: request.budgetBasis,
-            capabilitySource: capabilities.source,
-            contextWindow: capabilities.contextWindow,
-            maxOutputTokens: capabilities.maxOutputTokens,
-            estimatedInput,
-            maxTokens,
-            ...((compactReasoning || progress) && { effort: requestSettings.used }),
+        if (budget && !budget.available)
+          throw new DiagnosticFailure('iteration_limit', '模型请求已达到当前轮的派发上限', {
+            feedback: { id: 'providerConnectionRetryExhausted' },
           });
-          request.onDispatch?.(spanId);
-          response = await pending;
-        } catch {
+        const budgetFields = {
+          purpose,
+          budgetBasis: request.budgetBasis,
+          capabilitySource: capabilities.source,
+          contextWindow: capabilities.contextWindow,
+          maxOutputTokens: capabilities.maxOutputTokens,
+          estimatedInput,
+          maxTokens,
+          ...((compactReasoning || deadlines) && { effort: requestSettings.used }),
+        };
+        const transportStarted = performance.now();
+        const totalMs = deadlines?.totalMs ?? turnTimeout;
+        const absoluteDeadline = transportStarted + totalMs;
+        const totalSignal = AbortSignal.timeout(totalMs);
+        const chainSignal = AbortSignal.any([request.signal, totalSignal]);
+        let lastConnectionFailure: ConnectionFailure | undefined;
+        const reportRetry = (recovery: string, reason: string, attempt = connectionAttempt) =>
+          report('model.connection_retry', {
+            ...connectionFields(),
+            connectionAttempt: attempt,
+            dispatchCount: budget?.count,
+            recovery,
+            reason,
+            connectionFailure: lastConnectionFailure,
+            elapsedMs: elapsed(transportStarted),
+          });
+        const assertTotal = (retrying = connectionAttempt > 1) => {
           request.signal.throwIfAborted();
-          progress?.signal.throwIfAborted();
-          throw new ProviderError(
-            signal.aborted ? '模型请求超时' : '连接模型失败（网络、证书或重定向）',
-            signal.aborted ? 'timeout' : 'network',
-            undefined,
-            { id: signal.aborted ? 'providerRequestTimeout' : 'providerConnectionFailed' },
-          );
+          if (!totalSignal.aborted && performance.now() < absoluteDeadline) return;
+          const reachedHeaders = httpStatus !== undefined;
+          if (retrying) throw new ProviderConnectionRetryDeadline(reachedHeaders);
+          if (deadlines) throw new ProviderDeadlineError('total', reachedHeaders);
+          if (request.wholeBookTurn) throw new ProviderWholeBookDeadline(reachedHeaders, successfulSse);
+          throw new ProviderError(reachedHeaders ? '模型流超时' : '模型请求超时', 'timeout', undefined, {
+            id: reachedHeaders ? 'providerStreamTimeout' : 'providerRequestTimeout',
+          });
+        };
+        const assertTime = () => {
+          assertTotal();
+          progress?.check();
+        };
+        let response: Response;
+        let signal: AbortSignal;
+        for (;;) {
+          progress =
+            deadlines &&
+            new StreamProgress(deadlines, performance.now(), absoluteDeadline, timedChapterProse);
+          signal = progress ? AbortSignal.any([chainSignal, progress.signal]) : chainSignal;
+          try {
+            assertTime();
+            response = await fetchModel(url, hdr, body, signal, assertTime, () => {
+              failureStage = 'before_headers';
+              budget?.recordDispatch();
+              report('model.budget_dispatched', {
+                ...budgetFields,
+                ...connectionFields(),
+                dispatchCount: budget?.count,
+                totalTimeoutMs: totalMs,
+              });
+              if (connectionAttempt > 1) reportRetry('dispatched', 'network');
+              request.onDispatch?.(spanId);
+            });
+            break;
+          } catch (cause) {
+            if (!(cause instanceof ProviderConnectionError) || !cause.retryable || !budget) throw cause;
+            lastConnectionFailure = cause.connectionFailure;
+            if (!budget.available) {
+              reportRetry('exhausted', 'network');
+              throw new ProviderConnectionError(cause.connectionFailure, true);
+            }
+            finishFailure(cause);
+            progress?.stop();
+            progress = undefined;
+            const next = connectionAttempt + 1;
+            reportRetry('scheduled', 'network', next);
+            try {
+              const delay = connectionBackoffs[connectionAttempt - 1] * (0.75 + Math.random() * 0.5);
+              assertTotal(true);
+              await wait(delay, undefined, { signal: chainSignal });
+              assertTotal(true);
+              await request.beforeConnectionRetry?.();
+              assertTotal(true);
+            } catch (blocked) {
+              let failure = blocked;
+              try {
+                assertTotal(true);
+              } catch (stop) {
+                failure = stop;
+              }
+              const reason = classified(failure, request.signal);
+              reportRetry(
+                reason === 'timeout' ? 'deadline' : reason === 'cancelled' ? 'cancelled' : 'blocked',
+                reason,
+                next,
+              );
+              throw failure;
+            }
+            connectionAttempt = next;
+            spanId = randomUUID();
+            report = diagnosticScope(profileReport, { spanId });
+            started = performance.now();
+            failureStage = 'before_dispatch';
+            failureReported = false;
+            report('model.started', { ...startedFields, ...connectionFields() });
+          }
+        }
+        if (response.status === 0) {
+          await response.body?.cancel().catch(() => {});
+          assertTime();
+          throw new ProviderConnectionError('unknown');
         }
         httpStatus = response.status;
-        if (progress) {
-          request.signal.throwIfAborted();
-          progress.headers();
-        }
+        failureStage = 'http';
         report('model.http', { httpStatus, elapsedMs: elapsed(started) });
+        if (redirectStatuses.has(httpStatus)) {
+          await response.body?.cancel().catch(() => {});
+          assertTime();
+          throw new ProviderConnectionError('redirect');
+        }
+        assertTime();
+        progress?.headers();
         if (!response.ok) {
           const failure = await failedResponse(response, officialZhipuChat);
-          request.signal.throwIfAborted();
-          progress?.signal.throwIfAborted();
-          if (signal.aborted)
-            throw new ProviderError('模型请求超时', 'timeout', undefined, {
-              id: 'providerRequestTimeout',
-            });
+          assertTime();
           throw failure;
         }
         if (
@@ -961,6 +1227,8 @@ export function createProvider(
           await response.body?.cancel().catch(() => {});
           throw error('接口没有返回 SSE 流，请核对协议', { id: 'providerStreamMissing' });
         }
+        successfulSse = true;
+        failureStage = 'before_payload';
         let pending = '';
         const display = (delta: string, final = false) => {
           if (!key) {
@@ -988,34 +1256,38 @@ export function createProvider(
               progress?.firstEvent();
               report('model.first_event', { elapsedMs: elapsed(started) });
             },
-            progress && ((payload) => progress?.observe(payloadProgress(profile.protocol, payload))),
+            (payload) => {
+              const advancement = payloadProgress(profile.protocol, payload);
+              if (advancement && (advancement.text || advancement.reasoning || advancement.args))
+                failureStage = 'stream';
+              progress?.observe(advancement);
+            },
           );
           const result = await (profile.protocol === 'chat'
             ? parseChat(events, display, request, report, chatReasoningField)
             : profile.protocol === 'responses'
               ? parseResponses(events, display, request, report)
               : parseMessages(events, display, request, report));
-          request.signal.throwIfAborted();
-          progress?.signal.throwIfAborted();
+          assertTime();
           display('', true);
           if (key && JSON.stringify(result).includes(key))
             throw error('模型返回了受保护的凭据信息，已拒绝写入', { id: 'providerCredentialExposed' });
           report('model.finished', {
+            ...connectionFields(),
             outcome: 'ok',
             protocol: profile.protocol,
             httpStatus,
             elapsedMs: elapsed(started),
             textLength: result.text.length,
             toolCount: result.calls.length,
+            ...(request.wholeBookTurn && { successfulSse }),
             ...progress?.metrics,
           });
           return result;
         } catch (cause) {
           request.signal.throwIfAborted();
           if (progress && cause instanceof ProviderTerminalError) throw cause;
-          progress?.signal.throwIfAborted();
-          if (signal.aborted)
-            throw new ProviderError('模型流超时', 'timeout', undefined, { id: 'providerStreamTimeout' });
+          assertTime();
           if (cause instanceof ProviderError || cause instanceof DiagnosticFailure) throw cause;
           if (cause instanceof ModelStreamReadError)
             throw error(
@@ -1030,38 +1302,7 @@ export function createProvider(
           );
         }
       } catch (cause) {
-        const reason = classified(cause, request.signal);
-        const metrics = progress?.metrics;
-        if (
-          !useLowChapterReasoning &&
-          adaptableChapterDraft &&
-          cause instanceof ProviderOutputLimit &&
-          reason === 'output_limit' &&
-          metrics &&
-          metrics.reasoningDeltas > 0 &&
-          (metrics.textDeltas === 0 ||
-            (metrics.reasoningDeltas >= minReasoningDeltasWithProse &&
-              metrics.textChars !== undefined &&
-              metrics.textChars <= maxIncompleteProseChars))
-        ) {
-          useLowChapterReasoning = true;
-          cause.proseReasoningAdapted = true;
-        }
-        report('model.finished', {
-          outcome: reason === 'cancelled' || reason === 'timeout' ? reason : 'failed',
-          reason,
-          protocol: profile.protocol,
-          ...(cause instanceof ProviderOutputLimit &&
-            reason === 'output_limit' && {
-              providerStop: 'output_limit',
-            }),
-          ...(cause instanceof ProviderTerminalError && { stopSource: cause.stopSource }),
-          ...(cause instanceof ProviderDeadlineError &&
-            reason === 'timeout' && { timeoutPhase: cause.timeoutPhase }),
-          elapsedMs: elapsed(started),
-          httpStatus,
-          ...metrics,
-        });
+        if (!failureReported) finishFailure(cause);
         throw cause;
       } finally {
         progress?.stop();

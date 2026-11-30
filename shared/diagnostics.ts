@@ -24,6 +24,7 @@ export const diagnosticMethods = [
   'session.stop',
   'session.delete',
   'profiles.save',
+  'profiles.delete',
   'profiles.check',
   'completion.suggest',
   'picker.directory',

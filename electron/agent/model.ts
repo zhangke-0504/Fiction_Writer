@@ -29,6 +29,21 @@ export type BudgetPurpose =
   | 'compaction'
   | 'readback'
   | 'inline-completion';
+
+/** Shared by the requests for one main-agent round or one pending prose unit. */
+export class ModelDispatchBudget {
+  private dispatched = 0;
+  get count() {
+    return this.dispatched;
+  }
+  get available() {
+    return this.dispatched < 6;
+  }
+  recordDispatch() {
+    this.dispatched++;
+  }
+}
+
 export interface ModelRequest {
   system: string;
   history: Turn[];
@@ -38,6 +53,8 @@ export interface ModelRequest {
   outputTarget?: number;
   /** Use bounded response and stream deadlines for a compact main-Agent recovery request. */
   controlRecovery?: boolean;
+  /** A regular main-Agent turn using the whole-book guide budget, not a direct writing subrequest. */
+  wholeBookTurn?: boolean;
   /** Use the extended, phased stream deadlines for a long-form chapter draft. */
   chapterDraftStream?: boolean;
   /** Prefer supported low reasoning when selecting chapter evidence for a draft. */
@@ -51,7 +68,11 @@ export interface ModelRequest {
   onText: (text: string) => void;
   diagnostic?: ReportDiagnostic;
   spanId?: string;
-  /** Once the request body has been handed to fetch, not a remote acknowledgement. */
+  /** Enables connection retries within the caller's shared dispatch allowance. */
+  dispatchBudget?: ModelDispatchBudget;
+  /** Runs after backoff and before each connection replay. */
+  beforeConnectionRetry?: () => void | Promise<void>;
+  /** Runs at each fetch handoff with its actual span, without a remote acknowledgement. */
   onDispatch?: (spanId: string) => void;
 }
 export interface ModelProvider {

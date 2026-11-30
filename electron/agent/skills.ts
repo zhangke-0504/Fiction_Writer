@@ -174,12 +174,15 @@ export class SkillCatalog {
             !!skill.instructions.trim()
           );
         },
-        onResultSent(result, report) {
+        onResultDispatched(result, report) {
           const skill = result.value as { name?: unknown; instructions?: unknown } | undefined;
-          if (result.ok && isSkillName(skill?.name) && typeof skill.instructions === 'string') {
+          if (result.ok && isSkillName(skill?.name) && typeof skill.instructions === 'string')
             applySkill(report, skill.name, skill.instructions, 'agent');
+        },
+        onResultSent(result) {
+          const skill = result.value as { name?: unknown; instructions?: unknown } | undefined;
+          if (result.ok && isSkillName(skill?.name) && typeof skill.instructions === 'string')
             onApply?.(skill.name);
-          }
         },
       },
     ];
