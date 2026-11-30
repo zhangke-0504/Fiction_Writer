@@ -353,6 +353,12 @@ async function invoke(method: string, args: unknown, requestId?: string) {
       });
     return;
   }
+  if (method === 'profiles.delete') {
+    const id = (args as { id?: unknown } | undefined)?.id;
+    if (typeof id !== 'string' || !id)
+      throw new DiagnosticFailure('invalid_request', '无效请求', { feedback: { id: 'requestInvalid' } });
+    return request(method, { id }, requestId);
+  }
   if (method === 'profiles.save' || method === 'profiles.check') {
     const check = args as { id?: string; draft?: unknown } | undefined;
     if (method === 'profiles.check' && check?.draft === undefined)

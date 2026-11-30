@@ -117,6 +117,7 @@ type TextFeedbackId =
   | 'profileAddressInvalid'
   | 'profileAddressBase'
   | 'profileFileUnreadable'
+  | 'profileDeleteFailed'
   | 'profileSelectSaved'
   | 'profileRequired'
   | 'profileFieldsInvalid'

@@ -34,7 +34,7 @@
 
 #### Scenario: Test the current model configuration before saving
 
-- **WHEN** 用户编辑现有配置或填写新配置，并在保存前点击「测试连接与工具」
+- **WHEN** 用户编辑现有配置或填写新配置，并在保存前点击「测试连接」
 - **THEN** 应用测试表单当前的地址、模型、协议和适用密钥，不保存配置。已保存的 Key 只用于同源地址，换源时可使用本次显式录入的 Key。表单后续修改会清除旧结果
 
 #### Scenario: Reuse one saved profile across novels
@@ -66,6 +66,22 @@
 
 - **WHEN** Gemini 的 OpenAI 兼容接口在流式工具调用中返回接续所需的签名
 - **THEN** Writer 在同一轮运行的后续请求中为对应工具调用原样回传签名；签名仅保留在该运行的协议状态中
+
+### Requirement: Hard-delete one saved model profile
+
+应用 SHALL 按配置 ID 从本地持久化存储移除目标配置及其保存的加密 API Key，不保留软删除记录或撤销入口。删除 SHALL 保留其余配置及顺序；MUST NOT 请求供应商、移除会话或改写其历史。只有持久化成功后 SHALL 报告成功并更新配置列表。持久化失败时配置与其凭据 SHALL 仍可使用。
+
+已启动的 Harness Run SHALL 继续使用启动时解析的配置。删除成功后的新请求 MUST NOT 解析或使用已删 ID。AI 侧栏 SHALL 继续按已有的会话模型回退规则展示可用配置，自动续写 SHALL 继续按小说最近会话的规则决定是否可用，不因删除自行换用全局默认模型。
+
+#### Scenario: Remove only the requested profile and its credential
+
+- **WHEN** 用户删除同一供应商的两条已保存配置中的一条，然后重启应用
+- **THEN** 按各自 ID 区分配置；本地存储中不再有目标记录及其加密 Key，另一条仍可使用，已删除 ID 不能再用于发起请求
+
+#### Scenario: Delete a profile used by a session or active run
+
+- **WHEN** 用户删除被已有会话记住、且已启动的 Run 正在使用的配置
+- **THEN** 会话历史保留，在途 Run 不因删除而停止；AI 侧栏后续不再列出该配置，并依现有规则选择可用项或显示无模型；自动续写不为已删配置发起请求，也不自动改用全局默认项
 
 ### Requirement: Global panel, directory-bound sessions and run options
 
@@ -512,7 +528,7 @@ Harness SHALL 为实际模型请求估算输入预算，对旧文本和完整的
 
 #### Scenario: Save provider-declared limits without a second action
 
-- **WHEN** 已选 DeepSeek 且地址与协议匹配，用户手填模型 ID 并点「保存配置」，官方查询返回多条模型中的匹配条目及有效额度
+- **WHEN** 已选 DeepSeek 且地址与协议匹配，用户手填模型 ID 并点「保存」，官方查询返回多条模型中的匹配条目及有效额度
 - **THEN** 配置保存该模型的上下文窗口、最大输出及供应商来源并在设置页显示，不使用列表第一项替代、不生成正文、不额外要求测试连接
 
 #### Scenario: Resolve documented limits locally for official Zhipu Chat profiles

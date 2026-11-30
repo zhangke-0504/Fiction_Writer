@@ -157,16 +157,30 @@ function App({
       api.diagnostic('ui.section', { section: 'harness', workspaceRef: editorBook });
   }, [open, editorBook]);
   const preview = view.sessions.find((s) => s.run?.preview?.bookId === bookId)?.run?.preview;
-  const loadProfiles = () => {
-    void api.request<ModelProfile[]>('profiles.list').then(setProfiles, () => {});
-  };
+  const profileLoad = useRef(0);
+  const loadProfiles = useCallback(() => {
+    const load = ++profileLoad.current;
+    void api.request<ModelProfile[]>('profiles.list').then(
+      (items) => {
+        if (load === profileLoad.current) setProfiles(items);
+      },
+      () => {},
+    );
+  }, []);
+  async function removeProfile(id: string) {
+    const remaining = await api.request<ModelProfile[]>('profiles.delete', { id });
+    setProfiles(remaining);
+    // Reconcile newer changes if a notification arrived while this request was in flight.
+    loadProfiles();
+    return remaining;
+  }
   useEffect(() => {
     loadProfiles();
     return api.subscribe((e) => {
       if (e.type === 'backend-reset') setProfiles(undefined);
       if (e.type === 'profiles-change' || e.type === 'backend-reset') loadProfiles();
     });
-  }, []);
+  }, [loadProfiles]);
   const back = () => {
     setCompletionVisit(undefined);
     setOpen(false);
@@ -242,6 +256,7 @@ function App({
               setCategory={setSettings}
               profiles={profiles}
               refresh={loadProfiles}
+              removeProfile={removeProfile}
               display={display}
               setDisplay={setDisplay}
               completion={completion}

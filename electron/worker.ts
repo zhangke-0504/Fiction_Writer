@@ -466,6 +466,11 @@ async function handle(
       journal.emit({ type: 'profiles-change' });
       return profile;
     }
+    case 'profiles.delete':
+      await ensureProfiles();
+      await profiles.remove(args.id);
+      journal.emit({ type: 'profiles-change' });
+      return profiles.list();
     case 'profiles.check': {
       await ensureProfiles();
       const { profile, key } = await (args.draft

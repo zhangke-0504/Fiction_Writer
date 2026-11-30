@@ -463,8 +463,8 @@ test('Harness keeps its scroll regions and composer accessible in a short window
     await button(page, '新建配置').click();
     await page.getByRole('button', { name: /自定义配置/ }).click();
     await page.getByText('高级选项', { exact: true }).click();
-    await button(page, '保存配置').scrollIntoViewIfNeeded();
-    await expect(button(page, '保存配置')).toBeInViewport({ ratio: 1 });
+    await button(page, '保存').scrollIntoViewIfNeeded();
+    await expect(button(page, '保存')).toBeInViewport({ ratio: 1 });
     await expectRootFixed(page);
   } finally {
     await app?.close();

@@ -470,7 +470,8 @@ textarea {
   padding: 6px 8px;
 }
 .nav-item.selected,
-.chapter-row.selected {
+.chapter-row.selected,
+.settings-profile-row.selected {
   background: var(--selected);
   color: var(--ink);
   font-weight: 650;
@@ -1328,8 +1329,20 @@ dialog::backdrop {
 .settings-nav > .eyebrow {
   margin: 2px 7px 10px;
 }
-.settings-nav .nav-item {
+.settings-profile-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
   margin-bottom: 5px;
+}
+.settings-profile-row.selected .nav-item {
+  color: inherit;
+  font-weight: inherit;
+}
+.settings-profile-row .icon-button {
+  margin-right: 4px;
+  color: var(--muted);
+  background: transparent;
 }
 .settings-nav .nav-item > span:last-child {
   min-width: 0;

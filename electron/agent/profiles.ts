@@ -147,8 +147,26 @@ export class ProfileStore {
     const key = cipher === undefined ? undefined : await this.decrypt(cipher, requestId);
     return { profile, key };
   }
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const next = this.chain.then(operation);
+    this.chain = next.then(
+      () => {},
+      () => {},
+    );
+    return next;
+  }
+  private async persist(records: Stored[]) {
+    const temp = this.path + '.' + randomUUID() + '.tmp';
+    try {
+      await writeFile(temp, JSON.stringify(records, null, 2), { encoding: 'utf8', flag: 'wx' });
+      await rename(temp, this.path);
+    } finally {
+      await unlink(temp).catch(() => undefined);
+    }
+    this.stored = records;
+  }
   save(input: Settings, requestId?: string): Promise<ModelProfile> {
-    const next = this.chain.then(async () => {
+    return this.enqueue(async () => {
       const { prior, profile, cipher } = this.prepare(input);
       if (cipher && canDiscover(profile)) {
         if (!input.cipher && prior) assertCredentialOrigin(prior.baseUrl, profile.baseUrl);
@@ -157,21 +175,27 @@ export class ProfileStore {
       } else {
         profile.capabilities = fallbackCapabilities(profile);
       }
-      const records = [...this.stored.filter((row) => row.id !== profile.id), { ...profile, cipher }];
-      const temp = this.path + '.' + randomUUID() + '.tmp';
-      try {
-        await writeFile(temp, JSON.stringify(records, null, 2), { encoding: 'utf8', flag: 'wx' });
-        await rename(temp, this.path);
-      } finally {
-        await unlink(temp).catch(() => undefined);
-      }
-      this.stored = records;
+      await this.persist([
+        ...this.stored.filter((row) => row.id !== profile.id),
+        { ...profile, cipher },
+      ]);
       return profile;
     });
-    this.chain = next.then(
-      () => {},
-      () => {},
-    );
-    return next;
+  }
+  remove(id: string): Promise<void> {
+    return this.enqueue(async () => {
+      const records = this.stored.filter((profile) => profile.id !== id);
+      if (records.length === this.stored.length)
+        throw new FeedbackError('模型配置已不存在', { id: 'profileMissing' });
+      try {
+        await this.persist(records);
+      } catch (cause) {
+        throw new FeedbackError(
+          '无法删除模型配置，请检查数据目录后重试。',
+          { id: 'profileDeleteFailed' },
+          { cause },
+        );
+      }
+    });
   }
 }
