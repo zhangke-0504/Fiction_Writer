@@ -18,6 +18,8 @@ export type NarrowStopReason =
   | 'retryFailed'
   | 'invalidArgumentsLimit'
   | 'invalidStep'
+  | 'scopeReadBeforeRegistration'
+  | 'scopeRegistrationRefused'
   | 'noProgress';
 
 export type GoalAssetKind = 'outline' | 'subjectDescription' | 'cluePlacement';

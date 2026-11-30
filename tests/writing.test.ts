@@ -97,6 +97,62 @@ async function fixture(t: import('node:test').TestContext) {
   return { workspace, root, id, runs, session, skills, catalog };
 }
 
+test('saved whole-book resume candidates reflect current progress and competing local work', async (t) => {
+  const { workspace, id, runs, session, catalog } = await fixture(t);
+  const provider = new ScriptedProvider([]);
+  const novel = new NovelTools(workspace, id, provider, catalog);
+  const finished = await workspace.readAll(id);
+  const task = {
+    chapterIds: ['one', 'two'],
+    originalLine: 0,
+    knownCatalog: ['one', 'two'],
+    pendingReferences: [],
+  };
+  const interrupted = {
+    ...finished,
+    documents: finished.documents.map((doc) =>
+      doc.type === 'chapter' && doc.id === 'two' ? { ...doc, body: '' } : doc,
+    ),
+  };
+  const tested = Promise.withResolvers<void>();
+  runs.start(session.id, '继续', async (ctx) => {
+    try {
+      assert.equal(novel.savedResumeCandidate(ctx, interrupted, false), undefined);
+      const resumed = { ...ctx, continuation: { task, originalDirection: '写完原来的两章' } };
+      assert.equal(novel.savedResumeCandidate(resumed, finished, false), undefined);
+      assert.deepEqual(novel.savedResumeCandidate(resumed, interrupted, false), {
+        item: { operation: 'novel.resume', id, purpose: '承接已保存整书目标的未完成工作' },
+        total: 2,
+        registered: 2,
+        done: 1,
+        competingLocalWork: false,
+      });
+      assert.equal(novel.savedResumeCandidate(resumed, interrupted, true)?.competingLocalWork, true);
+      assert.equal(
+        novel.savedResumeCandidate(
+          { ...resumed, session: { ...session, bookId: 'other' } },
+          interrupted,
+          false,
+        ),
+        undefined,
+      );
+      assert.equal(
+        novel.savedResumeCandidate(
+          resumed,
+          { ...interrupted, diagnostics: ['fixture conflict'] },
+          false,
+        ),
+        undefined,
+      );
+      tested.resolve();
+    } catch (error) {
+      tested.reject(error);
+    }
+  });
+  await tested.promise;
+  await runs.wait(session.id);
+});
+
 test('reference index uses canonical IDs, paginates and does not authorize a write', async (t) => {
   const { workspace, id, runs, session, skills, catalog } = await fixture(t);
   const outline = await workspace.readDocument(id, { type: 'outline', id: 'outline' });

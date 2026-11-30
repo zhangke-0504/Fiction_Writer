@@ -39,6 +39,8 @@ const narrowStopZh: Record<NarrowStopReason, string> = {
   invalidArgumentsLimit: '重取坏 JSON 后达到输出上限，本轮已使用额外尝试，未执行本轮工具',
   invalidStep: '续接响应没有给出一个合法且必要的小动作，未执行本轮工具',
   noProgress: '逐项续接没有取得新的可核对结果',
+  scopeReadBeforeRegistration: '尚未完成续跑范围登记：续接返回了本次未声明的读取调用，未执行工具',
+  scopeRegistrationRefused: '范围登记未通过，本轮没有取得新的写入范围',
 };
 const narrowStopEn: Record<NarrowStopReason, string> = {
   noSafeStep: 'The next action could not be selected safely, so automatic continuation stopped',
@@ -53,6 +55,9 @@ const narrowStopEn: Record<NarrowStopReason, string> = {
   invalidStep:
     'The continuation did not provide a valid, necessary small action. This round’s tools did not run',
   noProgress: 'Single-step continuation produced no new results that could be verified',
+  scopeReadBeforeRegistration:
+    'The resume scope was not registered: the model returned a read call that was not offered, so no tool ran',
+  scopeRegistrationRefused: 'Scope registration did not pass, so no new writing scope was granted',
 };
 
 const goalAssetsZh: Record<GoalAssetKind, string> = {

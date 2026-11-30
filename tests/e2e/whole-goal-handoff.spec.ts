@@ -21,6 +21,7 @@ const rpc = <T>(page: Page, method: string, args?: unknown) =>
 
 type Wire = {
   max_tokens: number;
+  system?: string;
   tools?: { name: string }[];
   messages: { content: { type: string; text?: string; content?: string; tool_use_id?: string }[] }[];
 };
@@ -89,11 +90,30 @@ for (const mode of ['missing-goal', 'resume-record', 'rebuild-goal', 'single'] a
         if (last?.type !== 'tool_result') {
           if (last?.text === inspect)
             return use('tool_search', 'find-read', { query: 'book_get_context' });
+          if (resumed && mode === 'resume-record' && ['继续', '接着完成吧'].includes(last?.text ?? '')) {
+            expect(wire.system).toContain('本会话保存的整书续跑候选');
+            expect(wire.system).toContain(request);
+            expect(wire.system).toContain(
+              JSON.stringify({
+                operation: 'novel.resume',
+                id: bookId,
+                purpose: '承接已保存整书目标的未完成工作',
+              }),
+            );
+            return use('book_resume_saved_goal', 'scoped-first', {});
+          }
           if (!resumed && mode === 'rebuild-goal') return reply(continuity);
           return use('tool_search', 'find', { query: 'book_get_context book_generate_chapter' });
         }
         const result = JSON.parse(last.content!);
         switch (last.tool_use_id) {
+          case 'scoped-first':
+            expect(result.ok).toBe(true);
+            return use('tool_search', 'find-after-resume', {
+              query: 'book_get_context book_generate_chapter skill_load',
+            });
+          case 'find-after-resume':
+            return use('skill_load', 'load', { name: 'generate-novel' });
           case 'find-read':
             return use('book_get_context', 'read-only', { index: 'chapters' });
           case 'read-only':
@@ -215,6 +235,7 @@ for (const mode of ['missing-goal', 'resume-record', 'rebuild-goal', 'single'] a
       });
       expect(seeded.error).toBeUndefined();
       const old = await Promise.all(ids.slice(0, 2).map((id) => read(ref(id))));
+      const savedOutline = await read({ type: 'outline', id: 'outline' });
       await app.close();
       const profilePath = join(root, 'state', 'profiles.json');
       const profiles = JSON.parse(await readFile(profilePath, 'utf8'));
@@ -299,6 +320,32 @@ for (const mode of ['missing-goal', 'resume-record', 'rebuild-goal', 'single'] a
         );
         expect(goals).toHaveLength(1);
         expect(goals[0].logSeq).toBeLessThan(writes[0].logSeq);
+        if (mode === 'resume-record') {
+          const stage = events.find(
+            ({ event, fields }) =>
+              event === 'writing.task_scope_result' && fields.decision === 'registered',
+          );
+          const guide = events.find(
+            ({ event, fields }) => event === 'skill.applied' && fields.skill === 'generate-novel',
+          );
+          const budget = events.find(
+            ({ event, fields }) =>
+              event === 'model.budget_dispatched' &&
+              fields.lane === 'agent' &&
+              fields.purpose === 'long-writing',
+          );
+          expect(stage?.fields.turn).toBe(1);
+          expect(stage!.logSeq).toBeLessThan(guide!.logSeq);
+          expect(guide!.logSeq).toBeLessThan(goals[0].logSeq);
+          expect(budget?.fields.totalTimeoutMs).toBe(600_000);
+          expect(guide?.fields.spanId).toBe(budget?.fields.spanId);
+          expect((await read({ type: 'outline', id: 'outline' })).revision).toBe(savedOutline.revision);
+          expect(
+            events
+              .filter(({ event }) => event === 'workspace.document.committed')
+              .map(({ fields }) => fields.docType),
+          ).toEqual(['chapter']);
+        }
       }
     } finally {
       await app?.close().catch(() => {});
