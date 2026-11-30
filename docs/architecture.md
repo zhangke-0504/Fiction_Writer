@@ -1,0 +1,120 @@
+# Fiction Writer 技术导览
+
+写小说不用先读这篇。Fiction Writer 的 AI 写作助手叫 Harness。如果你想知道它怎样读稿、什么时候真的改了文件，或者想亲手做一个写作工具或指南，可以从这里开始。
+
+先记住一个区别：**Tool（工具）是程序能做的动作，Skill（技能）是写给模型看的做事指南。** 比如，「在稿件里找出所有提到铜钥匙的段落」靠工具；「先核对钥匙在哪章出现，再判断读者此时知道多少，没把握就只提疑问」适合写成 Skill。加载指南不会自动读稿、改稿，也不会给模型增加原本没有的工具。
+
+## 桌面应用怎样工作
+
+Fiction Writer 的编辑器可以离线使用，不需要配置模型。手动编辑和 AI 写作从不同的地方开始，但保存作品时都经过同一个工作区服务。
+
+```text
+桌面窗口（React 界面，CodeMirror 编辑器）
+  │ 通过桌面桥接发消息（IPC：进程间通信）
+  ▼
+Electron 主进程（管理窗口、转发请求）
+  │
+  ▼
+后台进程
+  ├─ 工作区服务：读写本地 Markdown，通知界面更新
+  └─ Harness：请求模型、执行工具，写稿时交给工作区服务
+```
+
+例如，手动按 `Ctrl+S` 时，界面把当前稿件交给后台保存，不经过模型。用 Harness 时，后台通过 Pi SDK 运行对话循环，由 Fiction Writer 接入模型、决定当前会话能用哪些工具，并执行模型提出的调用。**「稿件保存在本地」不等于「联网 AI 不会收到稿件」**：使用远程模型时，当前请求需要的提示词、稿件片段或工具结果可能会发给你配置的模型服务。
+
+一场持续的对话叫**会话**（Session）；发送一条请求后，后台开展的一次工作叫**运行**（Run），其中模型和工具可以往返多轮。关掉 Harness 面板不等于停止运行；退出整个应用后，未完成的运行会标为中断，不会在下次启动时自动重做未确认完成的操作。
+
+作品在 `data/library/`，会话在 `data/state/sessions/`，诊断日志在 `data/state/logs/`。源码启动时，`data/` 在项目根目录；Windows 安装版的 `data/` 在 EXE 旁。模型配置和界面偏好另存在 Electron 的用户数据目录。详见[本地数据规格](../openspec/specs/local-workspace-data/spec.md)。
+
+## 跟着一次写章请求走
+
+假设你在小说工作区打开 Harness，说：「按大纲给已有的空白第一章写正文。」一次顺利的运行大致是这样：
+
+1. **找对章、读对资料。** 会话已经绑定这部作品。模型可以用 `tool_search` 找到 `book_get_context`，确认第一章的标识，再读需要的大纲或设定。工具搜索只给出候选，找到的工具会在下一次模型请求中变得可用，并没有在搜索时执行。
+2. **确定这次要改什么。** 主模型用 `book_task_scope` 登记「给这一章起草正文」的范围，再调用 `book_generate_chapter`。写章工具会把内置的 `write-chapter` 指南和相关作品资料交给写正文的模型请求。这不是一键改全书：只讨论方案的请求也不需要走正文写入路径。
+3. **把预览和保存分开。** 生成中的文字可以先出现在编辑器里，但那只是预览。工作区成功保存才算写进稿件，随后会通知界面更新。工具被调用过、对话说「写好了」，都不能代替实际保存结果。
+
+同理，书级记忆也不把聊天、草稿预览变成剧情事实。它可以找回有出处的旧情节，以及作者明确要求记住的约定；**计划中的伏笔不等于已经发生的情节**，已保存的作品才是核对故事事实的依据。详见[书级记忆规格](../openspec/specs/book-scoped-memory/spec.md)。
+
+## Harness 现在有什么工具
+
+下面的工具 ID 主要是给模型调用、给人查代码用的，不是需要作者手打的命令。普通作者直接说想做什么即可。**小说会话和普通目录会话的工具不同**：小说会话的稿件写入走专用工具，不提供通用文件改写和命令执行工具。
+
+| 想做什么                           | 工具 ID                                                                                                             | 使用范围和效果                                                                                                                                                                        |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 找工具或指南                       | `tool_search`；`skill_search`、`skill_load`                                                                         | 两类会话都能找自己的工具；只有小说会话能查找和加载内置写作 Skill。见[工具发现](../electron/agent/tool-discovery.ts)、[Skill 目录实现](../electron/agent/skills.ts)。                  |
+| 列出、搜索、读取文件               | `list_files`、`search_text`、`read_file`                                                                            | 两类会话都有绑定目录内的只读操作。见[文件工具](../electron/agent/files.ts)。                                                                                                          |
+| 修改普通目录里的文件或运行命令     | `write_file`、`edit_file`、`delete_file`、`run_command`                                                             | 只在普通目录会话提供，会真的改文件或运行命令。见[文件工具](../electron/agent/files.ts)。                                                                                              |
+| 查作品资料、找原文                 | `book_get_context`、`book_search_text`                                                                              | 小说会话。按作品读取大纲、资料和正文；`book_get_context` 也用于整书任务的目标管理。见[作品工具](../electron/agent/novel-tools.ts)、[作品读取](../electron/agent/book-read-tools.ts)。 |
+| 拟方案、登记范围、改大纲和章节目录 | `book_propose_edits`、`book_task_scope`、`book_apply_changes`                                                       | 小说会话。拟方案或登记范围都不改稿；`book_apply_changes` 提交大纲或章节目录，不写正文。见[写作范围](../electron/agent/task-scope.ts)、[作品工具](../electron/agent/novel-tools.ts)。  |
+| 写正文或整理人物、伏笔等资料       | `book_generate_chapter`、`book_patch_chapter`、`book_clean_insert_echo`；`book_generate_assets`、`book_patch_asset` | 小说会话。分别处理生成、局部修改和特定插入清理，按工具各自的条件写入。见[作品工具](../electron/agent/novel-tools.ts)。                                                                |
+| 续接整书、回读暂存产物             | `book_resume_saved_goal`、`book_read_writing_artifact`                                                              | 小说会话。前者只在符合条件的续接场景提供；后者凭会话里的产物引用分页回读，不是打开正式稿件。见[循环](../electron/agent/loop.ts)、[暂存产物](../electron/agent/writing-artifacts.ts)。 |
+| 查前情、记住或忘记约定             | `book_memory_recall`、`book_memory_remember`、`book_memory_forget`                                                  | 小说会话。查询前情，或修改这部作品的长期约定，不改正文。见[书级记忆实现](../electron/agent/book-memory.ts)。                                                                          |
+| 查公开网页                         | `web_search`、`web_fetch`                                                                                           | 两类会话的主助手都能使用，需要联网，不改稿。见[网页工具](../electron/agent/web-research.ts)。                                                                                         |
+| 把调查交给只读子任务               | `start_task`、`wait_tasks`；子任务用 `task_report`                                                                  | 两类会话都可委派只读调查；子任务可以交报告，不能代替主助手写稿。见[委派工具](../electron/agent/task-tools.ts)。                                                                       |
+
+表里列的是正常会话能遇到的工具，不是模型每轮都会收到的清单，也不是对外的 MCP 或插件接口。写章等内部模型请求还可以用自己的专用工具，例如补读旧章原文的 [`book_read_chapter`](../electron/agent/chapter-readback.ts)。
+
+## 三个内置 Skill
+
+| Skill                                                       | 什么时候用                                                                                               |
+| ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| [`write-chapter`](../skills/write-chapter/SKILL.md)         | 起草、续写或重写指定章节，也能指导插入新段落。关注叙述视角、与前后文的衔接，以及伏笔在本章可以透露多少。 |
+| [`story-consistency`](../skills/story-consistency/SKILL.md) | 核对人物、场景、伏笔和大纲的关系。比如改了一次登场安排，再检查相关资料是否还对得上。                     |
+| [`generate-novel`](../skills/generate-novel/SKILL.md)       | 从头写或补完一整部小说，沿用已有稿件，按实际保存的章节继续推进。不用于只写点名的一章或只讨论方案。       |
+
+`skill_search` 找的是名称和简介，`skill_load` 才把指南正文交给模型。应用内置的指南在 [`skills/`](../skills/)；`.codex/skills/` 是开发这个仓库时用的，Harness 不读取它。
+
+## 想自己做一个？
+
+目前没有从设置里安装自定义 Tool 或 Skill 的入口。下面是**从源码试改**的两条路。先拿一部测试小说练手，不用自己的正式稿件。
+
+### 改写作方法：从 Skill 开始
+
+如果只是想调整写章指导，可以直接改已有的 [`write-chapter/SKILL.md`](../skills/write-chapter/SKILL.md)，不用另起名字。如果想做一份需要时才调出来的指南，比如专门检查小说有没有突然换视角，就新建一个 Skill。先不用造新工具，写一份指南，让模型用已有的阅读能力检查即可。在 `skills/pov-check/SKILL.md` 写：
+
+```markdown
+---
+name: pov-check
+description: 检查章节叙述视角是否跳转，只列疑点，不改稿。
+---
+
+1. 只查作者点名的章节。先用 `book_get_context` 读相关原文；需要定位关键词时用 `book_search_text`。
+2. 找出叙述突然进入另一个人物内心，或人物知道了此时不该知道的信息的地方。
+3. 每个疑点列一小段原文和理由；证据不足就标「待核对」。不调用写入工具。
+```
+
+文件顶部两条是目录信息：`name` 要和文件夹同名，`description` 说明何时用它。把 `pov-check` 加到 [`electron/agent/skills.ts`](../electron/agent/skills.ts) 的 `names` 名单，再在 `aliases` 给它加上「视角检查」「串视角」等好搜的词。**只放一个文件夹不会自动注册。** 参考 [`skills.test.ts`](../tests/skills.test.ts) 验证找得到、也能按名称加载。用 `npm run dev` 重新从源码启动后，可以问：「请用 pov-check 检查第二章，只列疑点，不改稿。」新增的 Skill 不会自动插进每次写章请求。
+
+### 增加一个程序动作：写 Tool
+
+例如想准确数一小段文字里「灯」出现了几次。这种结果适合交给程序，不用让模型猜。从一个只处理传入文本、不碰文件的工具开始。下面是 `electron/agent/count-phrase.ts` 的示例：
+
+```ts
+import { object, str, type LocalTool } from './local-tool.js';
+
+export const countPhraseTool: LocalTool = {
+  name: 'count_phrase',
+  description: '统计传入文本里某个词语的出现次数，不读取稿件。',
+  discovery: { purpose: '统计词语出现次数', aliases: ['数词频', '数某个词'] },
+  schema: object({
+    text: str('照原样提供的一小段文字', 4000),
+    phrase: str('要统计的词语', 80),
+  }),
+  async execute({ text, phrase }) {
+    return { count: text.split(phrase).length - 1 };
+  },
+};
+```
+
+- **它是什么？** `name` 是工具 ID，`description` 告诉模型什么时候用，`discovery` 让它能按常用说法搜到。`schema` 是填参说明：要给哪段原文（`text`），要数哪个词（`phrase`）。`execute` 才是实际做事的代码。这个例子只统计传入的那一段，按原样匹配，不计重叠；它不代表整章词频。
+- **在哪里接上？** 在 [`electron/worker.ts`](../electron/worker.ts) 引入 `./agent/count-phrase.js`，在小说专用工具清单组装完之后、加入网页工具之前加 `tools.push(countPhraseTool)`，小说和普通目录会话的主助手就都能找到它。把 ID 加到 [`tool-discovery.ts`](../electron/agent/tool-discovery.ts) 的 `readTools`，让搜索结果把它标成只读；这个标签不会自动把工具交给子任务。
+- **怎么知道它真的跑了？** 先用 [`tool-discovery.test.ts`](../tests/tool-discovery.test.ts) 的方式测试能搜到它、搜索并不执行，再用「请用 `count_phrase` 数『灯灭了，另一盏灯亮了』里的『灯』」试一下。工具应返回 `{ count: 2 }`，可以在本地测试里直接验证。试用时展开 Harness 的「工具活动」，确认 `count_phrase` 已完成，不只看模型最后一句回答。
+
+## 想继续看源码
+
+- 界面怎样把读写请求交给后台：[桌面桥接](../src/bridge.ts) → [主进程](../electron/main.ts) → [后台入口](../electron/worker.ts) → [工作区服务](../electron/workspace.ts)。
+- 模型怎样调用工具和收到结果：[Harness 循环](../electron/agent/loop.ts) · [模型连接](../electron/agent/provider.ts) · [Harness 规格](../openspec/specs/background-agent-harness/spec.md)。
+- 正文怎样从预览变成正式稿件：[章节生成](../electron/agent/draft.ts) · [小说写作流程规格](../openspec/specs/novel-writing-workflows/spec.md) · [桌面写作回归测试](../tests/e2e/local-whole-goals.spec.ts)。
+
+[中文 README](../README.zh-CN.md) 有启动步骤，[AGENTS.md](../AGENTS.md) 有贡献规则和诊断方法。
