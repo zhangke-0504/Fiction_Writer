@@ -2,28 +2,33 @@
 
 ## Purpose
 
-规范 Fiction Writer 的本地书库和会话存储路径、项目数据的 Git 忽略规则，以及 Windows 旧书库和会话的迁移。
+规范 Fiction Writer 的本地书库、会话、诊断日志和模型配置的存储路径及项目数据的 Git 忽略规则，并明确书库、会话和模型配置在 Windows 上的显式迁移边界。
 
 ## Requirements
 
 ### Requirement: Library and session storage under the application root
 
-桌面应用 SHALL 使用应用根目录下的 `data/library/`、`data/state/sessions/` 和 `data/state/logs/` 存储作品、会话与诊断日志。普通源码启动 SHALL 使用项目根目录，Windows 安装版 SHALL 使用已安装 EXE 所在目录。E2E SHALL 使用测试临时根目录。路径 SHALL 与启动工作目录无关。应用无法写入作品或会话目录时 SHALL 报告实际路径与失败原因。诊断日志 SHALL 按诊断日志规格处理写入失败。模型配置、凭据和界面偏好 SHALL 继续使用原有 Electron 用户数据路径。
+桌面应用 SHALL 从一个与启动工作目录无关的可写数据根派生 `library/`、`state/sessions/` 和 `state/logs/`，用于作品、会话与诊断日志。普通源码启动 SHALL 使用项目根目录的 `data/`，Windows 安装版 SHALL 从实际程序位置 `<所选根>/app/Fiction Writer.exe` 确定用户在安装向导选择的根，并使用同级的 `<所选根>/data`，不在 `app/` 内或固定的系统盘目录另建数据根。E2E SHALL 使用测试临时根目录。应用无法解析数据根或无法写入作品、会话目录时 SHALL 明确报告路径（可取得时）和失败原因，不在其他地方创建替代数据。诊断日志 SHALL 按诊断日志规格处理写入失败。界面偏好 SHALL 继续使用原有 Electron 用户数据路径，安装名变化不得造成偏好重置。模型配置与加密的 API Key 按当前数据根存储。
 
 #### Scenario: Launch from another working directory
 
 - **WHEN** 普通源码启动或 Windows 安装版从另一目录启动
-- **THEN** 书库、会话与诊断日志使用项目根或 EXE 所在目录下面各自约定的路径，「打开本地目录」打开实际作品目录
+- **THEN** 书库、会话与诊断日志分别使用项目 `data/` 或 `<所选根>/data/`，不随启动工作目录变化；「打开本地目录」打开实际作品目录，安装版不在 `<所选根>/app/` 内创建书库
 
 #### Scenario: Data location is not writable
 
-- **WHEN** 应用无法在解析出的作品或会话目标目录中创建或写入数据
-- **THEN** 应用报告失败路径和原因，其他位置不会出现替代书库或会话
+- **WHEN** 安装程序布局不能解析，或应用无法在解析出的作品或会话目标目录中创建或写入数据
+- **THEN** 应用报告原因及可取得的失败路径，其他位置不会出现替代书库或会话
 
 #### Scenario: Isolate a desktop test
 
 - **WHEN** E2E 使用显式临时根目录启动并重启后台
 - **THEN** 书库、会话和诊断日志在同一个测试根下继续使用各自的路径，真实 data 目录和旧数据源均不被读写
+
+#### Scenario: Keep the established user settings location
+
+- **WHEN** 同一 Windows 用户已有源码版的界面偏好，关闭源码版后首次启动使用发布品牌名称的安装版
+- **THEN** 安装版继续使用原有 Electron 用户数据目录中的界面偏好，不重置设置；模型配置只从当前数据根读取
 
 ### Requirement: Exclude local data and migration staging from Git
 
@@ -57,3 +62,52 @@
 
 - **WHEN** 未发布的暂存目录存在，或已成功迁移后再次运行命令
 - **THEN** 未发布的暂存内容不会作为正常运行数据读取。目标尚未发布时可重试，目标已存在时完整保留其中的迁移数据和后续写入
+
+### Requirement: Explicitly import a previously initialized workspace
+
+安装版 SHALL 提供独立于普通启动的一次性迁入模式，显式指定一个既有 `data/` 绝对路径。应用关闭且 `<所选根>/data` 不存在时，才可迁入该目标；迁入 SHALL 保留 `library/`、`state/sessions/`，以及存在的 `state/edit-review/` 和 `state/pending-book-deletions/` 的目录结构和文件内容。两类主要来源中至少有一个存在；缺少的一类应报告并补空目录。旧日志、模型配置、密钥和其他 Electron 用户数据 MUST NOT 由此入口复制。作品 ID、作品记忆、历史会话及其关联文件不改写，已有受管小说会话继续以当前书库为操作目标。
+
+迁入 SHALL 在目标卷的独立暂存内核对文件清单和内容后一次发布，拒绝现存目标、重合或相互嵌套的源和目标、链接、不可读或非法来源。迁移、失败和重试 MUST NOT 覆盖已有目标、修改或清理源、或把未完成的暂存作为正常数据加载。普通启动不自动迁入；不指定现代来源的历史迁移入口及其行为保持不变。
+
+#### Scenario: Import existing source-build data before first launch
+
+- **WHEN** 用户关闭源码版和安装版、显式指定已有书库和会话的 `data/` 并在目标不存在时迁入
+- **THEN** 所选书库和会话数据、内含记忆、回收区及附属的写作恢复状态按原结构和内容写入 `<所选根>/data`；原目录保留，旧日志和用户配置未被复制，下一次正常启动能使用新书库及关联会话
+
+#### Scenario: Import one available source tree
+
+- **WHEN** 有效源只有 `library/` 或只有 `state/sessions/`，目标数据根不存在
+- **THEN** 旧根未被修改，应用报告缺失的数据类，同时为目标补齐对应的空目录；两类均不存在时不发布数据根并报告失败
+
+#### Scenario: Preserve data on conflict or interrupted copy
+
+- **WHEN** 用户试图导入到已存在的目标（含空目录）、应用实例仍运行，或复制中发现链接、非法路径、读取失败或清单不一致
+- **THEN** 应用报告冲突或失败，原数据和已有目标不变，未完成的暂存不被使用；目标尚未初始化时可以修正后重试
+
+### Requirement: Store model profiles under the current data root
+
+模型配置及其加密 API Key SHALL 存放在当前数据根的 `state/profiles.json`。普通源码版的路径为 `<项目根>/data/state/profiles.json`，Windows 安装版为 `<所选根>/data/state/profiles.json`，E2E 为 `<FW_TEST_ROOT>/state/profiles.json`。常规启动及配置读写 MUST NOT 从旧 Electron `userData/profiles.json` 读取或写回，也不得自动读取其他安装根的配置。没有本根配置时显示空配置列表，仍可离线写作；读取失败或保存失败不另建替代文件。凭据继续使用现有加密机制，MUST NOT 以明文持久化。`profiles.json` 及其临时文件属于私有数据，继续受现有内部文件访问边界保护，不进入 Git 或打包产物。
+
+#### Scenario: Save and reopen in a selected data root
+
+- **WHEN** 用户从另一工作目录启动源码版或非默认路径安装版，新建包含 API Key 的模型配置，然后重启
+- **THEN** 配置只在该数据根的 `state/profiles.json` 保存和加载，API Key 保持加密；Electron 用户数据目录和其他数据根里的模型配置文件不被写入
+
+#### Scenario: Do not implicitly share profiles
+
+- **WHEN** 当前数据根没有配置，而旧 `userData/profiles.json` 或另一个安装根已有配置
+- **THEN** 当前实例正常打开编辑器并显示空配置列表，不自动读入、复制或覆盖旧配置；E2E 使用自己的临时根，不接触实际用户配置
+
+### Requirement: Explicitly import existing model profiles
+
+应用 SHALL 提供独立于书库迁移和普通启动的显式模型配置迁入入口。默认来源为当前 Windows 用户的既有 Electron `userData/profiles.json`，也支持显式指定另一个本机 `profiles.json`。目标始终为当前数据根的 `state/profiles.json`；已有书库或 `state/` 目录不妨碍迁入。应用 MUST 在正常 worker 启动前完成迁入，并只在目标文件不存在时提交。来源须为可读的普通有效配置文件；成功迁入保留文件字节、配置 ID、加密凭据和原件，不合并或重写内容，不请求模型供应商。迁入失败 MUST NOT 修改源或覆盖任何已有目标；反馈不得记录配置内容、API 地址或 Key。书库迁入仍不复制模型配置、凭据和界面偏好。
+
+#### Scenario: Import existing profiles into a checkout with manuscripts
+
+- **WHEN** 用户关闭应用并显式迁入既有模型配置，项目 `data/` 已有书库或会话，但 `data/state/profiles.json` 不存在
+- **THEN** 目标文件与原件内容一致，旧配置、既有书稿、会话和界面偏好保持不变；随后源码版只从新路径加载配置
+
+#### Scenario: Preserve a configured destination
+
+- **WHEN** 目标 `profiles.json` 已存在，或文件不合法、不可读、源目标重合或无法排他写入目标
+- **THEN** 迁入不覆盖目标、不删除或修改来源，并反馈可安全展示的结果；不把部分迁入作为成功配置读取

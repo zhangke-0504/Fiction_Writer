@@ -106,10 +106,10 @@ export class FileTools {
     private workspace: WorkspaceService,
     private stateRoot: string,
     private rescan: (report?: ReportDiagnostic) => void = () => {},
-    private profileRoot = stateRoot,
+    private userData = stateRoot,
   ) {}
   private isPrivate(path: string) {
-    return inside(this.stateRoot, path) || inside(this.profileRoot, path);
+    return inside(this.stateRoot, path) || inside(this.userData, path);
   }
   private async path(cwd: string, name: string, allowMissing: boolean) {
     const path = resolve(cwd, name);

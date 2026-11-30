@@ -29,6 +29,7 @@ Use Node.js 24 as documented in the [README](README.md).
 - `npm run dev` builds and launches Electron; no separate web server is needed.
 - `npm run build` compiles Electron to `dist-electron/` and bundles the renderer to `dist/`. `npm start` launches the existing build.
 - `npm run typecheck` checks both TypeScript projects without emitting files.
+- To build and inspect the Windows x64 installer from a clean checkout, see [Windows releases](docs/windows-release.md).
 
 ## Coding Style
 
@@ -49,9 +50,9 @@ A backup provider configuration is available locally at `design/20261123/ds_conf
 
 ## Harness Diagnostics
 
-Search logs on the machine where the error occurred. On Windows, the app writes `frontend-YYYY-MM-DD.jsonl` and `backend-YYYY-MM-DD.jsonl` to `data/state/logs` under the project root for source runs or beside the installed EXE. It keeps today plus the previous 29 local calendar days and prunes while running. A hard crash can lose unflushed records.
+Search logs on the machine where the error occurred. On Windows, the app writes `frontend-YYYY-MM-DD.jsonl` and `backend-YYYY-MM-DD.jsonl` to `data/state/logs` under the project root for source runs or the selected installation root for installed runs. The installed EXE is in its `app/` subdirectory, not the data root. It keeps today plus the previous 29 local calendar days and prunes while running. A hard crash can lose unflushed records.
 
-Run this PowerShell query from the project root or the directory containing the installed EXE. Paste the diagnostic ID from the Harness error to search both daily log streams.
+Run this PowerShell query from the project root or the selected installation root (the parent of `app/`). Paste the diagnostic ID from the Harness error to search both daily log streams.
 
 ```powershell
 $logDir = Join-Path (Get-Location) 'data\state\logs'
