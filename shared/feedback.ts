@@ -32,6 +32,7 @@ export interface FeedbackDetail {
 interface FeedbackParams {
   bookDeleteSessionsFailed: { deleted: number };
   bookDeleteDirectoryFailed: { deleted: number };
+  bookDeleteArtifactsFailed: { deleted: number };
   runNarrowChecked: {
     kind: 'run' | 'plan';
     done: number;
@@ -100,6 +101,12 @@ type TextFeedbackId =
   | 'backendUnavailable'
   | 'backendTimeout'
   | 'backendFailed'
+  | 'bookTrashConflict'
+  | 'bookTrashUnreadable'
+  | 'bookTrashPending'
+  | 'bookTrashMoveFailed'
+  | 'bookTrashRestoreFailed'
+  | 'bookTrashNotFound'
   | 'bookDirectoryUnavailable'
   | 'bookDirectoryOpenFailed'
   | 'bookDeleteRecordReadFailed'

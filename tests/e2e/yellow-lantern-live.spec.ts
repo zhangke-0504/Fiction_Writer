@@ -359,6 +359,7 @@ async function runLiveScenario(
         )
           throw new Error('Refusing to delete outside the live test library');
         await rpc(page, 'book.delete', { bookId: existing.id });
+        await rpc(page, 'book.purge', { bookId: existing.id });
       }
       const { id: bookId } = await rpc<{ id: string }>(page, 'book.create', { title, summary });
       const session = await rpc<Session>(page, 'session.create', { bookId });

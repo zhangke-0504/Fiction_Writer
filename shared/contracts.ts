@@ -41,6 +41,10 @@ export interface BookSummary {
   author?: string;
   summary: string;
 }
+export interface TrashedBook extends BookSummary {
+  trashedAt?: string;
+  pendingPurge: boolean;
+}
 export interface BookView {
   documents: DocSummary[];
   diagnostics: string[];
@@ -48,6 +52,7 @@ export interface BookView {
 }
 export interface LibraryView {
   books: BookSummary[];
+  trash: TrashedBook[];
   diagnostics: string[];
   diagnosticFeedback?: (DiagnosticFeedback | null)[];
   completedBookDeletions?: string[];

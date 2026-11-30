@@ -71,7 +71,12 @@ const skills = new SkillCatalog(skillsPath);
 const writingArtifacts = new WritingArtifacts(stateRoot);
 const reviewDecisions = new Map<
   string,
-  { sessionId: string; controller: AbortController; result: Promise<EditReviewDecisionResult> }
+  {
+    bookId: string;
+    sessionId: string;
+    controller: AbortController;
+    result: Promise<EditReviewDecisionResult>;
+  }
 >();
 const runs = new RunManager(stateRoot, journal, diagnostic, {
   async cancelDecisions(sessionId) {
@@ -123,9 +128,14 @@ const bookDeletions = new BookDeletions(
   stateRoot,
   workspace,
   runs,
-  (bookId) => invalidate('recovery', bookId),
+  (bookId, report) => invalidate(report ? 'command' : 'recovery', bookId, report),
   diagnostic,
   (bookId) => editReviews.removeBook(bookId),
+  async (bookId) => {
+    const decisions = [...reviewDecisions.values()].filter((entry) => entry.bookId === bookId);
+    for (const { controller } of decisions) controller.abort();
+    await Promise.allSettled(decisions.map(({ result }) => result));
+  },
 );
 let closeWatcher: (() => void) | undefined;
 const ready = workspace
@@ -143,9 +153,7 @@ const ready = workspace
   .then(() => bookDeletions.resume())
   .then(() => {
     closeWatcher = workspace.watchExternal((bookId) => invalidate('watcher', bookId));
-    void runs.cleanMissingBookSessions(
-      async (bookId) => isId(bookId) && workspace.bookDirectoryMissing(bookId),
-    );
+    void runs.cleanMissingBookSessions((bookId) => bookDeletions.confirmedMissing(bookId));
     diagnostic('worker.ready', { pid: process.pid });
   });
 void ready.catch(() => diagnostic('worker.initialization_failed', { reason: 'initialization_failed' }));
@@ -166,6 +174,7 @@ const inlineCompletion = new InlineCompletion(async (profileId, requestId) => {
 async function startSession(args: StartRun, report: ReportDiagnostic, requestId?: string) {
   const { id, profileId, chapterId, attachments, effort = 'high' } = args;
   const view = runs.get(id);
+  const epoch = runs.targetEpoch(view.session);
   await ensureProfiles();
   if (!profileId)
     throw new DiagnosticFailure('profile_missing', '请选择已保存的模型配置', {
@@ -328,6 +337,7 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
     },
     provider.effort,
     report,
+    epoch,
   );
 }
 const gates = new Map<string, Gate>();
@@ -358,6 +368,13 @@ function checkReviewAccess({ bookId, sessionId, runId }: EditReviewRun) {
 }
 
 async function decideReview(args: EditReviewDecision) {
+  const session = runs.get(args.sessionId).session;
+  const epoch = runs.targetEpoch(session);
+  await workspace.checkedRoot(args.bookId);
+  if (runs.targetEpoch(session) !== epoch)
+    throw new DiagnosticFailure('unavailable', '作品已移动', {
+      feedback: { id: 'runWorkspaceUnavailable' },
+    });
   checkReviewAccess(args);
   if (args.action !== 'keep' && args.action !== 'undo')
     throw new DiagnosticFailure('input_validation', '无效审阅操作');
@@ -367,7 +384,7 @@ async function decideReview(args: EditReviewDecision) {
   if (reviewDecisions.has(id)) throw new DiagnosticFailure('unavailable', '该审阅操作正在处理');
   const controller = new AbortController();
   const result = editReviews.decide(args, workspace, controller.signal);
-  reviewDecisions.set(id, { sessionId: args.sessionId, controller, result });
+  reviewDecisions.set(id, { bookId: args.bookId, sessionId: args.sessionId, controller, result });
   try {
     return await result;
   } finally {
@@ -404,13 +421,18 @@ async function handle(
     case 'book.doc.delete':
       return writeReply(workspace.deleteDocument(args.bookId, args.doc as DocRef, undefined, report));
     case 'book.delete':
-      return bookDeletions.remove(args?.bookId, report);
+      return bookDeletions.move(args?.bookId, report);
+    case 'book.restore':
+      return bookDeletions.restore(args?.bookId, report);
+    case 'book.purge':
+      return bookDeletions.purge(args?.bookId, report);
     case 'runtime.snapshot':
       return runs.snapshot(args?.bookId);
     case 'runtime.after':
       return journal.after(args.cursor);
     case 'review.snapshot': {
       const scope = args as EditReviewScope;
+      await workspace.checkedRoot(scope.bookId);
       const activeRun = runs.reviewAccess(scope.bookId, scope.sessionId);
       if (!reviewAvailable) return { runs: [], unavailable: true };
       const snapshot = editReviews.snapshot(scope);
@@ -422,6 +444,7 @@ async function handle(
     case 'review.bookSnapshot': {
       const bookId: unknown = args?.bookId;
       if (!isId(bookId)) throw new DiagnosticFailure('input_validation', '无效作品 ID');
+      await workspace.checkedRoot(bookId);
       if (!reviewAvailable) return { runs: [], unavailable: true };
       const snapshot = editReviews.snapshot({ bookId });
       const rows = snapshot.runs.flatMap((run) => {
@@ -436,6 +459,7 @@ async function handle(
     }
     case 'review.detail': {
       const run = args as EditReviewRun;
+      await workspace.checkedRoot(run.bookId);
       const running = checkReviewAccess(run);
       const detail = await editReviews.detail(run, workspace);
       runs.reviewAccess(run.bookId, run.sessionId);
@@ -509,6 +533,7 @@ async function handle(
         reviewOutlineNext,
       } = args;
       const session = args.sessionId ? runs.get(args.sessionId).session : await createSession(bookId);
+      await workspace.checkedRoot(bookId);
       if (session.bookId !== bookId || runs.reviewAccess(bookId, session.id))
         throw new Error('测试会话不可用');
       const gate = new Gate(),
