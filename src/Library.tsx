@@ -1,5 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
-import type { BookSummary, LibraryView } from '../shared/contracts';
+import type { BookSummary, LibraryView, TrashedBook } from '../shared/contracts';
 import { useLanguage } from './i18n';
 import { api } from './bridge';
 import type { UiRefreshContext } from '../shared/diagnostics';
@@ -9,6 +9,10 @@ import { Dialog, ErrorText, Icon, errorDetails, norm, type DisplayFeedback } fro
 import './library-actions.css';
 
 export type LibraryPosition = { query: string; start: number; pageSize: number; firstBookId?: string };
+
+function isTrashedBook(book: BookSummary): book is TrashedBook {
+  return 'pendingPurge' in book;
+}
 
 function BookActions({
   title,
@@ -102,8 +106,8 @@ function BookActions({
 export function Library({
   refresh,
   open,
-  position,
-  setPosition,
+  position: personalPosition,
+  setPosition: setPersonalPosition,
 }: {
   refresh: UiRefreshContext;
   open: (id: string) => void;
@@ -111,6 +115,19 @@ export function Library({
   setPosition: (position: LibraryPosition) => void;
 }) {
   const { actions, shell, feedback } = useLanguage();
+  const [tab, setTab] = useState<'personal' | 'trash'>('personal');
+  const [trashPosition, setTrashPosition] = useState<LibraryPosition>({
+    query: '',
+    start: 0,
+    pageSize: 1,
+  });
+  const [confirmPurge, setConfirmPurge] = useState<TrashedBook>();
+  const [inProgress, setInProgress] = useState<string>();
+  const [notice, setNotice] = useState('');
+  const requestSequence = useRef(0);
+  const tabId = useId();
+  const position = tab === 'trash' ? trashPosition : personalPosition;
+  const setPosition = tab === 'trash' ? setTrashPosition : setPersonalPosition;
   const { query } = position;
   const [view, setView] = useState<LibraryView>(),
     [create, setCreate] = useState(false),
@@ -145,12 +162,16 @@ export function Library({
   }, []);
 
   const sync = async () => {
+    const sequence = ++requestSequence.current;
     const reload = startReload('library', { reason: 'user' });
     try {
       const result = await api.request<LibraryView>('library.list');
       result.completedBookDeletions?.forEach(forgetBookModelPreferences);
-      setView(result);
-      reload.finish('ok', { count: result.books.length, issueCount: result.diagnostics.length });
+      if (sequence === requestSequence.current) setView(result);
+      reload.finish(sequence === requestSequence.current ? 'ok' : 'superseded', {
+        count: result.books.length,
+        issueCount: result.diagnostics.length,
+      });
     } catch (error) {
       reload.finish('failed');
       throw error;
@@ -158,21 +179,23 @@ export function Library({
   };
   useEffect(() => {
     let active = true;
+    const sequence = ++requestSequence.current;
+    const current = () => active && sequence === requestSequence.current;
     const reload = startReload('library', refresh);
     void api.request<LibraryView>('library.list').then(
       (v) => {
-        if (active) {
+        if (current()) {
           v.completedBookDeletions?.forEach(forgetBookModelPreferences);
           setView(v);
         }
-        reload.finish(active ? 'ok' : 'superseded', {
+        reload.finish(current() ? 'ok' : 'superseded', {
           count: v.books.length,
           issueCount: v.diagnostics.length,
         });
       },
       (e) => {
-        if (active) setError(errorDetails(e));
-        reload.finish(active ? 'failed' : 'superseded');
+        if (current()) setError(errorDetails(e));
+        reload.finish(current() ? 'failed' : 'superseded');
       },
     );
     return () => {
@@ -195,7 +218,8 @@ export function Library({
     try {
       const result = await api.request<Pick<BookSummary, 'id'>>('book.create', Object.fromEntries(form));
       await sync();
-      setPosition({ query: '', start: 0, pageSize });
+      setPersonalPosition({ query: '', start: 0, pageSize });
+      setTab('personal');
       setCreatedId(result.id);
       setCreate(false);
     } catch (e) {
@@ -204,17 +228,34 @@ export function Library({
       setBusy(false);
     }
   }
-  async function remove(id: string) {
+  async function mutate(method: 'book.delete' | 'book.restore' | 'book.purge', id: string) {
+    if (inProgress) return;
     setError(undefined);
+    setNotice('');
+    setInProgress(id);
     try {
-      await api.request('book.delete', { bookId: id });
-      forgetBookModelPreferences(id);
+      await api.request(method, { bookId: id });
+      if (method === 'book.purge') forgetBookModelPreferences(id);
+      setNotice(
+        method === 'book.delete'
+          ? shell.trashMoved
+          : method === 'book.restore'
+            ? shell.trashRestored
+            : shell.trashPurged,
+      );
+      await sync();
     } catch (e) {
       setError(errorDetails(e));
       await sync().catch(() => {});
-      return;
+    } finally {
+      setInProgress(undefined);
     }
-    await sync().catch((e) => setError(errorDetails(e)));
+  }
+  function selectTab(next: 'personal' | 'trash') {
+    if (next === tab) return;
+    setError(undefined);
+    setNotice('');
+    setTab(next);
   }
   async function openDirectory(id: string) {
     setError(undefined);
@@ -226,7 +267,7 @@ export function Library({
   }
   const normalizedQuery = norm(query);
   const books =
-    view?.books.filter((book) =>
+    (tab === 'trash' ? view?.trash : view?.books)?.filter((book) =>
       [book.title, book.author ?? ''].some((value) => norm(value).includes(normalizedQuery)),
     ) ?? [];
   const diagnosticCount = view?.diagnostics.length ?? 0;
@@ -276,10 +317,41 @@ export function Library({
           {actions.createBook}
         </button>
       </div>
-      <div className="tabline">
-        <span className="current-tab">
-          {shell.personal} <small>{shell.librarySize(view?.books.length ?? 0)}</small>
-        </span>
+      <div className="tabline" role="tablist" aria-label={actions.library}>
+        {(['personal', 'trash'] as const).map((name) => (
+          <button
+            type="button"
+            key={name}
+            id={`${tabId}-${name}`}
+            role="tab"
+            aria-selected={tab === name}
+            aria-controls={`${tabId}-panel`}
+            tabIndex={tab === name ? 0 : -1}
+            className="library-tab"
+            onClick={() => selectTab(name)}
+            onKeyDown={(event) => {
+              if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+              event.preventDefault();
+              const next =
+                event.key === 'Home'
+                  ? 'personal'
+                  : event.key === 'End'
+                    ? 'trash'
+                    : name === 'trash'
+                      ? 'personal'
+                      : 'trash';
+              event.currentTarget.parentElement
+                ?.querySelectorAll('button')
+                [next === 'personal' ? 0 : 1]?.focus();
+              selectTab(next);
+            }}
+          >
+            {name === 'trash' ? shell.libraryTrash : shell.personal}
+            <small>
+              {shell.librarySize((name === 'trash' ? view?.trash.length : view?.books.length) ?? 0)}
+            </small>
+          </button>
+        ))}
       </div>
       <label className="search-box">
         <Icon name="search" />
@@ -291,36 +363,102 @@ export function Library({
         />
       </label>
       {!create && <ErrorText text={error} />}
-      <div className="library-results" ref={results}>
-        <section className="library-list surface" aria-label={shell.personalLibrary} ref={list}>
+      <span className="library-announcement" role="status">
+        {notice}
+      </span>
+      <div
+        className="library-results"
+        ref={results}
+        id={`${tabId}-panel`}
+        role="tabpanel"
+        aria-labelledby={`${tabId}-${tab}`}
+      >
+        <section
+          className="library-list surface"
+          aria-label={tab === 'trash' ? shell.libraryTrash : shell.personalLibrary}
+          ref={list}
+        >
           {books.slice(start, start + pageSize).map((b) => (
             <article key={b.id} className="book-row">
               <div className="book-info">
-                <button className="text-button book-title" title={b.title} onClick={() => open(b.id)}>
-                  {b.title}
-                </button>
+                {isTrashedBook(b) ? (
+                  <span className="book-title" title={b.title}>
+                    {b.title}
+                  </span>
+                ) : (
+                  <button className="text-button book-title" title={b.title} onClick={() => open(b.id)}>
+                    {b.title}
+                  </button>
+                )}
                 <p className="book-summary">{b.summary}</p>
-                {(b.author || b.genre) && (
+                {isTrashedBook(b) ? (
                   <small className="muted book-meta">
-                    {[b.author, b.genre].filter(Boolean).join(' · ')}
+                    {b.trashedAt ? (
+                      <time dateTime={b.trashedAt}>{shell.trashMovedAt(b.trashedAt)}</time>
+                    ) : (
+                      shell.trashUnknownDate
+                    )}
+                    {b.pendingPurge && <span className="trash-pending"> · {shell.trashPending}</span>}
                   </small>
+                ) : (
+                  (b.author || b.genre) && (
+                    <small className="muted book-meta">
+                      {[b.author, b.genre].filter(Boolean).join(' · ')}
+                    </small>
+                  )
                 )}
               </div>
-              <BookActions
-                title={b.title}
-                edit={() => open(b.id)}
-                remove={() => void remove(b.id)}
-                openDirectory={() => void openDirectory(b.id)}
-              />
+              {isTrashedBook(b) ? (
+                <div className="trash-actions">
+                  {!b.pendingPurge && (
+                    <button
+                      type="button"
+                      disabled={!!inProgress}
+                      onClick={() => void mutate('book.restore', b.id)}
+                    >
+                      {shell.trashRestore}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="destructive"
+                    disabled={!!inProgress}
+                    onClick={() => setConfirmPurge(b)}
+                  >
+                    {b.pendingPurge ? shell.trashRetry : shell.trashClean}
+                  </button>
+                </div>
+              ) : (
+                <BookActions
+                  title={b.title}
+                  edit={() => open(b.id)}
+                  remove={() => void mutate('book.delete', b.id)}
+                  openDirectory={() => void openDirectory(b.id)}
+                />
+              )}
             </article>
           ))}
           {!books.length && (
             <div className="empty">
               <span className="book-mark">
-                <Icon name={query ? 'search' : 'book'} size={23} />
+                <Icon name={query ? 'search' : tab === 'trash' ? 'trash' : 'book'} size={23} />
               </span>
-              <h2>{!view ? shell.libraryLoading : query ? shell.noMatchingNovels : shell.noNovels}</h2>
-              <p>{query ? shell.searchLibraryHelp : shell.createNovelHelp}</p>
+              <h2>
+                {!view
+                  ? shell.libraryLoading
+                  : query
+                    ? shell.noMatchingNovels
+                    : tab === 'trash'
+                      ? shell.trashEmpty
+                      : shell.noNovels}
+              </h2>
+              <p>
+                {query
+                  ? shell.searchLibraryHelp
+                  : tab === 'trash'
+                    ? shell.trashEmptyHelp
+                    : shell.createNovelHelp}
+              </p>
             </div>
           )}
         </section>
@@ -347,6 +485,30 @@ export function Library({
           </footer>
         )}
       </div>
+      {confirmPurge && (
+        <Dialog
+          title={shell.trashConfirmTitle}
+          kicker={shell.libraryTrash}
+          close={() => setConfirmPurge(undefined)}
+        >
+          <p className="trash-warning">{shell.trashConfirmText(confirmPurge.title)}</p>
+          <footer className="dialog-actions">
+            <button type="button" autoFocus onClick={() => setConfirmPurge(undefined)}>
+              {actions.cancel}
+            </button>
+            <button
+              type="button"
+              className="destructive trash-confirm"
+              onClick={() => {
+                setConfirmPurge(undefined);
+                void mutate('book.purge', confirmPurge.id);
+              }}
+            >
+              {shell.trashConfirmTitle}
+            </button>
+          </footer>
+        </Dialog>
+      )}
       {diagnosticsOpen && (
         <Dialog
           title={actions.libraryDiagnostics}

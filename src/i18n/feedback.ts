@@ -151,6 +151,12 @@ export const feedbackZh: FeedbackResource = {
   backendUnavailable: '后台不可用',
   backendTimeout: '后台请求超时',
   backendFailed: '后台请求失败',
+  bookTrashConflict: '已有目录占用该作品的位置，未覆盖任何文件。',
+  bookTrashUnreadable: '无法读取回收站信息。',
+  bookTrashPending: '该作品已有正在处理或待清理的操作。',
+  bookTrashMoveFailed: '无法将作品移入回收站，请检查文件占用和目录权限。',
+  bookTrashRestoreFailed: '无法恢复作品，请检查文件占用和目录权限。',
+  bookTrashNotFound: '该作品不在回收站，无法清理。',
   bookDirectoryUnavailable: '作品目录不可用',
   bookDirectoryOpenFailed: '无法打开作品目录',
   bookDeleteRecordReadFailed: '无法读取待删记录。',
@@ -158,9 +164,10 @@ export const feedbackZh: FeedbackResource = {
   bookDeleteRecordClearFailed: '作品和会话已删除，但待删记录尚未清理。',
   bookDeleteRecoveryFailed: '无法继续上次的作品删除，请检查数据目录后重试。',
   bookDeleteHistoryUnreadable: '无法确认部分会话的归属，请检查会话文件后重试。',
-  bookDeleteSessionsFailed: ({ deleted }) =>
-    `部分会话未能删除。已删除 ${deleted} 个会话，作品仍在书库中。`,
+  bookDeleteSessionsFailed: ({ deleted }) => `部分会话未能删除。已删除 ${deleted} 个会话，清理未完成。`,
   bookDeleteDirectoryFailed: ({ deleted }) => `作品目录删除失败。已删除 ${deleted} 个会话。`,
+  bookDeleteArtifactsFailed: ({ deleted }) =>
+    `作品目录已清理，关联状态清理失败。已删除 ${deleted} 个会话。`,
   bookDirectoryOutsideLibrary: '作品目录不在作品库内',
   bookPathOutsideLibrary: '路径不在作品库内',
   bookInvalidId: '无效作品 ID',
@@ -343,6 +350,12 @@ export const feedbackEn: FeedbackResource = {
   backendUnavailable: 'The background process is unavailable.',
   backendTimeout: 'The background request timed out.',
   backendFailed: 'The background request failed.',
+  bookTrashConflict: 'A folder already occupies this novel’s location. No files were overwritten.',
+  bookTrashUnreadable: 'Could not read the library trash.',
+  bookTrashPending: 'This novel already has an operation in progress or a pending purge.',
+  bookTrashMoveFailed: 'Could not move the novel to Trash. Check for open files and folder permissions.',
+  bookTrashRestoreFailed: 'Could not restore the novel. Check for open files and folder permissions.',
+  bookTrashNotFound: 'This novel is not in Trash and cannot be permanently deleted.',
   bookDirectoryUnavailable: 'The novel folder is unavailable.',
   bookDirectoryOpenFailed: 'Could not open the novel folder.',
   bookDeleteRecordReadFailed: 'Could not read the pending deletion record.',
@@ -354,9 +367,11 @@ export const feedbackEn: FeedbackResource = {
   bookDeleteHistoryUnreadable:
     'Could not determine which novel some sessions belong to. Check the session files and try again.',
   bookDeleteSessionsFailed: ({ deleted }) =>
-    `Some sessions could not be deleted. Sessions removed: ${deleted}. The novel is still in the library.`,
+    `Some sessions could not be deleted. Sessions removed: ${deleted}. Cleanup is incomplete.`,
   bookDeleteDirectoryFailed: ({ deleted }) =>
     `Could not delete the novel folder. Sessions removed: ${deleted}.`,
+  bookDeleteArtifactsFailed: ({ deleted }) =>
+    `The novel folder was removed, but associated data could not be cleaned up. Sessions removed: ${deleted}.`,
   bookDirectoryOutsideLibrary: 'The novel folder is outside the library.',
   bookPathOutsideLibrary: 'The path is outside the library.',
   bookInvalidId: 'Invalid novel ID.',

@@ -300,8 +300,10 @@ for (const [protocol, mode] of cases) {
         if (mode === 'exit') {
           await app.close();
           exited = true;
-        } else if (mode === 'delete-book') await rpc(page, 'book.delete', { bookId });
-        else await rpc(page, mode === 'stop' ? 'session.stop' : 'session.delete', { id: session.id });
+        } else if (mode === 'delete-book') {
+          await rpc(page, 'book.delete', { bookId });
+          await rpc(page, 'book.purge', { bookId });
+        } else await rpc(page, mode === 'stop' ? 'session.stop' : 'session.delete', { id: session.id });
       }
       const trace = async () =>
         (await readDiagnostics(root, 'backend')).filter(({ fields }) => fields.runId === runId);
