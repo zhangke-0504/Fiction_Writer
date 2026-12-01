@@ -48,3 +48,8 @@
 - 复走使用 `tests/e2e/star-writer-live.spec.ts`（只在 `FW_LIVE_WRITER_ACCEPTANCE=1` 时运行）。如配置依赖 Electron 的加密状态，为隔离实例设置 `FW_LIVE_WRITER_ENCRYPTION_STATE` 指向同一配置来源的 `Local State`。运行器只临时复制所需的加密状态和配置，退出后移除，不记录密钥或稿件。单独复走 A1 时设 `FW_LIVE_WRITER_A1_ONLY=1`，用 `FW_LIVE_WRITER_FIRST_SEQUENCE` 选择新书号；此模式即使通过也不启动 A2/B。
 - 若 A1 已在隔离库通过，可用 `FW_LIVE_WRITER_PREPARED_ROOT` 和 `FW_LIVE_WRITER_A1_RUN_ID` 指向该库和原 Run，保持 `FW_LIVE_WRITER_FIRST_SEQUENCE` 为原书号，不设 `FW_LIVE_WRITER_A1_ONLY`。验收脚本先复核原稿件与原会话，再发送 A2；不是重跑 A1。A2 通过后才新建下一序号的空书验证 B。
 - 已在运行的 A2 可额外设置 `FW_LIVE_WRITER_ACTIVE_A2_RUN_ID`，观察器只连接所选隔离实例，核对 300 个非空章、当前修订、回执与提交后调用正常停止入口，不重发 A2。确认主动停止后用新隔离库运行 B，不复用 A 的会话和稿件。
+
+## 2026-12-02 人工验收与归档决定
+
+- 作者报告整书路径生成 90 章正文，A1+A2 路径生成 19 章，按本次人工验证口径通过，并要求同步规格和归档。源码运行的《星烁》已核对实际落盘的 90 章与工具回执。此人工结果是独立记录，正式 A1/A2 的既有验收结论照录，正式 B 的 100 章达标结果尚未核实。
+- 《星烁》续写诊断编号 `dcdf4fac-0a85-4cae-8e10-76361a591fa7`。第 52 轮成功解析 30 个只读调用，超过既有的单轮 16 个调用上限，执行前整批拒绝。失败前提交的正文已核对。根因、日志摘录和修复方案保存在本地忽略目录 `design/20261202/`，批次恢复作为后续问题跟踪。
