@@ -44,6 +44,7 @@ export function nextChapterBoundary(
   direction: string,
   required: boolean,
   safe: (text: string) => string | undefined,
+  advisory = false,
 ): WritingBlock | undefined {
   if (!next) {
     if (scope.nextBoundary)
@@ -95,14 +96,16 @@ export function nextChapterBoundary(
     const quote = condition.quote.trim();
     const offset = opening.indexOf(quote);
     const text = safe(condition.condition.trim());
-    if (quote.length < 4 || quote.length > 300 || offset < 0 || !text || text === quote)
+    const invalid = quote.length < 4 || quote.length > 300 || offset < 0 || !text || text === quote;
+    if (advisory && invalid) continue;
+    if (invalid)
       throw new WritingContextFailure(
         'context_required',
         `后接章 ${next.id} 的必要条件缺少可核对的开场出处或安全短述。`,
         [ref],
         [{ kind: 'invalid_anchor', ref, revision: next.revision }],
       );
-    if (('conflict' in condition && condition.conflict) || contradicts)
+    if (!advisory && (('conflict' in condition && condition.conflict) || contradicts))
       throw new WritingContextFailure(
         'conflict',
         `本章安排与后接章 ${next.id} 的开场条件冲突（原文位置 ${offset}）；请调整安排或由作者另行决定。`,

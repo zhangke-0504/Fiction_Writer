@@ -104,12 +104,8 @@ test('new editor sessions isolate book memory and diagnostics match actual reque
             query: privateQuery,
             ...(author !== overviewPrompt && { chapterId: target }),
           });
-        return use('book_task_scope', {
-          items: [{ operation: 'chapter.draft', id: target, purpose: '为第25章的空白稿写出灰珍珠情节' }],
-        });
-      }
-      if (wanted === 'book_generate_chapter' && result.value?.targets)
         return use(wanted, { chapterId: target, mode: 'draft' });
+      }
     }
     return send({ content: '已检查该书的记忆。' }, 'stop');
   });
@@ -220,7 +216,7 @@ test('new editor sessions isolate book memory and diagnostics match actual reque
       wires.filter((wire) =>
         wire.tools?.some(({ function: tool }) => tool.name === 'book_read_chapter'),
       ),
-    ).toHaveLength(1);
+    ).toHaveLength(0);
     const drafts = actualDrafts.map((wire) => readContext(wire.messages.at(-1)!.content, proseContext));
     for (const draft of drafts) {
       expect(JSON.stringify(draft.previous)).not.toContain(marker);
@@ -367,7 +363,7 @@ test('new editor sessions isolate book memory and diagnostics match actual reque
         .every((wire) => !system(wire).includes(marker)),
     ).toBe(true);
     const readback = events(proseRun, 'model.started').find((row) => row.fields.lane === 'readback');
-    expect(readback).toBeDefined();
+    expect(readback).toBeUndefined();
     expect(
       events(proseRun, dispatchEvent).some((row) => row.fields.spanId === readback?.fields.spanId),
     ).toBe(false);

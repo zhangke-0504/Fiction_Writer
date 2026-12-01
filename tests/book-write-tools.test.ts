@@ -1,0 +1,533 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test, { type TestContext } from 'node:test';
+import { bookApplyChangesTool } from '../electron/agent/book-write-tools.js';
+import { readBookContext } from '../electron/agent/book-read-tools.js';
+import { bookChapterTools } from '../electron/agent/book-chapter-tools.js';
+import { BookWork } from '../electron/agent/book-work.js';
+import { ProviderOutputLimit, ProviderWholeBookDeadline } from '../electron/agent/provider.js';
+import { SkillCatalog } from '../electron/agent/skills.js';
+import { runAgent } from '../electron/agent/loop.js';
+import { RunManager } from '../electron/agent/runs.js';
+import { ScriptedProvider } from '../electron/agent/scripted.js';
+import { projectReadResult } from '../electron/agent/tool-context.js';
+import { webResearchTools, webSourceFingerprint } from '../electron/agent/web-research.js';
+import { Journal } from '../electron/journal.js';
+import { WorkspaceService } from '../electron/workspace.js';
+import { collectDiagnostics } from './diagnostic-fixture.js';
+
+async function fixture(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), 'fw-book-write-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = new WorkspaceService({ libraryRoot: join(root, 'library') });
+  await workspace.init();
+  const { id } = await workspace.createBook({ title: 'Test', summary: 'Test long book.' });
+  const runs = new RunManager(join(root, 'state'), new Journal(() => {}));
+  await runs.init();
+  const session = await runs.create({ cwd: workspace.bookRoot(id), bookId: id }, 'Test');
+  const tool = bookApplyChangesTool(workspace, id);
+  const execute = async (operations: unknown[]) => {
+    let result: unknown;
+    let failure: unknown;
+    runs.start(session.id, 'Save materials', async (ctx) => {
+      try {
+        result = await tool.execute({ operations }, ctx);
+      } catch (error) {
+        failure = error;
+      }
+    });
+    await runs.wait(session.id);
+    return { result, failure };
+  };
+  return { workspace, id, runs, session, tool, execute, root };
+}
+const newSubject = (id: string, body = 'A navigator chooses a course.') => ({
+  type: 'subject',
+  id,
+  action: 'create',
+  fields: { name: id, kind: 'character' },
+  body,
+});
+
+test('the main agent directly saves the first assets and outline without a second model or goal', async (t) => {
+  const { workspace, id, runs, session, tool } = await fixture(t);
+  const outline = await workspace.readDocument(id, { type: 'outline', id: 'outline' });
+  let turns = 0;
+  const model = new ScriptedProvider([
+    (request) => {
+      turns++;
+      assert.deepEqual(
+        request.tools.map(({ name }) => name),
+        [tool.name],
+      );
+      return {
+        role: 'assistant',
+        text: '',
+        calls: [
+          {
+            name: tool.name,
+            id: 'materials',
+            args: JSON.stringify({
+              operations: [
+                newSubject('navigator'),
+                {
+                  type: 'clue',
+                  id: 'map',
+                  action: 'create',
+                  fields: { title: 'A map' },
+                  body: 'Schedule undecided.',
+                },
+                {
+                  type: 'outline',
+                  id: 'outline',
+                  action: 'update',
+                  revision: outline.revision,
+                  append: 'Volume one',
+                },
+                { type: 'chapter', id: 'c001', action: 'create', fields: { title: 'Departure' } },
+              ],
+            }),
+          },
+        ],
+      };
+    },
+    async ({ history }) => {
+      turns++;
+      assert.equal(
+        (await workspace.readDocument(id, { type: 'subject', id: 'navigator' })).body,
+        newSubject('navigator').body,
+      );
+      assert.equal((await workspace.readDocument(id, { type: 'chapter', id: 'c001' })).body, '');
+      assert.ok(history.some((row) => row.role === 'tool' && JSON.stringify(row).includes('committed')));
+      return { role: 'assistant', text: 'Saved preparation.', calls: [] };
+    },
+  ]);
+  const prompt = 'Plan a 500 chapter novel. Save materials and catalog, not prose.';
+  runs.start(session.id, prompt, (ctx) =>
+    runAgent(ctx, model, 'Use the book tools.', [], prompt, [tool]),
+  );
+  await runs.wait(session.id);
+  const view = runs.get(session.id)!;
+  assert.equal(view.run?.status, 'completed', view.run?.error);
+  assert.equal(turns, 2);
+  assert.equal(
+    (await workspace.readDocument(id, { type: 'outline', id: 'outline' })).body.trim(),
+    'Volume one',
+  );
+});
+
+test('the agent can save a fetched citation with the material that uses it', async (t) => {
+  const { workspace, id, runs, session, tool } = await fixture(t);
+  const outlineRef = { type: 'outline', id: 'outline' } as const;
+  const { revision } = await workspace.readDocument(id, outlineRef);
+  const requestUrl = 'https://archive.example/old';
+  const sourceUrl = 'https://archive.example/guide(final)?edition=1&lang=en#depot';
+  const fact = 'The official guide locates the depot beside the harbor.';
+  const citation = `[Archive \\[Vol. 1\\] \\*Guide\\* \\&copy;](<${sourceUrl}>)`;
+  const outlineSection = '## Volume one\n\nThe first expedition leaves the depot.';
+  const cite = (markdown: string, source: string) => `${markdown}\n\n依据：${source}`;
+  const unrelated = newSubject('navigator');
+  const [, fetchPage] = webResearchTools(async (input) => {
+    assert.equal(String(input), requestUrl);
+    const html = `<title>Archive [Vol. 1] *Guide* &amp;copy;</title><main>${fact}${' Background information.'.repeat(220)}</main>`;
+    const response = new Response(html, { headers: { 'content-type': 'text/html' } });
+    Object.defineProperty(response, 'url', { value: sourceUrl });
+    return response;
+  });
+  const trace = collectDiagnostics();
+  const provider = new ScriptedProvider([
+    () => ({
+      role: 'assistant',
+      text: '',
+      calls: [{ name: fetchPage.name, id: 'source', args: JSON.stringify({ url: requestUrl }) }],
+    }),
+    ({ history }) => {
+      const result = history.at(-1);
+      assert.ok(result?.role === 'tool' && result.result.ok);
+      const page = result.result.value as { url: string; text: string; citation: string };
+      assert.equal(page.url, sourceUrl);
+      assert.ok(page.text.includes(fact));
+      assert.equal(page.citation, citation);
+      for (const [limit, projection] of [
+        [96, 'excerpt'],
+        [0, 'reference'],
+      ] as const) {
+        const projected = projectReadResult(fetchPage.name, result.result, limit, true)!.value as {
+          citation: string;
+          projection: string;
+          url: string;
+          text?: string;
+        };
+        assert.equal(projected.projection, projection);
+        assert.equal(projected.url, sourceUrl);
+        assert.equal(projected.citation, citation);
+        if (projection === 'excerpt') {
+          assert.ok(projected.text?.includes(fact));
+        } else {
+          assert.equal(projected.text, undefined);
+          fetchPage.onResultDispatched?.({ ok: true, value: projected }, () => {
+            assert.fail('a citation alone is not evidence of delivered page text');
+          });
+        }
+      }
+      return {
+        role: 'assistant',
+        text: '',
+        calls: [
+          {
+            name: tool.name,
+            id: 'materials',
+            args: JSON.stringify({
+              operations: [
+                newSubject('depot', cite(fact, page.citation)),
+                {
+                  ...outlineRef,
+                  action: 'update',
+                  revision,
+                  append: cite(outlineSection, page.citation),
+                },
+                unrelated,
+              ],
+            }),
+          },
+        ],
+      };
+    },
+    ({ history }) => {
+      const receipt = history.at(-1);
+      assert.ok(receipt?.role === 'tool' && receipt.result.ok);
+      const { committed } = receipt.result.value as { committed: { id: string }[] };
+      assert.deepEqual(
+        committed.map(({ id }) => id),
+        ['depot', 'outline', unrelated.id],
+      );
+      return { role: 'assistant', text: 'Saved.', calls: [] };
+    },
+  ]);
+  const prompt = 'Save the setting with its official source and add original material.';
+  runs.start(
+    session.id,
+    prompt,
+    (ctx) => runAgent(ctx, provider, 'Use the book tools.', [], prompt, [fetchPage, tool]),
+    'default',
+    trace.report,
+  );
+  await runs.wait(session.id);
+  const view = runs.get(session.id)!;
+  assert.equal(view.run?.status, 'completed', view.run?.error);
+  assert.equal(
+    (await workspace.readDocument(id, { type: 'subject', id: 'depot' })).body,
+    cite(fact, citation),
+  );
+  assert.equal(
+    (await workspace.readDocument(id, outlineRef)).body.trim(),
+    cite(outlineSection, citation),
+  );
+  assert.equal(
+    (await workspace.readDocument(id, { type: 'subject', id: unrelated.id })).body,
+    unrelated.body,
+  );
+  assert.equal(
+    trace.rows.find(({ event }) => event === 'web.source_dispatched')?.fields.fingerprint,
+    webSourceFingerprint(sourceUrl),
+  );
+});
+
+test('an explicit invalid relation does not block independent writes', async (t) => {
+  const { workspace, id, execute } = await fixture(t);
+  const { failure } = await execute([
+    newSubject('first'),
+    {
+      type: 'clue',
+      id: 'bad',
+      action: 'create',
+      fields: { title: 'Bad', setupChapterId: 'unwritten' },
+      body: 'text',
+    },
+    newSubject('last'),
+  ]);
+  assert.ok(failure && typeof failure === 'object' && 'value' in failure);
+  const value = failure.value as {
+    results: { id: string; status: string; reason?: string }[];
+    committed: { id: string; revision: string }[];
+  };
+  assert.deepEqual(
+    value.results.map(({ id, status, reason }) => [id, status, reason]),
+    [
+      ['first', 'committed', undefined],
+      ['bad', 'failed', 'invalid_references'],
+      ['last', 'committed', undefined],
+    ],
+  );
+  assert.equal(value.committed.length, 2);
+  for (const receipt of value.committed)
+    assert.equal(
+      (await workspace.readDocument(id, { type: 'subject', id: receipt.id })).revision,
+      receipt.revision,
+    );
+  await assert.rejects(workspace.readDocument(id, { type: 'clue', id: 'bad' }), { code: 'ENOENT' });
+});
+
+test('fill never replaces a nonempty description and stale updates leave the author revision intact', async (t) => {
+  const { workspace, id, execute } = await fixture(t);
+  assert.equal((await execute([newSubject('note')])).failure, undefined);
+  const ref = { type: 'subject', id: 'note' } as const;
+  const before = await workspace.readDocument(id, ref);
+  const filled = await execute([
+    { ...ref, action: 'fill', revision: before.revision, body: 'Other text' },
+  ]);
+  assert.equal(filled.failure, undefined);
+  assert.deepEqual(filled.result, {
+    results: [{ ...ref, status: 'unchanged', revision: before.revision }],
+    committed: [],
+    pending: [],
+  });
+  assert.equal(
+    (
+      await workspace.writeChanges(id, [
+        { ...ref, expect: before.revision, fields: before.fields, body: 'Author changed the note.' },
+      ])
+    ).error,
+    undefined,
+  );
+  const stale = await execute([
+    { ...ref, action: 'update', revision: before.revision, body: 'Other text' },
+  ]);
+  assert.ok(stale.failure && typeof stale.failure === 'object' && 'diagnosticReason' in stale.failure);
+  assert.equal(stale.failure.diagnosticReason, 'conflict');
+  assert.equal((await workspace.readDocument(id, ref)).body, 'Author changed the note.');
+});
+
+const skills = new SkillCatalog(fileURLToPath(new URL('../skills', import.meta.url)));
+
+for (const reason of ['length', 'timeout'] as const) {
+  test(`a complete usual write can execute after ${reason} without a recovery-specific argument cap`, async (t) => {
+    const { id, session, runs, workspace, tool } = await fixture(t);
+    const attempts: string[] = [];
+    const body = 'The next scene must honor the ceasefire. '.repeat(115);
+    const model = new ScriptedProvider([
+      ({ spanId, onText }) => {
+        attempts.push(spanId!);
+        onText('PARTIAL RESPONSE');
+        if (reason === 'timeout') throw new ProviderWholeBookDeadline(true, true);
+        throw new ProviderOutputLimit('chat_length');
+      },
+      ({ tools, spanId, history }) => {
+        attempts.push(spanId!);
+        assert.ok(tools.some(({ name }) => name === tool.name));
+        assert.ok(!JSON.stringify(history).includes('PARTIAL RESPONSE'));
+        return {
+          role: 'assistant',
+          text: '',
+          calls: [
+            {
+              name: tool.name,
+              id: 'valid',
+              args: JSON.stringify({ operations: [newSubject('ceasefire', body)] }),
+            },
+          ],
+        };
+      },
+      () => ({ role: 'assistant', text: 'Saved.', calls: [] }),
+    ]);
+    const trace: string[] = [];
+    runs.start(session.id, 'Save the ceasefire', (ctx) =>
+      runAgent(
+        {
+          ...ctx,
+          diagnostic(event) {
+            trace.push(event);
+          },
+        },
+        model,
+        '',
+        [],
+        'Save the ceasefire',
+        [tool],
+      ),
+    );
+    await runs.wait(session.id);
+    assert.equal(runs.get(session.id)?.run?.status, 'completed');
+    assert.equal((await workspace.readDocument(id, { type: 'subject', id: 'ceasefire' })).body, body);
+    assert.equal(new Set(attempts).size, 2);
+    assert.equal(trace.filter((event) => event === 'workspace.document.committed').length, 1);
+  });
+}
+
+test('inserting new prose has no editorial veto and precise edits still protect current manuscript', async (t) => {
+  const { id, session, runs, workspace } = await fixture(t);
+  const ref = { type: 'chapter', id: 'one' } as const;
+  const old =
+    'At the gates, Lian lowered the lantern before opening the iron door.\n\nThe lantern lit every narrow alley on a long walk back to the inn.';
+  await workspace.writeChanges(id, [
+    { ...ref, expect: null, fields: { title: 'Scene', order: 1 }, body: old },
+  ]);
+  const original = await workspace.readDocument(id, ref);
+  const model = new ScriptedProvider([
+    () => ({
+      role: 'assistant',
+      text: 'At the gates, Lian lowered the lantern before opening the iron door.\n\nThe wind picked up.',
+      calls: [],
+    }),
+  ]);
+  const tools = new Map(
+    bookChapterTools(workspace, id, model, skills, 'Insert a new passage.').map((tool) => [
+      tool.name,
+      tool,
+    ]),
+  );
+  runs.start(session.id, 'Insert a new passage.', async (ctx) => {
+    await tools.get('book_generate_chapter')!.execute(
+      {
+        chapterId: 'one',
+        mode: 'insert',
+        insertion: { revision: original.revision, quote: 'opening the iron door', place: 'after' },
+      },
+      ctx,
+    );
+    const inserted = await workspace.readDocument(id, ref);
+    assert.ok(inserted.body.includes('The wind picked up.'));
+    assert.ok(inserted.body.endsWith(old.split('\n\n')[1]));
+    const patch = tools.get('book_patch_chapter')!;
+    const edits = [{ quote: 'The wind picked up.', replacement: 'The wind fell still.' }];
+    await assert.rejects(patch.execute({ chapterId: 'one', revision: original.revision, edits }, ctx), {
+      diagnosticReason: 'conflict',
+    });
+    await patch.execute({ chapterId: 'one', revision: inserted.revision, edits }, ctx);
+  });
+  await runs.wait(session.id);
+  assert.equal(runs.get(session.id)?.run?.status, 'completed', runs.get(session.id)?.run?.error);
+  assert.ok((await workspace.readDocument(id, ref)).body.includes('The wind fell still.'));
+});
+
+test('work notes survive restart as context without dispatching or materializing any chapter', async (t) => {
+  const { id, session, runs, workspace, root } = await fixture(t);
+  const work = new BookWork(workspace, id);
+  runs.start(session.id, 'Prepare 500 chapters but do not write prose.', async (ctx) => {
+    await work
+      .tool()
+      .execute({ summary: 'Prepare 500 chapters', chapters: 500, delivery: 'catalog' }, ctx);
+    await work.finish(ctx);
+  });
+  await runs.wait(session.id);
+  assert.equal(runs.get(session.id)?.run?.taskOutcome, 'incomplete');
+  const reopened = new RunManager(join(root, 'state'), new Journal(() => {}));
+  await reopened.init();
+  assert.equal(
+    (await workspace.readBook(id)).documents.filter(({ type }) => type === 'chapter').length,
+    0,
+  );
+  reopened.start(session.id, 'Continue with the preparation.', async (ctx) => {
+    assert.equal(ctx.bookWorkNote?.chapters, 500);
+    assert.equal(ctx.history?.lines[ctx.bookWorkNote!.authorLine].role, 'user');
+    await bookApplyChangesTool(workspace, id).execute({ operations: [newSubject('from-resume')] }, ctx);
+  });
+  await reopened.wait(session.id);
+  assert.equal(
+    (await workspace.readDocument(id, { type: 'subject', id: 'from-resume' })).body,
+    newSubject('from-resume').body,
+  );
+});
+
+test('a retained legacy goal exposes paced identity pages without marking missing prose done', async (t) => {
+  const { id, session, runs, workspace, root } = await fixture(t);
+  const author = 'Write a hundred chapters.';
+  const registered = Array.from({ length: 62 }, (_, i) => `c${i + 1}`);
+  runs.start(session.id, author, (ctx) =>
+    ctx.saveNovelTask({
+      originalLine: ctx.authorLine!,
+      expectedChapters: 100,
+      chapterIds: registered,
+      knownCatalog: [],
+      pendingReferences: [],
+    }),
+  );
+  await runs.wait(session.id);
+  const reopened = new RunManager(join(root, 'state'), new Journal(() => {}));
+  await reopened.init();
+  reopened.start(session.id, 'Continue.', async (ctx) => {
+    const work = new BookWork(workspace, id);
+    const note = work.tool();
+    const first = await note.execute({}, ctx);
+    const last = await note.execute({ offset: 60 }, ctx);
+    assert.deepEqual(first, {
+      note: undefined,
+      legacy: { chapters: 100, chapterIds: registered.slice(0, 60), nextOffset: 60 },
+    });
+    assert.deepEqual(last, {
+      note: undefined,
+      legacy: { chapters: 100, chapterIds: registered.slice(60) },
+    });
+    const tools = work.observe(bookApplyChangesTool(workspace, id));
+    await tools.execute(
+      {
+        operations: [
+          {
+            type: 'chapter',
+            id: registered[0],
+            action: 'create',
+            fields: { title: 'At the dock', order: 1 },
+          },
+        ],
+      },
+      ctx,
+    );
+    await note.execute(
+      { summary: 'Finish the previously requested hundred chapters.', chapters: 100, delivery: 'prose' },
+      ctx,
+    );
+    await work.finish(ctx);
+  });
+  await reopened.wait(session.id);
+  assert.equal(reopened.get(session.id)?.run?.taskOutcome, 'partial');
+  const result = await workspace.readDocument(id, { type: 'chapter', id: registered[0] });
+  assert.equal(result.body, '');
+});
+
+test('the book summary counts all catalog and prose beyond a page without packaging manuscripts', async (t) => {
+  const { workspace, id } = await fixture(t);
+  const chapters = Array.from({ length: 72 }, (_, i) => ({
+    type: 'chapter' as const,
+    id: 'catalog-' + (i + 1),
+    expect: null,
+    fields: { title: 'Catalog entry ' + (i + 1), order: i + 1 },
+    body: i === 71 ? 'Not included in the summary.' : '',
+  }));
+  assert.equal((await workspace.writeChanges(id, chapters)).error, undefined);
+  const outline = await workspace.readDocument(id, { type: 'outline', id: 'outline' });
+  assert.equal(
+    (
+      await workspace.writeChanges(id, [
+        { ...outline, expect: outline.revision, body: 'An outline, not chapter prose.' },
+        {
+          type: 'subject',
+          id: 'card',
+          expect: null,
+          fields: { kind: 'character', name: 'Neri' },
+          body: 'A private subject note.',
+        },
+        { type: 'clue', id: 'future', expect: null, fields: { title: 'Clue' }, body: '' },
+      ])
+    ).error,
+    undefined,
+  );
+  const { value } = await readBookContext(
+    workspace,
+    id,
+    { index: 'summary' },
+    new AbortController().signal,
+  );
+  assert.ok('index' in value && value.index === 'summary' && 'chapters' in value);
+  assert.deepEqual(value.chapters, { catalog: 72, withProse: 1, withoutProse: 71 });
+  assert.deepEqual(value.subjects, { total: 1, withBody: 1 });
+  assert.deepEqual(value.clues, { total: 1, withBody: 0 });
+  assert.ok(value.outline?.bodyLength);
+  assert.equal(value.diagnosticCount, 0);
+  assert.doesNotMatch(
+    JSON.stringify(value),
+    /Private subject note|An outline, not chapter prose|Not included in the summary|catalog-72/i,
+  );
+});

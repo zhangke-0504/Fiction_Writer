@@ -191,6 +191,7 @@ export function chapterContext(
   options: {
     plan?: ChapterPlan;
     mode?: ChapterAction;
+    agentDirected?: boolean;
     direction?: string;
     author?: string;
     insertion?: { offset: number; outlineAddition?: string };
@@ -283,10 +284,12 @@ export function chapterContext(
         : []),
     ]),
     plan,
-    options.direction ?? '',
-    options.mode !== undefined &&
+    options.agentDirected ? '' : (options.direction ?? ''),
+    !options.agentDirected &&
+      options.mode !== undefined &&
       (!options.insertion || !target.body.slice(options.insertion.offset).trim()),
     (text) => (safe(text) && text ? text : undefined),
+    options.agentDirected,
   );
   if (boundary) material.push(boundary);
   const book = documents.find((doc) => doc.type === 'book');

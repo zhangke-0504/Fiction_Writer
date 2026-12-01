@@ -4,11 +4,13 @@ import { bookMemoryTools } from '../../electron/agent/book-memory.js';
 import { FileTools } from '../../electron/agent/files.js';
 import type { LocalTool } from '../../electron/agent/local-tool.js';
 import type { ModelProvider, ToolSpec } from '../../electron/agent/model.js';
-import { NovelTools } from '../../electron/agent/novel-tools.js';
+import { bookReadTools } from '../../electron/agent/book-read-tools.js';
+import { bookApplyChangesTool } from '../../electron/agent/book-write-tools.js';
+import { bookChapterTools } from '../../electron/agent/book-chapter-tools.js';
+import { BookWork } from '../../electron/agent/book-work.js';
 import type { RunContext } from '../../electron/agent/runs.js';
 import { SkillCatalog } from '../../electron/agent/skills.js';
 import { taskReadTools } from '../../electron/agent/task-read-tools.js';
-import { BookTaskScope } from '../../electron/agent/task-scope.js';
 import { createTaskTools } from '../../electron/agent/task-tools.js';
 import { WorkspaceService } from '../../electron/workspace.js';
 import type { CatalogName } from './harness-tool-discovery-corpus.js';
@@ -44,8 +46,6 @@ export async function discoveryCatalogs(): Promise<Record<CatalogName, Catalog>>
   };
   const bookCtx: RunContext = { ...dirCtx, session: { ...dirCtx.session, bookId } };
   const provider: ModelProvider = { effort: 'default', turn: unexpected };
-  const scope = new BookTaskScope(bookCtx, '', provider);
-  const novel = new NovelTools(workspace, bookId, provider, skills, { scope });
   const dirTasks = createTaskTools(dirCtx, provider, taskReadTools(workspace, files, dirCtx.session));
   const reads = taskReadTools(workspace, files, bookCtx.session);
   let report: ToolSpec | undefined;
@@ -84,14 +84,16 @@ export async function discoveryCatalogs(): Promise<Record<CatalogName, Catalog>>
       book: {
         tools: [
           ...files.readTools(),
-          scope.tool(unexpected, novel.scopeSyncTargets),
           ...skills.tools(),
-          ...novel.tools(),
+          ...bookReadTools(workspace, bookId),
+          bookApplyChangesTool(workspace, bookId),
+          ...bookChapterTools(workspace, bookId, provider, skills, ''),
+          new BookWork(workspace, bookId).tool(),
           ...bookMemoryTools(workspace, bookId),
           ...bookTasks.tools,
         ],
         ctx: bookCtx,
-        bootstrap: ['book_task_scope'],
+        bootstrap: ['book_get_context', 'book_apply_changes', 'book_generate_chapter'],
       },
       child: {
         tools: [...reads, { ...toolSpec(report), execute: unexpected }],

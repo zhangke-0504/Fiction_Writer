@@ -42,11 +42,14 @@ import {
   type BookEdit,
 } from './edit-proposal.js';
 
+import { readBookWorkNote, type BookWorkNote } from './book-work.js';
+
 type StateEntry = {
   session: Session;
   line?: ChatLine;
   run?: RunInfo;
   novelTask?: NovelTaskState | null;
+  bookWorkNote?: BookWorkNote;
   compaction?: SessionCheckpoint;
   toolReceipt?: ToolReceipt;
   editProposal?: EditProposal;
@@ -81,6 +84,8 @@ export interface RunContext {
     observe: (report: ReportDiagnostic, result: ToolResult) => void,
     options?: { diagnosticOnly: true },
   ) => void;
+  bookWorkNote?: BookWorkNote;
+  saveBookWorkNote?: (value: BookWorkNote) => Promise<void>;
   continuation?: NovelContinuation;
   previousLocalWork?: LocalWritingProgress;
   bookEdit?: BookEdit;
@@ -111,6 +116,7 @@ export class RunManager {
   private readonly checkpoints = new Map<string, SessionCheckpoint>();
   private readonly receipts = new Map<string, ToolReceipt[]>();
   private readonly novelTasks = new Map<string, NovelTaskState>();
+  private readonly bookWorkNotes = new Map<string, BookWorkNote>();
   private readonly bookEdits = new Map<string, BookEdit>();
   private readonly active = new Map<string, Active>();
   private readonly reserved = new Set<string>();
@@ -199,6 +205,8 @@ export class RunManager {
             readEditCommit(entry.editCommit.commit, edit.proposal.plan);
           if (commit) edit!.commits.push(commit);
         }
+        const workNote = entry.session.bookId && readBookWorkNote(entry.bookWorkNote, state.messages);
+        if (workNote) this.bookWorkNotes.set(id, workNote);
         if (entry.novelTask === null) this.novelTasks.delete(id);
         else if (entry.novelTask && entry.session.bookId) {
           const task = readNovelTask(entry.novelTask, state.messages);
@@ -497,6 +505,15 @@ export class RunManager {
             if (chapterDrafts)
               publishedDrafts.set(`${chapterId}/${mode}`, { chapterId, mode, revision, whole });
           },
+          bookWorkNote: structuredClone(this.bookWorkNotes.get(id)),
+          saveBookWorkNote: async (value) => {
+            cancel.signal.throwIfAborted();
+            const note = view.session.bookId && readBookWorkNote(value, view.messages);
+            if (!note || note.authorLine !== authorLine)
+              throw new DiagnosticFailure('invalid_arguments', '无法保存当前作品的工作笔记。');
+            await this.append(view, { bookWorkNote: note });
+            this.bookWorkNotes.set(id, note);
+          },
           continuation,
           previousLocalWork,
           bookEdit: structuredClone(this.bookEdits.get(id)),
@@ -699,6 +716,7 @@ export class RunManager {
         });
         this.states.delete(id);
         this.novelTasks.delete(id);
+        this.bookWorkNotes.delete(id);
         this.bookEdits.delete(id);
         this.checkpoints.delete(id);
         this.receipts.delete(id);

@@ -1,7 +1,7 @@
 import { parser } from '@lezer/markdown';
 import { DiagnosticFailure } from '../diagnostics/trace.js';
 import { exactRange, patchFragmentLimit } from './chapter-patch.js';
-import { str } from './loop.js';
+import { str } from './local-tool.js';
 
 export type AssetPatch = { revision: string; quote: string; replacement: string };
 export const assetPatchFields = {
@@ -9,15 +9,6 @@ export const assetPatchFields = {
   quote: str('已回读的当前修订中唯一命中的短原文，保留空白和标点', patchFragmentLimit),
   replacement: { type: 'string', maxLength: patchFragmentLimit, description: '只替换这处的短文' },
 };
-
-export function sameAssetPatch(left?: AssetPatch, right?: AssetPatch) {
-  if (!left || !right) return left === right;
-  return (
-    left.revision === right.revision &&
-    left.quote === right.quote &&
-    left.replacement === right.replacement
-  );
-}
 
 function references(body: string) {
   const links: string[] = [];
