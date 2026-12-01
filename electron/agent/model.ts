@@ -53,13 +53,14 @@ export interface ModelRequest {
   outputTarget?: number;
   /** Use bounded response and stream deadlines for a compact main-Agent recovery request. */
   controlRecovery?: boolean;
-  /** A regular main-Agent turn using the whole-book guide budget, not a direct writing subrequest. */
-  wholeBookTurn?: boolean;
   /** Use the extended, phased stream deadlines for a long-form chapter draft. */
   chapterDraftStream?: boolean;
+  /** Observe local main-agent timeouts without changing the request deadline. */
+  mainAgentTurn?: boolean;
+  /** A fresh, bounded continuation; supported transports can use a shorter reasoning mode. */
+  compactRecovery?: boolean;
   /** Prefer supported low reasoning when selecting chapter evidence for a draft. */
   chapterReadback?: boolean;
-  budgetBasis?: 'first-whole-skill' | 'active-whole-skill';
   /** A prose-only subrequest may use the endpoint's documented direct generation option. */
   directProse?: boolean;
   /** A bounded task projecting saved text into a single result tool. */

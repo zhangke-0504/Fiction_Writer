@@ -137,7 +137,7 @@ test('offline library search, metadata edits, three subject groups, linked clues
   }
 });
 
-test('external chapter writes refresh the editor and deleting a live book removes all its sessions', async ({}, info) => {
+test('external edits refresh the editor, trash stops a live run, and purge removes its sessions', async ({}, info) => {
   const root = info.outputPath('app'),
     app = await electron.launch({
       args: ['.'],
@@ -184,12 +184,19 @@ test('external chapter writes refresh the editor and deleting a live book remove
       await page.getByRole('menuitem', { name: '删除', exact: true }).click();
     };
     await deleteNovel();
-    await expect(page.getByRole('alert')).toContainText(
-      '部分会话未能删除。已删除 1 个会话，作品仍在书库中。',
-    );
-    await expect(button(page, '实验作品')).toBeVisible();
-    await access(file);
-    await expect(access(history(run.sessionId))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(button(page, '实验作品')).toHaveCount(0);
+    const trashed = join(root, 'library', '.trash', bookId, 'chapters', chapterId + '.md');
+    await expect(access(file)).rejects.toMatchObject({ code: 'ENOENT' });
+    await access(trashed);
+    await access(history(run.sessionId));
+    await page.getByRole('tab', { name: /回收站/ }).click();
+    const purge = async () => {
+      await page.getByRole('button', { name: /^(清理|重试清理)$/u }).click();
+      await page
+        .getByRole('dialog', { name: '永久删除' })
+        .getByRole('button', { name: '永久删除', exact: true })
+        .click();
+    };
     await expect
       .poll(
         async () =>
@@ -199,10 +206,15 @@ test('external chapter writes refresh the editor and deleting a live book remove
       )
       .toBe('cancelled');
 
+    await purge();
+    await expect(page.getByRole('alert')).toContainText('清理未完成');
+    await access(trashed);
+    await expect(access(history(run.sessionId))).rejects.toMatchObject({ code: 'ENOENT' });
     await rmdir(blocked);
     await rename(savedHistory, blocked);
-    await deleteNovel();
-    await expect(button(page, '实验作品')).toHaveCount(0);
+    await purge();
+    await expect(page.getByRole('tab', { name: /回收站/ })).toHaveText(/回收站\s*0\s*本/);
+    await expect(access(trashed)).rejects.toMatchObject({ code: 'ENOENT' });
     const snap = await rpc<RuntimeView>(page, 'runtime.snapshot');
     expect(snap.sessions.filter(({ session }) => session.bookId === bookId)).toEqual([]);
     await expect(access(blocked)).rejects.toMatchObject({ code: 'ENOENT' });

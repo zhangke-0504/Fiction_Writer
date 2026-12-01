@@ -10,7 +10,7 @@ const readTools = new Set([
   'web_search',
   'web_fetch',
 ]);
-const defaultControlTools = ['skill_search', 'skill_load', 'book_task_scope'];
+const defaultControlTools = ['skill_search', 'skill_load'];
 const controlTools = new Set([...defaultControlTools, 'start_task', 'wait_tasks', 'task_report']);
 const normalized = (text: string) => text.normalize('NFKC').toLowerCase().trim();
 const queryLimit = 160;

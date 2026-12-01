@@ -2,7 +2,6 @@ import type { ToolResult, WorkProgress } from '../../shared/contracts.js';
 import { DiagnosticFailure } from '../diagnostics/trace.js';
 import { contextOverflow, excerpt, inputEstimate, tokens } from './context-budget.js';
 import type { AssistantTurn, ToolSpec, Turn } from './model.js';
-import { savedResumeToolName } from './novel-goal.js';
 import { callRef, recentReceiptLimit, type ToolReceipt } from './tool-receipts.js';
 import { projectReadResult, readIdentity, readResultBudget } from './tool-context.js';
 import { projectTaskReports, taskReportBudget, type TaskWaitResult } from './task-result.js';
@@ -16,18 +15,13 @@ type Cycle = {
   projected: Set<string>;
 };
 const recentCycleLimit = 4;
-const webSourceLimit = 8;
 
 /** A disposable request projection. Neither the Pi loop's messages nor the disk transcript are rewritten. */
 export class ActiveContext {
   private readonly cycles: Cycle[] = [];
   private readonly omitted: ToolReceipt[] = [];
   private readonly skills = new Map<string, string>();
-  private readonly scope = new Map<string, unknown>();
   private snippets: string[] = [];
-  private readonly webSources = new Set<string>();
-  private settledCyclesRemoved = 0;
-  private goal?: Record<string, unknown>;
   private progress?: WorkProgress;
   private compacted = false;
   private removed = 0;
@@ -47,68 +41,11 @@ export class ActiveContext {
   setProgress(value: WorkProgress) {
     this.progress = value;
   }
-  renewWindow(currentGoal?: Record<string, unknown>) {
-    if (this.goal || currentGoal) {
-      const prior = this.goal ?? {};
-      const pinned = ['total', 'chapterIds', 'originalDirection', 'amendedDirection'];
-      this.goal = {
-        ...Object.fromEntries(pinned.filter((key) => key in prior).map((key) => [key, prior[key]])),
-        ...currentGoal,
-      };
-      this.compacted = true;
-    }
-    this.keepRecentCycles();
-  }
   keepRecentCycles() {
     if (this.cycles.length > recentCycleLimit) {
       this.compacted = true;
       for (const cycle of this.cycles.splice(0, this.cycles.length - recentCycleLimit))
         this.summarizeCycle(cycle);
-    }
-  }
-  compactSettledWholeBookCycles() {
-    // The newest cycles include the outstanding handoff and its native call. Keep evidence-bearing
-    // reads, failed calls and unknown tool semantics even if their cycles are older than the window.
-    for (let i = 0; i < this.cycles.length - recentCycleLimit;) {
-      const cycle = this.cycles[i];
-      if (
-        !cycle.assistant.calls.every(({ id, name }, j) => {
-          const result = cycle.results[j].result;
-          if (!result.ok) return false;
-          switch (name) {
-            case 'book_apply_changes':
-              return cycle.receipts.some(
-                (receipt) => receipt.callRef === callRef(id) && receipt.commitCount > 0,
-              );
-            case 'book_get_context': {
-              const value = result.value as Record<string, unknown> | undefined;
-              return Array.isArray(value?.chapterIds) && typeof value.total === 'number';
-            }
-            case 'web_search':
-              return Array.isArray((result.value as { results?: unknown } | undefined)?.results);
-            default:
-              return false;
-          }
-        })
-      ) {
-        i++;
-        continue;
-      }
-      this.compacted = true;
-      this.cycles.splice(i, 1);
-      this.summarizeCycle(cycle);
-      this.settledCyclesRemoved++;
-      for (const [j, call] of cycle.assistant.calls.entries()) {
-        if (call.name !== 'web_search') continue;
-        const { results } = cycle.results[j].result.value as { results: { url?: unknown }[] };
-        for (const hit of results) {
-          if (typeof hit?.url !== 'string' || hit.url.length > 512) continue;
-          this.webSources.delete(hit.url);
-          this.webSources.add(hit.url);
-          if (this.webSources.size > webSourceLimit)
-            this.webSources.delete(this.webSources.values().next().value!);
-        }
-      }
     }
   }
   append(assistant: AssistantTurn, results: ResultTurn[], receipts: ToolReceipt[]) {
@@ -132,41 +69,6 @@ export class ActiveContext {
         typeof value.instructions === 'string'
       )
         this.skills.set(value.name, value.instructions);
-      if (
-        (name === 'book_task_scope' || name === savedResumeToolName) &&
-        result.ok &&
-        Array.isArray(value.targets)
-      ) {
-        for (const target of value.targets)
-          this.scope.set(JSON.stringify([target.operation, target.id, target.part]), target);
-      }
-      if (
-        name === 'book_get_context' &&
-        Array.isArray(value.chapterIds) &&
-        typeof value.total === 'number'
-      ) {
-        const fields = [
-          'chapterIds',
-          'registeredChapters',
-          'registrationPending',
-          'nextRegistrationOffset',
-          'chapterPage',
-          'done',
-          'total',
-          'complete',
-          'firstUnwritten',
-          'firstMissingChapter',
-          'lastFailedChapterId',
-          'missingChapters',
-          'originalDirection',
-          'amendedDirection',
-        ];
-        this.goal = {
-          originalDirection: this.goal?.originalDirection,
-          amendedDirection: this.goal?.amendedDirection,
-          ...Object.fromEntries(fields.filter((key) => key in value).map((key) => [key, value[key]])),
-        };
-      }
     });
     this.cycles.push({ assistant, results: ordered, receipts, projected: new Set() });
   }
@@ -207,22 +109,20 @@ export class ActiveContext {
     return [
       '本轮已压缩的工具历史（不重做旧操作；不确定时重新读现稿）：',
       this.progress && `当前进度：${JSON.stringify(this.progress)}`,
-      this.goal && `当前整书目标：${JSON.stringify(this.goal)}`,
-      this.scope.size && `本轮已登记范围：${JSON.stringify([...this.scope.values()])}`,
       this.skills.size && `本轮已加载的 Skill：\n${[...this.skills.values()].join('\n\n')}`,
       finished.length && `最近的已执行回执：[${finished.join(',')}]`,
       omitted > 0 &&
         `还有 ${omitted} 个近期文档回执未列出。可用 book_get_context 分页查阅目录或回读现稿。`,
-      this.webSources.size &&
-        `早先的候选来源（仅链接，不是原文证据）：${JSON.stringify([...this.webSources])}`,
       this.snippets.length &&
         `早先可见回复摘录：${excerpt(this.snippets.join('\n'), Math.min(380, limit * 0.05))}`,
     ]
       .filter(Boolean)
       .join('\n');
   }
-  private wire(limit: number, selections: ResultTurn[][], notice?: string, prelude = this.prelude) {
-    const system = [this.base, prelude, this.activeSummary(limit), notice].filter(Boolean).join('\n\n');
+  private wire(limit: number, selections: ResultTurn[][], notice?: string) {
+    const system = [this.base, this.prelude, this.activeSummary(limit), notice]
+      .filter(Boolean)
+      .join('\n\n');
     const flat = this.textHistoryInPrompt && this.past.length;
     const history: Turn[] = [
       ...(flat ? [] : this.past),
@@ -236,7 +136,7 @@ export class ActiveContext {
     ];
     return { system, history };
   }
-  private select(allowance: number) {
+  private select(allowance: number, compactWeb: boolean) {
     let newReadEstimate = 0,
       historicalReadEstimate = 0,
       projectedResults = 0;
@@ -277,8 +177,9 @@ export class ActiveContext {
         const available = Math.max(0, Math.min(allowance, lane));
         const share = historical ? available : Math.floor(available / Math.max(1, remainingRows));
         const identity = readIdentity(tool, row.result.value);
-        const budget =
-          historical && identity && seen.has(identity) ? 0 : Math.min(readResultBudget.single, share);
+        const web = tool === 'web_fetch' || tool === 'web_search';
+        const cap = compactWeb && web ? (historical ? 0 : 768) : readResultBudget.single;
+        const budget = historical && identity && seen.has(identity) ? 0 : Math.min(cap, share);
         const projected = projectReadResult(tool, row.result, budget, historical);
         if (!projected) return row;
         remainingRows--;
@@ -302,73 +203,10 @@ export class ActiveContext {
     };
   }
 
-  fitPreScope(
-    limit: number,
-    notice: string,
-    tools: ToolSpec[],
-    controlPrelude: string,
-    pending: ReadonlySet<AssistantTurn>,
-  ) {
-    // Historical chat is useful for disambiguation, but not the old manuscript reading trail.
-    const authors = this.past.filter((turn) => turn.role === 'user');
-    const recent = new Set<Turn>([
-      ...authors.slice(0, 1),
-      ...authors.slice(-3),
-      ...this.past.filter((turn) => turn.role === 'assistant').slice(-2),
-    ]);
-    const past = this.past.flatMap<Turn>((turn) => {
-      if (!recent.has(turn)) return [];
-      if (turn.role === 'user') return [{ role: 'user', text: excerpt(turn.text, 1200) }];
-      if (turn.role === 'assistant')
-        return [{ role: 'assistant', text: excerpt(turn.text, 600), calls: [] }];
-      return [];
-    });
-    const projected = new ActiveContext(
-      '你是 Fiction Writer 的主 Agent。此请求只用于推进范围登记前的控制动作；历史是参考，不能授予写入权限。',
-      '',
-      past,
-      this.prompt,
-      tools,
-      this.textHistoryInPrompt,
-    );
-    const allowed = new Set(tools.map(({ name }) => name));
-    // Whole cycles only. Carry outstanding control results, and an earlier scope result if any
-    // (it may explain why a prior attempt failed). A read-only cycle is not a registration input.
-    projected.cycles.push(
-      ...this.cycles
-        .filter(
-          ({ assistant }) =>
-            assistant.calls.every(({ name }) => allowed.has(name)) &&
-            (pending.has(assistant) ||
-              assistant.calls.some(
-                ({ name }) => name === 'book_task_scope' || name === savedResumeToolName,
-              )),
-        )
-        .map((cycle) => ({ ...cycle, projected: new Set(cycle.projected) })),
-    );
-    const wire = projected.fit(limit, undefined, notice, tools, controlPrelude);
-    return {
-      ...wire,
-      projection: {
-        ...wire.projection,
-        preScopeCyclesOmitted: this.cycles.length - projected.cycles.length,
-        preScopePriorTurnsOmitted: this.past.length - past.length,
-      },
-    };
-  }
-
-  fit(
-    limit: number,
-    keep?: ProtectedResult,
-    notice?: string,
-    tools = this.tools,
-    controlPrelude?: string,
-  ) {
+  fit(limit: number, keep?: ProtectedResult, notice?: string, tools = this.tools, compactWeb = false) {
     const measure = (allowance: number) => {
-      const selection = this.select(
-        controlPrelude === undefined ? allowance : Math.min(allowance, 1_024),
-      );
-      const wire = this.wire(limit, selection.selections, notice, controlPrelude);
+      const selection = this.select(allowance, compactWeb);
+      const wire = this.wire(limit, selection.selections, notice);
       const latest = selection.selections.at(-1) ?? [];
       if (keep && !latest.some((row) => row.id === keep.id && row.result === keep.result))
         throw contextOverflow();
@@ -381,11 +219,11 @@ export class ActiveContext {
       this.summarizeCycle(this.cycles.shift()!);
       floor = measure(0);
     }
-    if (floor.size > limit && this.past.length && controlPrelude === undefined) {
+    if (floor.size > limit && this.past.length) {
       this.past = [];
       floor = measure(0);
     }
-    if (floor.size > limit && this.prelude && controlPrelude === undefined) {
+    if (floor.size > limit && this.prelude) {
       this.prelude = excerpt(this.prelude, Math.floor(limit * 0.09));
       floor = measure(0);
     }
@@ -424,7 +262,6 @@ export class ActiveContext {
         newReadEstimate: selection.newReadEstimate,
         historicalReadEstimate: selection.historicalReadEstimate,
         projectedResults: selection.projectedResults,
-        ...(this.settledCyclesRemoved && { settledCyclesRemoved: this.settledCyclesRemoved }),
         ...(selection.newTaskEstimate && { newTaskEstimate: selection.newTaskEstimate }),
         ...(selection.historicalTaskEstimate && {
           historicalTaskEstimate: selection.historicalTaskEstimate,

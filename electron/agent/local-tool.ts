@@ -14,7 +14,6 @@ export interface ReadToolContext {
 export interface LocalTool<Context extends ReadToolContext = RunContext> extends ToolSpec {
   discovery?: { purpose: string; aliases?: readonly string[] };
   execute: (args: Record<string, any>, ctx: Context) => Promise<unknown>;
-  isWholeSkillResult?: (result: ToolResult) => boolean;
   /** Report evidence for each actual handoff of this result. */
   onResultDispatched?: (result: ToolResult, report: ReportDiagnostic) => void;
   /** Apply the effect of the first handoff of this result. */

@@ -31,7 +31,7 @@ Electron 主进程（管理窗口、转发请求）
 假设你在小说工作区打开 Harness，说：「按大纲给已有的空白第一章写正文。」一次顺利的运行大致是这样：
 
 1. **找对章、读对资料。** 会话已经绑定这部作品。模型可以用 `tool_search` 找到 `book_get_context`，确认第一章的标识，再读需要的大纲或设定。工具搜索只给出候选，找到的工具会在下一次模型请求中变得可用，并没有在搜索时执行。
-2. **确定这次要改什么。** 主模型用 `book_task_scope` 登记「给这一章起草正文」的范围，再调用 `book_generate_chapter`。写章工具会把内置的 `write-chapter` 指南和相关作品资料交给写正文的模型请求。这不是一键改全书：只讨论方案的请求也不需要走正文写入路径。
+2. **写当前目标。** 主 Agent 直接调用 `book_generate_chapter`，写章工具把 `write-chapter` 指南与相关资料交给正文流，不预登记。只准备资料时，Agent 自己写 Markdown 并直接保存，不启动正文请求。
 3. **把预览和保存分开。** 生成中的文字可以先出现在编辑器里，但那只是预览。工作区成功保存才算写进稿件，随后会通知界面更新。工具被调用过、对话说「写好了」，都不能代替实际保存结果。
 
 同理，书级记忆也不把聊天、草稿预览变成剧情事实。它可以找回有出处的旧情节，以及作者明确要求记住的约定；**计划中的伏笔不等于已经发生的情节**，已保存的作品才是核对故事事实的依据。详见[书级记忆规格](../openspec/specs/book-scoped-memory/spec.md)。
@@ -40,18 +40,19 @@ Electron 主进程（管理窗口、转发请求）
 
 下面的工具 ID 主要是给模型调用、给人查代码用的，不是需要作者手打的命令。普通作者直接说想做什么即可。**小说会话和普通目录会话的工具不同**：小说会话的稿件写入走专用工具，不提供通用文件改写和命令执行工具。
 
-| 想做什么                           | 工具 ID                                                                                                             | 使用范围和效果                                                                                                                                                                        |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 找工具或指南                       | `tool_search`；`skill_search`、`skill_load`                                                                         | 两类会话都能找自己的工具；只有小说会话能查找和加载内置写作 Skill。见[工具发现](../electron/agent/tool-discovery.ts)、[Skill 目录实现](../electron/agent/skills.ts)。                  |
-| 列出、搜索、读取文件               | `list_files`、`search_text`、`read_file`                                                                            | 两类会话都有绑定目录内的只读操作。见[文件工具](../electron/agent/files.ts)。                                                                                                          |
-| 修改普通目录里的文件或运行命令     | `write_file`、`edit_file`、`delete_file`、`run_command`                                                             | 只在普通目录会话提供，会真的改文件或运行命令。见[文件工具](../electron/agent/files.ts)。                                                                                              |
-| 查作品资料、找原文                 | `book_get_context`、`book_search_text`                                                                              | 小说会话。按作品读取大纲、资料和正文；`book_get_context` 也用于整书任务的目标管理。见[作品工具](../electron/agent/novel-tools.ts)、[作品读取](../electron/agent/book-read-tools.ts)。 |
-| 拟方案、登记范围、改大纲和章节目录 | `book_propose_edits`、`book_task_scope`、`book_apply_changes`                                                       | 小说会话。拟方案或登记范围都不改稿；`book_apply_changes` 提交大纲或章节目录，不写正文。见[写作范围](../electron/agent/task-scope.ts)、[作品工具](../electron/agent/novel-tools.ts)。  |
-| 写正文或整理人物、伏笔等资料       | `book_generate_chapter`、`book_patch_chapter`、`book_clean_insert_echo`；`book_generate_assets`、`book_patch_asset` | 小说会话。分别处理生成、局部修改和特定插入清理，按工具各自的条件写入。见[作品工具](../electron/agent/novel-tools.ts)。                                                                |
-| 续接整书、回读暂存产物             | `book_resume_saved_goal`、`book_read_writing_artifact`                                                              | 小说会话。前者只在符合条件的续接场景提供；后者凭会话里的产物引用分页回读，不是打开正式稿件。见[循环](../electron/agent/loop.ts)、[暂存产物](../electron/agent/writing-artifacts.ts)。 |
-| 查前情、记住或忘记约定             | `book_memory_recall`、`book_memory_remember`、`book_memory_forget`                                                  | 小说会话。查询前情，或修改这部作品的长期约定，不改正文。见[书级记忆实现](../electron/agent/book-memory.ts)。                                                                          |
-| 查公开网页                         | `web_search`、`web_fetch`                                                                                           | 两类会话的主助手都能使用，需要联网，不改稿。见[网页工具](../electron/agent/web-research.ts)。                                                                                         |
-| 把调查交给只读子任务               | `start_task`、`wait_tasks`；子任务用 `task_report`                                                                  | 两类会话都可委派只读调查；子任务可以交报告，不能代替主助手写稿。见[委派工具](../electron/agent/task-tools.ts)。                                                                       |
+| 想做什么                       | 工具 ID                                                            | 使用范围和效果                                                                                                                                                                        |
+| ------------------------------ | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 找工具或指南                   | `tool_search`；`skill_search`、`skill_load`                        | 两类会话都能找自己的工具；只有小说会话能查找和加载内置写作 Skill。见[工具发现](../electron/agent/tool-discovery.ts)、[Skill 目录实现](../electron/agent/skills.ts)。                  |
+| 列出、搜索、读取文件           | `list_files`、`search_text`、`read_file`                           | 两类会话都有绑定目录内的只读操作。见[文件工具](../electron/agent/files.ts)。                                                                                                          |
+| 修改普通目录里的文件或运行命令 | `write_file`、`edit_file`、`delete_file`、`run_command`            | 只在普通目录会话提供，会真的改文件或运行命令。见[文件工具](../electron/agent/files.ts)。                                                                                              |
+| 查作品资料、找原文             | `book_get_context`、`book_search_text`                             | 读取当前稿件及版本，按需分页取用。                                                                                                                                                    |
+| 保存资料及目录                 | `book_apply_changes`                                               | 直接保存主体、伏笔、大纲和目录，按实际分项回执区分成功、无需写入和冲突。                                                                                                              |
+| 流式写章或精确修改             | `book_generate_chapter`、`book_patch_chapter`、`book_patch_asset`  | 保留长章的流式、取消与私有断点；定点修改用当前修订及唯一锚点。                                                                                                                        |
+| 保存或查看续写提示             | `book_work_note`                                                   | 可选会话笔记，不写稿、不是授权，也不是开写条件。                                                                                                                                      |
+| 续接整书、回读暂存产物         | `book_resume_saved_goal`、`book_read_writing_artifact`             | 小说会话。前者只在符合条件的续接场景提供；后者凭会话里的产物引用分页回读，不是打开正式稿件。见[循环](../electron/agent/loop.ts)、[暂存产物](../electron/agent/writing-artifacts.ts)。 |
+| 查前情、记住或忘记约定         | `book_memory_recall`、`book_memory_remember`、`book_memory_forget` | 小说会话。查询前情，或修改这部作品的长期约定，不改正文。见[书级记忆实现](../electron/agent/book-memory.ts)。                                                                          |
+| 查公开网页                     | `web_search`、`web_fetch`                                          | 两类会话的主助手都能使用，需要联网，不改稿。见[网页工具](../electron/agent/web-research.ts)。                                                                                         |
+| 把调查交给只读子任务           | `start_task`、`wait_tasks`；子任务用 `task_report`                 | 两类会话都可委派只读调查；子任务可以交报告，不能代替主助手写稿。见[委派工具](../electron/agent/task-tools.ts)。                                                                       |
 
 表里列的是正常会话能遇到的工具，不是模型每轮都会收到的清单，也不是对外的 MCP 或插件接口。写章等内部模型请求还可以用自己的专用工具，例如补读旧章原文的 [`book_read_chapter`](../electron/agent/chapter-readback.ts)。
 

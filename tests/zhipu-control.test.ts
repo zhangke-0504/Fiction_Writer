@@ -58,7 +58,6 @@ test('compact control requests, scope verification, and chapter readback use sup
   await zhipu.turn({
     ...base,
     budgetPurpose: 'long-writing',
-    budgetBasis: 'first-whole-skill',
     controlRecovery: true,
   });
   await zhipu.turn(compact);
@@ -136,7 +135,7 @@ test('scoped recovery uses the compact budget and supported low reasoning', asyn
   const scoped = { ...base, budgetPurpose: 'scoped-recovery' as const, controlRecovery: true };
   await provider.turn({ ...base, budgetPurpose: 'standard' });
   await provider.turn(base);
-  await provider.turn({ ...base, budgetBasis: 'first-whole-skill', controlRecovery: true });
+  await provider.turn({ ...base, controlRecovery: true });
   await provider.turn(scoped);
   await provider.turn({ ...scoped, controlRecovery: false });
   await createProvider({ ...profile, baseUrl: 'https://fixture.invalid/v1' }, undefined).turn(scoped);
@@ -279,7 +278,10 @@ for (const row of draftCases) {
     const budgets = trace.rows.filter(({ event }) => event === 'model.budget_dispatched');
     assert.equal(budgets[1]?.fields.effort, row.useLow ? 'low' : 'default');
     const terminal = trace.rows.find(({ event }) => event === 'model.finished')?.fields;
-    assert.equal(terminal?.textChars, row.firstRequest ? undefined : (row.textChars ?? 0));
+    assert.equal(
+      terminal?.textChars,
+      row.firstRequest?.chapterDraftStream === false ? undefined : (row.textChars ?? 0),
+    );
     if (row.useLow) {
       assert.equal(terminal?.providerStop, 'output_limit');
       assert.equal(terminal?.reasoningDeltas, row.reasoningDeltas ?? 1);
