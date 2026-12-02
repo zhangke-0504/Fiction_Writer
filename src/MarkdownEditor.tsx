@@ -15,6 +15,10 @@ const external = Annotation.define<boolean>();
 const appearance = new Compartment();
 const language = new Compartment();
 const completion = new Compartment();
+const editorTheme = EditorView.theme({
+  // The active line paints over CodeMirror's selection layer, so its background must let it show through.
+  '.cm-activeLine': { backgroundColor: 'var(--editor-active-line)' },
+});
 const darkTheme = [
   EditorView.theme(
     {
@@ -22,7 +26,7 @@ const darkTheme = [
       '.cm-cursor, .cm-dropCursor': { borderLeftColor: 'var(--ink)' },
       '.cm-selectionBackground, &.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground':
         { backgroundColor: 'var(--editor-selection)' },
-      '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'var(--soft)' },
+      '.cm-activeLineGutter': { backgroundColor: 'var(--soft)' },
       '.cm-gutters': { backgroundColor: 'var(--paper)', color: 'var(--muted)' },
       '.cm-gutters-before': { borderInlineEnd: '1px solid var(--border-subtle)' },
       '.cm-panels': { backgroundColor: 'var(--paper)', color: 'var(--ink)' },
@@ -138,6 +142,7 @@ export function MarkdownEditor({
       doc: callbacks.current.value,
       extensions: [
         basicSetup,
+        editorTheme,
         markdown(),
         EditorView.lineWrapping,
         appearance.of([]),

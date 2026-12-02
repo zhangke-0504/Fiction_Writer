@@ -1017,6 +1017,7 @@ export function Workspace({
                     key={`${manuscript.type}/${manuscript.id}`}
                     mode={inspectionMode}
                     value={manuscriptText}
+                    isOutline={manuscript.type === 'outline'}
                     onChange={editText}
                     hidden={savedReview}
                     readOnly={!!live || temporarySource}
@@ -1038,6 +1039,7 @@ export function Workspace({
                       key={`review/${manuscript.type}/${manuscript.id}`}
                       mode={inspectionMode}
                       value={manuscript.body}
+                      isOutline={manuscript.type === 'outline'}
                       onChange={() => {}}
                       readOnly
                       review={{

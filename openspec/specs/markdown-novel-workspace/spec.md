@@ -169,6 +169,8 @@
 
 稿件渲染 SHALL 支持标题、段落、强调、列表、引用、行内代码、围栏代码块和 GFM 表格。原始 HTML SHALL 保持惰性，大纲情节点注释 SHALL 保留在 Markdown 源码中并在渲染中隐藏。
 
+全书大纲的分屏预览和纯预览 SHALL 兼容以单行章节标记 `<!-- chapter:章节ID -->` 开头、且同一源码行随后有概要正文的无序列表项。预览 SHALL 隐藏该标记并把章号和概要渲染在原列表项内，不改写源码，不改变原始 HTML 的处理，也不丢失分屏所用的源行位置。代码中的字面标记不适用此兼容行为。
+
 #### Scenario: Render the same unsaved draft across modes
 
 - **WHEN** 作者首次在有足够空间的窗口打开其中一类文档，在分屏中输入包含 Markdown 结构的文本，再切换到预览及源码
@@ -190,6 +192,17 @@
 
 - **WHEN** 作者打开包含标题、列表、引用、代码、表格、情节点注释和原始 HTML 的大纲
 - **THEN** 预览按 Markdown 语义显示正文，原始 HTML 无可执行效果，情节点注释可在源码查看并随原文保存
+
+#### Scenario: Render an existing outline with chapter markers at the start of list items
+
+- **WHEN** 作者打开含有连续 `- <!-- chapter:ch-221 --> 221 概要正文` 样式列表项的大纲，并在分屏与纯预览之间切换
+- **THEN** 两种模式都把各章的章号和概要作为列表项显示，而不是只显示圆点；章节标记不出现在渲染正文中
+- **AND** 分屏滚动仍对应原源码列表项，切换模式后标记和概要仍原样保留在源码中，磁盘正文和保存状态不变
+
+#### Scenario: Preserve literal examples and filtering of raw HTML
+
+- **WHEN** 同一份大纲还含有围栏代码块中的章节标记示例、独立的章节标记和其他原始 HTML
+- **THEN** 代码块中的示例按字面显示，独立章节标记仍隐藏，其他原始 HTML 的原有过滤行为不变
 
 ### Requirement: Revision-aware Markdown body drafts
 
@@ -221,28 +234,35 @@
 - **AND** 窗口恢复足够空间后，侧栏宽度恢复到已选偏好
 
 ### Requirement: Markdown is authoritative and identities are stable
+
 作品信息、主体、伏笔、全书大纲和章节正文 SHALL 由用户可直接访问的 UTF-8 Markdown 文件持久化。结构化关联 SHALL 使用稳定身份，界面和工具 SHALL 从文件重建列表和引用，不依赖数据库或另一套稿件数据。读不到或不能解析的文件 SHALL 得到局部错误，原始文件不因读取失败被覆盖。
 
 #### Scenario: Rebuild from files alone
+
 - **WHEN** 用新的应用状态打开原有 Markdown 作品库
 - **THEN** 无需 Session 历史、模型配置或数据库，即可按文件重建书库、作品、资产、章节顺序和明确关联
 
 #### Scenario: Malformed metadata in one document
+
 - **WHEN** 一个作品的某份资产被外部编辑成无法解析的元数据
 - **THEN** 该文件有可定位的错误，原始内容保留，其他正常文档和作品仍可打开
 
 ### Requirement: Deterministic reference maintenance for managed writes
+
 应用内保存与管理式工具写入 SHALL 共用引用规则。对受影响的结构化引用进行校验；硬删除主体、伏笔或章节时解除指向已删目标的明确引用，不删除无关文件、不靠同名词改写自由正文。手工编辑 SHALL 不依赖模型做这些检查。多文件操作若只完成一部分 SHALL 报出已提交与未提交项，并按实际磁盘刷新。
 
 #### Scenario: Removing a linked chapter does not remove the foreshadowing
+
 - **WHEN** 用户硬删除一个伏笔关联的回收章节，另有相关主体、埋设章节和大纲中文字仍存在
 - **THEN** 明确指向删除目标的引用被解除，伏笔、埋设关系、其他文件和自由文本保留
 
 #### Scenario: Reject an invalid explicit link before writing
+
 - **WHEN** 应用内更新尝试把伏笔回收点设为不存在的章节
 - **THEN** 操作报告无效引用，不提交这项更新
 
 #### Scenario: File replacement fails partway through a batch
+
 - **WHEN** 多文件操作中后续文件写入失败且此前已有提交
 - **THEN** 界面和调用方获得真实的部分写入结果，重新读取磁盘后显示实际内容，不报告整体成功
 
