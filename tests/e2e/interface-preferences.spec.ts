@@ -14,7 +14,10 @@ const categories = (page: Page) =>
 const rpc = <T>(page: Page, method: string, args: unknown) =>
   page.evaluate(([name, payload]) => window.fw.request<T>(name, payload), [method, args] as const);
 const launch = (root: string) =>
-  electron.launch({ args: ['.'], env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root } });
+  electron.launch({
+    args: ['.'],
+    env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root, FW_E2E_SHOW_WINDOW: '0' },
+  });
 
 async function resize(app: ElectronApplication, page: Page, width: number, height: number) {
   const win = await app.browserWindow(page);
@@ -31,7 +34,7 @@ test('settings defaults to models, keeps the model draft, and scrolls inside the
     await rpc<BookSummary>(page, 'book.create', { title: '设置入口测试', summary: '测试设置导航。' });
     await button(page, '设置').click();
     const nav = categories(page);
-    await expect(nav.getByRole('button')).toHaveText(['模型配置', '语言', '主题', '关于']);
+    await expect(nav.getByRole('button')).toHaveText(['常规', '模型配置', '语言', '主题', '关于']);
     const models = nav.getByRole('button', { name: '模型配置' });
     await expect(models).toHaveAttribute('aria-current', 'page');
     await expect(page.getByRole('heading', { name: '选择供应商' })).toBeVisible();
@@ -39,6 +42,8 @@ test('settings defaults to models, keeps the model draft, and scrolls inside the
     await page.getByRole('button', { name: /自定义配置/ }).click();
     const model = page.getByLabel('模型 ID');
     await model.fill('unsaved-model');
+    await nav.getByRole('button', { name: '常规' }).click();
+    await expect(page.getByRole('checkbox', { name: '自动续写' })).toBeChecked();
     await nav.getByRole('button', { name: '语言' }).click();
     await expect(model).toBeHidden();
     await expect(button(page, '简体中文')).toHaveAttribute('aria-pressed', 'true');
@@ -76,6 +81,28 @@ test('settings defaults to models, keeps the model draft, and scrolls inside the
     await button(page, '前往设置').click();
     await expect(models).toHaveAttribute('aria-current', 'page');
     await expect(page.getByRole('heading', { name: '选择供应商' })).toBeVisible();
+  } finally {
+    await app.close();
+  }
+});
+
+test('General shows the default detector and restores an explicit completion choice', async ({}, info) => {
+  const app = await launch(info.outputPath('app'));
+  try {
+    const page = await app.firstWindow();
+    const completion = page.getByRole('checkbox', { name: 'Inline writing suggestions' });
+    await button(page, 'Settings').click();
+    await expect(completion).toHaveCount(0);
+    await button(page, 'General').click();
+    await expect(completion).toBeChecked();
+    await expect(button(page, 'Free Hugging Face API')).toHaveAttribute('aria-pressed', 'true');
+    await expect(button(page, 'Local model')).toHaveAttribute('aria-pressed', 'false');
+    await completion.uncheck();
+
+    await page.reload();
+    await button(page, 'Settings').click();
+    await button(page, 'General').click();
+    await expect(completion).not.toBeChecked();
   } finally {
     await app.close();
   }
@@ -185,6 +212,7 @@ test('Writer starts in English and restores changed language and theme preferenc
     await expect(theme()).toHaveAttribute('dir', 'ltr');
     await expect(button(page, 'English')).toHaveAttribute('aria-pressed', 'true');
     await expect(categories(page).getByRole('button')).toHaveText([
+      'General',
       'Model Configuration',
       'Language',
       'Theme',

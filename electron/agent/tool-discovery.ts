@@ -6,6 +6,7 @@ const readTools = new Set([
   'read_file',
   'book_get_context',
   'book_search_text',
+  'aigc_text_detector',
   'book_memory_recall',
   'web_search',
   'web_fetch',

@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { net } from 'electron';
 import { bookDreamsStartMethod, type BookDreamProfileChoices, type RpcRequest } from '../shared/rpc.js';
+import { aigcSettingsMethods } from '../shared/aigc.js';
 import { inlineCompletionMethods, type InlineCompletionRequest } from '../shared/inline-completion.js';
 import type { Change, DocRef, Manuscript, StartRun, WriteReport } from '../shared/contracts.js';
 import type {
@@ -37,6 +39,10 @@ import { WritingArtifacts } from './agent/writing-artifacts.js';
 import { bookMemoryTools } from './agent/book-memory.js';
 import { consolidateBookDreams } from './agent/book-dreams.js';
 import { webResearchTools } from './agent/web-research.js';
+import { AigcLocalModel } from './agent/aigc-local.js';
+import { createAigcApiScorer, loadAigcTokenizer, scoreAigcChapter } from './agent/aigc-scoring.js';
+import { AigcSettings } from './agent/aigc-settings.js';
+import { aigcTool } from './agent/aigc-tool.js';
 import {
   diagnosticScope,
   isDiagnosticMethod,
@@ -72,6 +78,30 @@ const workspace = new WorkspaceService({
     journal.emit({ type: 'book-change', bookId, documents, changeId }),
 });
 const skills = new SkillCatalog(skillsPath);
+const aigcAssets = join(dirname(skillsPath), 'resources', 'aigc');
+const fetchWithElectron: typeof fetch = (input, init) =>
+  net.fetch(input instanceof URL ? input.href : input, init);
+const aigcLocal = new AigcLocalModel(
+  join(dirname(stateRoot), 'models', 'aigc_text_detector'),
+  aigcAssets,
+  fetchWithElectron,
+);
+const aigcSettings = new AigcSettings(stateRoot, (progress, signal) =>
+  aigcLocal.prepare(progress, signal),
+);
+const aigcApi = createAigcApiScorer(fetchWithElectron);
+let aigcTokenizer: ReturnType<typeof loadAigcTokenizer> | undefined;
+async function aigcBackend() {
+  const { mode } = await aigcSettings.get();
+  const scoreChunk = mode === 'local' ? aigcLocal.score : aigcApi;
+  return {
+    mode,
+    async score(body: string, signal: AbortSignal) {
+      const tokenizer = await (aigcTokenizer ??= loadAigcTokenizer(aigcAssets));
+      return scoreAigcChapter(body, tokenizer, scoreChunk, signal);
+    },
+  };
+}
 const writingArtifacts = new WritingArtifacts(stateRoot);
 const reviewDecisions = new Map<
   string,
@@ -292,6 +322,7 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
           '写好的主体、伏笔和大纲 Markdown 直接用 book_apply_changes 保存；更新或追加使用当前修订。目录可以分小批保存。写章用 book_generate_chapter，一次写一章，不覆盖作者旧稿。',
           '作者明确要自然化润色已有正文时，可发现 book_humanize_chapter，用章节目录定位后逐章处理，不用 book_generate_chapter 重新创作。全书仅在明确要求时覆盖起始目录的非空章；不明范围且未指向选中章时先问。工具直接读正文，无需先加载指南或抄全文。',
           '多章润色依实际逐章结果推进。明确继续时，按原指令和目录 humanization 核对剩余：committed/unchanged 表示同会话曾处理且修订仍匹配，revision_changed 需核对。只回读有用目录页，已有正文数不等于已润色数。',
+          '查询已有正文的 AI 率时，可发现 aigc_text_detector 一次检测作者指定的范围。最终回复逐行列出工具返回的章号与百分比，并说明空章与未完成状态。整书结果可用紧凑两列 Markdown 表格。',
           '作者要求根据官方资料时，搜索摘要只用于定位。用 web_fetch 打开相关原文；采用时把返回的 citation 放进对应稿件的 Markdown，同次保存，不留到收尾。未使用该来源的稿件可独立保存。',
           '长篇目标是交付目标，不是写前登记。联网取材和保存可以交错：只要已有一份可靠、能独立交付的短稿，就直接保存，不等待所有资料查完或全书规划结束。未核实的事实不当作来源，目录或计划不算正文。按需加载 generate-novel 或其他 Skill。',
           '同会话继续时对照作者原指令、当前稿件和回执；不重复写已完成项。收尾用 book_get_context 的 index=summary 一次核对现有产物数量，必要时只查可定位的缺项。无需反复翻页核对未变化的稿件，达成作者要求后直接总结。书内约定、计划和未来事实须与已发生正文区分。',
@@ -326,6 +357,7 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
           ...tools.filter(({ name }) => ['list_files', 'search_text', 'read_file'].includes(name)),
           ...skills.tools(),
           ...bookReadTools(workspace, bookId, ctx.humanization),
+          aigcTool(workspace, bookId, aigcBackend),
           ...[
             bookApplyChangesTool(workspace, bookId),
             ...bookChapterTools(workspace, bookId, provider, skills, prompt),
@@ -336,9 +368,7 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
           writingArtifacts.tool(),
         ];
       }
-      tools.push(
-        ...webResearchTools((input, init) => net.fetch(input instanceof URL ? input.href : input, init)),
-      );
+      tools.push(...webResearchTools(fetchWithElectron));
       const fixtureTaskMs = test ? Number(process.env.FW_TEST_TASK_TIMEOUT_MS) : NaN;
       const tasks = delegation
         ? createTaskTools(
@@ -544,6 +574,10 @@ async function handle(
     case inlineCompletionMethods.cancel:
       if (typeof args?.id === 'string') inlineCompletion.cancel(args.id);
       return;
+    case aigcSettingsMethods.get:
+      return aigcSettings.get();
+    case aigcSettingsMethods.choose:
+      return aigcSettings.choose(args?.mode);
     case 'profiles.list':
       await ensureProfiles();
       return profiles.list();
@@ -577,6 +611,7 @@ async function handle(
       for (const { controller } of reviewDecisions.values()) controller.abort();
       await Promise.all([
         runs.stopAll(),
+        aigcSettings.stop(),
         Promise.allSettled([...reviewDecisions.values()].map((entry) => entry.result)),
       ]);
       return;

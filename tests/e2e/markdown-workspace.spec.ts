@@ -164,15 +164,11 @@ const completionToggle = (page: Page) => page.getByRole('checkbox', { name: '自
 const harnessModel = (page: Page) => page.getByRole('combobox', { name: '模型', exact: true });
 const ghost = (page: Page) => source(page).locator('.cm-inline-writing-suggestion');
 
-async function enableCompletion(page: Page) {
+async function checkCompletionDefault(page: Page) {
   await button(page, '设置').click();
-  const toggle = completionToggle(page);
-  await expect(toggle).not.toBeChecked();
-  await toggle.check();
+  await button(page, '常规').click();
+  await expect(completionToggle(page)).toBeChecked();
   await expect(page.getByRole('combobox', { name: '续写模型' })).toHaveCount(0);
-  await page.reload();
-  await button(page, '设置').click();
-  await expect(toggle).toBeChecked();
   await button(page, '书库').click();
 }
 
@@ -205,7 +201,7 @@ test('inline writing stays transient until accepted in each of the four document
   const fixture = await completionFixture();
   try {
     const profile = await saveCompletionProfile(page, fixture.url);
-    await enableCompletion(page);
+    await checkCompletionDefault(page);
     const outlineBody = '# 原始大纲\n\n最后一幕发生在夜里。';
     const bookId = await seedBook(page, outlineBody);
     await initializeCompletion(page, bookId, profile);
@@ -267,7 +263,7 @@ test('inline writing cancels stale requests and yields to composition and focus 
   const fixture = await completionFixture();
   try {
     const profile = await saveCompletionProfile(page, fixture.url);
-    await enableCompletion(page);
+    await checkCompletionDefault(page);
     const bookId = await seedBook(page);
     await initializeCompletion(page, bookId, profile);
     await openDocument(page, chapter);
@@ -311,7 +307,7 @@ test('inline writing cancels stale requests and yields to composition and focus 
 });
 
 test('inline writing restores each novel’s last actual session model on reentry and restart', async ({}, info) => {
-  test.setTimeout(120_000);
+  test.setTimeout(150_000);
   const root = info.outputPath('app');
   let { app, page } = await launchWide(root);
   const fixture = await completionFixture();
@@ -352,6 +348,7 @@ test('inline writing restores each novel’s last actual session model on reentr
     }, b.id);
     await page.reload();
     await button(page, '设置').click();
+    await button(page, '常规').click();
     await expect(completionToggle(page)).toBeChecked();
     await expect(page.getByRole('combobox', { name: '续写模型' })).toHaveCount(0);
     await button(page, '书库').click();

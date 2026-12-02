@@ -9,9 +9,9 @@ const storageKey = 'fiction-writer.inline-completion';
 export function readCompletionPreferences(): CompletionPreferences {
   try {
     const saved = JSON.parse(localStorage.getItem(storageKey) ?? 'null') as { enabled?: unknown } | null;
-    return { enabled: saved?.enabled === true };
+    return { enabled: saved?.enabled !== false };
   } catch {
-    return { enabled: false };
+    return { enabled: true };
   }
 }
 
