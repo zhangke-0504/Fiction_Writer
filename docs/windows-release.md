@@ -32,7 +32,7 @@ npm run check:win -- 'D:\FictionWriter Acceptance\app'
 A local unsigned installer is an internal test artifact. For a signed release, provide signing material outside the repository, then verify the signatures of both the application EXE and Setup EXE. Hash the final Setup _after_ signing. For every distributed candidate record the exact version, x64 architecture, signature status and SHA-256; never mark an unsigned file as signed.
 
 ```powershell
-$setup = '.\release\Fiction-Writer-Setup-1.0.0-x64.exe'
+$setup = '.\release\Fiction-Writer-Setup-1.0.1-x64.exe'
 Get-AuthenticodeSignature -LiteralPath '.\release\win-unpacked\Fiction Writer.exe'
 Get-AuthenticodeSignature -LiteralPath $setup
 Get-FileHash -LiteralPath $setup -Algorithm SHA256
