@@ -1,7 +1,8 @@
 import { setImmediate as yieldToWorker } from 'node:timers/promises';
 import type { Manuscript } from '../../shared/contracts.js';
-import { digest, storyBeats } from '../documents.js';
+import { digest, docKey, storyBeats } from '../documents.js';
 import type { WorkspaceService } from '../workspace.js';
+import type { ToolResult } from '../../shared/contracts.js';
 import { object, str, ToolFailure, type LocalTool, type ReadToolContext } from './local-tool.js';
 import {
   charBoundary,
@@ -38,10 +39,14 @@ export const bookContextProperties = {
     description: '显式请求目录页中能装下的完整短资料；章节正文仍按 ID 读。',
   },
   revision: bookRevisionSchema,
-  index: { type: 'string', enum: indexes },
+  index: {
+    type: 'string',
+    enum: [...indexes, 'summary'],
+    description: 'summary 一次统计完整的现有目录、正文和资料，不返回分页原文。',
+  },
 };
 export const bookContextDescription =
-  '读取当前作品。按 type/documentId 定向读取；index=chapters/subjects/beats 查真实 ID；offset/length 只读有界原文；按实际 nextOffset 和 revision 续页。目录默认仅元数据，includeBodies 可请求完整短资料，长资料按 ID 翻页。';
+  '读取当前作品。index=summary 一次核对全部已保存的大纲、主体、伏笔、目录和正文数量，不需翻页；按 type/documentId 定向读取；index=chapters/subjects/beats 查真实 ID；offset/length 只读有界原文；按实际 nextOffset 和 revision 续页。目录默认仅元数据，includeBodies 可请求完整短资料，长资料按 ID 翻页。';
 export const bookContextDiscovery = {
   purpose: '按章节编号或文档 ID 读取指定范围原文和修订，查看作品目录',
   aliases: ['查章节顺序', '核对章节原文', '回读资料', '读取当前版本'],
@@ -50,7 +55,7 @@ export const bookContextDiscovery = {
 type BookQuery = { type?: Manuscript['type']; documentId?: string; offset?: number };
 export type BookContextArgs = BookQuery & {
   length?: number;
-  index?: ReferenceIndex;
+  index?: ReferenceIndex | 'summary';
   includeBodies?: boolean;
   revision?: string;
 };
@@ -128,8 +133,30 @@ export async function readBookContext(
     signal.throwIfAborted();
     return { value: documentPage(doc, args, offset), requestedOffset: offset };
   }
-  const { documents } = await workspace.readAll(bookId, signal);
+  const { documents, diagnostics } = await workspace.readIndexed(bookId, signal);
   signal.throwIfAborted();
+  if (args.index === 'summary') {
+    const count = (type: Manuscript['type']) => {
+      const group = documents.filter((doc) => doc.type === type);
+      return { total: group.length, withBody: group.filter(({ body }) => body.trim()).length };
+    };
+    const outline = documents.find((doc) => doc.type === 'outline');
+    const chapters = count('chapter');
+    return {
+      value: {
+        index: 'summary' as const,
+        chapters: {
+          catalog: chapters.total,
+          withProse: chapters.withBody,
+          withoutProse: chapters.total - chapters.withBody,
+        },
+        subjects: count('subject'),
+        clues: count('clue'),
+        outline: outline ? documentRef(documentRow(outline, false)) : null,
+        diagnosticCount: diagnostics.length,
+      },
+    };
+  }
   if (args.index) {
     const value = referenceIndex(documents, args.index, offset);
     return { value: fitBookPage('book_get_context', value), indexKey: indexKey(value) };
@@ -246,6 +273,21 @@ export function bookReadTools(
       schema: object(bookContextProperties, []),
       async execute(args, { signal }) {
         return (await readBookContext(workspace, bookId, args, signal)).value;
+      },
+      onResultDispatched(result: ToolResult, report) {
+        if (!result.ok || !result.value) return;
+        const page = result.value as Partial<DocumentPage> & { documents?: ReadDocument[] };
+        const source = (doc: ReadDocument, range: [number, number]) => {
+          if (typeof doc.body !== 'string' || range[1] <= range[0]) return;
+          report('book.context.source_dispatched', {
+            documentRef: docKey(doc),
+            revision: doc.revision,
+            rangeStart: range[0],
+            rangeEnd: range[1],
+          });
+        };
+        if (page.document && page.range) source(page.document, page.range);
+        for (const doc of page.documents ?? []) source(doc, [0, doc.bodyLength]);
       },
     },
     bookSearchTool(workspace, bookId),

@@ -23,7 +23,7 @@ import { FileTools } from '../electron/agent/files.js';
 import { runAgent } from '../electron/agent/loop.js';
 import { runCommand } from '../electron/agent/commands.js';
 import { Gate, ScriptedProvider } from '../electron/agent/scripted.js';
-import { webResearchTools } from '../electron/agent/web-research.js';
+import { webResearchTools, webSourceFingerprint } from '../electron/agent/web-research.js';
 const assistant = (text: string, calls: Array<[string, unknown]> = []) => ({
   role: 'assistant' as const,
   text,
@@ -598,9 +598,15 @@ test('a book session researches Shenzhen weather and returns a final reply groun
     ({ history }) => {
       const result = history.at(-1);
       assert.ok(result?.role === 'tool' && result.result.ok);
-      const value = result.result.value as { url: string; title: string; text: string };
+      const value = result.result.value as {
+        url: string;
+        title: string;
+        text: string;
+        citation: string;
+      };
       assert.equal(value.url, source);
       assert.equal(value.title, '深圳天气 & 观测');
+      assert.equal(value.citation, `[深圳天气 \\& 观测](<${source}>)`);
       assert.ok(value.text.includes(observation));
       assert.ok(!value.text.includes(forbidden));
       const fact = value.text.match(/深圳气象站本次观测[^。]+。/u)?.[0];
@@ -629,6 +635,11 @@ test('a book session researches Shenzhen weather and returns a final reply groun
   assert.equal(new URLSearchParams(await requested[0].text()).get('q'), query);
   assert.equal(requested[1].url, source);
   assert.equal(requested[1].method, 'GET');
+  const checkedSource = trace.rows.find(({ event }) => event === 'web.source_dispatched');
+  assert.equal(checkedSource?.fields.fingerprint, webSourceFingerprint(source));
+  assert.ok(checkedSource?.fields.spanId && checkedSource?.fields.callId);
+  assert.ok(!JSON.stringify(trace.rows).includes(source));
+  assert.ok(!JSON.stringify(trace.rows).includes(observation));
   assert.deepEqual(trace.rejected, []);
   assert.deepEqual(
     trace.rows.filter(({ event }) => event === 'tool.result_sent').map(({ fields }) => fields.tool),
@@ -650,5 +661,18 @@ test('DuckDuckGo challenges surface as a search error', async () => {
       { session: { cwd: '.' }, signal: new AbortController().signal },
     ),
     { diagnosticReason: 'http_error', message: /DuckDuckGo.*人工验证/u },
+  );
+});
+
+test('web_fetch does not return a citation for a page without readable text', async () => {
+  const [, fetchPage] = webResearchTools(
+    async () => new Response('<title>Archive</title>', { headers: { 'content-type': 'text/html' } }),
+  );
+  await assert.rejects(
+    fetchPage.execute(
+      { url: 'https://archive.example/empty' },
+      { session: { cwd: '.' }, signal: new AbortController().signal },
+    ),
+    { diagnosticReason: 'missing' },
   );
 });

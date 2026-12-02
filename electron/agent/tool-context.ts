@@ -204,6 +204,36 @@ export function fitArtifactPage(value: ArtifactPage): ArtifactPage {
   return projectArtifact(value, readResultBudget.single).value;
 }
 
+const webRereadHint = '网页结果已缩减；需要更多原文时按保留的来源链接重新读取。';
+
+function projectWebPage(value: Record<string, unknown>, text: string, limit: number): Result {
+  if (!text) return { value, cost: 0 };
+  const cost = estimate(text);
+  if (cost <= limit) return { value, cost };
+  const base = {
+    url: value.url,
+    title: value.title,
+    ...(typeof value.citation === 'string' && { citation: value.citation }),
+    truncated: true,
+    hint: webRereadHint,
+  };
+  const excerptText = excerpt(text, Math.max(0, limit - 16));
+  if (excerptText && estimate(excerptText) <= limit)
+    return { value: { ...base, text: excerptText, projection: 'excerpt' }, cost: estimate(excerptText) };
+  return { value: { ...base, projection: 'reference' }, cost: 0 };
+}
+
+function projectWebSearch(value: Record<string, unknown>, entries: unknown[], limit: number): Result {
+  const cost = (results: unknown[]) => estimate(results) - estimate([]);
+  if (cost(entries) <= limit) return { value, cost: cost(entries) };
+  const results: unknown[] = [];
+  for (const entry of entries) {
+    if (cost([...results, entry]) > limit) break;
+    results.push(entry);
+  }
+  return { value: { ...value, results, limited: true, hint: webRereadHint }, cost: cost(results) };
+}
+
 /** Work on disposable model-facing data only. A structured reference is outside the elastic text quota. */
 export function projectReadResult(
   tool: string,
@@ -214,6 +244,12 @@ export function projectReadResult(
   if (!envelope.ok) return;
   const value = envelope.value;
   const row = objectValue(value);
+  if (tool === 'web_fetch' && row && typeof row.url === 'string') {
+    const budget = historical ? Math.min(768, limit) : limit;
+    return projectWebPage(row, typeof row.text === 'string' ? row.text : '', budget);
+  }
+  if (tool === 'web_search' && row && Array.isArray(row.results))
+    return projectWebSearch(row, row.results, historical ? Math.min(768, limit) : limit);
   if (tool === 'book_read_writing_artifact' && row && typeof row.text === 'string')
     return projectArtifact(row as ArtifactPage, limit);
   if (tool === 'book_get_context' && row && typeof row.pageState === 'string') {

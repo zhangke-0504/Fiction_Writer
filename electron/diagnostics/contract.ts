@@ -491,6 +491,7 @@ const diag = new Map<string, Definition>(
     }),
     'model.budget_dispatched': worker({
       ...connectionAttempt,
+      thinkingDisabled: bool,
       dispatchCount: connectionCount,
       purpose: one(
         'standard',
@@ -563,6 +564,12 @@ const diag = new Map<string, Definition>(
       maxTokens: sequence,
       originalMaxTokens: sequence,
     }),
+    'model.main_timeout_recovery': worker({
+      recovery: one('evaluated', 'dispatched', 'failed'),
+      reason,
+      maxTokens: sequence,
+    }),
+    'book.context.source_dispatched': worker({ rangeStart: count, rangeEnd: count, revision }),
     'model.whole_book_timeout_recovery': worker({
       recovery: one(
         'evaluated',
@@ -629,6 +636,7 @@ const diag = new Map<string, Definition>(
       historicalTaskEstimate: count,
     }),
     'context.compacted': worker({ count, omittedCount: count }),
+    'web.source_dispatched': worker({ fingerprint: revision }),
     'context.checkpoint': worker({ count, source: one('model', 'excerpt') }),
     'memory.recall.finished': worker(
       {

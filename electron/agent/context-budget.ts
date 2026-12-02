@@ -180,8 +180,8 @@ export async function prepareSessionHistory(
   budget: SessionHistoryBudget,
   signal: AbortSignal,
   report?: ReportDiagnostic,
-): Promise<{ prelude: string; controlPrelude: string; turns: Turn[] }> {
-  if (!source) return { prelude: '', controlPrelude: '', turns: [] };
+): Promise<{ prelude: string; turns: Turn[] }> {
+  if (!source) return { prelude: '', turns: [] };
   const { lines } = source;
   const { spare } = budget;
   const allowance = sessionHistoryAllowance(budget);
@@ -242,10 +242,8 @@ export async function prepareSessionHistory(
   const receiptText = receipts.length
     ? `本会话近期工具回执（历史状态，续做须读现稿）：\n${excerpt(JSON.stringify(receipts), Math.min(720, Math.floor(spare * 0.09)))}`
     : '';
-  const controlPrelude = [authorities, compactText].filter(Boolean).join('\n\n');
   return {
-    prelude: [controlPrelude, receiptText].filter(Boolean).join('\n\n'),
-    controlPrelude,
+    prelude: [authorities, compactText, receiptText].filter(Boolean).join('\n\n'),
     turns: retained,
   };
 }

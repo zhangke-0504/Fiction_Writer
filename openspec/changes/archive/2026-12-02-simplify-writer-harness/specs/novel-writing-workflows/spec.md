@@ -1,0 +1,370 @@
+## ADDED Requirements
+
+### Requirement: Apply an exact edit to an existing story asset description
+
+主 Agent SHALL 能在当前作者要求修改时，对既有主体或伏笔的当前修订提交原文和替换文本。工具 SHALL 按当前修订与唯一锚点执行精确修改，保留目标外段落、字段和引用；无变更时不写入。不得要求预登记同一补丁、另派语义核验模型或因落点无法定位自动改用全文重写。缺失、歧义、取消或修订冲突 SHALL 回到同一 Agent，其他独立提交保留。
+
+#### Scenario: Replace one quoted line without an earlier registration
+
+- **WHEN** 作者要求修改一份已存主体说明，主 Agent 以当前修订和唯一原文提交替换
+- **THEN** 仅替换指定片段并返回提交回执；没有范围登记和语义裁决
+
+#### Scenario: Keep a precise edit pending instead of overwriting a new revision
+
+- **WHEN** 作者在 Agent 读取后保存新修订，或待替换原文不再唯一
+- **THEN** 本项不得覆盖或退回全文重写；返回实际原因和可定位的待办，其他工作不受影响
+
+### Requirement: Preparation-first and direct large-book delivery are verifiable
+
+正式整书验收 SHALL 使用正常 Harness、隔离的实际书稿和指定真实供应商。SHALL 先验证同一作品内「只准备」一次运行完成、大纲／主体／伏笔／至少 500 章目录正式保存且无章节正文；再以同一会话继续该目标，复用目录和资料，核对 300 个不同章节的正式正文及回执；无未解决的阻塞性报错即可按验收阈值主动停止，不宣称这本书已完成。通过之后，SHALL 在另一本空白书中独立验证直接生成恰好 100 章整书，不预制目录或沿用前一本的状态，不额外限制每章字数。实际要求外部取材时，以已查阅的要求来源和可回读资料核对，不把来源计划或第三方替代项算作完成。
+
+第一阶段 SHALL 不靠追加作者指令补足。其余阶段仅主 Agent 正常自停、无未解决的阻塞性错误且仍有可定位剩余工作时，可以在同一会话自然语言继续。阻塞故障、卡死和反复无有效进展不算此类继续。两条路径的成功均以落盘正文、稳定目录、必要资料及实际回执为准；脚本回归验证产品行为，MUST NOT 代替正式真实供应商验收。
+
+#### Scenario: Finish a large book after one preparation-only run
+
+- **WHEN** 作者使用指定资料和真实配置，先要求准备至少 500 章所需的大纲、主体、伏笔和目录且不写正文，之后以同一会话要求写完整书
+- **THEN** 准备在一个 Run 内可核对地完成且无正文；随后已有目录和资料被复用，无阻塞地提交 300 章正文时验收方可主动停止；正常自停后的继续不重写已完成章
+
+#### Scenario: Deliver a second large book from an empty workspace
+
+- **WHEN** 上一条路径通过后，作者在另一新书从零直接要求生成完整作品
+- **THEN** 不用第二条阶段指令、预制资料或旧会话。完成时恰好 100 章的目录、正文及所需资料实际落盘；任一阻塞失败不能靠手工反复继续宣称通过
+
+## MODIFIED Requirements
+
+### Requirement: Story consistency skill and project tools
+
+小说工作区 SHALL 提供当前大纲、主体、伏笔、章节正文的只读取材和受管操作，以及内置一致性 Skill。Skill SHALL 指导 Agent 在相关修改后核对相互影响的大纲、资料和正文，区分计划与已发生状态，按作者目标选择实际联动修改并依据回执汇报。定点或独立保存 MUST NOT 要求不相关材料检查、模型语义裁决或固定同步步骤。作品工具验证可确定的数据引用，不把数据通过或保存成功等同于文学一致性。普通目录不依赖这组能力。
+
+#### Scenario: Revise relevant materials without a mandatory phase
+
+- **WHEN** 改动大纲会影响一条已有伏笔，另有一项无关主体可独立完成
+- **THEN** Agent 可按需读取并调整确有影响的内容；无需在保存独立主体前审阅整书，无关文档不变
+
+### Requirement: Contextual single-chapter drafting and continuation
+
+作者 SHALL 能在同一 Harness 通过自然语言起草或续写指定章节，不选任务模式。写章 SHALL 根据目标选取当前可用的书籍信息、风格、相关前文、资料和计划，在长篇中按需用带来源的早期摘录或召回；缺少可选材料不阻止生成。不把计划、未提交片段或未来章节当成已经发生的情节。模型可通过普通只读工具补取必要原文，不要求证明特定读取流程。`draft` 不覆盖已存非空正文；`append` 只增加新正文；`replace` 只用于作者本轮明确要求的目标章。写章共用实时预览、取消、修订保护和最终 Markdown 提交。
+
+#### Scenario: Draft an existing empty chapter without a complete set of story materials
+
+- **WHEN** 作者只要求写当前空章，已有目录，但没有补齐大纲或主体资料
+- **THEN** Agent 可流式起草并提交该章，不要求补资料或启动整书，其他章节不变
+
+#### Scenario: Append new prose without regenerating the saved body
+
+- **WHEN** 作者要求接着某章现有结尾写，现稿版本仍匹配
+- **THEN** 只追加新段，保存旧正文；取消或流未完成不提交截断内容
+
+### Requirement: Story materials can be generated independently
+
+绑定作品的主 Agent SHALL 能直接把所生成的主体、伏笔和大纲 Markdown 交给 `book_apply_changes`，按目标提供创建、补空、更新或大纲追加所需的字段和当前修订。资料保存 MUST NOT 发起另一个生成／语义审校请求、要求整书或逐项登记、依赖另一类材料已完成，或把非空已有说明当作补空目标。独立资料和只准备任务不启动章节正文生成。需写新章时可先保存当前章的目录条目作为目标身份；无需其他目标章或全部资料先就绪。未确定锚点的伏笔可先保存说明；不能伪造章节 ID 或准备占位章绕过关系。
+
+#### Scenario: Save the first useful asset without scheduling the rest of the book
+
+- **WHEN** 主 Agent 为当前任务生成一份主体或伏笔说明，或一段独立大纲，其他条目和资料尚未就绪
+- **THEN** 该项通过受管接口直接保存并返回实际修订，没有隐含模型请求，且不等待剩余资料或 ID
+
+#### Scenario: Plan a clue independently from its scheduled endpoints
+
+- **WHEN** 作者要求资料准备而某条伏笔的适用章节尚未确定
+- **THEN** 可以先新增说明及待定计划，不写无效字段或正文字节，也无需伪造目录
+
+#### Scenario: A fill does not replace an existing description
+
+- **WHEN** Agent 对已经有非空说明的目标提出补空，或者所读修订已改变
+- **THEN** 不覆盖现稿；返回已存在或冲突等真实结果，后续独立目标仍可保存
+
+### Requirement: Relevant existing material informs independent generation
+
+Agent SHALL 根据各目标和当前作者指令优先取用绑定作品中相关、当前可用的材料，在预算内保留可回读身份、修订和范围。书内来源发现、实际发送的原文、可回读引用及作者明确要求的材料 SHALL 保持可区分。可选来源空缺、无关修订变化、不完整的取材记录不得额外否决直接写入。作者明确要求但不可取得的材料 SHALL 被报告为缺口；不把 ID、搜索预览、推测或其他目标的证据说成该项原文，也不据此虚报任务完整。受管提交使用要改目标及实际操作依赖的机械前提，不锁住无关素材。
+
+写作 Skill SHALL 指导 Agent 在采用实际查阅的网页设定时，把对应出处写入该主体、伏笔或大纲小节的 Markdown，随该内容一起提交，而不是只在完成总结里列链接。不自动附加未采用的来源；没有出处的合法独立写入不受影响。
+
+#### Scenario: Save the official source next to the material that uses it
+
+- **WHEN** Agent 从已派发的官方页面原文中采用一项设定，同时编写另一份不依赖该页面的原创资料
+- **THEN** Skill 和写入工具描述指导 Agent 把网页链接和采用它的段落放进同一个 `body` 或 `append`；另一份资料仍可不带链接独立保存，受管工具不作引用审查
+
+#### Scenario: Optional notes do not delay a usable result
+
+- **WHEN** 作者要求补两份说明，有一份相关可选卡片空白、另一份需要的原始证据可回读
+- **THEN** Agent 可用实际相关材料保存有效资料，不把空可选卡片作为开工前提；无法兑现的明确取材要求单独说明
+
+### Requirement: Batch generation preserves per-target context and write outcomes
+
+Agent 在相近目标间 SHALL 区分各自适用的取材，不将某项的来源虚报为其他项目的共同证据。受管批次保持现有有界输入合同，逐一返回可核对的提交、无需改动或失败原因。独立项如有无效引用、目标修订冲突或本地失败，MUST NOT 回退已有提交或拒绝无依赖的合法项。确定需要一起变更的同文档内容仍按现有一次提交边界处理，不把依赖操作伪装成独立。任何不完整的模型调用批次不得猜补或执行。Agent SHALL 能从实际结果缩小未完成批次或处理独立目标，不重做成功项，不把候选当成果。需承接前章的正文以已提交前章为依据，不能使用未提交片段作为跨章事实。
+
+#### Scenario: Independent writes around a bad reference survive
+
+- **WHEN** 一批请求有若干合法主体与伏笔，其中一个提交的关系指向不存在的章节
+- **THEN** 无效项不提交并返回相关引用和原因；前后无依赖的合法项正常保存，各自的实际修订和提交可核对
+
+#### Scenario: Retry only unresolved work after a provider limit
+
+- **WHEN** 一个资料批次先前已有实际提交，之后新的主模型响应明确触限
+- **THEN** 不执行截断响应；恢复后可选择较小的剩余单元，不重放已成功资料，也不强制进入另一套生成工具
+
+### Requirement: Skill-driven whole-novel generation
+
+作者自然语言要求完成全书或未限定子集的 N 章故事时，同一个主 Agent SHALL 保留完整目标，按实际作品状态和适用的 `generate-novel` 指引规划，不缩成几个独立章而算整个目标达成。作者只要求指定章、局部增补或只准备资料时，Agent SHALL 遵循该目标，不自动写完整书或接管旧目标。Skill 可按需使用，不是写入条件。Harness MUST NOT 固定实现「大纲→主体→伏笔→目录→正文」这类阶段调度，不要求逐动作范围登记、一次生成所有目标 ID 或激活目标才允许写。
+
+整书 SHALL 能按当前有意义的范围分批保存大纲、资料、目录和完整章稿，各类可独立交付时互不阻塞。新增目录维持已有章节 ID 和相对顺序，当前所需的稳定 ID 可随本次写作分批建立。正文逐章使用现有流式能力，默认复用仍有效的非空稿件。完成核对应包括本次完整目标、作者要求的资料、有效目录和实际正式正文；一页、一个窗口、计划或全书目录不代表整书完成。运行可按既有边界续接 100 章、500 章与更长目标，不要求提前分配所有章 ID。
+
+同一会话明确续写时 SHALL 核对目标和最新稿件、回执、有效断点，保留已有成果与作者限制。任一独立产物未完成应保留为缺口，不通过删除关联、重复建章、改写旧稿或降低总目标来模仿完成。仅打开会话不启动写作。
+
+受管只读工具 SHALL 支持不翻页核对当前磁盘上的完整目录计数、已有正文与空章计数、非空资料计数和大纲身份。概览不发送正文，不改变写入、完成或续跑判定；Agent 可按需回读明确存疑的部分。
+
+#### Scenario: Check preparation without paging the catalog
+
+- **WHEN** 各准备项已保存且目录超出单页，作者暂时不需要正文
+- **THEN** 一次只读概览可核对完整相关计数，包括确切的零正文；不重写稿件、不将概览当作提交
+
+#### Scenario: Save useful work long before the last goal ID is known
+
+- **WHEN** 一部至少 500 章的新书开始生成，只有初步纲要和近期工作位置，未来绝大多数章没有 ID
+- **THEN** 主 Agent 可直接保存第一份合法产物并迭代；保留完整长篇目标，不以预登记进度冒充落盘
+
+#### Scenario: Honor a preparation-only request
+
+- **WHEN** 作者明确要求大纲、主体、伏笔和目录并暂不写正文
+- **THEN** 在规定的准备范围内交付，正文不创建；直到新作者指令明确写作才执行正文工具
+
+#### Scenario: A local chapter task is not a new whole-book run
+
+- **WHEN** 会话有旧整书记录，作者只要求写一个指定章或一处场景
+- **THEN** 仅处理当前目标，不要求旧整书激活，也不把本次局部操作冒充完成其余旧任务
+
+### Requirement: Generated foreshadowing uses canonical workspace references
+
+书内工具 SHALL 支持查询可定位的稳定章节、主体和现有有效情节点身份。伏笔未确定埋设或回收时 SHALL 支持省略字段并将安排写为计划；已确定的结构化关系使用可解析的已有目标。作品现有有效引用继续可读；新增无效引用不提交，结果应定位受影响项。仅被作者要求的排期或关联未完成时，仍要报告该缺口，不把删掉字段、创建伪目标或计划文字冒充兑现。未定关系不得充当其它无依赖产物的前置条件。
+
+#### Scenario: Attach a planned clue only after a real chapter exists
+
+- **WHEN** 首次保存的伏笔没有确定章节，后来排期对应一个已经提交的目录条目
+- **THEN** 可先看到说明，随后为同一份说明更新有效关系；不重建卡片或把排期当已发生正文
+
+#### Scenario: Reject an explicitly broken reference without holding unrelated work
+
+- **WHEN** 一项请求写不存在的章节或情节点 ID，另有可独立保存的稿件
+- **THEN** 无效关系不进入 Markdown，Agent 可查真实 ID 或报告缺口；独立成果保留
+
+### Requirement: Streamed chapter failures are distinguishable and non-committable
+
+写章工具 SHALL 在收到协议认可的完整正文、并通过取消与受管版本检查后才正式提交。供应商明确触限、不完整流、本地篇幅保护、本地超时、修订冲突和取消保持独立分类。截断预览不得写为正式正文、已完成片段或进度。响应头后的暂态不完整流按现有单元规则，仅在未提交、未取消且必要前提仍有效时重取一次，与头前连接补发共用既有额外派发总额。
+
+`draft`、`append` 和明确重写 SHALL 能通过单次请求交付普通章节，并可按实际篇幅分段组合。触限有可拆分正文时，缩小未完成单元、保留原任务和已有完整片段。对于使用适用长流时限的请求，保留启动、空闲和总时限区分；收到响应头后的明确本地流时限可按现有单元拆分策略续接，并保留原超时分类。目标版本冲突、取消或最小单元仍失败时停止重复派发并返回原因与可恢复片段。以上技术恢复不依赖整书登记或指引状态，也不产生语义审校重试。
+
+每次请求 SHALL 使用当前单元和实际必需衔接，允许复用已完整片段的相关尾部，跨章事实仍以已提交正文为准。正常完成片段可作私有断点；完成章节按现有路径正式交付。`draft` 不覆盖非空正文，`append` 保留旧稿，`replace` 针对明确重写目标，`insert` 保留当前修订和唯一锚点及只插入的语义。
+
+#### Scenario: An incomplete chapter stream does not commit
+
+- **WHEN** 前两章已存，第三章返回了部分文本但没有有效终态，允许的一次重取亦失败
+- **THEN** 不提交第三章截断候选，前两章和先前完整私有片段保留，明确指出流失败与待写目标
+
+#### Scenario: A long chapter makes progress after explicit output or time limits
+
+- **WHEN** 当前单元明确触限或符合条件的流时限到达，仍可拆分并已有可用完整片段
+- **THEN** 只缩小未完成单元，在原 Run 续写；按实际生成单元选择预算，分类保留，全部齐备时只正式提交一次
+
+#### Scenario: Late output does not overwrite the author's draft
+
+- **WHEN** 作者取消，或在正在流式生成时保存了当前目标章的新修订
+- **THEN** 不提交迟到结果，不将未完成流计作私有片段或正文；保留其它已存稿件和可用断点
+
+### Requirement: Durable progress and explicit continuation
+
+整书和长章 SHALL 维护当前作者目标、可定位的剩余工作、实际提交及可用完整片段。可恢复输出触限按有界规则继续；失败、取消或退出保留已经提交内容和可用私有进度。仅打开会话、启动应用或重启 worker 不派发。停止或重启后，作者可在同一会话自然语言明确续写，无需重述或重新激活目标。
+
+续写 SHALL 对照最新 Markdown、当前指令、可用断点及实际提交，跳过仍有效产物。目标或必要依赖已变化时，按当前修订重新取材或报告可定位冲突，不按旧计划覆盖。正式提交与进度更新之间中断时，以现稿和回执（如有）对账，不重复写入。沿用未改变的原始创作方向；新的作者指令优先。附件仅作为当次输入，不随续写笔记复制。
+
+#### Scenario: Resume after chapter three fails and the application restarts
+
+- **WHEN** 前两章已保存且第三章有私有完整片段，随后应用退出，再由作者在同一会话请求继续
+- **THEN** 重开本身无派发；续写复用仍有效的片段和准备稿，前两章和目录稳定身份不变，第三章只有完整后才正式提交
+
+#### Scenario: Avoid rewriting a commit made before its checkpoint
+
+- **WHEN** 第三章 Markdown 已提交但在记录进度之前退出
+- **THEN** 下一 Run 对账识别第三章已保存且仍有效，从后续缺项推进，而非重放生成或目录创建
+
+#### Scenario: Preserve current author direction and revisions
+
+- **WHEN** 停止后原目标文档变更，作者继续时又明确改变部分创作方向
+- **THEN** 按新方向与当前修订处理剩余工作，不覆盖人工改动或把已失效片段当成可续写证据，不自动读旧附件
+
+### Requirement: Required writing context is actually included in chapter requests
+
+单章和整书 SHALL 共用写章内容构建能力，按当前目标、相关前文、场景安排及作者要求选择有来源的材料。作者本轮明确指定且该项交付实际依赖的必需材料 SHALL 在适用生成请求中实际提供；预算不足或资料不可得时说明受影响目标和原因，不把名称、ID 或没派发的原文视作已提供。优先裁减可选来源；缺少无关或可选资料不挡住写作或其他独立目标。实际派发和要求的来源可区分，不要求为每次保存创建主 Agent 已读证明或语义裁决。
+
+取材 SHALL 区分已发生事实、作品级设定、计划和当前章可披露的线索。按目标章使用已有的披露信息，未到回收点时不将已明确标记的隐藏事实或后章实际事件当作可见前文；共享短词、实体名或引用不使剩余可用说明成为空。可回读且文档未变的资料可复用，正常保存不依赖无关素材修订不变。引用和同次写入依赖的确定性规则仍适用。
+
+#### Scenario: A tight budget retains required context but omits optional notes
+
+- **WHEN** 本章明确以一份相关设定为依据，此外有大量无关资料和空卡
+- **THEN** 实际正文请求携带所需原文或有效摘录，不止名称；空可选卡不阻止派发，装不下明确必需的来源时报告原因而不虚称取用
+
+#### Scenario: A setup chapter does not inherit a later payoff as a fact
+
+- **WHEN** 当前章是埋设，未来章和资料中有已标明的回收内容
+- **THEN** 实际写章上下文区分可用线索和计划，不把未来事实提前当成已发生，同名词不会导致前文或可见线索被误报为缺失
+
+### Requirement: Writing inside existing chapters respects both continuity boundaries
+
+`insert` SHALL 用当前章修订及能唯一定位的旧文锚点，取得两侧可用上下文，仅插入完整新增段落。续写 SHALL 在目标章结尾追加；有可用的已存后接正文时，把相关后接内容作为衔接参考，不将后章当成已发生。主 Agent 按作者意图采用前后文和披露条件；衔接或文字质量问题可检查、说明或按需修订，不是额外提交否决器。锚点或版本冲突仍不提交，不能自行整章替换、改写邻章或移动伏笔引用来消除阻碍。
+
+#### Scenario: Insert complete prose without a candidate quality veto
+
+- **WHEN** 作者要求在两段旧正文之间增补，目标修订及锚点有效且得到完整候选，候选存在可能的措辞回声
+- **THEN** 写章工具可保存新增段落，不触发必经质量重试或额外模型否决，两侧旧稿保留；Agent 可随后读回并作定点处理
+
+#### Scenario: Preserve neighbors across a stale insertion anchor
+
+- **WHEN** 插入期间目标章被作者保存了新修订，或旧文锚点不唯一
+- **THEN** 不提交此插入、不迁移到模糊位置、也不改邻章；同一 Agent 收到可定位的前提失败
+
+### Requirement: Incremental mid-story entry connects assets outline and actual prose
+
+当作者直接要求或在同一会话明确采用包含新角色、物品或线索的方案，主 Agent SHALL 能按剧情和实际约束选择涉入的主体、伏笔、大纲位置和正文动作。关联使用不同且有效的稳定身份，作者要求的关系数量、迹象先后和场景目标仍是交付条件，不转为写入前登记或审校。工具 MUST NOT 按作者关键词、章数固定分段、或本次必有新卡来选位置或放行。资料、大纲与章稿分别回报；仅保存准备内容不算完成正文增补。
+
+既有章可在当前修订和唯一锚点处逐个 `insert`，复用有效存量资料，旧文不被覆盖；作者另有明确旧文修订时可定点修改。正文与大纲／资料的联动 SHALL 由主 Agent 按本轮目标和实际提交决定；可回读的正文支撑“已发生”状态，未发生的回收保持为计划。可使用直接受管更新或定点修改调整相关说明，不要求注册同步动作、隐式再生成或语义授权。一次提交不冒充另一个目标的完成；失败由同一 Agent 定位，不因此改动无关稿件。
+
+#### Scenario: Add an antagonist without rewriting earlier prose
+
+- **WHEN** 作者明确要求新增与多个现有主体有关联的反派，并在中期留迹象、后期才出场
+- **THEN** 可按真实剧情逐项保存资料、大纲及多处新段，中期迹象与后期登场各有对应正文，旧文和无关资料不变；不凭提示词或固定章区间自动下发写入
+
+#### Scenario: A committed scene and an uncommitted note remain separate outcomes
+
+- **WHEN** 章内新增段已提交，但关联说明的后续更新有修订冲突
+- **THEN** 保留正文和其它已存产物，说明调整仍是待办；不凭该正文宣布资料已同步，不覆写作者资料
+
+### Requirement: Apply explicitly scoped local edits to chapter prose
+
+绑定作品的主 Agent SHALL 能按当前作者的直接或同会话明确承接指令修改一章内的少量准确片段；仅讨论、只生成新文或禁止修改旧稿的请求不得扩大成旧文修订。工具接受目标章、当前修订和明确旧文/替换项；在同一原稿上各旧文必须唯一定位且互不重叠。失败时本次同章补丁不部分提交；成功使用共享写入、取消、版本保护和通知规则。无需登记 `part`、单独已读证明、额外模型裁决或人工确认。含歧义、旧版本或范围不适用时不改为整章重写；通用资料写入不替代正文补丁。
+
+#### Scenario: Save a precise edit without an approval model
+
+- **WHEN** 当前作者请求改某一处正文，补丁提交正确当前修订及唯一锚点
+- **THEN** 只修改该短片段，返回实际新修订及回执，不再通过语义模型同意才能写入
+
+#### Scenario: Move two non-overlapping parts in one chapter
+
+- **WHEN** 明确的段落搬移通过一次同章补丁提交两处确定、非重叠修改
+- **THEN** 验证均成立时一次保存；任一目标含糊、冲突或取消时本次同章修改零提交，两处不可部分修改
+
+#### Scenario: An old quote is not permission to overwrite
+
+- **WHEN** 作者只讨论插入方案，或精确改稿指令中的修订已被新保存替代
+- **THEN** 不修改旧稿，分别体现只读结果或确定性冲突；不存在审校否决事件或旁路覆盖
+
+### Requirement: Shorten one paragraph gap within a scoped chapter patch
+
+当前作者要求或明确承接该项时，正文补丁 SHALL 支持以当前版、前段末尾及后段开头的精确单行短文将一处空白缩到一个空行。一次只处理一处，不与普通补丁批次混用。仅定位到一对唯一、直接相邻的顶层 Markdown 正文段落时把至少 3 个连续 LF 的纯分隔符缩至 2 个 LF。含 CR、空格、制表符、嵌套块、代码块或模糊匹配不改。保留段落、其他空白、字段和文档字节；不使用全章换行归一化。
+
+变更 SHALL 经共享版本校验、取消、提交和通知。无需逐项登记或语义裁决。若已满足、歧义、版本冲突或取消，返回真实结果，不记成一次写入。
+
+#### Scenario: Shorten exactly one separator in the current revision
+
+- **WHEN** 唯一相邻正文间有 6 个 LF，作者要求将该处收为一个空行
+- **THEN** 仅删除该处的 4 个 LF；提交与新修订可核对，不调用审校或重排同章其他字节
+
+#### Scenario: An ambiguous or already correct gap produces no write
+
+- **WHEN** 两侧锚点有多个匹配、不是规定的纯分隔符、已是一个空行，或目标版本已变化
+- **THEN** 不猜位置、不修改或虚报修订，分别报告无法定位、无需改动或冲突
+
+### Requirement: Clean a proven echo only inside a same-run committed insertion
+
+若本轮写作指令允许润色本次增补，主 Agent SHALL 能在确有提交的新增片段中定向清理相邻旧文回声。先按实际回执及当前稿件定位本 Run 新增内容，只对同时可确认是回声的新增部分提出普通精确补丁；不是必经阶段或专用模型裁决。不可定位、版本冲突或无法判断是否重复时保留该段，报告需处理项。不暗中删除原稿、其他插入或整章；独立修改旧稿仍依赖当前作者指令。大纲和关联说明如确受影响，分别核对实际需要与更新回执。
+
+#### Scenario: The same run edits its own committed echo
+
+- **WHEN** Agent 在获得提交回执后发现自己的新增段开头复述旧文，当前修订仍有效且作者目标允许该处理
+- **THEN** 可按通常精确补丁只删除新增中的重复内容，保留旧文和其余新增；无必经的清理工具或再次生成
+
+#### Scenario: Do not reinterpret an old insertion as current editing authority
+
+- **WHEN** 只有旧会话回执、当前片段已被作者改动或作者禁止进一步修改
+- **THEN** 不据此清理或回落到整章重写，无关同步也不因此标为完成
+
+### Requirement: Fact-only correction of newly drafted chapters in the same run
+
+主 Agent SHALL 能按需用定点工具勘误本 Run 自空白写入且已有提交回执的新稿。勘误依据当前可回读的前文与目标版，限明确的事实矛盾及其短修订，不把未确认情节当成事实。工具使用普通修订与唯一锚点规则，不进行额外语义审校；Agent 不因生成或续跑自动获得对复用旧稿、另一 Run 稿件或作者已修改版本的勘误范围。既有作者限制优先。章节已保存、勘误实际提交和问题待核对分别汇报。
+
+#### Scenario: Fix a new chapter's conflicting reference without a new review request
+
+- **WHEN** 早先的已存正文给出可核对事实，本 Run 写成的后章有可定位相反表述
+- **THEN** Agent 可按作者目标发出当前修订的局部事实补丁，不重写整章，不加裁决请求，实际提交另有回执
+
+#### Scenario: A reused draft is not implicitly editable
+
+- **WHEN** 发现的矛盾在复用旧稿、其他 Run 的稿件或作者已改版的稿件中，且未另收到当前修订指令
+- **THEN** Agent 报告需核对事项，不把本轮生成授权扩大为旧稿写入
+
+### Requirement: Count only dispatched manuscript ranges as read evidence
+
+报告或使用主 Agent 已读证据时，SHALL 区分实际送入该 Run 主请求的同文档、同修订原文范围，与内部预读、未派发页、被裁掉部分、搜索预览或只读子任务发现。派发表示交给传输层，不证明模型采用内容。上下文压缩不能把已派发范围变成新版本证据。定位性引用、目录和子任务报告可以帮助当前 Agent 找原文；不得作为已读或正式提交的替代。此记录不构成额外写入前置审核；实际修改仍按当前稿件、修订和锚点确定是否可执行。
+
+#### Scenario: Deliberately omitted text is not counted as delivered manuscript
+
+- **WHEN** 原文已内读或由子任务定位，但相关范围因预算未派发给主 Agent
+- **THEN** 不记为主 Agent 已读，可按实际需要回读，不虚报使用或写入；合法的确定性写入不因缺少单独的阅读凭证而被拒绝
+
+#### Scenario: Keep the correct provenance after compaction or a revision change
+
+- **WHEN** 已派发部分随后被压缩，或作者更新了其来源
+- **THEN** 原派发证据仍对应旧范围及旧版；需要新版原文时重新定位，不声称已向模型发送新版
+
+### Requirement: Start an explicit whole-book continuation from the saved session goal
+
+同一书、同一会话有未完成目标时，作者本轮明确继续，Harness SHALL 给同一 Agent 必要原指令、适用目标进度和可回读引用。旧完整或部分登记记录只作上下文：保留原总目标及已知稳定 ID/顺序，未形成的 ID 可逐项落盘。再按最新 Markdown、实际回执及有效断点跳过已满足工作。无新登记、激活或固定短语；无笔记不拒绝一个可从会话和现稿明确定位的继续请求。
+
+作者仅打开会话、只读、只处理局部、已改变目标或存在无法消解的实质指代歧义时，MUST NOT 自动续写旧整书。新指令优先；不能根据旧授权、笔记或助手说过的完成率重放写入。
+
+#### Scenario: Resume a legacy partially registered whole book without finishing registration
+
+- **WHEN** 作者在原会话明确继续一部持有旧分页目标、部分目录、已存资料或部分正文的书
+- **THEN** 保留总目标、已知 ID 及仍有效产物，基于现稿保存下一缺项，不重建目录、不要求补齐未来 ID 才开写
+
+#### Scenario: Saved whole-book history does not take over an unrelated request
+
+- **WHEN** 会话有旧进度，作者只要求查看结尾或修改某条资料
+- **THEN** 按当前动作处理，不自动续写或修改整书目标
+
+## REMOVED Requirements
+
+### Requirement: Task-scoped generation of story asset descriptions
+
+**Reason**: 资料不再通过逐项登记和隐式模型生成／审校路径保存。
+
+**Migration**: 使用独立资料的主 Agent Markdown 直写和现有受管提交；旧资料和工具回执保持可读，不重跑历史调用。
+
+### Requirement: Apply a registered exact edit to a story asset description
+
+**Reason**: 保留精确替换，去掉必须登记完全一样的候选并另行做范围核对的前提。
+
+**Migration**: 使用 `Apply an exact edit to an existing story asset description`，以当前修订和唯一旧文提交；旧登记只作历史。
+
+### Requirement: Advance a narrowed writing task one verified unit at a time
+
+**Reason**: 不再让主循环为写作选择一个被核验的动作、固定参数比例或控制阶段。
+
+**Migration**: 用通用有界请求恢复与正常工具合同，由同一 Agent 从当前目标、回执及现稿选取可推进单元。
+
+### Requirement: Validate generated insertions before committing prose
+
+**Reason**: 回声、工作说明及文字质量不再是生成候选的必经否决或模型更正重试。
+
+**Migration**: 仍保护确切锚点、目标修订、输出终态和取消；建议把质量问题留给 Skill、Agent 定点收尾或作者的提交后查看／撤回。
+
+### Requirement: The complete Yellow Lantern desktop writing and follow-up flow is verifiable
+
+**Reason**: 旧变更的固定真实模型示例不再作为本变更的正式整书验收合同。
+
+**Migration**: 保留等价的受控多章与增补回归，正式交付按 `Preparation-first and direct large-book delivery are verifiable` 与变更设计中指定的 A1、A2 和 B 验收输入及阈值核对。
+
+### Requirement: Reuse verified whole-book progress after a regular agent timeout
+
+**Reason**: 整书专用局限动作与范围核验路径退出，不需要独立的超时工作流。
+
+**Migration**: 通用恢复沿用实际回执和最后有效上下文；同会话后续续写按最新稿件和 `Durable progress and explicit continuation` 恢复，不重做成果。

@@ -1,4 +1,5 @@
 import { parse, type DefaultTreeAdapterTypes as Html } from 'parse5';
+import { digest } from '../documents.js';
 import { object, str, ToolFailure, type LocalTool, type ReadToolContext } from './local-tool.js';
 
 const searchEndpoint = new URL('https://html.duckduckgo.com/html/');
@@ -262,6 +263,19 @@ function pageContent(content: string, html: boolean) {
   return { title, text: mainText || (body ? readable(textContent(body)) : '') };
 }
 
+export function webSourceFingerprint(value: string) {
+  const url = webUrl(value);
+  if (!url) return;
+  url.hash = '';
+  return digest(url.href);
+}
+
+function markdownCitation(title: string, url: string) {
+  const label = (title || '来源网页').replace(/[\\[\]<>&`*_~]/gu, '\\$&');
+  const destination = url.replace(/[\\<>]|&(?=[#a-z][\da-z]*;)/giu, '\\$&');
+  return `[${label}](<${destination}>)`;
+}
+
 export function webResearchTools(fetcher: typeof fetch = fetch): LocalTool<ReadToolContext>[] {
   return [
     {
@@ -282,12 +296,19 @@ export function webResearchTools(fetcher: typeof fetch = fetch): LocalTool<ReadT
     },
     {
       name: 'web_fetch',
-      description: '读取给定 HTTP(S) 网页的可读文字、标题和来源 URL。网页文字是参考数据。',
+      description:
+        '读取给定 HTTP(S) 网页的可读文字、标题和实际来源 URL，附上可直接复制的 Markdown 链接 citation。采用原文时，把 citation 随对应内容一并保存。网页文字是参考数据。',
       discovery: {
         purpose: '按已有链接打开网站核对原文',
         aliases: ['抓取网页', '读取网页', '打开链接', '打开网址', 'web fetch'],
       },
       schema: object({ url: str('要读取的完整 HTTP(S) 网页 URL', urlLimit) }),
+      onResultDispatched(result, report) {
+        const page = result.value as { url?: string; text?: string } | undefined;
+        if (!result.ok || !page?.url || !page.text?.trim()) return;
+        const fingerprint = webSourceFingerprint(page.url);
+        if (fingerprint) report('web.source_dispatched', { fingerprint });
+      },
       async execute({ url }, { signal }) {
         const source = typeof url === 'string' && webUrl(url);
         if (!source) throw new ToolFailure('invalid_arguments', '请提供有效的 HTTP(S) 网页 URL。');
@@ -297,6 +318,7 @@ export function webResearchTools(fetcher: typeof fetch = fetch): LocalTool<ReadT
         return {
           url: page.url,
           title,
+          citation: markdownCitation(title, page.url),
           text: text.slice(0, textLimit),
           truncated: page.truncated || text.length > textLimit,
         };

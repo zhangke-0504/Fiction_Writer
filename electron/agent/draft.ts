@@ -20,9 +20,7 @@ import {
   insertionPoint,
   insertPassage,
   outlineInsertion,
-  assessInsertion,
   type ChapterInsertion,
-  type InsertionQualityIssue,
 } from './chapter-insertion.js';
 import {
   prepareWritingDispatch,
@@ -75,21 +73,6 @@ type DraftRecovery = { spanId: string; maxTokens: number } & (
   | { reason: 'timeout'; timeoutPhase: Exclude<DeadlinePhase, 'headers'> }
 );
 
-const insertionIssueText: Record<InsertionQualityIssue, string> = {
-  echo_only: '只复述了锚点旁的已有正文，没有可提交的新增段落',
-  neighbor_echo: '新增段落重复了锚点附近的旧文',
-  boundary_echo: '新增段落首尾跨句或分句重复了相邻旧段，请从新的动作或内容开始或收束',
-  repeated_passage: '新增段落内部重复了句段',
-  work_note: '新增段落混入了工作说明或稿外章次回指',
-  obvious_typo: '新增段落把代词“自己”写成了“自已”，请保留原意并订正',
-};
-
-export class InsertionQualityFailure extends DiagnosticFailure {
-  constructor(readonly issues: InsertionQualityIssue[]) {
-    super('insertion_quality', issues.map((issue) => insertionIssueText[issue]).join('；'));
-  }
-}
-
 export async function draftChapter(
   workspace: WorkspaceService,
   ctx: RunContext,
@@ -99,6 +82,8 @@ export async function draftChapter(
   prompt: string | WritingIntent,
   options: {
     skill?: string;
+    agentDirected?: boolean;
+    expectedRevision?: string;
     guard?: Guard[];
     retryIncomplete?: boolean;
     whole?: boolean;
@@ -112,7 +97,6 @@ export async function draftChapter(
     originalAuthorLine?: number;
     onSatisfied?: (revision: string) => void;
     captureInsertion?: (scene: InsertedScene) => void;
-    onInsertionCorrection?: (issues: InsertionQualityIssue[]) => void;
   } = {},
 ) {
   const bookId = ctx.session.bookId,
@@ -150,13 +134,17 @@ export async function draftChapter(
         feedback: { id: 'draftRequiresNovel' },
       });
     const read = () =>
-      options.whole ? workspace.readIndexed(bookId, ctx.signal) : workspace.readAll(bookId, ctx.signal);
+      options.whole || options.agentDirected
+        ? workspace.readIndexed(bookId, ctx.signal)
+        : workspace.readAll(bookId, ctx.signal);
     const view = options.initialView ?? (await read()),
       doc = view.documents.find((d) => d.type === 'chapter' && d.id === chapterId);
     if (!doc)
       throw new DiagnosticFailure('missing', '目标章节不存在或无法读取', {
         feedback: { id: 'draftChapterUnavailable' },
       });
+    if (options.expectedRevision && doc.revision !== options.expectedRevision)
+      throw new DiagnosticFailure('conflict', '章节已改版，请回读当前稿件。');
     const placement = chapterPlacementFingerprint(view.documents);
     const authorLine = options.originalAuthorLine ?? ctx.authorLine;
     const loaded = isDraftMode(mode) ? await ctx.chapterDrafts?.load(chapterId, mode) : undefined;
@@ -248,7 +236,9 @@ export async function draftChapter(
     }
     const length = chapterLength(intent);
     const budgetPurpose = options.budgetPurpose ?? (isDraftMode(mode) ? 'chapter-writing' : undefined);
-    const chapterDraftStream = options.whole && budgetPurpose === 'long-writing' && isDraftMode(mode);
+    const chapterDraftStream =
+      isDraftMode(mode) &&
+      (options.agentDirected || (options.whole && budgetPurpose === 'long-writing'));
     const outputTarget = (unitLength?: number) =>
       budgetPurpose === 'chapter-writing' || (chapterDraftStream && unitLength !== undefined)
         ? chapterOutputTarget(model, unitLength ?? length)
@@ -259,6 +249,7 @@ export async function draftChapter(
       ]);
     const context = chapterContext(view.documents, doc, undefined, {
       plan: options.plan,
+      agentDirected: options.agentDirected,
       mode,
       author: intent.currentAuthor ?? intent.author,
       direction: [intent.author, intent.confirmed, intent.arrangement].filter(Boolean).join('\n'),
@@ -297,17 +288,19 @@ export async function draftChapter(
         correction,
       });
     const initial = compile([]);
-    const { readbacks, guards } = await collectChapterReadbacks(
-      view.documents,
-      context.readbackContext(initial.included),
-      model,
-      writingDirection(scopedIntent),
-      ctx.signal,
-      trace,
-      ctx,
-      context.chapterRange,
-      options.whole,
-    );
+    const { readbacks, guards } = options.agentDirected
+      ? { readbacks: [], guards: [] }
+      : await collectChapterReadbacks(
+          view.documents,
+          context.readbackContext(initial.included),
+          model,
+          writingDirection(scopedIntent),
+          ctx.signal,
+          trace,
+          ctx,
+          context.chapterRange,
+          options.whole,
+        );
     const supplement: WritingBlock[] = readbacks.map((row) => {
       const guard = guards.find(({ id }) => id === row.chapterId);
       return {
@@ -349,14 +342,16 @@ export async function draftChapter(
       ctx.signal.throwIfAborted();
       const current = await read();
       const byKey = new Map(current.documents.map((entry) => [docKey(entry), entry]));
-      for (const source of [doc, ...sources.values(), ...used]) {
+      for (const source of options.agentDirected
+        ? [doc, ...(outline ? [outline] : [])]
+        : [doc, ...sources.values(), ...used]) {
         ctx.signal.throwIfAborted();
         if (byKey.get(docKey(source))?.revision !== source.revision)
           throw new DiagnosticFailure('conflict', `${docKey(source)} 已变化，请重新读取后再写作`, {
             feedback: { id: 'draftSourceChanged', params: { document: docKey(source) } },
           });
       }
-      if (chapterPlacementFingerprint(current.documents) !== placement)
+      if (!options.agentDirected && chapterPlacementFingerprint(current.documents) !== placement)
         throw new DiagnosticFailure('conflict', '章节顺序或前后已写状态已变化，请重新核对衔接。', {
           feedback: { id: 'writeChapterOrderChanged' },
         });
@@ -425,25 +420,17 @@ export async function draftChapter(
           throw sizeFailure ?? error;
         });
     };
-    const inspect = (candidate: AssistantTurn, attempt: number) => {
+    const inspect = (candidate: AssistantTurn) => {
       ctx.signal.throwIfAborted();
       if (candidate.calls.length || !candidate.text.trim())
         throw new DiagnosticFailure('provider_error', '模型没有返回可提交的正文', {
           feedback: { id: 'draftNoText' },
         });
-      if (offset === undefined) return { text: candidate.text, issues: [] as InsertionQualityIssue[] };
-      if (candidate.text.trim().length > 2200)
+      if (offset !== undefined && candidate.text.trim().length > 2200)
         throw new DiagnosticFailure('insertion_size_limit', '返回内容超过局部增补范围，未写入。', {
           feedback: { id: 'draftInsertionTooLarge' },
         });
-      const result = assessInsertion(doc.body, offset, candidate.text, intent.author);
-      trace('chapter.insertion.checked', {
-        outcome: result.issues.length ? 'rejected' : 'ok',
-        issue: result.issues[0],
-        count: result.issues.length,
-        attempt,
-      });
-      return result;
+      return candidate.text;
     };
     const refreshAcceptedPreview = () => {
       clearPreview();
@@ -683,7 +670,7 @@ export async function draftChapter(
           continue;
         }
         recoveryOrigin = undefined;
-        const text = inspect(turn, 1).text;
+        const text = inspect(turn);
         const nextText = joinProse(acceptedText, text);
         if (nextText.length > maxDraftCharacters)
           throw new DiagnosticFailure('writing_size_limit', '生成正文超过上限', {
@@ -709,24 +696,7 @@ export async function draftChapter(
       const budget = new ModelDispatchBudget();
       const used = writingSources(compiled.included);
       includeSources(used);
-      let result = inspect(await getProse(compiled, budget, used), 1);
-      if (result.issues.length) {
-        if (!budget.available) throw new InsertionQualityFailure(result.issues);
-        options.onInsertionCorrection?.(result.issues);
-        clearPreview();
-        const correction =
-          '上一次候选未写入。重新生成同一处的新增段落；须解决：' +
-          result.issues.map((issue) => insertionIssueText[issue]).join('；') +
-          '。';
-        const corrected = compile(supplement, correction);
-        includeSources(writingSources(corrected.included));
-        await checkRetry([]);
-        trace('chapter.retry', { reason: 'insertion_quality' });
-        attemptSpan = randomUUID();
-        result = inspect(await generate(corrected, budget, []), 2);
-        if (result.issues.length) throw new InsertionQualityFailure(result.issues);
-      }
-      fragment = result.text;
+      fragment = inspect(await getProse(compiled, budget, used));
     }
     const body = compose(fragment);
     if (checkpoint) {
@@ -759,10 +729,10 @@ export async function draftChapter(
       bookId,
       changes,
       ctx.signal,
-      [...sources.values()],
+      options.agentDirected ? (outline ? [outline] : []) : [...sources.values()],
       trace,
       false,
-      placement,
+      options.agentDirected ? undefined : placement,
       { origin: reviewOrigin(ctx, bookId), coupled: changes.length > 1 },
     );
     if (result.error) {

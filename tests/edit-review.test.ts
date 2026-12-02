@@ -7,10 +7,10 @@ import { test, type TestContext } from 'node:test';
 import type { DocRef, Fields, Manuscript } from '../shared/contracts.js';
 import type { EditReviewDecision, EditReviewScope } from '../shared/edit-review.js';
 import { runAgent } from '../electron/agent/loop.js';
-import { NovelTools } from '../electron/agent/novel-tools.js';
+import { bookApplyChangesTool } from '../electron/agent/book-write-tools.js';
+import { bookReadTools } from '../electron/agent/book-read-tools.js';
 import type { RunContext } from '../electron/agent/runs.js';
 import { Gate, ScriptedProvider } from '../electron/agent/scripted.js';
-import { SkillCatalog } from '../electron/agent/skills.js';
 import { digest, renderDocument } from '../electron/documents.js';
 import { EditReviewStore } from '../electron/edit-review.js';
 import { WorkspaceService } from '../electron/workspace.js';
@@ -152,7 +152,7 @@ test('Harness continues writing after a live Keep and allows undo of a later sam
         },
       ],
     }),
-    ({ tools }) => {
+    async ({ tools }) => {
       assert.ok(tools.some(({ name }) => name === 'book_apply_changes'));
       return {
         role: 'assistant',
@@ -162,7 +162,14 @@ test('Harness continues writing after a live Keep and allows undo of a later sam
             id: 'write-outline',
             name: 'book_apply_changes',
             args: JSON.stringify({
-              operations: [{ ...outline, action: 'update', body: saved }],
+              operations: [
+                {
+                  ...outline,
+                  action: 'update',
+                  revision: (await f.read(outline)).revision,
+                  body: saved,
+                },
+              ],
             }),
           },
         ],
@@ -181,7 +188,16 @@ test('Harness continues writing after a live Keep and allows undo of a later sam
           {
             id: 'follow-up-outline',
             name: 'book_apply_changes',
-            args: JSON.stringify({ operations: [{ ...outline, action: 'update', body: later }] }),
+            args: JSON.stringify({
+              operations: [
+                {
+                  ...outline,
+                  action: 'update',
+                  revision: (await f.read(outline)).revision,
+                  body: later,
+                },
+              ],
+            }),
           },
         ],
       };
@@ -209,10 +225,11 @@ test('Harness continues writing after a live Keep and allows undo of a later sam
     progress() {},
     async saveNovelTask() {},
   };
-  const tools = new NovelTools(f.workspace, f.run.bookId, provider, new SkillCatalog('skills'), {
-    authorPrompt: author,
-  });
-  const running = runAgent(ctx, provider, '依据稿件更新大纲。', [], author, tools.tools(), tools, {
+  const tools = [
+    ...bookReadTools(f.workspace, f.run.bookId),
+    bookApplyChangesTool(f.workspace, f.run.bookId),
+  ];
+  const running = runAgent(ctx, provider, '依据稿件更新大纲。', [], author, tools, undefined, {
     bootstrap: ['book_get_context', 'book_apply_changes'],
   });
   try {

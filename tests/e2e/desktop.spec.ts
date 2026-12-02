@@ -81,7 +81,7 @@ test('the same run stays live across books and a page reload; buffers stay separ
     await page.getByRole('button', { name: '新建章节' }).click();
     await page.getByLabel('章节名').fill('归潮');
     await page.getByRole('button', { name: '创建', exact: true }).click();
-    await expect(page.getByRole('heading', { name: '涨潮', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '归潮', exact: true })).toBeVisible();
     const editor = page.getByLabel('Markdown 编辑器');
     await expect(editor).toBeVisible();
     const bookId = (await call<import('../../shared/contracts').LibraryView>('library.list')).books[0]

@@ -186,7 +186,6 @@ export class ProviderOutputLimit extends ProviderTerminalError {
 export class MessagesOutputLimit extends ProviderOutputLimit {}
 
 const defaultRequestTimeoutMs = 120_000;
-const wholeBookTurnTimeoutMs = 600_000;
 export interface StreamDeadlines {
   headersMs: number;
   firstPayloadMs: number;
@@ -252,13 +251,13 @@ class StreamProgress {
   private argumentDeltas = 0;
 
   constructor(
-    private readonly policy: StreamDeadlines,
+    private readonly policy: StreamDeadlines | undefined,
     private readonly started: number,
     private readonly totalDeadline: number,
     countText = false,
   ) {
     if (countText) this.textChars = 0;
-    this.schedule('headers', started + policy.headersMs);
+    if (policy) this.schedule('headers', started + policy.headersMs);
   }
   get signal() {
     return this.controller.signal;
@@ -290,7 +289,7 @@ class StreamProgress {
     this.check();
     const now = performance.now();
     this.headersMs = now - this.started;
-    this.schedule('first_payload', now + this.policy.firstPayloadMs);
+    if (this.policy) this.schedule('first_payload', now + this.policy.firstPayloadMs);
   }
   firstEvent() {
     this.check();
@@ -311,7 +310,7 @@ class StreamProgress {
       );
     this.reasoningDeltas = Math.min(maxPayloadCount, this.reasoningDeltas + Number(payload.reasoning));
     this.argumentDeltas = Math.min(maxPayloadCount, this.argumentDeltas + payload.args);
-    this.schedule('idle', now + this.policy.idleMs);
+    if (this.policy) this.schedule('idle', now + this.policy.idleMs);
   }
   stop() {
     clearTimeout(this.timer);
@@ -953,6 +952,7 @@ export function createProvider(
     /^deepseek-(?:flash|v4-(?:flash|pro))$/i.test(profile.model);
   // The worker creates a fresh provider for each Run.
   let useLowChapterReasoning = false;
+  let directMainToolHistory = false;
   const provider: ModelProvider = {
     effort: configuration.used,
     capabilities: savedCapabilities(profile),
@@ -974,9 +974,9 @@ export function createProvider(
         (request.chapterReadback && request.budgetPurpose === 'readback') ||
         (request.controlRecovery &&
           (request.budgetPurpose === 'control-recovery' || request.budgetPurpose === 'scoped-recovery'));
-      const timedChapterProse =
-        request.chapterDraftStream && request.budgetPurpose === 'long-writing' && !request.tools.length;
-      const adaptableChapterDraft = officialGlm53 && timedChapterProse;
+      const timedChapterProse = request.chapterDraftStream && !request.tools.length;
+      const adaptableChapterDraft =
+        officialGlm53 && timedChapterProse && request.budgetPurpose === 'long-writing';
       const requestSettings =
         compactReasoning || (adaptableChapterDraft && useLowChapterReasoning)
           ? compactConfiguration
@@ -1033,7 +1033,7 @@ export function createProvider(
               : failureStage,
           elapsedMs: elapsed(started),
           httpStatus,
-          ...(request.wholeBookTurn && { successfulSse }),
+          ...(request.mainAgentTurn && { successfulSse }),
           ...metrics,
         });
         failureReported = true;
@@ -1050,11 +1050,9 @@ export function createProvider(
         const turnTimeout =
           timeoutMs !== defaultRequestTimeoutMs
             ? timeoutMs
-            : request.wholeBookTurn && purpose === 'long-writing'
-              ? wholeBookTurnTimeoutMs
-              : deepSeekMessages && purpose === 'long-writing' && maxTokens > 8_192
-                ? 180_000
-                : timeoutMs;
+            : deepSeekMessages && purpose === 'long-writing' && maxTokens > 8_192
+              ? 180_000
+              : timeoutMs;
         const defaults = request.chapterDraftStream
           ? defaultChapterDraftDeadlines
           : request.controlRecovery
@@ -1077,17 +1075,18 @@ export function createProvider(
             : profile.protocol === 'responses'
               ? responsesBody(request, maxTokens)
               : messagesBody(request, maxTokens);
+        const thinkingDisabled =
+          deepSeekMessages &&
+          ((request.directProse && !request.tools.length) ||
+            (request.directToolResult && request.tools.length === 1) ||
+            (request.mainAgentTurn && (request.compactRecovery || directMainToolHistory)));
         const body = JSON.stringify({
           ...params,
           model: profile.model,
           stream: true,
           ...requestSettings.fields,
           ...(officialOpenAIResponses && { include: ['reasoning.encrypted_content'] }),
-          ...(deepSeekMessages &&
-            ((request.directProse && !request.tools.length) ||
-              (request.directToolResult && request.tools.length === 1)) && {
-              thinking: { type: 'disabled' },
-            }),
+          ...(thinkingDisabled && { thinking: { type: 'disabled' } }),
           ...(request.tools.length ? { tools: toolDefinitions(request.tools, profile.protocol) } : {}),
         });
         if (budget && !budget.available)
@@ -1096,7 +1095,6 @@ export function createProvider(
           });
         const budgetFields = {
           purpose,
-          budgetBasis: request.budgetBasis,
           capabilitySource: capabilities.source,
           contextWindow: capabilities.contextWindow,
           maxOutputTokens: capabilities.maxOutputTokens,
@@ -1126,7 +1124,7 @@ export function createProvider(
           const reachedHeaders = httpStatus !== undefined;
           if (retrying) throw new ProviderConnectionRetryDeadline(reachedHeaders);
           if (deadlines) throw new ProviderDeadlineError('total', reachedHeaders);
-          if (request.wholeBookTurn) throw new ProviderWholeBookDeadline(reachedHeaders, successfulSse);
+          if (request.mainAgentTurn) throw new ProviderWholeBookDeadline(reachedHeaders, successfulSse);
           throw new ProviderError(reachedHeaders ? '模型流超时' : '模型请求超时', 'timeout', undefined, {
             id: reachedHeaders ? 'providerStreamTimeout' : 'providerRequestTimeout',
           });
@@ -1138,10 +1136,12 @@ export function createProvider(
         let response: Response;
         let signal: AbortSignal;
         for (;;) {
+          // Normal main-agent turns observe payload activity without adding a phase deadline.
           progress =
-            deadlines &&
-            new StreamProgress(deadlines, performance.now(), absoluteDeadline, timedChapterProse);
-          signal = progress ? AbortSignal.any([chainSignal, progress.signal]) : chainSignal;
+            deadlines || request.mainAgentTurn
+              ? new StreamProgress(deadlines, performance.now(), absoluteDeadline, timedChapterProse)
+              : undefined;
+          signal = deadlines && progress ? AbortSignal.any([chainSignal, progress.signal]) : chainSignal;
           try {
             assertTime();
             response = await fetchModel(url, hdr, body, signal, assertTime, () => {
@@ -1152,6 +1152,7 @@ export function createProvider(
                 ...connectionFields(),
                 dispatchCount: budget?.count,
                 totalTimeoutMs: totalMs,
+                ...(thinkingDisabled && { thinkingDisabled: true }),
               });
               if (connectionAttempt > 1) reportRetry('dispatched', 'network');
               request.onDispatch?.(spanId);
@@ -1272,6 +1273,16 @@ export function createProvider(
           display('', true);
           if (key && JSON.stringify(result).includes(key))
             throw error('模型返回了受保护的凭据信息，已拒绝写入', { id: 'providerCredentialExposed' });
+          // DeepSeek Messages requires thinking blocks in active tool history when thinking is on.
+          // A direct tool response did not emit them. Keep this Run's main loop in the same mode;
+          // separate chapter/child requests and new Runs still use their own settings.
+          if (
+            request.mainAgentTurn &&
+            request.compactRecovery &&
+            thinkingDisabled &&
+            result.calls.length
+          )
+            directMainToolHistory = true;
           report('model.finished', {
             ...connectionFields(),
             outcome: 'ok',
@@ -1280,13 +1291,13 @@ export function createProvider(
             elapsedMs: elapsed(started),
             textLength: result.text.length,
             toolCount: result.calls.length,
-            ...(request.wholeBookTurn && { successfulSse }),
+            ...(request.mainAgentTurn && { successfulSse }),
             ...progress?.metrics,
           });
           return result;
         } catch (cause) {
           request.signal.throwIfAborted();
-          if (progress && cause instanceof ProviderTerminalError) throw cause;
+          if (deadlines && cause instanceof ProviderTerminalError) throw cause;
           assertTime();
           if (cause instanceof ProviderError || cause instanceof DiagnosticFailure) throw cause;
           if (cause instanceof ModelStreamReadError)

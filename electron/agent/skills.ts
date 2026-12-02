@@ -36,6 +36,7 @@ const aliases: Record<SkillName, readonly string[]> = {
     '所有章节',
     '多章正文',
     '生成多章内容',
+    '章内容',
     '每章正文',
     '章节正文',
     '从大纲到正文',
@@ -165,15 +166,6 @@ export class SkillCatalog {
           name,
           instructions: await this.load(name, ctx.diagnostic),
         }),
-        isWholeSkillResult(result) {
-          const skill = result.value as { name?: unknown; instructions?: unknown } | undefined;
-          return (
-            result.ok &&
-            skill?.name === 'generate-novel' &&
-            typeof skill.instructions === 'string' &&
-            !!skill.instructions.trim()
-          );
-        },
         onResultDispatched(result, report) {
           const skill = result.value as { name?: unknown; instructions?: unknown } | undefined;
           if (result.ok && isSkillName(skill?.name) && typeof skill.instructions === 'string')
