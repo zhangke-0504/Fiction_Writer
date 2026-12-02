@@ -331,6 +331,16 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
   );
 }
 const gates = new Map<string, Gate>();
+const testReviewDetailGates = new Map<string, { promise: Promise<void>; resolve: () => void }>();
+function holdTestReviewDetail(sessionId: string) {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => (resolve = done));
+  testReviewDetailGates.set(sessionId, { promise, resolve });
+}
+function releaseTestReviewDetail(sessionId: string) {
+  testReviewDetailGates.get(sessionId)?.resolve();
+  testReviewDetailGates.delete(sessionId);
+}
 async function createSession(bookId?: string, cwd?: string, report = diagnostic) {
   if (bookId) {
     return runs.create({ cwd: workspace.bookRoot(bookId), bookId }, '新会话', report, () =>
@@ -451,6 +461,8 @@ async function handle(
       const run = args as EditReviewRun;
       await workspace.checkedRoot(run.bookId);
       const running = checkReviewAccess(run);
+      const hold = test && testReviewDetailGates.get(run.sessionId);
+      if (hold) await hold.promise;
       const detail = await editReviews.detail(run, workspace);
       runs.reviewAccess(run.bookId, run.sessionId);
       return { ...detail, running };
@@ -521,6 +533,7 @@ async function handle(
         reviewAssets = false,
         reviewOutline,
         reviewOutlineNext,
+        holdNextReviewDetail = false,
       } = args;
       const session = args.sessionId ? runs.get(args.sessionId).session : await createSession(bookId);
       await workspace.checkedRoot(bookId);
@@ -596,6 +609,7 @@ async function handle(
                 onText('海面亮了。');
                 await gate.wait(signal);
                 if (typeof reviewOutlineNext === 'string') {
+                  if (holdNextReviewDetail) holdTestReviewDetail(session.id);
                   const outline = await workspace.readDocument(
                     bookId,
                     { type: 'outline', id: 'outline' },
@@ -625,6 +639,7 @@ async function handle(
               '续写一个潮汐场景',
             );
           } finally {
+            releaseTestReviewDetail(session.id);
             gates.delete(`${session.id}:next`);
             gates.delete(`${session.id}:finish`);
           }
@@ -635,7 +650,8 @@ async function handle(
     }
     case 'test.release': {
       if (!test) throw new Error('仅在 E2E 模式可用');
-      gates.get(`${args.sessionId}:${args.step}`)?.release();
+      if (args.step === 'review-detail') releaseTestReviewDetail(args.sessionId);
+      else gates.get(`${args.sessionId}:${args.step}`)?.release();
       return true;
     }
     default:

@@ -102,6 +102,7 @@ function App({
         ? { bookId: editorBook, sessionId: activeReview.session.id, runId: activeReview.run.id }
         : undefined,
     document: reviewDocument?.bookId === editorBook ? reviewDocument?.doc : undefined,
+    previewOnly: reviewDocument?.bookId === editorBook && !!reviewDocument?.previewOnly,
     refresh,
     drafts,
   });

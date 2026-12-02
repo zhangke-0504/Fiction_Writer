@@ -127,7 +127,9 @@ export function MarkdownWorkspace({
         tabIndex={0}
       >
         <div className="markdown-preview-body" lang={textLang(previewValue)}>
-          {mode !== 'source' && <MarkdownContent value={previewValue} isOutline={isOutline} />}
+          {!hidden && mode !== 'source' && (
+            <MarkdownContent value={previewValue} isOutline={isOutline} />
+          )}
         </div>
       </div>
       {review && !hidden && mode !== 'preview' && (
