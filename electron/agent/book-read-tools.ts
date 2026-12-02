@@ -3,6 +3,7 @@ import type { Manuscript } from '../../shared/contracts.js';
 import { digest, docKey, storyBeats } from '../documents.js';
 import type { WorkspaceService } from '../workspace.js';
 import type { ToolResult } from '../../shared/contracts.js';
+import type { HumanizationStamp } from './tool-receipts.js';
 import { object, str, ToolFailure, type LocalTool, type ReadToolContext } from './local-tool.js';
 import {
   charBoundary,
@@ -60,7 +61,14 @@ export type BookContextArgs = BookQuery & {
   revision?: string;
 };
 
-function referenceIndex(documents: Manuscript[], index: ReferenceIndex, offset: number) {
+type HumanizationLookup = (chapterId: string) => HumanizationStamp | undefined;
+
+function referenceIndex(
+  documents: Manuscript[],
+  index: ReferenceIndex,
+  offset: number,
+  humanization?: HumanizationLookup,
+) {
   const rows =
     index === 'beats'
       ? [...new Set(storyBeats(documents.find((doc) => doc.type === 'outline')?.body ?? ''))].map(
@@ -68,11 +76,19 @@ function referenceIndex(documents: Manuscript[], index: ReferenceIndex, offset: 
         )
       : documents
           .filter((doc) => doc.type === (index === 'chapters' ? 'chapter' : 'subject'))
-          .map(({ id, fields, body }) =>
-            index === 'chapters'
-              ? { id, title: fields.title?.slice(0, 120), order: fields.order, hasBody: !!body.trim() }
-              : { id, name: fields.name?.slice(0, 120), kind: fields.kind },
-          );
+          .map(({ id, fields, body, revision }) => {
+            if (index !== 'chapters') return { id, name: fields.name?.slice(0, 120), kind: fields.kind };
+            const stamp = humanization?.(id);
+            return {
+              id,
+              title: fields.title?.slice(0, 120),
+              order: fields.order,
+              hasBody: !!body.trim(),
+              ...(stamp && {
+                humanization: stamp.revision === revision ? stamp.status : 'revision_changed',
+              }),
+            };
+          });
   return {
     index,
     offset,
@@ -120,6 +136,7 @@ export async function readBookContext(
   bookId: string,
   args: BookContextArgs,
   signal: AbortSignal,
+  humanization?: HumanizationLookup,
 ) {
   signal.throwIfAborted();
   const offset = Math.min(Number.MAX_SAFE_INTEGER, args.offset ?? 0);
@@ -158,7 +175,7 @@ export async function readBookContext(
     };
   }
   if (args.index) {
-    const value = referenceIndex(documents, args.index, offset);
+    const value = referenceIndex(documents, args.index, offset, humanization);
     return { value: fitBookPage('book_get_context', value), indexKey: indexKey(value) };
   }
   if (args.documentId) {
@@ -264,6 +281,7 @@ export function bookSearchTool(workspace: WorkspaceService, bookId: string): Loc
 export function bookReadTools(
   workspace: WorkspaceService,
   bookId: string,
+  humanization?: HumanizationLookup,
 ): LocalTool<ReadToolContext>[] {
   return [
     {
@@ -272,7 +290,7 @@ export function bookReadTools(
       discovery: bookContextDiscovery,
       schema: object(bookContextProperties, []),
       async execute(args, { signal }) {
-        return (await readBookContext(workspace, bookId, args, signal)).value;
+        return (await readBookContext(workspace, bookId, args, signal, humanization)).value;
       },
       onResultDispatched(result: ToolResult, report) {
         if (!result.ok || !result.value) return;

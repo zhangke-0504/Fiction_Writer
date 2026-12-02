@@ -1,24 +1,24 @@
-![Fiction Writer brand illustration](docs/assets/fiction-writer-brand.png)
+![Fiction Writer 品牌插画](docs/assets/fiction-writer-brand.png)
 
-[简体中文](README.zh-CN.md) · English
+简体中文 · [English](README.en.md)
 
-Fiction Writer is a local Markdown editor for writing novels on Windows. You can write offline without setting up an AI model.
+Fiction Writer 是一个面向 Windows 的本地 Markdown 小说编辑器。不配置模型，也能离线写作。
 
-## Features
+## 主要功能
 
-- **Novel library:** Manage multiple novels and organize characters, objects, scenes, foreshadowing notes, and outlines.
-- **Chapter editor:** Write in Markdown one chapter at a time. Your manuscript is saved as local files.
-- **Optional AI writing assistant (Harness):** Discuss plot ideas, organize story details, or draft chapters and entire novels. Each novel has its own sessions and memory.
+- **小说书库**：管理多部作品，整理人物、物品、场景、伏笔和全书大纲。
+- **章节编辑**：按章编写 Markdown 正文，稿件以本地文件保存。
+- **可选的 AI 写作助手（Harness）**：讨论剧情、整理设定、起草章节或整本小说。会话和记忆按作品隔离。
 
-## Install on Windows x64
+## 安装（Windows x64）
 
-Open `Fiction-Writer-Setup-1.0.1-x64.exe` and choose a writable installation root, for example `D:\FictionWriter`. Writer is installed under `app\` and starts from the desktop or Start menu shortcut. You do not need Node.js or a local web server.
+双击 `Fiction-Writer-Setup-1.0.1-x64.exe`，选择可写的安装根，例如 `D:\FictionWriter`。程序安装到根目录的 `app\`，从桌面或开始菜单快捷方式启动。用户不用安装 Node.js 或启动 Web 服务。
 
-Writer stores novels, sessions, diagnostics, and model profiles in the sibling `data\` directory. Each root has its own `data\state\profiles.json`, which also contains encrypted API keys. Do not share or commit that file. Language and theme preferences still use Electron's user data directory. To upgrade, close Writer and run the new installer; it keeps the current root. Uninstalling leaves `data\` intact. Select the same root when reinstalling to reuse it.
+小说、会话、日志和模型配置保存在同级的 `data\`。每个安装根使用自己的 `data\state\profiles.json`，其中包含加密的 API Key，请勿分享或提交该文件。语言、主题等界面偏好仍留在原 Electron 用户数据目录。升级时关闭 Writer 后运行新安装包，安装根不变；卸载保留 `data\`，重装时选择原根即可继续使用原数据。
 
-### Bring your existing data
+### 迁入已有数据
 
-Close Writer and back up your old data outside the program directory. To import both a workspace and model profiles into a new root, **import the workspace first**, before starting Writer normally. Skip the workspace command if you are only importing profiles or the destination already has a workspace you intend to keep.
+先关闭 Writer，并把旧数据备份到程序目录之外。如果要在新安装根同时迁入书库和模型配置，**先迁入书库**，再迁入模型配置，然后正常启动。只需要迁模型配置，或已在目的地有书库时，跳过书库命令。
 
 ```powershell
 $writer = 'D:\FictionWriter\app\Fiction Writer.exe'
@@ -27,57 +27,59 @@ Start-Process -FilePath $writer -ArgumentList ('--migrate-data --from-data "{0}"
 Start-Process -FilePath $writer -ArgumentList '--migrate-profiles' -Wait
 ```
 
-The profile command copies the old Electron `userData\profiles.json` without overwriting the destination or deleting the original. To copy from another root instead, pass an absolute path with `--from-profiles`:
+模型配置迁入默认复制旧 Electron `userData\profiles.json`，不覆盖现有目标、不删除原件。如果旧配置已经保存在另一个根，可以显式指定该文件：
 
 ```powershell
 $oldProfiles = 'D:\PreviousWriter\data\state\profiles.json'
 Start-Process -FilePath $writer -ArgumentList ('--migrate-profiles --from-profiles "{0}"' -f $oldProfiles) -Wait
 ```
 
-The installer does not move data automatically. Migration does not contact the model provider, and encrypted keys are not guaranteed to work on a different Windows account or computer. Keep the original data and back up new work before rolling back.
+安装不会自动搬运数据，迁入也不会联系模型供应商。跨 Windows 账户或电脑不保证原有密钥可以解密。需要回退时，应先保留新版写入的数据，再用旧程序打开未删除的原件。
 
-## Run from source
+## 从源码运行
 
-Install Node.js 24, then run these commands from the project directory:
+安装 Node.js 24 后，在项目目录运行：
 
 ```powershell
 npm ci
 npm run dev
 ```
 
-This builds and launches the Electron desktop app. No separate web server is needed. Source runs use the checkout's own `data/`. To copy the previous Electron model profiles there, close Writer and run `npm run migrate:profiles`; an existing profile file is not replaced.
+这会构建并启动 Electron 桌面窗口，无需另起 Web 服务。源码版使用项目自己的 `data/`。要导入旧 Electron 模型配置，请先关闭 Writer，再执行 `npm run migrate:profiles`；已有配置不会被覆盖。
 
-Maintainers can build and check the [Windows installer](docs/windows-release.md) from a clean checkout.
+维护者可以从干净检出目录构建并验收 [Windows 安装包](docs/windows-release.md)。
 
-## Start writing
+## 开始写作
 
-Writer defaults to English. Choose your interface language in **Settings** → **Language**. The change takes effect immediately and Writer remembers your choice.
+Writer 默认使用英文。打开 **Settings** → **Language**，选择「简体中文」即可切换。要切回英文，可在「设置」→「语言」选择 **English**。切换即时生效，重启后会保留。
 
-In **Library**, click **New Novel**, fill in **Novel title** and **Summary**, then click **Create Novel**. Open the novel’s **…** menu and select **Edit**. In **Chapters**, click **+** (**New Chapter**), fill in **Chapter title**, and click **Create**. Press `Ctrl+S` to save your writing.
+在「书库」点击「新建小说」，填写「小说名」和「简介」，再点击「创建小说」。打开小说卡片的「…」菜单，选择「编辑」。在「章节」区域点击「+」（新建章节），填写「章节名」后点击「创建」。写作时按 `Ctrl+S` 保存。
 
-**Want to try the AI assistant?** Go to **Settings** → **Model Configuration** → **New Profile**. Choose a provider preset or **Custom Profile**, then fill in **Name**, **Model ID**, **API Key**, and **API base URL** as needed. Writer appends the endpoint path, such as `/chat/completions`, to the base URL. Click **Save Profile**, open a novel’s workspace, and press `Ctrl+Alt+I` to open Harness. Try asking, “Draft chapter one from the outline.”
+**想试用 AI 助手？** 打开「设置」→「模型配置」→「新建配置」，选择供应商预设或「自定义配置」，按需填写「名称」「模型 ID」「API Key」和「API 请求地址」。请填写基地址，Writer 会自动追加相应的请求路径（如 `/chat/completions`）。点击「保存配置」后，进入小说工作区，按 `Ctrl+Alt+I` 打开 Harness，例如输入「根据大纲写第一章」。
 
-To see how the editor and Harness work, or to add your own tools and skills, read the [technical guide (Simplified Chinese)](docs/architecture.md).
+想了解编辑器和 Harness 怎样工作，或者试着写自己的 Tool 和 Skill？看[技术导览](docs/architecture.md)。
 
-See [AGENTS.md](AGENTS.md) for development and contribution guidelines.
+开发与贡献说明见 [AGENTS.md](AGENTS.md)。
 
-## Acknowledgments
+## 致谢
 
-Thanks to the maintainers and contributors of the projects Fiction Writer uses or draws inspiration from:
+感谢以下项目的维护者和贡献者。Fiction Writer 使用或参考了他们的成果：
 
-- [Pi](https://github.com/earendil-works/pi): The Harness agent loop uses the Pi SDK. We also took cues from how Pi summarizes older context while keeping recent messages and skips truncated tool calls.
-- [OpenCode](https://github.com/anomalyco/opencode): Its separation of run state from events informed the early Harness design.
-- [Hermes Agent](https://github.com/NousResearch/hermes-agent): Its use of memory size limits and atomic writes informed how we store book-scoped memory.
-- [OpenClaw](https://github.com/openclaw/openclaw): Its separation of candidate evidence from established long-term memory informed book-scoped memory. Its distinction between bounded continuation and resending the same request also informed output-limit recovery.
-- [OpenAI Codex](https://github.com/openai/codex): Harness took cues from how Codex distinguishes incomplete model responses from transport retries, budgets tool results separately, and waits for delegated tasks when needed.
-- [CC Switch](https://github.com/farion1231/cc-switch): Its provider grouping and two-step flow informed how we add model profiles: choose a preset or the custom option, then fill in the settings.
-- [VS Code](https://github.com/microsoft/vscode): Writer took cues from its side-by-side Markdown preview, source-line mapping for synchronized scrolling, and draggable dividers for resizing sidebars. Its chat editor also inspired how Writer lets authors jump between AI edits and keep or undo finished changes while the assistant is still working.
-- [GitHub Copilot](https://code.visualstudio.com/docs/editing/ai-powered-suggestions): Writer's inline writing suggestions took cues from how Copilot includes the text before and after the cursor in completion requests.
+- [Pi](https://github.com/earendil-works/pi)：Harness 的 Agent 循环使用 Pi SDK；也参考了它用摘要衔接旧会话上下文、保留近期消息，以及不执行被截断的工具调用的做法。
+- [OpenCode](https://github.com/anomalyco/opencode)：早期 Harness 设计参考了它对运行状态和事件的划分。
+- [Hermes Agent](https://github.com/NousResearch/hermes-agent)：书级记忆参考了它为记忆设定容量上限、用原子写入保存记忆的做法。
+- [OpenClaw](https://github.com/openclaw/openclaw)：书级记忆参考了它把候选证据与已确认的长期记忆分开处理的做法；输出触限恢复也参考了它对有限续接和原样重发的区分。
+- [OpenAI Codex](https://github.com/openai/codex)：Harness 参考了它区分未完成的模型响应与传输失败重试、为工具结果单独分配上下文预算，以及按需等待子任务的做法。
+- [CC Switch](https://github.com/farion1231/cc-switch)：新增模型配置的界面参考了它的供应商分组和两步流程：先选预设或自定义，再填写配置。
+- [VS Code](https://github.com/microsoft/vscode)：Writer 参考了它的 Markdown 并排预览、按源码行同步源码与预览滚动的做法，以及拖动分隔条调整侧栏宽度的交互。AI 改动审阅也参考了它的聊天编辑器：逐处跳转，以及在助手继续生成时保留或撤回已经写入的改动。
+- [GitHub Copilot](https://code.visualstudio.com/docs/editing/ai-powered-suggestions)：Writer 的行内续写参考了 Copilot 将光标前后的文本纳入补全请求的做法。
+- [Humanizer](https://github.com/blader/humanizer)：Writer 的内置章节润色 Skill 改编自该项目，用于减少小说正文的模板化表达，同时保留原剧情和人物口吻。采用 [MIT 许可](skills/humanizer/LICENSE)。
+- **内置字体**：[Inter](src/assets/fonts/LICENSE-Inter.txt) 和 [Noto Sans SC](src/assets/fonts/LICENSE-NotoSansSC.txt) 均采用 SIL 开放字体许可证 1.1。
 
-## Buy me a coffee
+## 请我喝杯咖啡
 
-If you think Fiction_Writer is pretty good and would like to buy its developer a cup of coffee, I’d be very grateful.
+如果大佬们觉得Fiction_Writer还不错，愿意请作者喝杯咖啡的话，作者感激不尽。
 
 <p align="center">
-  <img src="docs/assets/wechat-pay.png" alt="WeChat Pay QR code to buy me a coffee" width="360" />
+  <img src="docs/assets/wechat-pay.png" alt="请我喝杯咖啡的微信支付二维码" width="360" />
 </p>
