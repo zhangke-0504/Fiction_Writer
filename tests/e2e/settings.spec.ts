@@ -40,7 +40,10 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
       res.end(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`);
       return;
     }
-    requests.push({ url: req.url, body });
+    const system =
+      body.system ?? body.messages.find(({ role }: { role: string }) => role === 'system')?.content;
+    const dreaming = JSON.stringify(system ?? '').includes('你在整理同一本书');
+    if (!dreaming) requests.push({ url: req.url, body });
     if (req.headers.authorization !== `Bearer ${key}` && req.headers['x-api-key'] !== key) {
       res.writeHead(401);
       res.end();
@@ -48,7 +51,9 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     }
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     const send = (event: unknown) => res.write(`data: ${JSON.stringify(event)}\n\n`);
-    if (req.url?.endsWith('chat/completions')) {
+    if (req.url?.endsWith('chat/completions') && dreaming) {
+      send({ choices: [{ index: 0, delta: { content: 'null' }, finish_reason: 'stop' }] });
+    } else if (req.url?.endsWith('chat/completions')) {
       send({
         choices: [
           {
@@ -62,7 +67,11 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
       send({ choices: [{ index: 0, delta: { content: '已完成' }, finish_reason: 'stop' }] });
     } else {
       send({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } });
-      send({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '第二模型' } });
+      send({
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'text_delta', text: dreaming ? 'null' : '第二模型' },
+      });
       send({ type: 'message_delta', delta: { stop_reason: 'end_turn' } });
       send({ type: 'message_stop' });
     }
@@ -260,7 +269,15 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     expect(JSON.stringify(reopenedProfiles)).not.toContain(key);
     for (const book of [first, second]) {
       const memory = join(root, 'library', book.id, '.fiction-writer', 'memory.json');
-      await expect(readFile(memory, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' }); // No memory tool was called.
+      // Startup Dreams can record a cursor, but no explicit memory tool was called.
+      const saved = await readFile(memory, 'utf8').then(
+        (contents) => JSON.parse(contents),
+        (error: NodeJS.ErrnoException) => {
+          if (error.code !== 'ENOENT') throw error;
+        },
+      );
+      expect(saved?.conventions ?? []).toEqual([]);
+      expect(saved?.dreams?.notes ?? []).toEqual([]);
     }
   } finally {
     release();
