@@ -7,6 +7,7 @@ import { useLanguage } from './i18n';
 import { MarkdownEditor } from './MarkdownEditor';
 import { MarkdownReviewOverlay, type MarkdownReview } from './MarkdownReviewOverlay';
 import { connectMarkdownScroll } from './markdown-scroll';
+import { outlinePreviewText } from './outline-preview';
 import { textLang } from './script-language';
 import type { MarkdownMode } from './workspace-layout';
 import './markdown-workspace.css';
@@ -48,10 +49,16 @@ const components: Components = {
   ),
 };
 
-const MarkdownContent = memo(function MarkdownContent({ value }: { value: string }) {
+const MarkdownContent = memo(function MarkdownContent({
+  value,
+  isOutline,
+}: {
+  value: string;
+  isOutline: boolean;
+}) {
   return (
     <Markdown components={components} remarkPlugins={remarkPlugins} skipHtml>
-      {value}
+      {isOutline ? outlinePreviewText(value) : value}
     </Markdown>
   );
 });
@@ -60,6 +67,7 @@ export function MarkdownWorkspace({
   mode,
   value,
   onChange,
+  isOutline = false,
   readOnly,
   onApplied,
   completionDisabled,
@@ -69,6 +77,7 @@ export function MarkdownWorkspace({
   mode: MarkdownMode;
   value: string;
   onChange: (value: string) => void;
+  isOutline?: boolean;
   readOnly?: boolean;
   onApplied?: () => void;
   completionDisabled?: boolean;
@@ -118,7 +127,7 @@ export function MarkdownWorkspace({
         tabIndex={0}
       >
         <div className="markdown-preview-body" lang={textLang(previewValue)}>
-          {mode !== 'source' && <MarkdownContent value={previewValue} />}
+          {mode !== 'source' && <MarkdownContent value={previewValue} isOutline={isOutline} />}
         </div>
       </div>
       {review && !hidden && mode !== 'preview' && (
