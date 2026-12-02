@@ -154,7 +154,7 @@ type Target = {
 };
 
 const emptyMemory = (): BookRecall => ({ conventions: [], earlierStory: [], plans: [], reference: [] });
-function memoryPiece<K extends keyof BookRecall>(
+function memoryPiece<K extends Exclude<keyof BookRecall, 'dreamNotes'>>(
   key: K,
   row: BookRecall[K][number],
   sources?: WritingTarget[],
