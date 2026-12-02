@@ -217,17 +217,12 @@
 
 ### Requirement: Delivered writing context is distinguishable from selected sources
 
-写作工具 SHALL 用受限诊断区分构造请求、缺失或预算阻塞、资料裁减与实际派发，使用现有 Run／模型请求关联。派发记录 SHALL 来自最终送交传输层的资料而不是预筛选结果，标记任务类别、内置模板标识或指纹，以及实际纳入和裁减的必需／可选分组计数及有界的脱敏引用；不把派发当成模型已阅读或遵循。有限的阻塞元数据 SHALL 区分阶段（候选生成／写章取材／输入预算等）和结果（无文件、空说明、结构不符、确有披露限制无法取用、引用／衔接问题或预算），与目标及有界的脱敏来源或计数关联；有效的已存说明不得只因过滤或投影而被记作空说明。未派发 MUST NOT 产生该请求带资料的证据。原始 System、作者要求、提示词、文档和摘录内容、原始工具输入输出及未经脱敏的标识 MUST NOT 写入诊断。
+实际构建并派发写作模型请求时，诊断 SHALL 按 Run、适用的工具调用和请求 span 区分寻找来源、准备输入、缺失或预算原因、投影和最终派发；只基于实际送交传输层的内容记录类别、允许的模板标识或指纹、必需／可选计数及有界脱敏引用。不得把计划纳入、未派发页、被省略的原文或搜索命中记为已派发，派发也不证明模型采用。有效存在的来源不得因没有投影而标为空。主 Agent 已写好资料的直接提交没有生成子请求，不得生成子请求的预算或上下文派发证据。不得记录原始 System、提示、作者要求、文稿、摘录、工具输入输出及未经脱敏的引用。
 
-#### Scenario: Context diagnostics match the final writing request
+#### Scenario: Distinguish prepared sources from actual chapter dispatch
 
-- **WHEN** 写章请求保留了必需人物说明而裁掉一条次要证据，然后实际派发；另一次请求因缺少必要说明被阻塞
-- **THEN** 可以按 `runId` 与 `spanId` 核对前一请求实际包含的资料组和裁减结果，后一次只有阻塞诊断、没有派发记录；诊断不含植入作品与提示词的敏感测试标记
-
-#### Scenario: A blocked request distinguishes a private excerpt from an empty asset
-
-- **WHEN** 一次选材无法使用非空说明中唯一受保护的事实，而另一次缺的确是空说明，并且两次均未发正文请求
-- **THEN** 可在同一 Run 或不同 Run 分辨阶段、实际原因以及受影响资料类别；都没有正文派发记录，日志不包含被保护命题或用来判断它的稿件原文。正常共用词不触发缺资料诊断
+- **WHEN** 写章选择数项材料，部分被裁减或请求派发前因预算失败；另一次普通请求直接提交主体 Markdown
+- **THEN** 只在实际流式请求记录传输层收到的资料，未派发及直写均无生成子请求派发证据。材料和文本本身不进入日志
 
 ### Requirement: Malformed Messages tool arguments and a bounded retry are traceable
 
@@ -245,45 +240,33 @@
 
 ### Requirement: Story edit intent and completed book edits are diagnosable separately
 
-后端诊断 SHALL 区分仅提案、直接执行、承接明确方案或待办及未形成有效范围的结果，用已允许的类别、计数与脱敏关联核对目标范围及拒绝原因。已有发布／提交记录 SHALL 是实际书内写入证据；不把确定方案、工具预校验或 Run 结束当成已经落盘。不记录作者确认文本、提案全文、拟写正文或回收内容。
+后端 SHALL 能用已有的 Run 和调用关联区分已知的计划／方案、实际工具动作、单项成功或失败、现稿证据及业务结果，不需要登记或语义裁决事件解释直写。模型声明、计划、能力发现、已送达的 Skill、目录写入及 Run 正常结束不构成其它交付的证据。受管批次 SHALL 记录允许的结果类别和脱敏目标关联，可用实际提交事件与回执核对哪些项写入、哪些无需写入、哪些仍未完成。不为诊断而对每次作者输入添加意图分类器。
 
-新建资料同步 SHALL 可通过同一 Run 及工具回执关联到关联片段的实际提交。诊断 SHALL 用白名单内的状态、类型、数量、拒绝原因及脱敏标识区分已写正文、待同步、同步提交和同步失败。日常诊断日志仅保留结构信息。原文核对通过作品文件和有界、版本化的引用完成。
+当明确更新相关资料以反映已写情节时，相关场景的提交与资料实际更新 SHALL 可各自核对；一方提交不得冒充另一方。诊断记录实际使用的安全类别、计数、脱敏关联和允许的修订引用，不保存作者措辞、搜索词、方案全文、剧情、提示或原始参数。原文核对通过稿件和正常受管读取完成。
 
-#### Scenario: Inspect a partially executed multi-chapter plan
+#### Scenario: Audit a mixed batch with a committed note and a conflict
 
-- **WHEN** 已确认方案的资料和一处正文保存成功、另一处因现稿修订未提交
-- **THEN** 同 Run 可以从范围与各处回执区分同意、准备、实际提交和未完成原因，诊断不能把未写目标报告成完成，也不含稿件内容
+- **WHEN** 一份资料提交，另一项因当前修订不匹配而失败
+- **THEN** 同一 Run 与调用可用实际提交及回执复核每项结果，冲突没有提交，无需范围裁决事件，诊断不含稿件
 
-#### Scenario: Prose exists but a new note is still pending synchronization
+#### Scenario: A chapter catalog write is not a chapter or a synchronized note
 
-- **WHEN** 关联正文和大纲已保存，新主体说明同步因资料修订冲突未提交
-- **THEN** 可定位实际正文提交、待同步目标和拒绝原因。运行结果点明尚缺同步，该次同步无文档提交事件。日志中的引用、提交与原因可关联，且符合脱敏约束
-
-能力发现 SHALL 用受控工具标识、会话/Run 关联、计数及有界结果类别与实际模型请求、候选调用、逐动作范围校验、执行和可核验提交关联。任务结果 SHALL 区分完成、已满足无需写入、部分完成、未完成和运行取消／中断；不把 scope 发布、搜索结果或 Run 生命周期正常结束当作完成。诊断 MUST NOT 保存搜索词、作者措辞、上下文正文或原始工具参数。
-
-#### Scenario: Audit ordering and an unsuccessful follow-up without logging content
-
-- **WHEN** 同一会话执行关联增补和自然语言续办，续办的写入被拒且现稿仍有问题
-- **THEN** 能用有序事件和脱敏关联核对首次主模型派发、发现、范围核验、调用以及没有实际提交的业务结果；即使 Run 正常结束，任务也可见为未完成，写入诊断没有作者措辞、查询或稿件
-
-#### Scenario: Distinguish a chapter catalog write from an actual scene insertion
-
-- **WHEN** 在上下文承接的场景增补中，章节目录字段变更已提交，但插入拒绝或未派发正文生成
-- **THEN** 按 Run 和调用可分辨目录提交、未落盘的插入及正文目标结果，不把同一文档的目录提交计为正文完成；复用已有工具和落盘诊断，不记录正文或原始工具参数
+- **WHEN** 计划或目录已提交，但正文未派发或写失败；另一次正文保存但关联说明调整未提交
+- **THEN** 可分别核对目录、正文与资料的实写以及缺项，不把活动或目录改动算成其它目标的成果
 
 #### Scenario: Distinguish one local commit from a completed relocation
 
 - **WHEN** 同章搬移只提交旧段删除，补入候选未提交或被版本、锚点或范围校验拒绝
 - **THEN** 通过现有 Run、调用、提交和任务结果能够核对哪部分成功、哪部分仍待处理；不把一次提交记为完整搬移，不记录稿件、作者原话或原始工具参数
 
-#### Scenario: Separate a delivered whole-book skill from the chapter request it enables
-
-- **WHEN** 已派发整书指南但缺活动整书目标，随后 Agent 经现有工具完成登记或恢复并写章
-- **THEN** 复用现有 Run、工具结果、`model.budget_dispatched` 与提交事件，区分主 Agent 指南派发、`novel_goal_required` 的未派发正文和目标就绪后实际使用长写作用途的 `draft` 请求；独立单章保留自己的选档。只记录已派发额度与脱敏关联，不记录原始作者输入、工具参数或稿件，不把子请求触限误记成主 Agent 触限续接。
-
 ### Requirement: Model request budget is traceable at dispatch
 
-后台 SHALL 只在最终请求体交给传输层时，按现有关联字段记录配置能力来源、上下文窗口、声明或兜底的最大输出、请求用途、适用的有限选档依据（如首次携带整书指南或已生效整书）作为独立于配置能力来源的字段、最终输入估算和实际出站输出限额。该记录不是远端确认、服务器实际用量或模型有效上限。诊断 SHALL 只接受有界数值、有限枚举与既有安全关联字段；MUST NOT 记录密钥、请求地址、请求或响应原文、思考、工具内容及文稿。无实际派发的预算阻塞仍可走既有失败诊断，但不得产生派发预算事件。
+后台 SHALL 在最终请求体交给传输层时按现有关联记录模型能力来源、上下文窗口、声明或兜底的最大输出、实际请求用途、有限选档依据、最终输入估算和实发输出限额。选档依据与能力来源各自独立；不要求报告已移除的整书登记、指南门控或恢复阶段。预算阻塞且没有派发时不产生派发预算事件。适配器明确派发非思考设置时 SHALL 能核对此设置。记录不是远端确认、实际用量或模型有效上限。只允许有界数值、枚举与安全关联字段，不记录密钥、端点、请求响应原文、原生思考、工具内容或文稿。
+
+#### Scenario: Trace the budget that was actually sent
+
+- **WHEN** 普通主请求或长正文请求按配置约束调整预算后派发，另一个请求装不下必要输入而未派发
+- **THEN** 实发 span 能核对实际输入估算、额度、能力来源和用途；未派发只留失败原因，不存在伪造的派发事件
 
 #### Scenario: Correlate planned input and actual output with the sent request
 
@@ -294,11 +277,6 @@
 
 - **WHEN** 一条请求因必要上下文预算不足而未派发，另一条含合成敏感标记的请求派发或能力查询降级
 - **THEN** 未派发请求不出现派发预算记录；日志不包含提供方响应文本、密钥、地址、工具内容或作品标记，原有日志失败不阻塞应用的行为不变
-
-#### Scenario: Identify the request that first delivered the skill and its actual budget
-
-- **WHEN** 主 Agent 发送首条带成功整书指引的请求，或装配该指引后取消、阻塞而未派发
-- **THEN** 成功派发时可按同一 span 核对 `skill.applied` 与实际出站的选档及限额，选档原因和能力来源分别记录；未派发时不产生该请求的派发预算或 Skill 已送达证据
 
 ### Requirement: Trace model connection retry attempts and their terminal boundary
 
@@ -341,79 +319,35 @@
 - **WHEN** 一个有未提交检查点的 Run 被作者停止或因应用／后台终止而中断，作者之后在同一 Session 明确继续；对照用例没有继续指令或所用现稿修订已改变
 - **THEN** 记录能区分旧 Run 的停止或中断、实际收到明确续办后的新 Run 及检查点的核对结果；无继续指令时没有恢复派发，旧修订失效不记为成功复用或写入
 
-### Requirement: Scope registration decisions are traceable without content
-
-每个进入执行并返回或抛出的 `book_task_scope` 调用 SHALL 记录一次范围登记终态。诊断 SHALL 在实际判定点记录阶段和白名单内的有限原因，区分工作区读取失败、当前 Run 或作者绑定失败、候选项无效、候选作品不符、当前 Run 无可续接目标、缺失目标或断点、插入顺序不符、现稿证据或资料路由拒绝及其他本地失败。对于去除首尾空白后非空的引用，检查 SHALL 区分引用过短、未匹配、多条匹配和匹配来源过长。当检查实际发生时，可记录引用是否提供及是否非空、实际使用的历史分支、可匹配行数和截到 2 的匹配数。登记结果 SHALL 区分核验前的预算拒绝、有效 `allowed: false`、无效或缺失判定、核验请求失败、超时、取消和有效登记。未进入工具执行的参数结构拒绝继续由 `tool.rejected` 记录。
-
-范围登记终态 SHALL 关联 `runId`、`turn`、`callId` 和提出候选的请求 `spanId`。控制阶段恢复可按该 `spanId` 追溯恢复事件及 `originalSpanId`。调用核验模型时，SHALL 用独立的核验 span 关联同调用的核验模型记录。以匹配的 `model.budget_dispatched` 核对实际派发。即使工具结果被省略，终态仍可关联到本次调用。现有 `writing.task_scope` 保留其核验结果语义。诊断字段 SHALL 限于白名单内的类别、有界计数、布尔值和宿主生成的关联标识，MUST NOT 记录历史引用、作者消息、提示、候选 ID 或参数、错误原文、文稿或供应商载荷。已有日志缺少这一事件时 SHALL 将具体校验原因视为未知。
-
-#### Scenario: Identify the local rejection after an output-limit continuation
-
-- **WHEN** 同一 Run 的 `pre_scope` 续接返回通过工具结构校验的范围候选，分别触发作者绑定失败、作品不符、无可续接目标、引用过短、未匹配或多条匹配，且失败工具结果未送回主 Agent
-- **THEN** 通过原请求、续接请求和同轮工具调用关联到实际拒绝原因。引用检查的记录只含有界元数据。本地拒绝没有核验派发或正式提交，原工具结果和续接次数保持一致。
-
-#### Scenario: Distinguish verifier dispatch and verdict from actual scope registration
-
-- **WHEN** 范围调用分别遇到核验前预算拒绝、派发前或派发后取消、核验请求失败或超时、有效拒绝、无效判定及成功登记
-- **THEN** 同一工具调用只产生一个登记终态，独立的核验 span 可与派发证据关联。日志能区分取消、失败、明确拒绝与有效登记，且无需保留任何请求或响应正文。登记本身仍无正式稿件提交证据。
-
 ### Requirement: Narrowed output-limit continuation is traceable without content
 
-后台 SHALL 用白名单中的有界枚举、计数、安全关联标识和已允许的修订指纹记录明确触限、恢复决策、实际派发及结果。诊断 SHALL 支持按同一 Run 和适用的窗口、逻辑轮、工具调用或写作单元，追溯原请求 `spanId` 与每次实际恢复请求的新 `spanId`，并区分主 Agent、写章及其他生成子请求。选用的恢复方式、原请求及接续请求的实发输出上限、未派发或实际派发、重复触限、无有效进展、检查点失效和取消 SHALL 可核对。坏 JSON、范围或上下文不允许拆小以及本地篇幅保护 SHALL 可区分。恢复评估不代表派发，已派发也不代表写入。只有实际工具回执及文档提交能证明写入。不得记录半截参数、原始提示、思考、文稿、密钥或供应商原始响应。
+后台 SHALL 以同一 Run、逻辑轮或写章单元、适用工具调用及原／新请求 span，关联明确供应商触限、本地时限、实际恢复决策、派发和最终结果，区分主 Agent 请求、写章或其他工具请求。未实际恢复派发不得标作新请求。原请求和实际续接各自的额度、可用总时限及原因可由真正的派发和结束事件核对；坏 JSON、再次触限、重复无进展、撤销或冲突、取消保持各自分类，不依赖整书的登记或指引阶段。
 
-主 Agent 恢复 SHALL 以有界类别区分等待范围登记、等待整书指引送达和已授权工作拆分。诊断 SHALL 能关联控制阶段评估、实际续接派发、范围登记结果和首次完整指引派发。检索、候选及加载结果都不计为已登记、已送达或已提交。无进展、拒绝、混合失败使用了同轮额外尝试以及取消等结果 SHALL 可核对。
+在可观察时 SHALL 区分响应头、首事件、有效载荷推进及实际超时阶段，保留有限耗时、推理设置及计数。没有可观察的阶段就不推断。网页原文或摘录实际送达时 SHALL 能用不含原始链接或网页内容的来源标识核对；只携带可回读链接不计为原文送达。继续保留正文完整片段与正式提交的独立诊断。日志 SHALL 区分明确的供应商额度耗尽、限流、鉴权和传输失败；仅在有确切分类时记录，不保存原始响应、账户资料或凭据。评估、流推进或恢复派发都不证明写入；使用实际受管提交和回执验证。仅使用白名单内的类别、有界计数、耗时与安全关联，不记录原始请求、响应、参数、提示、思考或稿件。
 
-控制续接 SHALL 记录实际预算用途、输入估算和实发输出上限，以及适用的有效推理设置。流终态 SHALL 能通过同一 span 核对有无响应头、首个流事件、有无及何时首次或最后一次推进有效载荷、对应时限类别和有界计数。首事件、心跳和流中内容推进有各自的证据。有效载荷推进不计为工具执行或写作提交。只记录阶段、耗时、允许的设置类别和聚合计数，内容和凭据 MUST NOT 进入日志。
+#### Scenario: Distinguish original timeout from a provider stop on recovery
 
-使用有界流时限的整书正文请求 SHALL 提供同样的流阶段证据。因本地流超时缩小待写段时，SHALL 用 `chapter.timeout_recovery` 按写章调用关联原请求、实际续接派发及其时限类别。完整片段保存和正式稿件提交各自沿用对应证据。
+- **WHEN** 主请求进入成功流后到达本地总时限，后续使用新 span 实际派发的续接收到明确长度停止
+- **THEN** 原 `timeout` 和后续 `output_limit` 分别可核对，也能识别无续接派发的对照；两次都未执行的工具不计为提交
 
-诊断 SHALL 区分官方供应商明确的余额耗尽、普通限流、鉴权及传输故障。余额耗尽只记录固定分类及协议状态，相关原始响应、账户信息和凭据 MUST NOT 进入日志。
+#### Scenario: Trace a managed write after successful technical recovery
 
-#### Scenario: Correlate a truncated attempt with only the valid continuation work
+- **WHEN** 首个模型响应明确触限，有限续接返回完整工具调用并实际保存一个独立项
+- **THEN** 原请求、续接预算、工具和新修订的提交可按相应关联核对，原截断候选没有执行。没有旧范围核验、控制参数上限或指南激活证据
 
-- **WHEN** 主 Agent 显式触限后派发受限动作，同一 Run 的后续写章请求再次明确触限并缩小未完成段落；对照用例在恢复评估结束后没有派发
-- **THEN** 日志能区分请求类别及明确触限等终态，通过各自的原 `spanId` 和新 `spanId` 核对实际派发与出站额度。截断批次没有工具执行，未派发的评估没有新模型请求或派发预算证据，日志无载荷内容
+#### Scenario: Observe progress signals without inferring provider behavior
 
-#### Scenario: Distinguish a scoped follow-up dispatch from rejection before tool execution
-
-- **WHEN** 正式写作范围已有剩余任务，原模型响应因 `output_limit` 在工具执行前被拒，随后实际派发一个受限的同轮续接；对照用例没有可执行候选
-- **THEN** 可用预算、恢复、工具执行、文档提交和任务结果事件核对轮次、请求和真实出站额度，原批次未执行，续接有无提交或其他有效进展可分辨；不留存截断参数，未派发判定也不计为请求
-
-#### Scenario: Trace a length stop before scope or guide delivery
-
-- **WHEN** 主 Agent 因明确触限进入控制阶段恢复，先取得本轮有效登记或实际派发完整整书指引，再按既有流程提交一章。对照例中控制恢复未派发或未推进
-- **THEN** 可按原新请求 span 与逻辑轮区分评估、实际请求与实发额度、范围核对、指引加载和首次完整派发。正式提交仍以匹配调用和修订的回执及提交事件证明，诊断不含原始参数或内容
-
-#### Scenario: Trace a recovery timeout after the first stream event
-
-- **WHEN** 首轮 Chat 明确触限，控制续接收到 HTTP 200 和首个流事件，但在工具执行前停滞或达到总时限
-- **THEN** 原请求与续接 span 可关联。诊断显示续接的实发控制预算、有效载荷有无推进以及真实的时限类别。没有执行范围工具时，不产生登记核验或正式提交证据。
+- **WHEN** 一个可计时的请求返回头、事件及部分内容后超时，或已结算的大工具往返被裁减
+- **THEN** 可按已观察的安全耗时和计数区分推进、时限、裁减和真正的派发，不把事件、字节或估算等同于供应商用量或稿件写入
 
 ### Requirement: Trace insertion validation and local prose patch outcomes without content
 
-默认诊断 SHALL 以现有 Run、调用、章标识和允许的版本引用关联插入候选校验结果、失败类别、是否发起了定向更正及最终实际提交。质量不合格 SHALL 与断流、上限、冲突和取消分别可识别；可区分跨标点的边界重叠与已有整句回声。实际执行的正文定点调用 SHALL 区分授权拒绝、证据不足或不可核验、锚点／范围不符、版本冲突与实际提交；通用资料工具不支持正文也 SHALL 给出可识别的安全原因。同 Run 插入回声清理 SHALL 能关联实际插入回执，区分范围或授权拒绝、版本／回执过期、没有可证实的安全删除区间、实际新提交及同步复核结果。拒绝结果无提交，成功必须有实际提交证据。仅允许记录已注册标识、原因、状态和计数等安全字段，MUST NOT 记录候选、原文锚点、被删除或替换的文本、归一化重叠串、片段内容摘要、来源摘录、提示词、工具原始参数或输出。
+正文插入、定点补丁和资料短文修改 SHALL 用实际工具调用关联通常的参数解析、修订与唯一锚点的执行结果、取消、失败和正式提交。章生成的断流、触限和失效版本各自可辨。进入执行前的参数拒绝与进入工具后的修订、锚点、I/O 失败 SHALL 可区分；不要求记录已废弃的范围登记或强制语义审校，也不能将其缺席猜作失败。若可定位的稿后修改实际执行，只以该次调用和版本化回执判断结果，不以工作笔记或候选判成功。结构不改变时无正式提交。不得记录锚点原文、实际替换、正文、提示、原始参数、输出、内容衍生片段指纹或凭据。
 
-已登记的正文补丁实际进入既有审校时，日志 SHALL 按同一 Run、补丁 `callId` 和可用模型 `spanId` 区分批准、明确否决、无有效裁决和请求未完成；仅记录可知的附带可见文字存在性，不记录裁决参数、说明或响应片段。前置范围、锚点、证据缺失和版本拒绝不得误记为审校否决。资料定点收尾 SHALL 按 Run 和工具调用可核对登记、路由不支持与实参无效的区别、精确绑定不符、读稿／锚点、冲突、取消及结果；成功 SHALL 能用实际提交事件与回执修订验证。只使用白名单工具标识、有限类别、安全关联、计数和现有允许的修订指纹，不记录原文、候选、提示、解释、原始参数或补丁内容的指纹。
+#### Scenario: A stale revision is neither rejected JSON nor a semantic verdict
 
-#### Scenario: Tell a rejected insert and a successful patch apart from persistence
-
-- **WHEN** 使用含独特测试标记的候选和补丁参数运行一次重试后仍被拒绝的插入、一次被拒绝的局部修订和一次成功的局部修订
-- **THEN** 日志能关联各自结果、一次更正尝试和最终磁盘是否写入；回执只记实际提交，诊断中没有测试文本标记或工具原始内容，修订拒绝不误记为通用网络或供应商失败
-
-#### Scenario: Correlate a committed insert with one bounded echo cleanup
-
-- **WHEN** 合成用例有一次因边界重叠拒绝的候选，以及另一个带真实回执、在活动 Run 成功清理并需要重核同步的片段
-- **THEN** 诊断能区分候选拒绝、插入提交、清理新提交及同步状态，不把清理当作另一处插入；注入陷阱标记的重复文本或证据不进入诊断日志
-
-#### Scenario: Explain a review outcome without keeping reviewer text
-
-- **WHEN** 受控的已登记正文补丁审校分别返回带说明的合法批准、明确否决、无效裁决和未完成请求
-- **THEN** 补丁调用和模型请求可关联到各自类别与已知的附带文字标志，只有实际提交有写入证据；诊断不出现夹具注入的说明、原文、候选或原始参数
-
-#### Scenario: Trace asset routing, scope and an actual save separately
-
-- **WHEN** 同一 Run 先登记范围，再有参数无效、通用入口不支持、定点登记不符或版本冲突的调用，以及一个实际提交的定点更新
-- **THEN** 能把每次拒绝与该次 `callId` 对应，并按回执和提交新修订确认记录中哪一次写入；不把登记或正常 Run 结束当作成功，不泄漏资料文本或模型内容
+- **WHEN** 参数解析成功并进入工具，但目标稿件改版；另一次参数不符 schema 未进入工具
+- **THEN** 日志区分版本冲突、参数拒绝和另一例实际提交，关联同一调用的现有安全诊断，不出现稿件文本或虚假审校事件
 
 ### Requirement: Correlate projected tool context to actual request dispatch
 
@@ -439,31 +373,3 @@
 
 - **WHEN** 报告中有敏感夹具标记，第一次仅状态装得进父请求，后来完整报告实际派发
 - **THEN** 前一次只可见状态或延迟，后一次才有对应父模型 `spanId` 的报告派发证据，重复等待不产生第二次完整送达记录；日志和会话回执中没有报告或标记
-
-### Requirement: Trace whole-book total deadlines and bounded continuation without content
-
-后台 SHALL 在适用的实际派发上记录使用的总时限，并把响应是否已进入成功流、明确本地总时限终止及作者取消与相同请求 span 关联。超时续接 SHALL 用同一 Run、逻辑轮及原始 span 记录有界决策、停止原因与已派发的续接 span；未实际派发不得标为已派发。本要求不要求为常规主 Agent 增加首载荷或空闲时限。历史瘦身的实发记录 SHALL 能用实际出站输入估算和有界缩减计数判断投影是否生效。诊断只使用白名单中的安全标识、枚举、耗时和聚合计数，MUST NOT 记录提示词、正文、原始工具参数/结果、原始响应、思考内容、端点或凭据。派发和恢复成功不替代工具执行与正式提交证据。
-
-#### Scenario: Trace an original timeout separately from recovery dispatch and save
-
-- **WHEN** 一个适用的整书请求触及本地总时限，一例随后有实际派发，另一例在派发前受阻
-- **THEN** 可在原 span 核对实际总时限和 `timeout`，仅第一例有对应续接的实际派发证据；任何写入仍需独立核对工具回执与文档提交
-
-#### Scenario: Measure proactive projection without logging removed content
-
-- **WHEN** 常规整书请求在宽上下文窗口下发出经瘦身的历史
-- **THEN** 可用同一派发 span 的有界计数和输入估算核对缩减，不记录被移除的内容，也不把估算记为供应商用量
-
-### Requirement: Distinguish whole-book startup from a rejected control response
-
-诊断 SHALL 使用白名单中的安全枚举、布尔值、计数、耗时与宿主关联标识，在同一 Run 区分有无可供考虑的续跑候选、控制阶段所采用的出站投影、原触发原因、续接响应未进入工具执行的原因和真实范围登记终态。SHALL 以实际派发的 span 核对输入估算及必要的有界删减计数，并分别关联范围调用、核验、`skill.applied`、`novel.goal` 与正式写入。候选、工具拒绝或核验派发不得冒充登记，登记、指南送达或激活不得冒充写入。MUST NOT 记录作者原话、引用、文稿、原始提示／工具参数、供应商原始响应或凭据。
-
-#### Scenario: Locate the exact stage that prevented a saved goal from resuming
-
-- **WHEN** 登记前的明确输出触限触发续接，模型返回未声明读取动作；对照请求成功登记并进入原目标续跑
-- **THEN** 前者可关联 `output_limit`、恢复派发和未声明调用拒绝，不出现虚假的登记或写入证据；后者可分别核对实际范围登记、指南送达、激活与之后的 `long-writing`／600 秒派发及独立提交证据
-
-#### Scenario: Diagnose or repair registration arguments after an interrupted request
-
-- **WHEN** 首次请求超时或触限后，登记前续接返回的调用被参数估算上限、JSON 解析或 schema 拒绝，且部分候选可依据已保存目标修复
-- **THEN** 日志 SHALL 区分参数失败原因及是否修复，可在同一续接 span 对齐估算长度和适用上限。实际核验结果另有证据。首发超时不得被归为供应商输出触限

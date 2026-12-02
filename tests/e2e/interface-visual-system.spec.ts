@@ -68,7 +68,9 @@ test('both materials follow the theme and the window follows with it', async ({}
     expect(await style(page, '.library-list', 'background-color')).toBe('rgb(255, 255, 255)');
     expect(await style(page, 'body', 'color')).toBe('rgb(17, 17, 17)');
     expect(await style(page, '.book-summary', 'color')).toBe('rgb(107, 107, 107)');
-    expect(await style(page, '.current-tab', 'border-bottom-color')).toBe('rgb(218, 41, 28)');
+    expect(await style(page, '[role="tab"][aria-selected="true"]', 'border-bottom-color')).toBe(
+      'rgb(218, 41, 28)',
+    );
     expect(await style(page, '.library-list', 'border-top-color')).toBe('rgba(0, 0, 0, 0.12)');
     expect(await style(page, '.primary', 'background-color')).toBe('rgb(17, 17, 17)');
     expect(await windowMaterial(app)).toEqual({ background: '#ffffff', source: 'light' });
@@ -83,7 +85,9 @@ test('both materials follow the theme and the window follows with it', async ({}
     expect(await style(page, '.library-list', 'background-color')).toBe('rgb(0, 0, 0)');
     expect(await style(page, 'body', 'color')).toBe('rgb(237, 235, 230)');
     expect(await style(page, '.book-summary', 'color')).toBe('rgb(142, 142, 138)');
-    expect(await style(page, '.current-tab', 'border-bottom-color')).toBe('rgb(210, 182, 118)');
+    expect(await style(page, '[role="tab"][aria-selected="true"]', 'border-bottom-color')).toBe(
+      'rgb(210, 182, 118)',
+    );
     expect(await style(page, '.library-list', 'border-top-color')).toBe('rgba(255, 255, 255, 0.1)');
     expect(await style(page, '.primary', 'background-color')).toBe('rgb(210, 182, 118)');
     expect(await windowMaterial(app)).toEqual({ background: '#000000', source: 'dark' });

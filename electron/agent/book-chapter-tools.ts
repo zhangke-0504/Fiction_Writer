@@ -1,0 +1,188 @@
+import type { DocRef, Manuscript } from '../../shared/contracts.js';
+import { docKey, isId } from '../documents.js';
+import type { WorkspaceService } from '../workspace.js';
+import { assetPatchFields, patchAssetDescription, type AssetPatch } from './asset-patch.js';
+import { bookDocumentIdSchema as id, bookRevisionSchema as revision } from './book-read-tools.js';
+import { isDraftMode } from './chapter-checkpoint.js';
+import {
+  expandParagraphGap,
+  patchBody,
+  patchEntryLimit,
+  patchFragmentLimit,
+  type ProseEdit,
+} from './chapter-patch.js';
+import { draftChapter, DraftCommitFailure } from './draft.js';
+import { object, str, ToolFailure, type LocalTool } from './local-tool.js';
+import type { ModelProvider } from './model.js';
+import { reviewOrigin } from './review-origin.js';
+import type { RunContext } from './runs.js';
+import type { SkillCatalog } from './skills.js';
+import { WritingContextFailure, writingIssueDetails, type ChapterAction } from './writing-request.js';
+
+const edits = {
+  type: 'array',
+  minItems: 1,
+  maxItems: patchEntryLimit,
+  items: object({
+    quote: str('当前版中唯一的短原文', patchFragmentLimit),
+    replacement: { type: 'string', maxLength: patchFragmentLimit },
+  }),
+};
+const gap = object({
+  left: str('前一段的精确段尾', patchFragmentLimit),
+  right: str('后一段的精确段首', patchFragmentLimit),
+});
+const relatedIds = { type: 'array', maxItems: 32, uniqueItems: true, items: id };
+
+export function bookChapterTools(
+  workspace: WorkspaceService,
+  bookId: string,
+  model: ModelProvider,
+  skills: SkillCatalog,
+  author: string,
+): LocalTool[] {
+  const read = async (ref: DocRef, expected: string, ctx: RunContext) => {
+    if (ctx.session.bookId !== bookId || !isId(ref.id))
+      throw new ToolFailure('invalid_options', '目标无效或与本会话绑定的作品不符。');
+    const doc = await workspace.readDocument(bookId, ref, ctx.signal);
+    if (doc.revision !== expected)
+      throw new ToolFailure('conflict', `${docKey(ref)} 已改版，请重新读取。`);
+    return doc;
+  };
+  const save = async (doc: Manuscript, body: string, ctx: RunContext) => {
+    const { type, id, revision, fields } = doc;
+    if (body === doc.body) return { type, id, revision, status: 'unchanged' };
+    let committedRevision: string | undefined;
+    const report = await workspace.writeChanges(
+      bookId,
+      [{ type, id, expect: revision, fields, body }],
+      ctx.signal,
+      [],
+      ctx.diagnostic,
+      false,
+      undefined,
+      {
+        origin: reviewOrigin(ctx, bookId),
+        async onCommitted(_doc, next) {
+          committedRevision = next;
+        },
+      },
+    );
+    if (report.error)
+      throw new ToolFailure(report.reason ?? 'io_failure', report.error, report, report.errorFeedback);
+    return { type, id, revision: committedRevision, status: 'committed' };
+  };
+  return [
+    {
+      name: 'book_patch_asset',
+      description:
+        '按作者要求精确替换主体或伏笔的一处原文。用当前 revision 和唯一原文；不改其它段落或关联。',
+      discovery: {
+        purpose: '替换现有主体或伏笔说明的一处短句',
+        aliases: ['资料定点修订', '改人物卡一处'],
+      },
+      schema: object({ kind: { type: 'string', enum: ['subject', 'clue'] }, id, ...assetPatchFields }),
+      async execute({ kind, id, revision, quote, replacement }, ctx) {
+        const doc = await read({ type: kind, id }, revision, ctx);
+        const patch: AssetPatch = { revision, quote, replacement };
+        return save(
+          doc,
+          quote === replacement ? doc.body : patchAssetDescription(doc.body, patch).body,
+          ctx,
+        );
+      },
+    },
+    {
+      name: 'book_patch_chapter',
+      description:
+        '按作者要求，使用现存章节的 revision 和唯一原文做精确修改。同章多处互不重叠可一起提交。paragraphGap 只收整相邻两段之间过长的纯 LF 分隔，不能和 edits 混用。',
+      discovery: {
+        purpose: '精确修改已有章节中的短文、移动片段或整理一处段间空白',
+        aliases: ['修订指定原句', '删除旧段', '缩短段间空白'],
+      },
+      schema: object({ chapterId: id, revision, edits, paragraphGap: gap }, ['chapterId', 'revision']),
+      async execute({ chapterId, revision, edits: proposed, paragraphGap }, ctx) {
+        const doc = await read({ type: 'chapter', id: chapterId }, revision, ctx);
+        if (Boolean(proposed) === Boolean(paragraphGap))
+          throw new ToolFailure('invalid_arguments', '提供 edits 或 paragraphGap，不能同时传。');
+        const selected: ProseEdit[] = paragraphGap
+          ? [expandParagraphGap(doc.body, paragraphGap).edit]
+          : proposed;
+        const changed = selected.filter(({ quote, replacement }) => quote !== replacement);
+        return save(doc, changed.length ? patchBody(doc.body, changed) : doc.body, ctx);
+      },
+    },
+    {
+      name: 'book_generate_chapter',
+      description:
+        '按作者当前要求流式写一个实际存在的章节。只准备目录或资料时不要用。draft 只写空章，append 保留旧稿，replace 仅用于明确重写；insert 用当前修订和唯一原文插入，不修改两侧。direction 给这一次要写的情节、篇幅和必要关联，可按章推进。resume 只在明确继续此私有断点时传 true。',
+      discovery: {
+        purpose: '流式起草、续写、重写指定章节或插入新增段落',
+        aliases: ['生成章节正文', '续写下章', '插入过渡'],
+      },
+      schema: object(
+        {
+          chapterId: id,
+          mode: { type: 'string', enum: ['draft', 'append', 'replace', 'insert'] },
+          direction: str('本章的情节安排、视角和篇幅；不要粘贴整本大纲。', 16_000),
+          revision,
+          insertion: object({
+            revision,
+            quote: str('目标章中唯一的短原文', 600),
+            place: { type: 'string', enum: ['before', 'after'] },
+          }),
+          resume: { type: 'boolean' },
+          subjectIds: relatedIds,
+          clueIds: relatedIds,
+        },
+        ['chapterId', 'mode'],
+      ),
+      async execute(
+        { chapterId, mode, direction, revision, insertion, subjectIds, clueIds, resume },
+        ctx,
+      ) {
+        if (ctx.session.bookId !== bookId || !isId(chapterId))
+          throw new ToolFailure('invalid_arguments', '请使用本书的稳定章节 ID。');
+        const action: ChapterAction = mode;
+        if (action === 'replace' && !revision)
+          throw new ToolFailure('invalid_arguments', '重写须提供目标章的当前 revision。');
+        const current = revision
+          ? await read({ type: 'chapter', id: chapterId }, revision, ctx)
+          : undefined;
+        const checkpoint =
+          resume && isDraftMode(action) ? await ctx.chapterDrafts?.load(chapterId, action) : undefined;
+        try {
+          const saved = await draftChapter(
+            workspace,
+            ctx,
+            model,
+            chapterId,
+            action,
+            { author, arrangement: direction },
+            {
+              agentDirected: true,
+              skill: await skills.load('write-chapter', ctx.diagnostic),
+              expectedRevision: current?.revision,
+              plan: { subjectIds, clueIds },
+              insertion,
+              retryIncomplete: true,
+              resumeCheckpoint: checkpoint?.id,
+            },
+          );
+          return { type: saved.type, id: saved.id, revision: saved.revision, status: 'saved' };
+        } catch (error) {
+          if (error instanceof WritingContextFailure)
+            throw new ToolFailure(error.diagnosticReason, error.message, writingIssueDetails(error));
+          if (error instanceof DraftCommitFailure)
+            throw new ToolFailure(
+              error.diagnosticReason,
+              error.message,
+              error.report,
+              error.report.errorFeedback,
+            );
+          throw error;
+        }
+      },
+    },
+  ];
+}
