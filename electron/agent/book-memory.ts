@@ -14,11 +14,13 @@ import { object, str, type LocalTool } from './loop.js';
 type Range = [start: number, end: number];
 type Indexed = { revision: string; passages: Range[] };
 type Convention = { id: string; text: string };
+export type BookDreamMemory = { notes: string[]; through: Record<string, number> };
 type MemoryFile = {
   version: 1;
   bookId: string;
   conventions: Convention[];
   sources: Record<string, Indexed>;
+  dreams?: BookDreamMemory;
 };
 type Evidence = DocRef & {
   title: string;
@@ -31,6 +33,7 @@ type Evidence = DocRef & {
 };
 export type BookRecall = {
   conventions: Convention[];
+  dreamNotes?: string[];
   earlierStory: Evidence[];
   plans: Evidence[];
   reference: Evidence[];
@@ -62,6 +65,31 @@ function load(source: string | undefined, bookId: string): MemoryFile {
   )
     throw new DiagnosticFailure('invalid_memory', '作品记忆文件格式无效');
   return file;
+}
+
+export async function readBookDreams(workspace: WorkspaceService, bookId: string, signal: AbortSignal) {
+  const { value } = await workspace.updateBookMemory(
+    bookId,
+    (source) => {
+      const { dreams = { notes: [], through: {} }, conventions } = load(source, bookId);
+      return { value: { dreams, conventions: conventions.map(({ text }) => text) } };
+    },
+    { signal },
+  );
+  return value;
+}
+
+export async function saveBookDreams(
+  workspace: WorkspaceService,
+  bookId: string,
+  dreams: BookDreamMemory,
+  signal: AbortSignal,
+) {
+  await workspace.updateBookMemory(
+    bookId,
+    (source) => ({ value: undefined, replacement: JSON.stringify({ ...load(source, bookId), dreams }) }),
+    { signal },
+  );
 }
 
 /** The cache only stores offsets. Excerpts are always sliced from a verified Markdown snapshot. */
@@ -149,6 +177,7 @@ export type ReportMemoryDispatch = (report: ReportDiagnostic, included?: BookRec
 
 type RecallOptions = {
   query: string;
+  includeDreamNotes?: boolean;
   chapterId?: string;
   documents?: Manuscript[];
   signal?: AbortSignal;
@@ -165,6 +194,7 @@ const memoryCounts = (result: BookRecall) => ({
   planCount: result.plans.length,
   referenceCount: result.reference.length,
   conventionCount: result.conventions.length,
+  ...(result.dreamNotes && { dreamNoteCount: result.dreamNotes.length }),
 });
 
 /** Keep only bounded metadata about the memory result actually sent to a model. */
@@ -359,6 +389,7 @@ async function recall(
   candidates.sort((a, b) => b.score - a.score);
   const result: BookRecall = {
     conventions: next.conventions,
+    ...(options.includeDreamNotes && next.dreams?.notes.length && { dreamNotes: next.dreams.notes }),
     earlierStory: [],
     plans: [],
     reference: [],
@@ -433,14 +464,18 @@ export function bookMemoryTools(workspace: WorkspaceService, bookId: string): Lo
     {
       name: 'book_memory_recall',
       description:
-        '取回本书已保存的历史正文证据、计划资料及作者长期约定。用人物、物件或原句关键词；取前情时传已定位的目标章 ID，仅返回更早章节正文；省略时只查询作品级约定、计划或参考资料。仅查询，不修改稿件。',
+        '取回本书已保存的前情、计划、作者显式约定和从会话整理的梦记。需要了解写作习惯时可查梦记；它不是正文事实，以本轮作者指令和显式约定优先。取前情时用关键词和已定位的目标章 ID，仅返回更早章节正文。仅查询，不修改稿件。',
       discovery: {
-        purpose: '取回本书的前情、计划资料和作者长期约定',
-        aliases: ['回顾前情', '查作品记忆', '查写作约定'],
+        purpose: '取回本书的前情、计划、作者约定和整理自会话的写作习惯',
+        aliases: ['回顾前情', '查作品记忆', '查写作约定', '查写作习惯'],
       },
       schema: object(
         {
-          query: { type: 'string', maxLength: 1024, description: '关键词，可留空以只列作者约定' },
+          query: {
+            type: 'string',
+            maxLength: 1024,
+            description: '人物、物件或原句关键词；留空只列显式约定和梦记',
+          },
           chapterId: str('目标章节 ID', 80),
         },
         [],
@@ -450,6 +485,7 @@ export function bookMemoryTools(workspace: WorkspaceService, bookId: string): Lo
           query: typeof args.query === 'string' ? args.query : '',
           chapterId: typeof args.chapterId === 'string' ? args.chapterId : undefined,
           signal: ctx.signal,
+          includeDreamNotes: true,
           diagnostic: {
             trigger: 'tool',
             report: ctx.diagnostic,

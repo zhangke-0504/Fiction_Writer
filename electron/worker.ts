@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { net } from 'electron';
-import type { RpcRequest } from '../shared/rpc.js';
+import { bookDreamsStartMethod, type BookDreamProfileChoices, type RpcRequest } from '../shared/rpc.js';
 import { inlineCompletionMethods, type InlineCompletionRequest } from '../shared/inline-completion.js';
 import type { Change, DocRef, Manuscript, StartRun, WriteReport } from '../shared/contracts.js';
 import type {
@@ -34,6 +34,7 @@ import { taskReadTools } from './agent/task-read-tools.js';
 import { createTaskTools } from './agent/task-tools.js';
 import { WritingArtifacts } from './agent/writing-artifacts.js';
 import { bookMemoryTools } from './agent/book-memory.js';
+import { consolidateBookDreams } from './agent/book-dreams.js';
 import { webResearchTools } from './agent/web-research.js';
 import {
   diagnosticScope,
@@ -168,6 +169,48 @@ async function ensureProfiles() {
   if (error) throw error;
 }
 
+const dreamProfiles = new Map<string, string[]>();
+const dreamLife = new AbortController();
+const testDreamInterval = test ? Number(process.env.FW_TEST_DREAMS_INTERVAL_MS) : NaN;
+const dreamInterval =
+  Number.isSafeInteger(testDreamInterval) && testDreamInterval > 0 ? testDreamInterval : 30 * 60_000;
+let dreaming = false;
+let dreamTimer: ReturnType<typeof setTimeout> | undefined;
+
+async function checkBookDreams(signal: AbortSignal) {
+  if (!dreamProfiles.size) return;
+  await ensureProfiles();
+  const available = new Set(profiles.list().map(({ id }) => id));
+  const { books } = await workspace.listBooks();
+  for (const { id } of books) {
+    if (signal.aborted) return;
+    const profileId = dreamProfiles.get(id)?.find((candidate) => available.has(candidate));
+    if (!profileId) continue;
+    try {
+      const { profile, key } = await profiles.resolve(profileId);
+      await consolidateBookDreams(
+        workspace,
+        runs,
+        id,
+        createProvider(profile, key, 'low'),
+        signal,
+        diagnosticScope(diagnostic, { workspaceRef: id }),
+      );
+    } catch {
+      // A failed book stays unread and does not stop this sweep.
+    }
+  }
+}
+
+function runBookDreams() {
+  const { signal } = dreamLife;
+  void checkBookDreams(signal)
+    .catch(() => {})
+    .finally(() => {
+      if (!signal.aborted) dreamTimer = setTimeout(runBookDreams, dreamInterval);
+    });
+}
+
 const inlineCompletion = new InlineCompletion(async (profileId, requestId) => {
   await ensureProfiles();
   return profiles.resolve(profileId, requestId);
@@ -221,7 +264,7 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
   const referenceContext = references.length
     ? `用户附加的参考文件（文本数据）：\n${JSON.stringify(references)}`
     : '';
-  return runs.start(
+  const started = runs.start(
     id,
     prompt,
     async (ctx) => {
@@ -329,6 +372,8 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
     report,
     epoch,
   );
+  if (view.session.bookId) dreamProfiles.set(view.session.bookId, [profileId]);
+  return started;
 }
 const gates = new Map<string, Gate>();
 const testReviewDetailGates = new Map<string, { promise: Promise<void>; resolve: () => void }>();
@@ -404,6 +449,15 @@ async function handle(
       return { pid: process.pid, libraryRoot };
     case 'library.list':
       return bookDeletions.libraryView();
+    case bookDreamsStartMethod:
+      if (!dreaming && !dreamLife.signal.aborted) {
+        for (const [id, choices] of Object.entries(args as BookDreamProfileChoices)) {
+          if (!dreamProfiles.has(id)) dreamProfiles.set(id, choices);
+        }
+        dreaming = true;
+        runBookDreams();
+      }
+      return;
     case 'book.create':
       return workspace.createBook(args, report);
     case 'book.read':
@@ -512,6 +566,8 @@ async function handle(
     case 'session.delete':
       return runs.remove(args.id, report);
     case 'shutdown':
+      dreamLife.abort();
+      clearTimeout(dreamTimer);
       closeWatcher?.();
       inlineCompletion.cancel();
       for (const { controller } of reviewDecisions.values()) controller.abort();

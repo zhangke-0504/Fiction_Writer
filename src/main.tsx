@@ -1,6 +1,7 @@
 import { createRoot } from 'react-dom/client';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { ModelProfile } from '../shared/contracts';
+import type { LibraryView, ModelProfile } from '../shared/contracts';
+import { bookDreamsStartMethod, type BookDreamProfileChoices } from '../shared/rpc';
 import type { EditReviewScope } from '../shared/edit-review';
 import { InterfaceLanguageContext, languageRegistry, useLanguage } from './i18n';
 import { useRuntime } from './runtime';
@@ -39,6 +40,17 @@ import './styles.css';
 
 const noProfiles: ModelProfile[] = [];
 type CompletionVisit = { bookId: string; profileId?: string; restoreProfileId?: string };
+
+function startBookDreams(library: LibraryView) {
+  const choices: BookDreamProfileChoices = {};
+  for (const { id } of [...library.books, ...library.trash]) {
+    const { recent, lastSession, sessions } = readModelPreferences(id);
+    const candidates = [recent, lastSession?.profileId, ...Object.values(sessions).reverse()];
+    const saved = candidates.filter((profile): profile is string => !!profile);
+    if (saved.length) choices[id] = [...new Set(saved)];
+  }
+  void api.request<void>(bookDreamsStartMethod, choices).catch(() => {});
+}
 
 function App({
   display,
@@ -160,6 +172,12 @@ function App({
       api.diagnostic('ui.section', { section: 'harness', workspaceRef: editorBook });
   }, [open, editorBook]);
   const preview = view.sessions.find((s) => s.run?.preview?.bookId === bookId)?.run?.preview;
+  const dreamLibrary = useRef<LibraryView | undefined>(undefined);
+  const onLibraryLoaded = useCallback((library: LibraryView) => {
+    const first = dreamLibrary.current === undefined;
+    dreamLibrary.current = library;
+    if (first) startBookDreams(library);
+  }, []);
   const profileLoad = useRef(0);
   const loadProfiles = useCallback(() => {
     const load = ++profileLoad.current;
@@ -180,7 +198,10 @@ function App({
   useEffect(() => {
     loadProfiles();
     return api.subscribe((e) => {
-      if (e.type === 'backend-reset') setProfiles(undefined);
+      if (e.type === 'backend-reset') {
+        setProfiles(undefined);
+        if (dreamLibrary.current) startBookDreams(dreamLibrary.current);
+      }
       if (e.type === 'profiles-change' || e.type === 'backend-reset') loadProfiles();
     });
   }, [loadProfiles]);
@@ -297,6 +318,7 @@ function App({
               refresh={refresh}
               position={libraryPosition}
               setPosition={setLibraryPosition}
+              onLoaded={onLibraryLoaded}
               open={(id) => {
                 const remembered = readModelPreferences(id).lastSession?.profileId;
                 const profile = savedProfiles?.find((profile) => profile.id === remembered);

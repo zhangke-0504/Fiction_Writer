@@ -40,6 +40,7 @@ const outputTargets: Record<BudgetPurpose, number> = {
   'long-writing': 65_536,
   probe: 1_024,
   compaction: 2_048,
+  dreams: 2_048,
   readback: 2_048,
   'inline-completion': 256,
 };
