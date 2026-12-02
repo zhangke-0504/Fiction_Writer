@@ -50,17 +50,25 @@
 .settings-content .dialog-actions {
   flex-wrap: wrap;
 }
-.completion-settings {
+.general-settings-group {
   padding: 16px;
   margin-block-end: 16px;
 }
-.completion-settings label {
+.general-settings-group label {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-.completion-settings small {
+.general-settings-group h2 {
+  font-size: var(--text-lg);
+  margin: 0 0 12px;
+}
+.general-settings-group small {
   color: var(--muted);
+}
+.model-download progress {
+  accent-color: var(--accent);
+  margin-inline-end: 8px;
 }
 @media (max-width: 940px) {
   .settings-content .settings-layout {

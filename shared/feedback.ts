@@ -71,9 +71,11 @@ interface FeedbackParams {
   runAttachmentInvalid: { path: string };
   providerHttpAuth: { status: number };
   providerHttpFailed: { status: number };
+  aigcModelDownloadHttp: { status: number };
 }
 
 type TextFeedbackId =
+  | 'aigcModelMismatch'
   | 'providerQuotaExhausted'
   | 'runNarrowGoalInactive'
   | 'draftCommitIncomplete'

@@ -1,0 +1,108 @@
+import { useEffect, useState } from 'react';
+import { aigcSettingsMethods, type AigcMode, type AigcSettingsView } from '../shared/aigc';
+import { api } from './bridge';
+import type { CompletionPreferences } from './completion-preferences';
+import { useLanguage } from './i18n';
+import { ErrorText, errorDetails, type DisplayFeedback } from './ui';
+
+export function GeneralSettings({
+  completion,
+  setCompletion,
+}: {
+  completion: CompletionPreferences;
+  setCompletion: (preferences: CompletionPreferences) => void;
+}) {
+  const { actions, shell, feedback } = useLanguage();
+  const [detector, setDetector] = useState<AigcSettingsView>();
+  const [changing, setChanging] = useState(false);
+  const [error, setError] = useState<DisplayFeedback>();
+
+  useEffect(() => {
+    if (changing) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function refresh() {
+      try {
+        const view = await api.request<AigcSettingsView>(aigcSettingsMethods.get);
+        if (!active) return;
+        setDetector(view);
+        if (view.download) timer = setTimeout(refresh, 400);
+      } catch (cause) {
+        if (active) setError(errorDetails(cause));
+      }
+    }
+    void refresh();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [changing]);
+
+  async function choose(mode: AigcMode) {
+    setChanging(true);
+    setError(undefined);
+    try {
+      setDetector(await api.request<AigcSettingsView>(aigcSettingsMethods.choose, { mode }));
+    } catch (cause) {
+      setError(errorDetails(cause));
+    } finally {
+      setChanging(false);
+    }
+  }
+
+  const download = detector?.download;
+  const downloadError = detector?.error;
+  const selected = download ? 'local' : detector?.mode;
+  return (
+    <div className="settings-page page-container">
+      <div className="page-heading">
+        <h1>{actions.general}</h1>
+      </div>
+      <div className="general-settings-group surface">
+        <label>
+          <input
+            type="checkbox"
+            checked={completion.enabled}
+            onChange={(event) => setCompletion({ enabled: event.target.checked })}
+          />
+          {shell.inlineCompletion}
+        </label>
+        <small>{shell.inlineCompletionHelp}</small>
+      </div>
+      <section className="general-settings-group surface" aria-label={shell.aigcDetection}>
+        <h2>{shell.aigcDetection}</h2>
+        <div className="settings-options" role="group" aria-label={shell.aigcDetection}>
+          {(['api', 'local'] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              aria-pressed={selected === mode}
+              disabled={changing}
+              onClick={() => void choose(mode)}
+            >
+              {mode === 'api' ? shell.aigcOnline : shell.aigcLocal}
+            </button>
+          ))}
+        </div>
+        {download && (
+          <div className="model-download">
+            <p role="status">{shell.aigcDownloading}</p>
+            <progress
+              aria-label={shell.aigcDownloadProgress}
+              max={download.totalBytes}
+              value={download.totalBytes ? download.receivedBytes : undefined}
+            />
+            <small>{shell.number(Math.round(download.receivedBytes / 100_000) / 10)} MB</small>
+          </div>
+        )}
+        <ErrorText
+          text={
+            error ??
+            (downloadError &&
+              shell.aigcDownloadFailed(feedback(downloadError.feedback, downloadError.text)))
+          }
+        />
+      </section>
+    </div>
+  );
+}
