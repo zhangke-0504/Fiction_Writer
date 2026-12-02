@@ -27,6 +27,7 @@ export type BudgetPurpose =
   | 'long-writing'
   | 'probe'
   | 'compaction'
+  | 'dreams'
   | 'readback'
   | 'inline-completion';
 

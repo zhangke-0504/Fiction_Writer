@@ -14,10 +14,19 @@ test('Harness keeps each session model across library navigation and restart', a
     }
     let body = '';
     for await (const chunk of request) body += chunk;
-    models.push((JSON.parse(body) as { model: string }).model);
+    const { model, messages } = JSON.parse(body) as {
+      model: string;
+      messages: { role: string; content: string }[];
+    };
+    const dreams = messages.some(
+      ({ role, content }) => role === 'system' && content.includes('你在整理同一本书'),
+    );
+    if (!dreams) models.push(model);
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     const event = {
-      choices: [{ index: 0, delta: { content: '会话配置测试通过' }, finish_reason: 'stop' }],
+      choices: [
+        { index: 0, delta: { content: dreams ? 'null' : '会话配置测试通过' }, finish_reason: 'stop' },
+      ],
     };
     response.end(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`);
   });

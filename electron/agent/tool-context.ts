@@ -149,18 +149,24 @@ function projectRows<K extends string>(value: Record<string, unknown>, key: K, l
 }
 
 function projectMemory(value: BookRecall, limit: number): Result {
-  const base = { ...value, conventions: [], earlierStory: [], plans: [], reference: [] };
+  const base = {
+    ...value,
+    conventions: [],
+    earlierStory: [],
+    plans: [],
+    reference: [],
+    ...(value.dreamNotes && { dreamNotes: [] }),
+  };
   const output: BookRecall = { ...base };
   const cost = charge(value, base);
   if (cost <= limit) return { value, cost };
-  function add<K extends 'conventions' | 'earlierStory' | 'plans' | 'reference'>(key: K) {
-    for (const item of value[key]) {
-      const next = { ...output, [key]: [...output[key], item] };
+  for (const key of ['conventions', 'earlierStory', 'plans', 'reference', 'dreamNotes'] as const) {
+    for (const item of value[key] ?? []) {
+      const next = { ...output, [key]: [...(output[key] ?? []), item] };
       if (charge(next, base) > limit) break;
       Object.assign(output, next);
     }
   }
-  for (const key of ['conventions', 'earlierStory', 'plans', 'reference'] as const) add(key);
   return { value: { ...output, limited: true, hint: rereadHint }, cost: charge(output, base) };
 }
 
