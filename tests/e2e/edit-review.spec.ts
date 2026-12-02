@@ -29,6 +29,9 @@ const panel = (page: Page) => page.getByRole('region', { name: '已写入 · 待
 const row = (page: Page, { type, id }: DocRef) =>
   panel(page).locator(`[data-review-document="${type}/${id}"]`);
 const editor = (page: Page) => page.getByLabel('Markdown 编辑器', { exact: true });
+const preview = (page: Page) => page.getByRole('region', { name: 'Markdown 预览', exact: true });
+const mode = (page: Page, name: string) =>
+  page.getByRole('group', { name: 'Markdown 显示模式' }).getByRole('button', { name, exact: true });
 const navigation = (page: Page) => page.locator('.edit-review-navigation');
 const viewportActions = (page: Page) => page.locator('.edit-review-current-actions');
 
@@ -93,8 +96,6 @@ test('review committed changes by hunk across files, preserve Keep on restart, a
     await expect(row(page, outline)).toBeVisible();
     await expect(row(page, chapter)).toHaveCount(0);
     await button(page, '大纲').click();
-    const mode = (name: string) =>
-      page.getByRole('group', { name: 'Markdown 显示模式' }).getByRole('button', { name, exact: true });
     await expect(editor(page)).toContainText('灯塔重新点亮');
     await expect(page.getByRole('region', { name: 'Markdown 预览', exact: true })).toBeVisible();
     const topUndo = () => viewportActions(page).getByRole('button', { name: '撤回', exact: true });
@@ -103,7 +104,7 @@ test('review committed changes by hunk across files, preserve Keep on restart, a
     await expect(lowerKeep()).toBeEnabled();
     await expect(panel(page).getByRole('button', { name: '全部保留' })).toBeEnabled();
     await expect(panel(page).getByRole('button', { name: '全部撤回' })).toBeEnabled();
-    await mode('预览').click();
+    await mode(page, '预览').click();
     await rpc(page, 'test.release', { sessionId, step: 'next' });
     await rpc(page, 'test.release', { sessionId, step: 'finish' });
     await expect
@@ -162,7 +163,7 @@ test('review committed changes by hunk across files, preserve Keep on restart, a
     await openSession(page);
     expect((await snapshot()).runs[0]?.pending).toBe(2);
     await button(page, '大纲').click();
-    await expect(mode('预览')).toHaveAttribute('aria-pressed', 'true');
+    await expect(mode(page, '预览')).toHaveAttribute('aria-pressed', 'true');
     await panel(page).getByRole('button', { name: '全部撤回', exact: true }).click();
     await expect.poll(async () => (await snapshot()).runs).toEqual([]);
     await expect(panel(page)).toHaveCount(0);
@@ -173,6 +174,170 @@ test('review committed changes by hunk across files, preserve Keep on restart, a
 
     const stored = await rpc<RuntimeView>(page, 'runtime.snapshot', { bookId });
     expect(stored.sessions.find((row) => row.session.id === sessionId)?.run?.status).toBe('completed');
+  } finally {
+    await app.close();
+  }
+});
+
+test('preview pending Markdown and return to the selected hunk without deciding it', async ({}, info) => {
+  test.setTimeout(90_000);
+  const { app, page } = await launch(info.outputPath('app'));
+  try {
+    const bookId = await seed(page);
+    const reviewOutline = `# 港湾新大纲\n\n| 章节 | 事件 |\n| --- | --- |\n| 001 | 灯塔点亮 |\n\n${outlineBody}`;
+    const { sessionId, runId } = await rpc<{ sessionId: string; runId: string }>(page, 'test.start', {
+      bookId,
+      chapterId: chapter.id,
+      addSubject: false,
+      reviewOutline,
+    });
+    const read = () => rpc<Manuscript>(page, 'book.doc.read', { bookId, doc: outline });
+    const detail = () => rpc<EditReviewDetail>(page, 'review.detail', { bookId, sessionId, runId });
+    await openSession(page);
+    await expect(row(page, outline)).toBeVisible();
+    await mode(page, '预览').click();
+    await row(page, outline).click();
+    const before = await detail();
+    const hunk = before.documents[0]!.hunks[0]!;
+    const committed = await read();
+    expect(committed.body).toBe(reviewOutline);
+    await expect(navigation(page)).toHaveAttribute('data-review-hunk-id', hunk.id);
+    await expect(page.locator('[data-review-sign="add"]').first()).toBeVisible();
+    await expect(preview(page)).toBeHidden();
+
+    await mode(page, '预览').click();
+    await expect(preview(page).getByRole('heading', { name: '港湾新大纲' })).toBeVisible();
+    await expect(preview(page).getByRole('table')).toContainText('灯塔点亮');
+    await expect(editor(page)).toBeHidden();
+    await expect(navigation(page)).toHaveCount(0);
+    await expect(viewportActions(page)).toHaveCount(0);
+    await expect(row(page, outline)).toBeVisible();
+
+    for (const name of ['分屏', '源码']) {
+      await mode(page, name).click();
+      await expect(editor(page)).toBeVisible();
+      await expect(page.locator('[data-review-sign="add"]').first()).toBeVisible();
+      await expect(navigation(page)).toHaveAttribute('data-review-hunk-id', hunk.id);
+      await expect(navigation(page).getByRole('button', { name: '保留导航选中的改动' })).toBeEnabled();
+      await expect(navigation(page).getByRole('button', { name: '撤回导航选中的改动' })).toBeEnabled();
+      if (name === '分屏') await expect(preview(page).getByRole('table')).toBeVisible();
+      else await expect(preview(page)).toBeHidden();
+    }
+    expect(await detail()).toMatchObject({
+      pending: before.pending,
+      reviewVersion: before.reviewVersion,
+    });
+    expect((await read()).revision).toBe(committed.revision);
+  } finally {
+    await app.close();
+  }
+});
+
+test('a stale outline location and a live review update do not take over an explicit preview', async ({}, info) => {
+  test.setTimeout(90_000);
+  const { app, page } = await launch(info.outputPath('app'));
+  try {
+    const bookId = await seed(page);
+    const { sessionId } = await rpc<{ sessionId: string }>(page, 'test.start', {
+      bookId,
+      chapterId: chapter.id,
+      addSubject: false,
+      reviewOutline: revisedOutline,
+      reviewOutlineNext: `# 新发布的大纲\n\n${revisedOutline}`,
+      holdNextReviewDetail: true,
+    });
+    const release = (step: string) => rpc(page, 'test.release', { sessionId, step });
+    const keepAll = panel(page).getByRole('button', { name: '全部保留' });
+    await openSession(page);
+    await expect(keepAll).toBeEnabled();
+    await row(page, outline).click();
+    await expect(navigation(page)).toBeVisible();
+    await mode(page, '预览').click();
+    await expect(preview(page)).toBeVisible();
+
+    await release('next');
+    await expect(preview(page).getByRole('heading', { name: '新发布的大纲' })).toBeVisible();
+    await expect(keepAll).toBeDisabled();
+    await expect(navigation(page)).toHaveCount(0);
+
+    // Opening from the workspace sees the old detail and queues a location for
+    // the fresh detail. Choose Preview again before that request can complete.
+    await button(page, '大纲').click();
+    await expect(editor(page)).toBeVisible();
+    await expect(preview(page)).toBeHidden();
+    await mode(page, '预览').click();
+    await expect(preview(page)).toBeVisible();
+    await release('review-detail');
+    await expect(keepAll).toBeEnabled();
+    await expect(preview(page).getByRole('heading', { name: '新发布的大纲' })).toBeVisible();
+    await expect(navigation(page)).toHaveCount(0);
+
+    // Two deliberate requests for the same hunk each get a temporary source view.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await row(page, outline).click();
+      await expect(navigation(page)).toBeVisible();
+      await expect(preview(page)).toBeHidden();
+      await mode(page, '预览').click();
+      await expect(preview(page)).toBeVisible();
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+test('preview the unsaved draft while the saved body is under review', async ({}, info) => {
+  test.setTimeout(90_000);
+  const { app, page } = await launch(info.outputPath('app'));
+  const activeEditor = editor(page).filter({ visible: true });
+  const lastLine = activeEditor.locator('.cm-line').filter({ hasText: '结尾，守夜人驶过港湾。' });
+  try {
+    const bookId = await seed(page);
+    const { sessionId, runId } = await rpc<{ sessionId: string; runId: string }>(page, 'test.start', {
+      bookId,
+      chapterId: chapter.id,
+      addSubject: false,
+      reviewOutline: revisedOutline,
+    });
+    const read = () => rpc<Manuscript>(page, 'book.doc.read', { bookId, doc: outline });
+    const detail = () => rpc<EditReviewDetail>(page, 'review.detail', { bookId, sessionId, runId });
+    await openSession(page);
+    await mode(page, '源码').click();
+    await row(page, outline).click();
+    await expect(activeEditor).toContainText('灯塔重新点亮');
+    const committed = await read();
+    const before = await detail();
+    const draft = '# 作者的未保存草稿\n\n港口暂时没有客船。';
+    await activeEditor.fill(draft);
+    await button(page, '审阅已保存的正文').click();
+    await expect(activeEditor).toContainText('灯塔重新点亮');
+    await expect(activeEditor).not.toBeEditable();
+    await expect(navigation(page).getByRole('button', { name: '撤回导航选中的改动' })).toBeEnabled();
+    await page.locator('.markdown-editor:visible .cm-scroller').evaluate(async (scroller) => {
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+      scroller.scrollTop = scroller.scrollHeight;
+    });
+    await expect(lastLine).toBeInViewport();
+
+    await mode(page, '预览').click();
+    await expect(preview(page).getByRole('heading', { name: '作者的未保存草稿' })).toBeVisible();
+    await expect(preview(page)).not.toContainText('灯塔重新点亮');
+    await expect(navigation(page)).toHaveCount(0);
+    await preview(page).press('Control+s');
+    expect((await read()).revision).toBe(committed.revision);
+    expect(await detail()).toMatchObject({
+      pending: before.pending,
+      reviewVersion: before.reviewVersion,
+    });
+
+    await mode(page, '源码').click();
+    await expect(lastLine).toBeInViewport();
+    await expect(navigation(page).getByRole('button', { name: '撤回导航选中的改动' })).toBeEnabled();
+    await button(page, '关闭改动审阅').click();
+    await expect(activeEditor).toBeEditable();
+    await expect(activeEditor).toContainText('作者的未保存草稿');
+    await expect(activeEditor).toContainText('港口暂时没有客船。');
   } finally {
     await app.close();
   }
@@ -360,6 +525,11 @@ test('review a running novel with the conversation closed and show pending line 
     await expect(navigation(page)).toHaveCount(0);
     await button(page, '关闭 AI 侧栏').click();
 
+    // Select the subject explicitly: a settled decision may have advanced the
+    // prior review to another document before the panel cleared.
+    await button(page, '主体').click();
+    await button(page, '守塔人').click();
+    await expect(editor(page)).toContainText('总在天黑之前点灯。');
     await rpc(page, 'test.release', { sessionId, step: 'next' });
     await expect.poll(pending).toMatchObject({ ...active, pending: 1, running: true });
     await expect(editor(page)).toContainText('总在听到第二声钟后点灯。');
