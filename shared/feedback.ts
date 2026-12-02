@@ -218,6 +218,7 @@ type TextFeedbackId =
   | 'providerProbeToolFailed'
   | 'providerRequestFailed'
   | 'runToolBatchInvalid'
+  | 'runToolBatchDuplicateId'
   | 'runToolReceiptUncertain'
   | 'runIterationLimit';
 
