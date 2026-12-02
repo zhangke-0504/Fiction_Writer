@@ -74,10 +74,7 @@ Writer 默认使用英文。打开 **Settings** → **Language**，选择「简�
 - [VS Code](https://github.com/microsoft/vscode)：Writer 参考了它的 Markdown 并排预览、按源码行同步源码与预览滚动的做法，以及拖动分隔条调整侧栏宽度的交互。AI 改动审阅也参考了它的聊天编辑器：逐处跳转，以及在助手继续生成时保留或撤回已经写入的改动。
 - [GitHub Copilot](https://code.visualstudio.com/docs/editing/ai-powered-suggestions)：Writer 的行内续写参考了 Copilot 将光标前后的文本纳入补全请求的做法。
 - [Humanizer](https://github.com/blader/humanizer)：Writer 的内置章节润色 Skill 改编自该项目，用于减少小说正文的模板化表达，同时保留原剧情和人物口吻。采用 [MIT 许可](skills/humanizer/LICENSE)。
-- **AIGC Text Detector** 提供 Writer 章节 AI 文本检测使用的中文 V3 模型和公开推理 API。[上游项目](https://github.com/YuchuanTian/AIGC_text_detector) · [Apache 2.0 许可](resources/aigc/LICENSE)
-- **内置字体**：[Inter](src/assets/fonts/LICENSE-Inter.txt) 和 [Noto Sans SC](src/assets/fonts/LICENSE-NotoSansSC.txt) 均采用 SIL 开放字体许可证 1.1。
-
-## 请我喝杯咖啡
+- [AIGC Text Detector](https://github.com/YuchuanTian/AIGC_text_detector)：Writer 的章节 AI 文本检测使用该项目的中文 V3 模型和公开推理 API。采用 [Apache 2.0 许可](resources/aigc/LICENSE)。
 
 如果大佬们觉得Fiction_Writer还不错，愿意请作者喝杯咖啡的话，作者感激不尽。
 
