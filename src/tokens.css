@@ -92,6 +92,7 @@
   --menu-shadow: 0 0 0 1px rgb(0 0 0 / 10%), 0 6px 22px rgb(0 0 0 / 14%);
   --backdrop: rgb(17 17 17 / 36%);
   --editor-bg: var(--paper);
+  --editor-active-line: #cceeff44;
   --editor-selection: rgb(218 41 28 / 16%);
   --editor-search-match: rgb(218 41 28 / 10%);
   --editor-search-current: rgb(218 41 28 / 26%);
@@ -141,7 +142,8 @@
   --overlay-shadow: 0 0 0 1px rgb(255 255 255 / 10%), 0 24px 70px rgb(0 0 0 / 80%);
   --menu-shadow: 0 0 0 1px rgb(255 255 255 / 12%), 0 6px 22px rgb(0 0 0 / 70%);
   --backdrop: rgb(0 0 0 / 64%);
-  --editor-selection: rgb(210 182 118 / 22%);
+  --editor-active-line: rgb(255 255 255 / 5.5%);
+  --editor-selection: rgb(210 182 118 / 47%);
   --editor-search-match: rgb(210 182 118 / 12%);
   --editor-search-current: rgb(210 182 118 / 28%);
   --review-added-bg: #183927;

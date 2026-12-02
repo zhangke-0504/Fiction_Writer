@@ -30,6 +30,15 @@ Writer 的颜色 SHALL 由按角色命名的主题令牌提供，组件样式只
 - **WHEN** 日间主题下用户把指针移到「删除」类操作上，并与同一工具栏中的主操作按钮对比
 - **THEN** 删除类操作显示危险语义色的文字和底色，主操作按钮保持正文色填充，两者不是同一种强调样式
 
+### Requirement: Visible text selection in the night Markdown editor
+
+夜间主题下，Markdown 源码编辑器 SHALL 使用主题令牌提供文字选区底色。实际选中的范围 SHALL 区别于未选中正文、当前行提示和搜索高亮，不被当前行底色遮挡；选区中的正文颜色与其实际底色的对比度 SHALL 不低于 4.5:1。
+
+#### Scenario: Drag-select part of a wrapped paragraph at night
+
+- **WHEN** 作者在夜间主题的源码或分屏模式下，从自动折行的同一 Markdown 源码行中拖选一段文字
+- **THEN** 选区起止位置在各个受影响的视觉行上清晰可辨，未选中的文字不使用选区底色，选区内正文仍清晰可读
+
 ### Requirement: Bundled interface typography
 
 Writer SHALL 随应用内置拉丁字体 Inter 和简体中文字体 Noto Sans SC 的可变字重版本。两款字体均为 OFL 许可，并只从本地加载。界面字体栈 SHALL 先用 Inter 取拉丁字母和数字，再用 Noto Sans SC 取中文。中文语境下的双引号、破折号和省略号 SHALL 取 Noto Sans SC 的全角字形，拉丁语境下取 Inter，撇号始终取 Inter。稿件预览和 AI 回复 SHALL 按内容是否含汉字标记语言。表情符号 SHALL 取系统表情字体，其余字符回退到系统字体。构建产物中的字体文件合计 SHALL 不超过 6 MB，README 的致谢 SHALL 列出两款字体及其许可。

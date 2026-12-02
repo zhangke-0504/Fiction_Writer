@@ -568,6 +568,99 @@ test('all five documents share modes and live drafts while restart restores only
   }
 });
 
+function contrast(a: number[], b: number[]) {
+  const luminance = (rgb: number[]) =>
+    rgb.slice(0, 3).reduce((sum, channel, i) => {
+      const srgb = channel / 255;
+      const linear = srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+      return sum + linear * [0.2126, 0.7152, 0.0722][i];
+    }, 0);
+  const values = [luminance(a), luminance(b)];
+  return (Math.max(...values) + 0.05) / (Math.min(...values) + 0.05);
+}
+
+test('night selection is visible on a wrapped source line in both editor modes', async ({}, info) => {
+  test.setTimeout(60_000);
+  const { app, page } = await launchWide(info.outputPath('app'));
+  try {
+    await button(page, '设置').click();
+    await button(page, '主题').click();
+    await button(page, '夜间').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await button(page, '书库').click();
+    const paragraph = 'The calm tide covered the old road before sunrise. '.repeat(9).trim();
+    await seedBook(page, paragraph);
+    await openDocument(page, outline);
+    await page.evaluate(() => document.fonts.ready.then(() => undefined));
+
+    for (const editorMode of ['源码', '分屏'] as const) {
+      await mode(page, editorMode).click();
+      await source(page).press('Control+Home');
+      const line = source(page).locator('.cm-line');
+      await expect(line).toHaveText(paragraph);
+      const { start, end, samples, ink } = await line.evaluate((element) => {
+        const text = element.firstChild!;
+        const range = document.createRange();
+        type Point = { offset: number; x: number; y: number; caretX: number };
+        const rows = new Map<number, Point[]>();
+        // A pixel at the center of a space measures the painted background, not glyph antialiasing.
+        for (const match of text.textContent!.matchAll(/ /g)) {
+          range.setStart(text, match.index);
+          range.setEnd(text, match.index + 1);
+          const box = range.getBoundingClientRect();
+          if (box.width < 2) continue;
+          const row = rows.get(box.top) ?? [];
+          row.push({
+            offset: match.index,
+            x: Math.floor(box.left + box.width / 2),
+            y: Math.floor(box.top + box.height / 2),
+            caretX: box.left + 0.5,
+          });
+          rows.set(box.top, row);
+        }
+        const [first, , last] = rows.values();
+        return {
+          start: first[3],
+          end: last[3],
+          samples: [first[2], first[4], last[2], last[4]],
+          ink: getComputedStyle(element).color.match(/\d+/g)!.map(Number),
+        };
+      });
+      await page.mouse.move(start.caretX, start.y);
+      await page.mouse.down();
+      await page.mouse.move(end.caretX, end.y, { steps: 3 });
+      await page.mouse.up();
+      await expect
+        .poll(() => page.evaluate(() => document.getSelection()?.toString()))
+        .toBe(paragraph.slice(start.offset, end.offset));
+      await expect(page.locator('.cm-selectionBackground').first()).toBeVisible();
+
+      const png = (await page.screenshot({ scale: 'css' })).toString('base64');
+      const [outsideStart, insideStart, insideEnd, outsideEnd] = await page.evaluate(
+        async ({ png, samples }) => {
+          const bytes = Uint8Array.from(atob(png), (char) => char.charCodeAt(0));
+          const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+          const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+          const ctx = canvas.getContext('2d')!;
+          ctx.drawImage(bitmap, 0, 0);
+          return samples.map(({ x, y }) => Array.from(ctx.getImageData(x, y, 1, 1).data));
+        },
+        { png, samples },
+      );
+      for (const [inside, outside] of [
+        [insideStart, outsideStart],
+        [insideEnd, outsideEnd],
+      ]) {
+        expect(inside[3]).toBe(255);
+        expect(contrast(inside, outside)).toBeGreaterThan(2.5);
+        expect(contrast(ink, inside)).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  } finally {
+    await app.close();
+  }
+});
+
 const top = (item: Locator) => item.evaluate((el) => el.getBoundingClientRect().top);
 
 async function scrollByBlock(page: Page, region: Locator, item: Locator, inset = 24) {
@@ -637,6 +730,74 @@ test('outline renders Markdown structure and aligns split scrolling in both dire
     await source(page).press('Control+s');
     await expect(page.getByText('已保存', { exact: true })).toBeVisible();
     expect((await readDoc(page, bookId, outline)).body).toBe(`${outlineBody}\n\n校阅完成。`);
+  } finally {
+    await app.close();
+  }
+});
+
+test('outline preview restores marked synopsis lists without changing the source', async ({}, info) => {
+  test.setTimeout(60_000);
+  const root = info.outputPath('app');
+  const { app, page } = await launchWide(root);
+  const literal = '- <!-- chapter:ch-example --> 代码示例';
+  const prefix = [
+    '## 大纲样例',
+    '<!-- chapter:ch-standalone -->',
+    '独立小节正文。',
+    '```md\n' + literal + '\n```',
+    '<details>\n- <!-- chapter:ch-raw --> 不显示的 HTML 内容\n</details>',
+  ].join('\n\n');
+  const rows = Array.from({ length: 34 }, (_, i) => {
+    const number = 221 + i;
+    const synopsis = '一艘小船沿北岸驶向灯塔，在潮水回落前寻找避风处。'.repeat((i % 3) + 2);
+    return `- <!-- chapter:ch-${number} --> ${number} **第${number}章概要**：${synopsis}`;
+  });
+  const outlineText = `${prefix}\n\n${rows.join('\n')}`;
+  try {
+    const bookId = await seedBook(page, outlineText);
+    const file = join(root, 'library', bookId, 'outline.md');
+    const savedBytes = await readFile(file);
+    await openDocument(page, outline);
+    const rendered = preview(page);
+    const item = (number: number) =>
+      rendered.getByRole('listitem').filter({ hasText: `第${number}章概要` });
+    const scroller = page.locator('.cm-scroller');
+    const sourceItem = (number: number) =>
+      scroller.locator('.cm-line').filter({ hasText: `第${number}章概要` });
+    const checkPreview = async () => {
+      await expect(rendered.getByRole('listitem')).toHaveCount(rows.length);
+      await expect(item(221)).toContainText('221 第221章概要：一艘小船');
+      await expect(item(222).locator('strong')).toHaveText('第222章概要');
+      await expect(rendered.locator('pre code')).toHaveText(literal);
+      await expect(rendered).toContainText('独立小节正文。');
+      await expect(rendered).not.toContainText('chapter:ch-standalone');
+      await expect(rendered).not.toContainText('不显示的 HTML 内容');
+      await expect(rendered.locator('details')).toHaveCount(0);
+      const visibleBody = await rendered.innerText();
+      expect(visibleBody).not.toContain('chapter:ch-221');
+    };
+    await expect(mode(page, '分屏')).toHaveAttribute('aria-pressed', 'true');
+    await checkPreview();
+
+    const expectedLine = outlineText.split('\n').indexOf(rows[7]) + 1;
+    await expect(item(228)).toHaveAttribute('data-source-start', String(expectedLine));
+    await expect(item(228)).toHaveAttribute('data-source-end', String(expectedLine));
+    await scrollByBlock(page, scroller, sourceItem(225));
+    await expectNearTop(rendered, item(225));
+    await scrollByBlock(page, rendered, item(239), 12);
+    await expectNearTop(scroller, sourceItem(239));
+
+    await mode(page, '预览').click();
+    await expect(source(page)).toBeHidden();
+    await checkPreview();
+    await mode(page, '分屏').click();
+    await expectNearTop(scroller, sourceItem(239));
+    await expect(sourceItem(239)).toHaveText(rows[239 - 221]);
+    await mode(page, '源码').click();
+    await source(page).press('Control+Home');
+    await expect(sourceItem(221)).toHaveText(rows[0]);
+    await expect(page.getByText('已保存', { exact: true })).toBeVisible();
+    expect(await readFile(file)).toEqual(savedBytes);
   } finally {
     await app.close();
   }
