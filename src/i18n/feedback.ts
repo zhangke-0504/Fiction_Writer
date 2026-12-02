@@ -289,6 +289,8 @@ export const feedbackZh: FeedbackResource = {
   runAttachmentInvalid: ({ path }) => `无法附加文件（文件缺失、不为 UTF-8 文本或超限）：${path}`,
   providerHttpAuth: ({ status }) => `HTTP ${status}：鉴权失败，请核对 API Key 与访问权限`,
   providerHttpFailed: ({ status }) => `HTTP ${status}：接口未接受请求，请核对地址、模型 ID 与协议`,
+  aigcModelDownloadHttp: ({ status }) => `模型下载请求失败（HTTP ${status}）。`,
+  aigcModelMismatch: '下载的模型与指定版本不一致。',
   providerQuotaExhausted: '智谱账户余额不足，请充值后重试。',
 };
 
@@ -503,5 +505,7 @@ export const feedbackEn: FeedbackResource = {
     `HTTP ${status}: Authentication failed. Check the API key and access permissions.`,
   providerHttpFailed: ({ status }) =>
     `HTTP ${status}: The endpoint rejected the request. Check the address, model ID, and protocol.`,
+  aigcModelDownloadHttp: ({ status }) => `The model download failed (HTTP ${status}).`,
+  aigcModelMismatch: 'The download does not match the requested model version.',
   providerQuotaExhausted: 'The Zhipu account has insufficient funds. Add funds and try again.',
 };
