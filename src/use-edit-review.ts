@@ -33,6 +33,7 @@ type ReviewResult = EditReviewRun & {
   failed?: boolean;
   stale?: boolean;
   showInEditor: boolean;
+  advanceFromSerial?: number;
 };
 
 type LoadedDetail = { value: EditReviewDetail; version: number; refresh: UiRefreshContext };
@@ -60,6 +61,7 @@ export function useEditReview({
   panelSessionId,
   activeRun,
   document,
+  previewOnly,
   refresh,
   drafts,
 }: {
@@ -67,6 +69,7 @@ export function useEditReview({
   panelSessionId?: string;
   activeRun?: EditReviewRun;
   document?: DocRef;
+  previewOnly: boolean;
   refresh: UiRefreshContext;
   drafts: Drafts;
 }) {
@@ -238,9 +241,10 @@ export function useEditReview({
       ...run,
       hunk: next,
       index,
-      target: resolved
-        ? { doc: next.doc, hunkId: next.hunk.id, serial: ++serial.current, explicitlyReview: true }
-        : undefined,
+      target:
+        resolved && displayedResult?.advanceFromSerial === serial.current
+          ? { doc: next.doc, hunkId: next.hunk.id, serial: ++serial.current, explicitlyReview: true }
+          : undefined,
     });
   }, [chosen, fresh, run, busy, selectedIndex, displayedResult, navigation, position, detail, document]);
 
@@ -322,6 +326,13 @@ export function useEditReview({
     else setSelection(undefined);
   }
 
+  function cancelNavigation() {
+    pendingNavigation.current = undefined;
+    // Invalidate deferred navigation without discarding the selected hunk.
+    serial.current++;
+    setSelection((previous) => (previous?.target ? { ...previous, target: undefined } : previous));
+  }
+
   async function decide(
     presentation: ReturnType<typeof detailFor>,
     action: EditReviewDecision['action'],
@@ -333,6 +344,9 @@ export function useEditReview({
     const { bookId, sessionId, runId, reviewVersion } = detail;
     const scope = { bookId, sessionId, runId };
     const showInEditor = sameRun(detail, run);
+    // A decision can advance an open source view, but not a pure preview or
+    // a view the author has replaced before the decision settles.
+    const advanceFromSerial = previewOnly ? undefined : serial.current;
     const decision: EditReviewDecision = { ...scope, action, unitId, decisionId, reviewVersion };
     if (action === 'undo') decision.drafts = drafts.snapshot(bookId);
     const docs =
@@ -350,7 +364,7 @@ export function useEditReview({
     try {
       const { outcomes, stale } = await api.request<EditReviewDecisionResult>('review.decide', decision);
       if (currentBook.current === bookId)
-        setResult({ ...scope, documents, outcomes, stale, showInEditor });
+        setResult({ ...scope, documents, outcomes, stale, showInEditor, advanceFromSerial });
     } catch {
       if (currentBook.current === bookId)
         setResult({ ...scope, documents, outcomes: [], failed: true, showInEditor });
@@ -378,6 +392,7 @@ export function useEditReview({
       result: editorResult,
       dismissResult: () => setResult((previous) => (previous === editorResult ? undefined : previous)),
       openDocument,
+      cancelNavigation,
       reveal,
       decide: (action: EditReviewDecision['action'], unitId?: string) => decide(editor, action, unitId),
     },
