@@ -14,7 +14,11 @@ files:
   - skills/humanizer/SKILL.md
   - skills/humanizer/LICENSE
   - electron/assets/fiction-writer.ico
-  - resources/aigc/**
+  - resources/aigc/LICENSE
+  - resources/aigc/NOTICE.md
+  - resources/aigc/tokenizer.json
+  - resources/aigc/tokenizer_config.json
+  - resources/aigc/zhv3-f8d1e1ec.onnx
 asarUnpack:
   - node_modules/onnxruntime-node/bin/**
 extraResources:
