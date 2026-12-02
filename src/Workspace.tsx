@@ -15,7 +15,7 @@ import { useLanguage } from './i18n';
 import { PaneSeparator } from './PaneSeparator';
 import { sameReviewDocument, type EditReview } from './use-edit-review';
 import { bookDraftAfterCommit, type Draft, type Drafts } from './workspace-drafts';
-import type { WorkspaceLayout } from './workspace-layout';
+import type { MarkdownMode, WorkspaceLayout } from './workspace-layout';
 import type { UiRefreshContext } from '../shared/diagnostics';
 import { Dialog, ErrorText, Icon, errorDetails, norm, type DisplayFeedback } from './ui';
 import type {
@@ -39,7 +39,7 @@ const splitWidth = 600;
 type EditingProperties =
   { type: 'book'; item: Manuscript } | { type: 'subject' | 'clue' | 'chapter'; item?: Manuscript };
 export type ActiveChapter = { bookId: string; chapterId: string };
-export type ActiveDocument = { bookId: string; doc: DocRef };
+export type ActiveDocument = { bookId: string; doc: DocRef; previewOnly: boolean };
 const icons = {
   book: 'page',
   outline: 'outline',
@@ -185,21 +185,29 @@ export function Workspace({
     (!currentJump || dismissedReview.serial === currentJump.serial);
   const reviewDocument =
     manuscript && manuscript.type !== 'book' && !dismissed ? pendingDocument : undefined;
-  const [reviewView, setReviewView] = useState<{ key: string; serial?: number; saved: boolean }>();
+  const [reviewView, setReviewView] = useState<{
+    key: string;
+    serial?: number;
+    saved: boolean;
+    temporary: boolean;
+  }>();
   const hasReviewDraft = !!(draft || live);
   const inspecting =
     !!reviewView &&
     reviewView.key === reviewKey &&
     (!currentJump || reviewView.serial === currentJump.serial);
-  const savedReview = !!reviewDocument && hasReviewDraft && inspecting && reviewView.saved;
-  const temporarySource = !!reviewDocument && mode === 'preview' && (!!currentJump || inspecting);
+  const temporarySource =
+    !!reviewDocument && mode === 'preview' && (!!currentJump || (inspecting && reviewView.temporary));
   const inspectionMode = temporarySource ? 'source' : mode;
+  const reviewingSaved = !!reviewDocument && hasReviewDraft && inspecting && reviewView.saved;
+  const previewOnly = inspectionMode === 'preview';
+  const savedReview = !previewOnly && reviewingSaved;
   const reviewMatches = !!manuscript && reviewDocument?.revision === manuscript.revision;
 
   useLayoutEffect(() => {
-    onDocument?.(selection.id ? { bookId, doc: selection } : undefined);
+    onDocument?.(selection.id ? { bookId, doc: selection, previewOnly } : undefined);
     return () => onDocument?.(undefined);
-  }, [bookId, selection, onDocument]);
+  }, [bookId, selection, onDocument, previewOnly]);
   useLayoutEffect(() => {
     if (!reviewTarget) return;
     if (listType && content.current) assetListScroll.current[listType] = content.current.scrollTop;
@@ -209,7 +217,11 @@ export function Workspace({
     );
   }, [reviewTarget, listType]);
   useLayoutEffect(() => {
-    if (!reviewKey || !currentJump || !reviewDocument) return;
+    if (!reviewKey || !reviewDocument) {
+      setReviewView((previous) => (previous?.temporary ? { ...previous, temporary: false } : previous));
+      return;
+    }
+    if (!currentJump) return;
     setReviewView((previous) =>
       previous?.key === reviewKey && previous.serial === currentJump.serial
         ? previous
@@ -217,9 +229,15 @@ export function Workspace({
             key: reviewKey,
             serial: currentJump.serial,
             saved: !!draft || (!!live && currentJump.explicitlyReview),
+            temporary: mode === 'preview',
           },
     );
-  }, [reviewKey, currentJump, reviewDocument, draft, live]);
+  }, [reviewKey, currentJump, reviewDocument, draft, live, mode]);
+  function changeMode(next: MarkdownMode) {
+    editReview?.cancelNavigation();
+    setReviewView((previous) => (previous?.temporary ? { ...previous, temporary: false } : previous));
+    layout.setMode(next);
+  }
   function closeReview() {
     if (reviewKey) setDismissedReview({ ...inspection, key: reviewKey });
   }
@@ -230,7 +248,7 @@ export function Workspace({
         pendingDocument?.hunks.find((hunk) => hunk.from !== undefined) ?? pendingDocument?.hunks[0];
       if (first) editReview?.reveal(selection, first.id);
     }
-    setReviewView({ ...inspection, key: reviewKey, saved: true });
+    setReviewView({ ...inspection, key: reviewKey, saved: true, temporary: temporarySource });
   }
   let displayError: string | DisplayFeedback | undefined;
   if (typeof error === 'string') displayError = workspace[error];
@@ -850,7 +868,7 @@ export function Workspace({
                       key={item}
                       type="button"
                       aria-pressed={mode === item}
-                      onClick={() => layout.setMode(item)}
+                      onClick={() => changeMode(item)}
                     >
                       {actions.markdownModes[item]}
                     </button>
@@ -1034,11 +1052,12 @@ export function Workspace({
                         : undefined
                     }
                   />
-                  {savedReview && editReview && reviewDocument && (
+                  {reviewingSaved && editReview && reviewDocument && (
                     <MarkdownWorkspace
                       key={`review/${manuscript.type}/${manuscript.id}`}
                       mode={inspectionMode}
                       value={manuscript.body}
+                      hidden={!savedReview}
                       isOutline={manuscript.type === 'outline'}
                       onChange={() => {}}
                       readOnly
