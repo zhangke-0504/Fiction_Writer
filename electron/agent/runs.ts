@@ -28,7 +28,13 @@ import {
   type ChapterCheckpoints,
   type DraftMode,
 } from './chapter-checkpoint.js';
-import { readReceipt, recentReceiptLimit, type ToolReceipt } from './tool-receipts.js';
+import {
+  completedHumanization,
+  readReceipt,
+  recentReceiptLimit,
+  type HumanizationStamp,
+  type ToolReceipt,
+} from './tool-receipts.js';
 import {
   readEditPlan,
   readEditBasis,
@@ -79,6 +85,7 @@ export interface RunContext {
     whole?: boolean,
   ) => void;
   recordTool?: (receipt: ToolReceipt) => Promise<void>;
+  humanization?: (chapterId: string) => HumanizationStamp | undefined;
   /** Observe the result after handoff. Diagnostic observers also see connection replays. */
   onToolResultDispatch?: (
     observe: (report: ReportDiagnostic, result: ToolResult) => void,
@@ -115,6 +122,8 @@ export class RunManager {
   private readonly states = new Map<string, SessionView>();
   private readonly checkpoints = new Map<string, SessionCheckpoint>();
   private readonly receipts = new Map<string, ToolReceipt[]>();
+  // Keep actual per-chapter completion evidence after the recent-turn receipt window rolls over.
+  private readonly humanizations = new Map<string, Map<string, HumanizationStamp>>();
   private readonly novelTasks = new Map<string, NovelTaskState>();
   private readonly bookWorkNotes = new Map<string, BookWorkNote>();
   private readonly bookEdits = new Map<string, BookEdit>();
@@ -275,6 +284,12 @@ export class RunManager {
     list.push(receipt);
     if (list.length > recentReceiptLimit) list.shift();
     this.receipts.set(id, list);
+    const completed = completedHumanization(receipt);
+    if (completed) {
+      const indexed = this.humanizations.get(id) ?? new Map<string, HumanizationStamp>();
+      indexed.set(completed.id, completed);
+      this.humanizations.set(id, indexed);
+    }
   }
   private historyPath(id: string) {
     return join(this.directory, `${id}.jsonl`);
@@ -518,6 +533,7 @@ export class RunManager {
             if (chapterDrafts)
               publishedDrafts.set(`${chapterId}/${mode}`, { chapterId, mode, revision, whole });
           },
+          humanization: (chapterId) => this.humanizations.get(id)?.get(chapterId),
           bookWorkNote: structuredClone(this.bookWorkNotes.get(id)),
           saveBookWorkNote: async (value) => {
             cancel.signal.throwIfAborted();
@@ -733,6 +749,7 @@ export class RunManager {
         this.bookEdits.delete(id);
         this.checkpoints.delete(id);
         this.receipts.delete(id);
+        this.humanizations.delete(id);
         this.sessionTrace(state.session, report)('session.deleted');
         this.uncertain.delete(id);
         this.changed(id);

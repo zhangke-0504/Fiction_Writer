@@ -38,7 +38,10 @@ import {
 import {
   callRef,
   commitReceiptLimit,
+  completedHumanization,
+  humanizeToolName,
   observedCommit,
+  readUnchangedHumanization,
   receiptReason,
   type ToolReceipt,
 } from './tool-receipts.js';
@@ -316,6 +319,11 @@ async function runLoop<Context extends ReadToolContext>(
         }
         if (tool.name === 'book_memory_remember' || tool.name === 'book_memory_forget')
           receipt.conventionId = (value as { id?: string } | undefined)?.id;
+        if (
+          tool.name === humanizeToolName &&
+          (value as { status?: unknown } | undefined)?.status === 'unchanged'
+        )
+          receipt.unchangedHumanization = readUnchangedHumanization(value);
         const payload = JSON.stringify({ ok: true, value } satisfies ToolResult);
         const oversized = payload.length > 120_000;
         if (oversized) receipt.resultOmitted = true;
@@ -654,9 +662,13 @@ async function runLoop<Context extends ReadToolContext>(
               tool: registered.get(tool.toolName),
             });
           }
-          for (const receipt of active?.receipts ?? [])
+          for (const receipt of active?.receipts ?? []) {
             for (const commit of receipt.commits)
               markProgress(JSON.stringify([commit.type, commit.id, commit.operation, commit.revision]));
+            const humanized = completedHumanization(receipt);
+            if (humanized?.status === 'unchanged')
+              markProgress(`humanized:${humanized.id}:${humanized.revision}`);
+          }
           if (ctx.signal.aborted || message.stopReason === 'aborted') {
             for (const candidate of active?.candidates.values() ?? []) reject(candidate, 'cancelled');
             finish('cancelled', 'cancelled', toolResults.length);
