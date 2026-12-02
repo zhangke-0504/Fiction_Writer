@@ -5,14 +5,14 @@ import { open, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parse } from 'yaml';
 import { object, str, type LocalTool } from './loop.js';
-const names = ['story-consistency', 'write-chapter', 'generate-novel'] as const;
+const names = ['story-consistency', 'write-chapter', 'generate-novel', 'humanizer'] as const;
 export type SkillName = (typeof names)[number];
 const fingerprint = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16);
 export function applySkill(
   report: ReportDiagnostic,
   skill: SkillName,
   text: string,
-  reason: 'agent' | 'draft' | 'append' | 'replace' | 'insert',
+  reason: 'agent' | 'draft' | 'append' | 'replace' | 'insert' | 'humanize',
 ) {
   safeReporter(report)('skill.applied', { skill, fingerprint: fingerprint(text), reason });
 }
@@ -21,6 +21,7 @@ interface SkillEntry {
   description: string;
 }
 const aliases: Record<SkillName, readonly string[]> = {
+  humanizer: ['润色正文', '降AI味', '去模板感', '人性化', '人味润色', '自然化润色', 'humanize'],
   'generate-novel': [
     '整书',
     '全书',
@@ -136,7 +137,7 @@ export class SkillCatalog {
     try {
       const text = await readFile(join(this.directory, name, 'SKILL.md'), 'utf8');
       const body = text.slice(header(text, name).bodyStart).trim();
-      if (!body || body.length > 20_000)
+      if (!body || body.length > 64_000)
         throw new DiagnosticFailure('invalid_skill', '内置 Skill 指令为空或过长');
       report('skill.loaded', { skill: name, fingerprint: fingerprint(body) });
       return body;

@@ -24,7 +24,7 @@ Electron 主进程（管理窗口、转发请求）
 
 一场持续的对话叫**会话**（Session）；发送一条请求后，后台开展的一次工作叫**运行**（Run），其中模型和工具可以往返多轮。关掉 Harness 面板不等于停止运行；退出整个应用后，未完成的运行会标为中断，不会在下次启动时自动重做未确认完成的操作。
 
-作品在 `data/library/`，会话在 `data/state/sessions/`，诊断日志在 `data/state/logs/`，模型配置和加密的 API Key 在 `data/state/profiles.json`。源码启动时 `data/` 在项目根；Windows 安装时 `data/` 在用户选择的根下，与程序目录 `app/` 同级。界面偏好仍在原 Electron 用户数据目录。配置和书库分别显式迁入，常规启动不读旧配置。详见 [Windows 迁入说明](../README.zh-CN.md#迁入已有数据)。
+作品在 `data/library/`，会话在 `data/state/sessions/`，诊断日志在 `data/state/logs/`，模型配置和加密的 API Key 在 `data/state/profiles.json`。源码启动时 `data/` 在项目根；Windows 安装时 `data/` 在用户选择的根下，与程序目录 `app/` 同级。界面偏好仍在原 Electron 用户数据目录。配置和书库分别显式迁入，常规启动不读旧配置。详见 [Windows 迁入说明](../README.md#迁入已有数据)。
 
 ## 跟着一次写章请求走
 
@@ -48,6 +48,7 @@ Electron 主进程（管理窗口、转发请求）
 | 查作品资料、找原文             | `book_get_context`、`book_search_text`                             | 读取当前稿件及版本，按需分页取用。                                                                                                                                                    |
 | 保存资料及目录                 | `book_apply_changes`                                               | 直接保存主体、伏笔、大纲和目录，按实际分项回执区分成功、无需写入和冲突。                                                                                                              |
 | 流式写章或精确修改             | `book_generate_chapter`、`book_patch_chapter`、`book_patch_asset`  | 保留长章的流式、取消与私有断点；定点修改用当前修订及唯一锚点。                                                                                                                        |
+| 润色已有正文                   | `book_humanize_chapter`                                            | 用当前模型润色一章已保存正文，保留原剧情和 Markdown 结构，按修订提交。                                                                                                                |
 | 保存或查看续写提示             | `book_work_note`                                                   | 可选会话笔记，不写稿、不是授权，也不是开写条件。                                                                                                                                      |
 | 续接整书、回读暂存产物         | `book_resume_saved_goal`、`book_read_writing_artifact`             | 小说会话。前者只在符合条件的续接场景提供；后者凭会话里的产物引用分页回读，不是打开正式稿件。见[循环](../electron/agent/loop.ts)、[暂存产物](../electron/agent/writing-artifacts.ts)。 |
 | 查前情、记住或忘记约定         | `book_memory_recall`、`book_memory_remember`、`book_memory_forget` | 小说会话。查询前情，或修改这部作品的长期约定，不改正文。见[书级记忆实现](../electron/agent/book-memory.ts)。                                                                          |
@@ -56,13 +57,14 @@ Electron 主进程（管理窗口、转发请求）
 
 表里列的是正常会话能遇到的工具，不是模型每轮都会收到的清单，也不是对外的 MCP 或插件接口。写章等内部模型请求还可以用自己的专用工具，例如补读旧章原文的 [`book_read_chapter`](../electron/agent/chapter-readback.ts)。
 
-## 三个内置 Skill
+## 内置 Skill
 
 | Skill                                                       | 什么时候用                                                                                               |
 | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
 | [`write-chapter`](../skills/write-chapter/SKILL.md)         | 起草、续写或重写指定章节，也能指导插入新段落。关注叙述视角、与前后文的衔接，以及伏笔在本章可以透露多少。 |
 | [`story-consistency`](../skills/story-consistency/SKILL.md) | 核对人物、场景、伏笔和大纲的关系。比如改了一次登场安排，再检查相关资料是否还对得上。                     |
 | [`generate-novel`](../skills/generate-novel/SKILL.md)       | 从头写或补完一整部小说，沿用已有稿件，按实际保存的章节继续推进。不用于只写点名的一章或只讨论方案。       |
+| [`humanizer`](../skills/humanizer/SKILL.md)                 | 润色已有章节，减少模板化表达，保留原剧情和人物口吻。由本轮润色工具完整加载，不自动应用到普通写章。       |
 
 `skill_search` 找的是名称和简介，`skill_load` 才把指南正文交给模型。应用内置的指南在 [`skills/`](../skills/)；`.codex/skills/` 是开发这个仓库时用的，Harness 不读取它。
 
@@ -118,4 +120,4 @@ export const countPhraseTool: LocalTool = {
 - 模型怎样调用工具和收到结果：[Harness 循环](../electron/agent/loop.ts) · [模型连接](../electron/agent/provider.ts) · [Harness 规格](../openspec/specs/background-agent-harness/spec.md)。
 - 正文怎样从预览变成正式稿件：[章节生成](../electron/agent/draft.ts) · [小说写作流程规格](../openspec/specs/novel-writing-workflows/spec.md) · [桌面写作回归测试](../tests/e2e/local-whole-goals.spec.ts)。
 
-[中文 README](../README.zh-CN.md) 有启动步骤，[AGENTS.md](../AGENTS.md) 有贡献规则和诊断方法。
+[中文 README](../README.md) 有启动步骤，[AGENTS.md](../AGENTS.md) 有贡献规则和诊断方法。

@@ -244,6 +244,20 @@ AI 侧栏 SHALL 在本机按 `bookId` 和 `sessionId` 记住用户选中的具�
 - **WHEN** 小说会话需要一项能力，主 Agent 先用 `skill_search` 查找适用的 Skill，再选择其中一项
 - **THEN** 候选仅列出相关的已注册 Skill 和简要用途。同一 Agent Run 按已选注册名加载该 Skill，后续模型请求收到指令后，主 Agent 按现有规则使用小说工具。用户不需要选模式、手工指定 Skill 或审批每一步
 
+### Requirement: Bounded loading of long built-in Skill instructions
+
+小说会话的 `SkillCatalog` SHALL 支持加载已注册内置 Skill 的完整非空正文，去除元数据及首尾空白后最多 64,000 个 UTF-16 代码单元。超出上限 SHALL 拒绝而不是截断后作为加载成功；仅放宽正文长度，不改变名称白名单、检索元数据约束、通用工具结果限制或配置的模型请求预算。加载成功与实际派发 SHALL 分开报告。
+
+#### Scenario: Load the complete body of a long registered Skill
+
+- **WHEN** 小说会话加载有效且已注册的 Skill，其正文长于 20,000 且不超过 64,000 个 UTF-16 代码单元
+- **THEN** 返回完整正文，包括原来上限以后的内容；不把资源读取等同于模型已收到指令
+
+#### Scenario: Reject oversize content and unregistered paths
+
+- **WHEN** 已注册 Skill 的正文为 64,001 个 UTF-16 代码单元，或调用方用未注册的文件路径尝试加载
+- **THEN** 分别按现有 Skill 错误处理，既不返回截断指令，也不从任意路径加载文件
+
 ### Requirement: Background ownership and recoverable sessions
 
 后台 SHALL 独立持有活跃运行与 Session，支持消息和运行状态流、历史持久化、在仍运行的应用内接回任务，以及重启后阅读历史。关闭面板、切换页面、切换 Session 或重载渲染界面 SHALL 不取消运行。每个绑定工作区最多一个活跃 Agent Run，整书任务使用同一运行和停止机制；应用完全退出或后台终止导致的未完成运行 SHALL 标为中断，不自动执行未确认完成的命令或文件写入。

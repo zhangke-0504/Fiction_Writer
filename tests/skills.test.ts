@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -12,6 +12,26 @@ import { Journal } from '../electron/journal.js';
 import { collectDiagnostics } from './diagnostic-fixture.js';
 
 const catalog = new SkillCatalog(fileURLToPath(new URL('../skills', import.meta.url)));
+
+test('the registered Skill body loads completely up to 64,000 UTF-16 code units', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'fw-long-skill-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const name = 'write-chapter';
+  const directory = join(root, name);
+  await mkdir(directory);
+  const fixture = new SkillCatalog(root);
+  const save = (body: string) =>
+    writeFile(join(directory, 'SKILL.md'), `---\nname: ${name}\ndescription: Fixture\n---\n\n${body}\n`);
+  const end = 'Complete end of the instructions.';
+  for (const length of [33_691, 64_000]) {
+    const body = '💬'.repeat(16_000) + 'x'.repeat(length - 32_000 - end.length) + end;
+    await save(body);
+    assert.equal(await fixture.load(name), body);
+  }
+  await save('💬'.repeat(32_000) + 'x');
+  await assert.rejects(fixture.load(name), /过长/);
+  await assert.rejects(fixture.load(join(directory, 'SKILL.md')), /已注册/);
+});
 
 test('skill discovery ranks Chinese variants without loading instructions', async () => {
   for (const [query, expected] of [
@@ -44,6 +64,17 @@ test('skill discovery ranks Chinese variants without loading instructions', asyn
   assert.deepEqual(await catalog.search('校对错别字'), { candidates: [] });
   for (const invalid of ['unknown', '../generate-novel', 'C:/generate-novel/SKILL.md', ''])
     await assert.rejects(catalog.load(invalid), /只能加载/);
+});
+
+test('Humanizer is discoverable and keeps the complete adapted rule set', async () => {
+  assert.equal((await catalog.search('给章节降 AI 味')).candidates[0]?.name, 'humanizer');
+  const instructions = await catalog.load('humanizer');
+  assert.ok(instructions.length > 20_000);
+  assert.deepEqual(
+    [...instructions.matchAll(/^### (\d+)\./gmu)].map((match) => Number(match[1])),
+    Array.from({ length: 26 }, (_, i) => i + 1),
+  );
+  assert.match(instructions, /## When not to act/u);
 });
 
 test('the same agent selects a skill, rejects an invalid path, and applies only the sent result', async (t) => {

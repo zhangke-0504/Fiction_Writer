@@ -28,6 +28,7 @@ import { SkillCatalog } from './agent/skills.js';
 import { isId } from './documents.js';
 import { bookReadTools } from './agent/book-read-tools.js';
 import { bookChapterTools } from './agent/book-chapter-tools.js';
+import { bookHumanizerTool } from './agent/book-humanizer.js';
 import { BookWork } from './agent/book-work.js';
 import { bookApplyChangesTool } from './agent/book-write-tools.js';
 import { taskReadTools } from './agent/task-read-tools.js';
@@ -289,6 +290,8 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
           '\n当前会话绑定小说 ' + bookId + '。由你根据当前作者请求选择资料和下一项工作。',
           '只讨论、仅给方案或只准备资料时，遵守作者限制；只准备时不生成章节正文。已明确要求的执行不需要另行确认。',
           '写好的主体、伏笔和大纲 Markdown 直接用 book_apply_changes 保存；更新或追加使用当前修订。目录可以分小批保存。写章用 book_generate_chapter，一次写一章，不覆盖作者旧稿。',
+          '作者明确要自然化润色已有正文时，可发现 book_humanize_chapter，用章节目录定位后逐章处理，不用 book_generate_chapter 重新创作。全书仅在明确要求时覆盖起始目录的非空章；不明范围且未指向选中章时先问。工具直接读正文，无需先加载指南或抄全文。',
+          '多章润色依实际逐章结果推进。明确继续时，按原指令和目录 humanization 核对剩余：committed/unchanged 表示同会话曾处理且修订仍匹配，revision_changed 需核对。只回读有用目录页，已有正文数不等于已润色数。',
           '作者要求根据官方资料时，搜索摘要只用于定位。用 web_fetch 打开相关原文；采用时把返回的 citation 放进对应稿件的 Markdown，同次保存，不留到收尾。未使用该来源的稿件可独立保存。',
           '长篇目标是交付目标，不是写前登记。联网取材和保存可以交错：只要已有一份可靠、能独立交付的短稿，就直接保存，不等待所有资料查完或全书规划结束。未核实的事实不当作来源，目录或计划不算正文。按需加载 generate-novel 或其他 Skill。',
           '同会话继续时对照作者原指令、当前稿件和回执；不重复写已完成项。收尾用 book_get_context 的 index=summary 一次核对现有产物数量，必要时只查可定位的缺项。无需反复翻页核对未变化的稿件，达成作者要求后直接总结。书内约定、计划和未来事实须与已发生正文区分。',
@@ -322,10 +325,11 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
         tools = [
           ...tools.filter(({ name }) => ['list_files', 'search_text', 'read_file'].includes(name)),
           ...skills.tools(),
-          ...bookReadTools(workspace, bookId),
+          ...bookReadTools(workspace, bookId, ctx.humanization),
           ...[
             bookApplyChangesTool(workspace, bookId),
             ...bookChapterTools(workspace, bookId, provider, skills, prompt),
+            bookHumanizerTool(workspace, bookId, provider, skills),
           ].map((tool) => book.observe(tool)),
           book.tool(),
           ...bookMemoryTools(workspace, bookId),
