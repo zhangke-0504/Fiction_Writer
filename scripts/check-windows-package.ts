@@ -13,6 +13,11 @@ const appResources = [
   'dist-electron/electron/profile-migration.js',
   'dist-electron/shared/rpc.js',
   'electron/assets/fiction-writer.ico',
+  'resources/aigc/LICENSE',
+  'resources/aigc/NOTICE.md',
+  'resources/aigc/tokenizer.json',
+  'resources/aigc/tokenizer_config.json',
+  'resources/aigc/zhv3-f8d1e1ec.onnx',
   ...['generate-novel', 'story-consistency', 'write-chapter', 'humanizer'].map(
     (skill) => `skills/${skill}/SKILL.md`,
   ),
@@ -141,6 +146,11 @@ async function checkWindowsPackage(root: string) {
     );
 
   const unpacked = 'resources/app.asar.unpacked/';
+  for (const library of ['onnxruntime_binding.node', 'onnxruntime.dll'])
+    assert.ok(
+      files.has(`${unpacked}node_modules/onnxruntime-node/bin/napi-v6/win32/x64/${library}`),
+      `Missing unpacked ONNX runtime file: ${library}`,
+    );
   for (const name of files) {
     if (name.startsWith(unpacked)) {
       const entry = asar.statFile(archive, join(...name.slice(unpacked.length).split('/')), false);

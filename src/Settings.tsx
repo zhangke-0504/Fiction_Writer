@@ -12,12 +12,14 @@ import volcengineLogo from './assets/providers/volcengine.png?no-inline';
 import zhipuLogo from './assets/providers/zhipu.png?no-inline';
 import { languageRegistry, useLanguage } from './i18n';
 import { api } from './bridge';
+import { GeneralSettings } from './GeneralSettings';
 import type { InterfacePreferences } from './interface-preferences';
 import type { CompletionPreferences } from './completion-preferences';
 import { ErrorText, Icon, errorDetails, type DisplayFeedback } from './ui';
 import './settings-navigation.css';
 
 const categories = [
+  { id: 'general', icon: 'outline', label: 'general' },
   { id: 'models', icon: 'sliders', label: 'modelConfiguration' },
   { id: 'language', icon: 'language', label: 'language' },
   { id: 'theme', icon: 'moon', label: 'theme' },
@@ -88,14 +90,11 @@ export function Settings({
         tabIndex={0}
       >
         <div hidden={category !== 'models'}>
-          <ModelSettings
-            profiles={profiles}
-            refresh={refresh}
-            removeProfile={removeProfile}
-            completion={completion}
-            setCompletion={setCompletion}
-          />
+          <ModelSettings profiles={profiles} refresh={refresh} removeProfile={removeProfile} />
         </div>
+        {category === 'general' && (
+          <GeneralSettings completion={completion} setCompletion={setCompletion} />
+        )}
         {category === 'language' && (
           <div className="settings-page page-container">
             <div className="page-heading">
@@ -169,14 +168,10 @@ function ModelSettings({
   profiles,
   refresh,
   removeProfile,
-  completion,
-  setCompletion,
 }: {
   profiles: ModelProfile[];
   refresh: () => void;
   removeProfile: (id: string) => Promise<ModelProfile[]>;
-  completion: CompletionPreferences;
-  setCompletion: (preferences: CompletionPreferences) => void;
 }) {
   const { actions, shell, feedback } = useLanguage();
   const [active, setActive] = useState<string | null>(profiles[0]?.id ?? null),
@@ -300,17 +295,6 @@ function ModelSettings({
           <Icon name="plus" />
           {actions.newProfile}
         </button>
-      </div>
-      <div className="completion-settings surface">
-        <label>
-          <input
-            type="checkbox"
-            checked={completion.enabled}
-            onChange={(event) => setCompletion({ enabled: event.target.checked })}
-          />
-          {shell.inlineCompletion}
-        </label>
-        <small>{shell.inlineCompletionHelp}</small>
       </div>
       <ErrorText text={deleteError} />
       <div className="settings-layout surface">
