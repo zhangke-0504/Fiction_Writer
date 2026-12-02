@@ -272,6 +272,7 @@ export const feedbackZh: FeedbackResource = {
   providerProbeToolFailed: '工具往返未通过',
   providerRequestFailed: '模型请求失败',
   runToolBatchInvalid: '工具调用 ID 重复或数量超限',
+  runToolBatchDuplicateId: '工具调用 ID 重复',
   runToolReceiptUncertain: '工具可能已执行，但回执无法保存；请先核对已落盘的文件',
   runIterationLimit: '已达到模型往返上限；已提交的文件仍保留',
   documentFieldRequired: ({ field }) => `${fieldsZh[field]}必须是有效的非空文本`,
@@ -481,6 +482,7 @@ export const feedbackEn: FeedbackResource = {
   providerProbeToolFailed: 'The tool round trip did not pass.',
   providerRequestFailed: 'The model request failed.',
   runToolBatchInvalid: 'Tool call IDs were repeated or the batch exceeded the call limit.',
+  runToolBatchDuplicateId: 'The model returned duplicate tool call IDs.',
   runToolReceiptUncertain:
     'The tool may have run, but its receipt could not be saved. Check the files on disk first.',
   runIterationLimit: 'The model round limit was reached. Committed files have been kept.',
