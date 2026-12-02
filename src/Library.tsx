@@ -108,11 +108,13 @@ export function Library({
   open,
   position: personalPosition,
   setPosition: setPersonalPosition,
+  onLoaded,
 }: {
   refresh: UiRefreshContext;
   open: (id: string) => void;
   position: LibraryPosition;
   setPosition: (position: LibraryPosition) => void;
+  onLoaded: (view: LibraryView) => void;
 }) {
   const { actions, shell, feedback } = useLanguage();
   const [tab, setTab] = useState<'personal' | 'trash'>('personal');
@@ -138,6 +140,10 @@ export function Library({
     list = useRef<HTMLElement>(null);
   const [capacity, setCapacity] = useState({ withFooter: 1, withoutFooter: 1 });
   const [createdId, setCreatedId] = useState<string>();
+
+  useEffect(() => {
+    if (view) onLoaded(view);
+  }, [view, onLoaded]);
 
   useLayoutEffect(() => {
     const area = results.current!,

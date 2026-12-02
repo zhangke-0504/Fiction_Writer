@@ -363,6 +363,19 @@ export class RunManager {
       ),
     };
   }
+  bookDialogues(bookId: string): { sessionId: string; messages: readonly ChatLine[] }[] {
+    return [...this.states.values()]
+      .filter(
+        ({ session, messages }) =>
+          session.bookId === bookId &&
+          !session.missing &&
+          messages.length > 0 &&
+          !this.active.has(session.id) &&
+          !this.deleting.has(session.id),
+      )
+      .sort((a, b) => a.session.updated.localeCompare(b.session.updated))
+      .map(({ session, messages }) => ({ sessionId: session.id, messages }));
+  }
   get(id: string): SessionView {
     const view = this.states.get(id);
     if (!view || this.deleting.has(id))

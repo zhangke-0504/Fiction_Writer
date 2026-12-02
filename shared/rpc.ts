@@ -18,6 +18,8 @@ export interface Push {
 export type InterfaceTheme = 'light' | 'dark';
 /** The renderer reports the applied theme so the window material can follow it. */
 export const displayThemeMethod = 'display.theme';
+export const bookDreamsStartMethod = 'dreams.start';
+export type BookDreamProfileChoices = Record<string, string[]>;
 export interface DisplayThemeArgs {
   theme: unknown;
 }

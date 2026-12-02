@@ -502,6 +502,7 @@ const diag = new Map<string, Definition>(
         'chapter-writing',
         'probe',
         'compaction',
+        'dreams',
         'readback',
         'inline-completion',
       ),
@@ -642,6 +643,7 @@ const diag = new Map<string, Definition>(
       {
         ...memoryRecall,
         ...memoryCounts,
+        dreamNoteCount: count,
         outcome: one('ok', 'failed', 'cancelled'),
         reason,
         elapsedMs: duration,
@@ -664,7 +666,13 @@ const diag = new Map<string, Definition>(
       [...memoryRequired, 'cacheAction', 'outcome', 'elapsedMs'],
     ),
     'memory.context.dispatched': worker(
-      { ...memoryDispatch, ...memoryCounts, sourceCount: count, omittedSources: count },
+      {
+        ...memoryDispatch,
+        ...memoryCounts,
+        dreamNoteCount: count,
+        sourceCount: count,
+        omittedSources: count,
+      },
       undefined,
       [...memoryDispatchRequired, ...Object.keys(memoryCounts), 'sourceCount', 'omittedSources'],
     ),
