@@ -74,10 +74,7 @@ Thanks to the maintainers and contributors of the projects Fiction Writer uses o
 - [VS Code](https://github.com/microsoft/vscode): Writer took cues from its side-by-side Markdown preview, source-line mapping for synchronized scrolling, and draggable dividers for resizing sidebars. Its chat editor also inspired how Writer lets authors jump between AI edits and keep or undo finished changes while the assistant is still working.
 - [GitHub Copilot](https://code.visualstudio.com/docs/editing/ai-powered-suggestions): Writer's inline writing suggestions took cues from how Copilot includes the text before and after the cursor in completion requests.
 - [Humanizer](https://github.com/blader/humanizer): Writer’s built-in chapter-polishing Skill adapts Humanizer’s approach to revising formulaic prose while preserving the original story and character voices. See the [MIT license](skills/humanizer/LICENSE).
-- Writer’s chapter AI text detection uses **AIGC Text Detector**’s Chinese V3 model and public inference API. [Upstream project](https://github.com/YuchuanTian/AIGC_text_detector) · [Apache 2.0 license](resources/aigc/LICENSE)
-- **Bundled fonts:** [Inter](src/assets/fonts/LICENSE-Inter.txt) and [Noto Sans SC](src/assets/fonts/LICENSE-NotoSansSC.txt) are licensed under the SIL Open Font License 1.1.
-
-## Buy me a coffee
+- [AIGC Text Detector](https://github.com/YuchuanTian/AIGC_text_detector): Writer uses its Chinese V3 model and public inference API to detect AI-generated text in chapters. See the [Apache 2.0 license](resources/aigc/LICENSE).
 
 If you think Fiction_Writer is pretty good and would like to buy its developer a cup of coffee, I’d be very grateful.
 
