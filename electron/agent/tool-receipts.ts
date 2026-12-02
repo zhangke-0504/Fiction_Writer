@@ -4,6 +4,9 @@ import { isId } from '../documents.js';
 import type { DiagnosticFields } from '../../shared/diagnostics.js';
 
 export type CommitReceipt = DocRef & { operation: 'write' | 'delete'; revision?: string };
+export const humanizeToolName = 'book_humanize_chapter';
+export type HumanizationReceipt = { id: string; revision: string };
+export type HumanizationStamp = HumanizationReceipt & { status: 'committed' | 'unchanged' };
 export type ToolReceipt = {
   runId: string;
   round: number;
@@ -17,6 +20,7 @@ export type ToolReceipt = {
   exitCode?: number;
   resultOmitted?: boolean;
   conventionId?: string;
+  unchangedHumanization?: HumanizationReceipt;
 };
 const reasons = new Set([
   'missing',
@@ -101,6 +105,21 @@ export function observedCommit(fields?: DiagnosticFields): CommitReceipt | undef
   };
   return isCommit(row) ? row : undefined;
 }
+export function readUnchangedHumanization(value: unknown): HumanizationReceipt | undefined {
+  if (!value || typeof value !== 'object') return;
+  const { id, revision } = value as Partial<HumanizationReceipt>;
+  if (isId(id) && typeof revision === 'string' && /^[a-f0-9]{64}$/u.test(revision))
+    return { id, revision };
+}
+
+export function completedHumanization(receipt: ToolReceipt): HumanizationStamp | undefined {
+  if (receipt.tool !== humanizeToolName) return;
+  const commit = receipt.commits.find((row) => row.type === 'chapter' && row.operation === 'write');
+  if (commit?.revision) return { id: commit.id, revision: commit.revision, status: 'committed' };
+  if (receipt.outcome === 'ok' && receipt.unchangedHumanization)
+    return { ...receipt.unchangedHumanization, status: 'unchanged' };
+}
+
 export function readReceipt(value: unknown): ToolReceipt | undefined {
   if (!value || typeof value !== 'object') return undefined;
   const row = value as ToolReceipt;
@@ -137,5 +156,8 @@ export function readReceipt(value: unknown): ToolReceipt | undefined {
     exitCode: Number.isSafeInteger(row.exitCode) ? row.exitCode : undefined,
     resultOmitted: row.resultOmitted === true ? true : undefined,
     conventionId: isId(row.conventionId) ? row.conventionId : undefined,
+    ...(row.tool === humanizeToolName && {
+      unchangedHumanization: readUnchangedHumanization(row.unchangedHumanization),
+    }),
   };
 }

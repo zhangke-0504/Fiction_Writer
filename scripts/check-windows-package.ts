@@ -13,7 +13,10 @@ const appResources = [
   'dist-electron/electron/profile-migration.js',
   'dist-electron/shared/rpc.js',
   'electron/assets/fiction-writer.ico',
-  ...['generate-novel', 'story-consistency', 'write-chapter'].map((skill) => `skills/${skill}/SKILL.md`),
+  ...['generate-novel', 'story-consistency', 'write-chapter', 'humanizer'].map(
+    (skill) => `skills/${skill}/SKILL.md`,
+  ),
+  'skills/humanizer/LICENSE',
 ];
 const licenses = ['licenses/fonts/LICENSE-Inter.txt', 'licenses/fonts/LICENSE-NotoSansSC.txt'];
 const electronFiles = new Set([

@@ -152,6 +152,7 @@ const reason = one(
   'append',
   'replace',
   'insert',
+  'humanize',
   'readback',
   'managed',
   'watcher',
@@ -188,6 +189,7 @@ const tool = one(
   'book_propose_edits',
   'book_apply_changes',
   'book_generate_chapter',
+  'book_humanize_chapter',
   'book_patch_chapter',
   'book_patch_asset',
   'book_clean_insert_echo',
@@ -210,7 +212,7 @@ const tool = one(
   'fixture_value',
   'unknown',
 );
-const skill = one('story-consistency', 'write-chapter', 'generate-novel');
+const skill = one('story-consistency', 'write-chapter', 'generate-novel', 'humanizer');
 const area = one('runtime', 'library', 'workspace', 'document');
 const refreshReason = one(
   'load',
@@ -870,6 +872,8 @@ const diag = new Map<string, Definition>(
       'info',
       [...writingRequired, 'group', 'required', 'docType', 'documentRef', 'revision'],
     ),
+    'chapter.humanize.source_dispatched': worker({ revision, rangeStart: count, rangeEnd: count }),
+    'chapter.humanize.finished': worker({ status: one('committed', 'unchanged', 'skipped'), revision }),
     'chapter.generation.started': worker({ action }),
     'chapter.generation.finished': worker({ ...final, action, revision }),
     'novel.goal': worker({

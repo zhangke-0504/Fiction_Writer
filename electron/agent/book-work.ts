@@ -3,7 +3,7 @@ import { docKey, isId } from '../documents.js';
 import type { WorkspaceService } from '../workspace.js';
 import { object, str, ToolFailure, type LocalTool } from './local-tool.js';
 import type { RunContext } from './runs.js';
-import { observedCommit } from './tool-receipts.js';
+import { humanizeToolName, observedCommit } from './tool-receipts.js';
 
 /** A private author-direction pointer and a small optional planning hint, not a write permission. */
 export type BookWorkNote = {
@@ -31,6 +31,7 @@ const writes = new Set([
   'book_patch_asset',
   'book_patch_chapter',
   'book_generate_chapter',
+  humanizeToolName,
 ]);
 type ResultItem = DocRef & { status: 'failed' | 'unchanged' | 'committed' };
 
