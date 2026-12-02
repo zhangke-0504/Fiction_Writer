@@ -538,9 +538,7 @@ async function runLoop<Context extends ReadToolContext>(
           }
         }
         ctx.signal.throwIfAborted();
-        const badBatch =
-          answer.calls.length > 16 ||
-          new Set(answer.calls.map((c) => c.id)).size !== answer.calls.length;
+        const badBatch = new Set(answer.calls.map((c) => c.id)).size !== answer.calls.length;
         if (badBatch && answer.calls.length > 32)
           report('tool.batch_rejected', {
             count: answer.calls.length,
@@ -582,8 +580,8 @@ async function runLoop<Context extends ReadToolContext>(
             base.content.push({ type: 'toolCall', id: call.id, name: call.name, arguments: args });
         }
         if (badBatch)
-          throw new DiagnosticFailure('invalid_call', '工具调用 ID 重复或数量超限', {
-            feedback: { id: 'runToolBatchInvalid' },
+          throw new DiagnosticFailure('invalid_call', '工具调用 ID 重复', {
+            feedback: { id: 'runToolBatchDuplicateId' },
           });
         round.answer = answer;
         finalAnswer = answer;

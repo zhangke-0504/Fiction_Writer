@@ -4,12 +4,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, rm, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WorkspaceService } from '../electron/workspace.js';
 import { DiagnosticFailure } from '../electron/diagnostics/trace.js';
-import { object, runAgent, ToolFailure } from '../electron/agent/loop.js';
+import { object, runAgent, runTaskAgent, ToolFailure } from '../electron/agent/loop.js';
 import type { RunContext } from '../electron/agent/runs.js';
 import type { ToolReceipt } from '../electron/agent/tool-receipts.js';
 import {
@@ -1499,11 +1499,11 @@ const messagesEnd = (reason: string) => [
   { type: 'message_stop' },
 ];
 
-const messagesTool = (index: number, name: string, input: unknown) => [
+const messagesTool = (index: number, name: string, input: unknown, id = 'call-' + index) => [
   {
     type: 'content_block_start',
     index,
-    content_block: { type: 'tool_use', id: 'call-' + index, name, input },
+    content_block: { type: 'tool_use', id, name, input },
   },
   { type: 'content_block_stop', index },
 ];
@@ -1512,6 +1512,182 @@ const recoveryText = (text: string) => [
   { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } },
   { type: 'content_block_stop', index: 0 },
 ];
+
+for (const [lane, count] of [
+  ['agent', 16],
+  ['agent', 17],
+  ['agent', 30],
+  ['agent', 33],
+  ['task', 30],
+] as const) {
+  test(`a complete Messages tool batch executes in order (${lane}, ${count} calls)`, async (t) => {
+    const indices = Array.from({ length: count }, (_, index) => index);
+    let dispatched = 0;
+    const { profile, requests } = await fixture(t, 'messages', (_body, res) => {
+      if (++dispatched > 1) return messagesText(res, 'Finished.');
+      sse(
+        res,
+        ...indices.flatMap((index) => messagesTool(index, 'book_get_context', { index })),
+        ...messagesEnd('tool_use'),
+      );
+    });
+    const trace = collectDiagnostics();
+    const run = harnessFixture(trace);
+    run.session.bookId = 'fixture-book';
+    const provider = createProvider(profile, key);
+    const system = 'Read the requested synthetic records.';
+    const prompt = 'Inspect the fixture records.';
+    const executed: number[] = [];
+    const tools = [
+      {
+        name: 'book_get_context',
+        description: 'Read one synthetic record',
+        schema: object({ index: { type: 'integer' } }),
+        async execute({ index }: Record<string, number>) {
+          executed.push(index);
+          return { index };
+        },
+      },
+    ];
+    if (lane === 'agent') await runAgent(run, provider, system, [], prompt, tools);
+    else
+      await runTaskAgent(
+        run,
+        run.id,
+        provider,
+        system,
+        prompt,
+        tools,
+        {
+          beforeRequest() {},
+          finished: () => false,
+        },
+        ['book_get_context'],
+      );
+
+    assert.deepEqual(executed, indices);
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].body.system, system);
+    assert.equal(requests[1].body.system, system);
+    const [calls, results] = requests[1].body.messages.slice(-2);
+    assert.equal(calls.role, 'assistant');
+    assert.deepEqual(
+      calls.content,
+      indices.map((index) => ({
+        type: 'tool_use',
+        id: `call-${index}`,
+        name: 'book_get_context',
+        input: { index },
+      })),
+    );
+    assert.equal(results.role, 'user');
+    assert.deepEqual(
+      results.content,
+      indices.map((index) => ({
+        type: 'tool_result',
+        tool_use_id: `call-${index}`,
+        content: JSON.stringify({ ok: true, value: { index } }),
+        is_error: false,
+      })),
+    );
+    assert.deepEqual(
+      trace.rows
+        .filter(({ event }) => event === 'model.budget_dispatched')
+        .map(({ fields }) => [fields.lane, fields.turn, fields.attempt]),
+      [
+        [lane, 1, 1],
+        [lane, 2, 1],
+      ],
+    );
+  });
+}
+
+for (const mode of ['duplicate IDs', 'cancelled'] as const) {
+  test(`a Messages tool batch preserves completed writes (${mode})`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), 'writer-tool-batch-'));
+    const path = join(dir, 'chapter.md');
+    t.after(async () => {
+      await rm(path, { force: true });
+      await rmdir(dir);
+    });
+    const cancel = new AbortController();
+    const trace = collectDiagnostics();
+    const receipts: ToolReceipt[] = [];
+    const executed: string[] = [];
+    const run = harnessFixture(trace, {
+      signal: cancel.signal,
+      async recordTool(receipt) {
+        receipts.push(receipt);
+        if (mode === 'cancelled' && receipts.length === 2) cancel.abort();
+      },
+    });
+    run.session.bookId = 'fixture-book';
+    let dispatched = 0;
+    const { profile, requests } = await fixture(t, 'messages', (_body, res) => {
+      switch (++dispatched) {
+        case 1:
+          return messagesCall(res, 'first-write', 'book_apply_changes', { text: 'first' });
+        case 2:
+          return sse(
+            res,
+            ...Array.from({ length: mode === 'duplicate IDs' ? 2 : 30 }, (_, index) =>
+              messagesTool(
+                index,
+                'book_apply_changes',
+                { text: `batch-${index}` },
+                mode === 'duplicate IDs' ? 'duplicate' : `call-${index}`,
+              ),
+            ).flat(),
+            ...messagesEnd('tool_use'),
+          );
+        default:
+          return messagesText(res, 'Finished.');
+      }
+    });
+    const operation = runAgent(run, createProvider(profile, key), '', [], 'Write the fixture.', [
+      {
+        name: 'book_apply_changes',
+        description: 'Write the synthetic chapter',
+        schema: object({ text: { type: 'string' } }),
+        async execute({ text }, context) {
+          executed.push(text);
+          await appendFile(path, `${text}\n`, 'utf8');
+          context.diagnostic?.('workspace.document.committed', {
+            documentRef: 'chapter/synthetic',
+            operation: 'write',
+            revision: text === 'first' ? 'a'.repeat(64) : 'b'.repeat(64),
+          });
+          return { saved: true };
+        },
+      },
+    ]);
+    if (mode === 'duplicate IDs') {
+      await assert.rejects(operation, {
+        diagnosticReason: 'invalid_call',
+        feedback: { id: 'runToolBatchDuplicateId' },
+      });
+      const rejected = trace.rows.filter(
+        ({ event, fields }) => event === 'tool.rejected' && fields.turn === 2,
+      );
+      assert.deepEqual(
+        rejected.map(({ fields }) => fields.reason),
+        ['invalid_call', 'invalid_call'],
+      );
+    } else await assert.rejects(operation, { name: 'AbortError' });
+
+    const expected = mode === 'duplicate IDs' ? ['first'] : ['first', 'batch-0'];
+    assert.equal(requests.length, 2);
+    assert.deepEqual(executed, expected);
+    assert.equal(await readFile(path, 'utf8'), `${expected.join('\n')}\n`);
+    assert.deepEqual(
+      receipts.map(({ commitCount }) => commitCount),
+      expected.map(() => 1),
+    );
+    for (const name of ['tool.started', 'workspace.document.committed']) {
+      assert.equal(trace.rows.filter(({ event }) => event === name).length, expected.length);
+    }
+  });
+}
 
 for (const mode of ['advance', 'no-progress', 'stop'] as const) {
   test(`writer execution window respects verified progress and stop (${mode})`, async (t) => {
