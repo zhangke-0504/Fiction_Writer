@@ -230,6 +230,7 @@ export const feedbackZh: FeedbackResource = {
   runSelectWorkspace: '请选择工作目录',
   runSessionMissing: '会话不存在或正在删除',
   runWorkspaceBusy: '该工作区已有任务在运行',
+  runSessionBusy: '该会话已有任务在运行',
   runSessionDeleting: '会话正在删除',
   runWorkspaceDeleting: '工作区正在删除',
   runRecoveredInterrupted: '应用已退出或后台曾中断',
@@ -283,6 +284,12 @@ export const feedbackZh: FeedbackResource = {
   documentBrokenReferences: ({ references }) => `断开的引用 ${references.join('、')}`,
   documentChanged: ({ document }) => `${document} 已变化，请重新读取`,
   documentFileChanged: ({ document }) => `${document} 的文件已变化，请重新读取`,
+  documentBusyWriting: ({ document, session }) =>
+    '「' + document + '」正在被会话「' + session + '」修改，本次未修改。',
+  documentBusyPending: ({ document, session }) =>
+    '「' + document + '」在会话「' + session + '」中还有待审改动，本次未修改。',
+  documentBusyDecision: ({ document, session }) =>
+    '「' + document + '」正在处理会话「' + session + '」的保留或撤回，本次未修改。',
   documentInvalidReferences: ({ document, references }) =>
     `${document}：无效引用 ${references.join('、')}`,
   documentClueNeedsChapters: ({ document }) =>
@@ -445,6 +452,7 @@ export const feedbackEn: FeedbackResource = {
   runSelectWorkspace: 'Select a working folder.',
   runSessionMissing: 'The session is missing or being deleted.',
   runWorkspaceBusy: 'A task is already running in this workspace.',
+  runSessionBusy: 'A task is already running in this session.',
   runSessionDeleting: 'The session is being deleted.',
   runWorkspaceDeleting: 'The workspace is being deleted.',
   runRecoveredInterrupted: 'The app closed or the background process was interrupted.',
@@ -503,6 +511,12 @@ export const feedbackEn: FeedbackResource = {
   documentBrokenReferences: ({ references }) => `Broken references: ${references.join(', ')}`,
   documentChanged: ({ document }) => `${document} changed. Reload it and try again.`,
   documentFileChanged: ({ document }) => `The file for ${document} changed. Reload it and try again.`,
+  documentBusyWriting: ({ document, session }) =>
+    document + ' is being edited by ' + session + '. No changes were made.',
+  documentBusyPending: ({ document, session }) =>
+    document + ' has pending edits from ' + session + '. No changes were made.',
+  documentBusyDecision: ({ document, session }) =>
+    document + ' is being reviewed for ' + session + '. No changes were made.',
   documentInvalidReferences: ({ document, references }) =>
     `${document}: Invalid references: ${references.join(', ')}`,
   documentClueNeedsChapters: ({ document }) =>

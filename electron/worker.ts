@@ -18,6 +18,7 @@ import { BookDeletions } from './book-deletions.js';
 import { FeedbackError, feedbackOf } from './feedback.js';
 import { Journal } from './journal.js';
 import { EditReviewStore } from './edit-review.js';
+import { DocumentOccupancy } from './document-occupancy.js';
 import { RunManager } from './agent/runs.js';
 import { Gate, ScriptedProvider } from './agent/scripted.js';
 import { draftChapter } from './agent/draft.js';
@@ -71,12 +72,18 @@ const diagnostic: ReportDiagnostic = safeReporter((event, fields) =>
   post({ diagnostic: { event, fields } }),
 );
 const journal = new Journal((event) => post({ event }));
-const editReviews = new EditReviewStore(stateRoot, (bookId, sessionId) => {
-  journal.emit({ type: 'review-change', bookId, sessionId });
-});
+const occupancy = new DocumentOccupancy((id) => runs.sessionLabel(id));
+const editReviews = new EditReviewStore(
+  stateRoot,
+  (bookId, sessionId) => {
+    journal.emit({ type: 'review-change', bookId, sessionId });
+  },
+  occupancy,
+);
 const workspace = new WorkspaceService({
   libraryRoot,
   review: editReviews,
+  occupancy,
   onChange: (bookId, documents, changeId) =>
     journal.emit({ type: 'book-change', bookId, documents, changeId }),
 });
@@ -344,6 +351,7 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
           '\n当前会话绑定小说 ' + bookId + '。由你根据当前作者请求选择资料和下一项工作。',
           '只讨论、仅给方案或只准备资料时，遵守作者限制；只准备时不生成章节正文。已明确要求的执行不需要另行确认。',
           '作者要求一致性校验或联动修订时，发现 book_reconcile_consistency。明确要求修订直接用一次 mode=repair 调用，它会同时核对并提交。纯校验用 mode=check。全部伏笔用 scope.types=["clue"]、全部主体用 ["subject"]；明确要求所有材料才选 scope.wholeBook=true。',
+          '工具报告 document_busy 时，不等待、不自动重试、不改用别的工具写同一目标；继续独立项，并向作者说明被占用的文档、来源会话、原因和实际保存结果。',
           '写好的主体、伏笔和大纲 Markdown 直接用 book_apply_changes 保存；更新或追加使用当前修订。目录可以分小批保存。写章用 book_generate_chapter，一次写一章，不覆盖作者旧稿。',
           '作者明确要自然化润色已有正文时，可发现 book_humanize_chapter，用章节目录定位后逐章处理，不用 book_generate_chapter 重新创作。全书仅在明确要求时覆盖起始目录的非空章；不明范围且未指向选中章时先问。工具直接读正文，无需先加载指南或抄全文。',
           '多章或整书人性化润色使用 book_humanize_chapters，一次调用处理全范围；明确继续时可用 book_maintenance_progress 找到任务 ID。作者指定文风样文时使用 sample（会话粘贴原文、现有章节或已附参考文件）。单章历史回执可在目录查看。',

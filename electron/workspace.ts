@@ -20,6 +20,7 @@ import type {
 } from '../shared/contracts.js';
 import type { DiagnosticFeedback, FeedbackMessage } from '../shared/feedback.js';
 import type { EditReviewRun } from '../shared/edit-review.js';
+import { DocumentBusyError, type DocumentOccupancy } from './document-occupancy.js';
 import { feedbackOf } from './feedback.js';
 import {
   chapterPlacementFingerprint,
@@ -63,6 +64,7 @@ interface ReviewRecorder {
 }
 interface WorkspaceWriteOptions {
   origin?: EditReviewOrigin;
+  writerSessionId?: string;
   coupled?: boolean;
   reviewUndo?: boolean;
   onCommitted?: (document: DocRef, revision?: string) => Promise<void>;
@@ -72,6 +74,7 @@ interface WorkspaceOptions {
   onChange?: (bookId: string, docs: DocRef[], changeId: string) => number | void;
   beforeReplace?: (path: string) => void | Promise<void>;
   review?: ReviewRecorder;
+  occupancy?: DocumentOccupancy;
 }
 type IndexedDocument = { stamp: string; document: Manuscript };
 const documentStamp = ({ dev, ino, size, mtimeNs, ctimeNs }: BigIntStats) =>
@@ -737,7 +740,33 @@ export class WorkspaceService {
       await fs.unlink(temp).catch(() => undefined);
     }
   }
-  writeChanges(
+  private reserveDocuments(bookId: string, sessionId: string | undefined, docs: DocRef[]) {
+    return sessionId && this.options.occupancy
+      ? this.options.occupancy.reserve(bookId, sessionId, docs)
+      : undefined;
+  }
+  private async describeBusy(bookId: string, error: DocumentBusyError) {
+    // A rejection can happen inside the write queue or while its head is publishing.
+    const doc = await this.checkedRoot(bookId)
+      .then((root) => this.readAt(root, bookId, error.busy.document))
+      .catch(() => undefined);
+    const title = doc?.fields.title || doc?.fields.name;
+    return title ? new DocumentBusyError({ ...error.busy, title }) : error;
+  }
+  async withWriterDocument<T>(bookId: string, sessionId: string, doc: DocRef, work: () => Promise<T>) {
+    let release: (() => void) | undefined;
+    try {
+      release = this.reserveDocuments(bookId, sessionId, [doc]);
+    } catch (error) {
+      throw error instanceof DocumentBusyError ? await this.describeBusy(bookId, error) : error;
+    }
+    try {
+      return await work();
+    } finally {
+      release?.();
+    }
+  }
+  async writeChanges(
     bookId: string,
     changes: Change[],
     signal?: AbortSignal,
@@ -747,18 +776,57 @@ export class WorkspaceService {
     expectedChapterPlacement?: string,
     options?: WorkspaceWriteOptions,
   ): Promise<WriteReport> {
-    return this.enqueue(bookId, () =>
-      this.commit(
+    let release: (() => void) | undefined;
+    try {
+      if (!signal?.aborted)
+        release = this.reserveDocuments(
+          bookId,
+          options?.writerSessionId ?? options?.origin?.sessionId,
+          changes,
+        );
+    } catch (error) {
+      if (!(error instanceof DocumentBusyError)) throw error;
+      const busy = await this.describeBusy(bookId, error);
+      const operation = beginCommit(
         bookId,
-        changes,
-        signal,
-        guards,
         diagnostic,
-        bindNewClues,
-        expectedChapterPlacement,
-        options,
-      ),
-    );
+        changes.every((change) => 'delete' in change) ? 'delete' : 'write',
+        changes.length,
+      );
+      operation.trace('workspace.preconditions', {
+        outcome: 'failed',
+        reason: 'document_busy',
+        count: changes.length,
+      });
+      operation.finish('failed', 0, changes.length, 'document_busy');
+      return Object.defineProperty(
+        {
+          committed: [],
+          pending: changes.map(refOf),
+          reason: 'document_busy',
+          error: busy.message,
+          documentBusy: busy.busy,
+        },
+        'errorFeedback',
+        { value: feedbackOf(busy) },
+      );
+    }
+    try {
+      return await this.enqueue(bookId, () =>
+        this.commit(
+          bookId,
+          changes,
+          signal,
+          guards,
+          diagnostic,
+          bindNewClues,
+          expectedChapterPlacement,
+          options,
+        ),
+      );
+    } finally {
+      release?.();
+    }
   }
   private async commit(
     bookId: string,
@@ -784,6 +852,7 @@ export class WorkspaceService {
     let preconditionsPassed = false;
     let failure: string | undefined;
     let review: ReviewCommit | undefined;
+    let releasePlanned: (() => void) | undefined;
     const matchesRevision = async (
       root: string,
       ref: DocRef,
@@ -920,6 +989,11 @@ export class WorkspaceService {
         (a, b) => Number(a.text === undefined) - Number(b.text === undefined),
       );
       pending = ordered.map((item) => item.ref);
+      releasePlanned = this.reserveDocuments(
+        bookId,
+        options?.writerSessionId ?? options?.origin?.sessionId,
+        pending,
+      );
       const keys = new Set(projected.keys()),
         previous = new Set(original.keys()),
         beforeBeats = new Set(priorBeats),
@@ -1064,7 +1138,8 @@ export class WorkspaceService {
         await options?.onCommitted?.(item.ref, revision).catch(() => undefined);
       }
       return { committed, pending };
-    } catch (e) {
+    } catch (error) {
+      const e = error instanceof DocumentBusyError ? await this.describeBusy(bookId, error) : error;
       failure = classified(e, signal);
       if (!preconditionsPassed)
         operation.trace('workspace.preconditions', {
@@ -1079,6 +1154,7 @@ export class WorkspaceService {
         committed,
         pending,
         ...(invalidReferences && { invalidReferences }),
+        ...(e instanceof DocumentBusyError && { documentBusy: e.busy }),
         reason: failure,
         error: e instanceof Error ? e.message : '写入失败',
       };
@@ -1100,10 +1176,20 @@ export class WorkspaceService {
             ? failure
             : 'failed';
       operation.finish(outcome, committed.length, pending.length, failure);
-      if (committed.length) this.changed(bookId, committed, operation);
+      try {
+        if (committed.length) this.changed(bookId, committed, operation);
+      } finally {
+        releasePlanned?.();
+      }
     }
   }
-  async deleteDocument(bookId: string, ref: DocRef, signal?: AbortSignal, diagnostic = noDiagnostic) {
+  async deleteDocument(
+    bookId: string,
+    ref: DocRef,
+    signal?: AbortSignal,
+    diagnostic = noDiagnostic,
+    options?: WorkspaceWriteOptions,
+  ) {
     let expect: string;
     try {
       const key = this.locationKey(bookId);
@@ -1126,7 +1212,16 @@ export class WorkspaceService {
       operation.finish('failed', 0, 1, reason);
       throw error;
     }
-    return this.writeChanges(bookId, [{ ...refOf(ref), expect, delete: true }], signal, [], diagnostic);
+    return this.writeChanges(
+      bookId,
+      [{ ...refOf(ref), expect, delete: true }],
+      signal,
+      [],
+      diagnostic,
+      false,
+      undefined,
+      options,
+    );
   }
   writeDocument(bookId: string, doc: Manuscript, signal?: AbortSignal, diagnostic = noDiagnostic) {
     return this.writeChanges(

@@ -11,6 +11,7 @@ import { object, str, ToolFailure, type LocalTool } from './local-tool.js';
 import { ModelDispatchBudget, type ModelProvider, type ModelRequest } from './model.js';
 import { ProviderDeadlineError, ProviderOutputLimit } from './provider.js';
 import { reviewOrigin } from './review-origin.js';
+import { writerDocument } from './writer-document.js';
 import { applySkill, type SkillCatalog } from './skills.js';
 import { charBoundary } from './tool-context.js';
 
@@ -26,6 +27,7 @@ import {
 import {
   chaptersInScope,
   chapterScope,
+  maintenanceBusy,
   settled,
   targetKey,
   type BookMaintenance,
@@ -127,7 +129,7 @@ export function bookHumanizerTool(
   frozenVoice?: VoiceSample,
   job?: MaintenanceJob,
 ): LocalTool {
-  return {
+  const tool: LocalTool = {
     name: humanizeToolName,
     description:
       '把作者要求的一个既有章节正文润色得自然些，减少重复解释、套话和模板节奏，保留剧情、视角、人物和结构。工具自行读完整原稿、用本轮模型并提交，不必先贴原稿或加载指南。按章节 ID 调用；只分析时不调用。已提交或无需改动就是该章终稿，不再接补丁，继续处理剩余目标。',
@@ -306,6 +308,7 @@ export function bookHumanizerTool(
         undefined,
         {
           origin: reviewOrigin(ctx, bookId),
+          writerSessionId: ctx.session.id,
           async onCommitted(_doc, next) {
             committed = next;
           },
@@ -317,6 +320,10 @@ export function bookHumanizerTool(
       return result('committed', committed);
     },
   };
+  return writerDocument(workspace, bookId, tool, ({ chapterId }) => ({
+    type: 'chapter',
+    id: chapterId,
+  }));
 }
 
 export function bookBatchHumanizerTool(
@@ -415,6 +422,7 @@ async function polishTargets(
         ...target,
         status: 'failed',
         reason: classified(error),
+        ...maintenanceBusy(error),
         base: doc?.revision,
       });
     }

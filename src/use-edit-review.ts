@@ -59,7 +59,7 @@ function firstReviewHunk(detail: EditReviewDetail | undefined, doc: DocRef) {
 export function useEditReview({
   bookId,
   panelSessionId,
-  activeRun,
+  activeRuns,
   document,
   previewOnly,
   refresh,
@@ -67,7 +67,7 @@ export function useEditReview({
 }: {
   bookId?: string;
   panelSessionId?: string;
-  activeRun?: EditReviewRun;
+  activeRuns: string[];
   document?: DocRef;
   previewOnly: boolean;
   refresh: UiRefreshContext;
@@ -88,32 +88,32 @@ export function useEditReview({
   const reload = useCallback(() => setVersion((previous) => previous + 1), []);
   const serial = useRef(0);
   const currentBook = useRef(bookId);
-  const lastActive = useRef<EditReviewRun | undefined>(undefined);
   const pendingNavigation = useRef<{ run: EditReviewRun; doc: DocRef } | undefined>(undefined);
   const inFlight = useRef<
     { id: string; bookId: string; docs: DocRef[]; cancelled: boolean } | undefined
   >(undefined);
-  const activeRunId = activeRun?.runId;
+  const activeKey = [...activeRuns].sort().join(' ');
+  const running = useMemo(() => new Set(activeKey.split(' ')), [activeKey]);
   useLayoutEffect(() => {
     currentBook.current = bookId;
-    lastActive.current = undefined;
     pendingNavigation.current = undefined;
     setLoaded(undefined);
     setRequestedRun(undefined);
     setSelection(undefined);
     setResult(undefined);
   }, [bookId]);
-  useLayoutEffect(() => {
-    if (activeRun) lastActive.current = activeRun;
-  }, [activeRun]);
   const snapshot = loaded?.bookId === bookId ? loaded?.snapshot : undefined;
   const runs = snapshot?.runs ?? emptyRuns;
   const pinned = runs.find((run) => sameRun(run, requestedRun));
-  const run =
-    pinned ??
-    (activeRun
-      ? runs.find((candidate) => sameRun(candidate, activeRun))
-      : (runs.find((candidate) => sameRun(candidate, lastActive.current)) ?? runs[0]));
+  function runFor(doc?: DocRef) {
+    if (pinned) return pinned;
+    if (!doc) return undefined;
+    const matching = runs.filter((candidate) =>
+      candidate.pendingDocuments?.some((entry) => sameReviewDocument(entry, doc)),
+    );
+    return matching.find((candidate) => running.has(candidate.runId)) ?? matching[0];
+  }
+  const run = runFor(document);
   const panelRuns = runs.filter((run) => run.sessionId === panelSessionId);
   const panelRun = panelRuns.find((run) => sameRun(run, requestedRun)) ?? panelRuns[0];
 
@@ -124,7 +124,7 @@ export function useEditReview({
     return {
       detail,
       fresh,
-      running: !!run && run.runId === activeRunId,
+      running: !!run && running.has(run.runId),
       decisionDisabled: busy || !fresh || !detail?.reviewVersion || !detail.pending,
       unavailable: snapshot?.unavailable || detail?.unavailable,
       result: sameRun(run, result) ? result : undefined,
@@ -158,7 +158,7 @@ export function useEditReview({
     return () => {
       active = false;
     };
-  }, [bookId, activeRunId, refresh, version]);
+  }, [bookId, activeKey, refresh, version]);
 
   const runId = run?.runId;
   const sessionId = run?.sessionId;
@@ -195,14 +195,14 @@ export function useEditReview({
     if (
       requestedRun &&
       !pinned &&
-      !sameRun(requestedRun, activeRun) &&
+      !running.has(requestedRun.runId) &&
       snapshot &&
       !snapshot.unavailable &&
       loaded?.version === version &&
       loaded?.refresh === refresh
     )
       setRequestedRun(undefined);
-  }, [requestedRun, pinned, activeRun, snapshot, loaded, version, refresh]);
+  }, [requestedRun, pinned, running, snapshot, loaded, version, refresh]);
 
   useLayoutEffect(() => {
     if (!fresh || !run || busy) return;
@@ -277,7 +277,7 @@ export function useEditReview({
     const choice = panelRuns.find((run) => run.runId === runId);
     if (!choice) return;
     pendingNavigation.current = undefined;
-    setRequestedRun(sameRun(choice, activeRun) ? undefined : choice);
+    setRequestedRun(choice);
     setSelection(undefined);
     setResult(undefined);
   }
@@ -313,16 +313,18 @@ export function useEditReview({
   function revealFromPanel(doc: DocRef, hunkId: string) {
     if (!panelRun || !panel.detail) return;
     pendingNavigation.current = undefined;
-    setRequestedRun(sameRun(panelRun, activeRun) ? undefined : panelRun);
+    setRequestedRun(panelRun);
     revealInRun(panel.detail, doc, hunkId, true);
   }
 
   function openDocument(doc: DocRef) {
     // Opening a known review's document can race its detail refresh. Retain this
     // navigation only for that scope, so a later publication alone can't move the editor.
-    pendingNavigation.current = run && !fresh ? { run, doc } : undefined;
-    const first = firstReviewHunk(detail, doc);
-    if (first) revealInRun(detail, doc, first.id, false);
+    const scope = runFor(doc);
+    const opening = detailFor(scope);
+    pendingNavigation.current = scope && !opening.fresh ? { run: scope, doc } : undefined;
+    const first = firstReviewHunk(opening.detail, doc);
+    if (first) revealInRun(opening.detail, doc, first.id, false);
     else setSelection(undefined);
   }
 

@@ -15,6 +15,7 @@ import type {
   EditReviewSnapshot,
 } from '../shared/edit-review.js';
 import { digest, docKey, isId, renderDocument } from './documents.js';
+import type { DocumentOccupancy } from './document-occupancy.js';
 import { mapBodyRanges } from './edit-review-diff.js';
 import {
   reviewUnits,
@@ -238,6 +239,7 @@ export class EditReviewStore {
   constructor(
     stateRoot: string,
     private readonly onChange: (bookId: string, sessionId: string) => void = () => {},
+    private readonly occupancy?: DocumentOccupancy,
   ) {
     this.directory = join(stateRoot, 'edit-review');
   }
@@ -303,6 +305,7 @@ export class EditReviewStore {
   }
 
   private publish(state: SavedRun) {
+    this.syncOccupancy(state);
     const { bookId, sessionId } = state.run;
     this.onChange(bookId, sessionId);
   }
@@ -402,7 +405,7 @@ export class EditReviewStore {
         this.projections.delete(state);
         await this.persist(state).catch(() => (state.unavailable = true));
         this.publish(state);
-      }
+      } else this.syncOccupancy(state);
     }
   }
 
@@ -435,13 +438,31 @@ export class EditReviewStore {
     return unit.parts.filter((part) => !reverted.has(docKey(part.after)));
   }
 
+  private pendingUnits(state: SavedRun) {
+    return this.projection(state).epochs.flatMap((units, epoch) =>
+      units
+        .map((unit) => ({ epoch, unit, parts: this.remaining(state, unit) }))
+        .filter(({ parts }) => parts.length > 0),
+    );
+  }
+
+  private pendingDocuments(pending: ReturnType<EditReviewStore['pendingUnits']>) {
+    const docs = new Map<string, DocRef>();
+    for (const { parts } of pending)
+      for (const { after } of parts) docs.set(docKey(after), refOf(after));
+    return [...docs.values()];
+  }
+
+  private syncOccupancy(state: SavedRun) {
+    this.occupancy?.setPending(
+      state.run,
+      this.states.get(state.run.runId) === state ? this.pendingDocuments(this.pendingUnits(state)) : [],
+    );
+  }
+
   private pendingProjection(state: SavedRun) {
-    const { cutoff, epochs } = this.projection(state);
-    const pending = epochs
-      .flatMap((units, epoch) =>
-        units.map((unit) => ({ epoch, unit, parts: this.remaining(state, unit) })),
-      )
-      .filter(({ parts }) => parts.length > 0);
+    const { cutoff } = this.projection(state);
+    const pending = this.pendingUnits(state);
     const reviewVersion = digest(
       JSON.stringify([
         state.run,
@@ -467,10 +488,14 @@ export class EditReviewStore {
       )
         continue;
       unavailable ||= !!state.unavailable;
-      const pending = this.projection(state)
-        .epochs.flat()
-        .filter((unit) => this.remaining(state, unit).length > 0).length;
-      if (pending || state.unavailable) runs.push({ ...state.run, pending, startedAt: state.startedAt });
+      const pending = this.pendingUnits(state);
+      if (pending.length || state.unavailable)
+        runs.push({
+          ...state.run,
+          pending: pending.length,
+          pendingDocuments: this.pendingDocuments(pending),
+          startedAt: state.startedAt,
+        });
     }
     runs.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
     return { runs, ...(unavailable && { unavailable }) };
@@ -592,9 +617,16 @@ export class EditReviewStore {
     workspace: WorkspaceService,
     signal?: AbortSignal,
   ): Promise<EditReviewDecisionResult> {
-    const next = (this.decisions.get(input.runId) ?? Promise.resolve()).then(() =>
-      this.apply(input, workspace, signal),
-    );
+    const next = (this.decisions.get(input.runId) ?? Promise.resolve()).then(async () => {
+      let release: (() => void) | undefined;
+      try {
+        return await this.apply(input, workspace, signal, (documents) => {
+          release = this.occupancy?.reserve(input.bookId, input.sessionId, documents, 'decision');
+        });
+      } finally {
+        release?.();
+      }
+    });
     const tail = next.catch(() => undefined);
     this.decisions.set(input.runId, tail);
     void tail.then(() => {
@@ -606,7 +638,8 @@ export class EditReviewStore {
   private async apply(
     input: EditReviewDecision,
     workspace: WorkspaceService,
-    signal?: AbortSignal,
+    signal: AbortSignal | undefined,
+    reserveDecision: (documents: DocRef[]) => void,
   ): Promise<EditReviewDecisionResult> {
     const state = this.find(input);
     const outcomes: EditReviewOutcome[] = [];
@@ -617,6 +650,7 @@ export class EditReviewStore {
       if (input.reviewVersion !== reviewVersion) return { outcomes, stale: true };
       const selected = pending.filter(({ unit }) => !input.unitId || unit.id === input.unitId);
       if (!cutoff || !selected.length) return input.unitId ? { outcomes, stale: true } : { outcomes };
+      reserveDecision(this.pendingDocuments(selected));
 
       const earlier = state.boundaries ?? [];
       const boundaries = earlier.at(-1) === cutoff ? earlier : [...earlier, cutoff];

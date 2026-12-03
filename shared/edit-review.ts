@@ -11,6 +11,7 @@ export interface EditReviewRun extends EditReviewScope {
 
 export interface EditReviewRunSummary extends EditReviewRun {
   pending: number;
+  pendingDocuments?: DocRef[];
   startedAt?: string;
   running?: boolean;
 }

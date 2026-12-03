@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { DocRef, Manuscript, Session } from '../../shared/contracts.js';
+import type { DocRef, DocumentBusy, Manuscript, Session, WriteReport } from '../../shared/contracts.js';
 import type { WorkspaceService } from '../workspace.js';
 import { docKey } from '../documents.js';
+import { DocumentBusyError } from '../document-occupancy.js';
 import { object, str, ToolFailure, type LocalTool } from './local-tool.js';
 import type { RunContext } from './runs.js';
 import { diagnosticScope } from '../../shared/diagnostics.js';
@@ -16,10 +17,20 @@ export type MaintenanceRow = MaintenanceTarget & {
   revision?: string;
   base?: string;
   reason?: string;
+  documentBusy?: DocumentBusy;
   evidence?: Evidence[];
   facts?: { key: string; detail: string }[];
   note?: string;
 };
+export function maintenanceBusy(error: unknown): { documentBusy?: DocumentBusy } {
+  const busy =
+    error instanceof DocumentBusyError
+      ? error.busy
+      : error instanceof ToolFailure && error.diagnosticReason === 'document_busy'
+        ? (error.value as WriteReport | undefined)?.documentBusy
+        : undefined;
+  return busy ? { documentBusy: busy } : {};
+}
 type Intent = { target: MaintenanceTarget; base: string; expected: string; evidence?: Evidence[] };
 export type MaintenancePlan = {
   id: string;
@@ -120,6 +131,7 @@ export class MaintenanceJob {
       )
         chaptersCompleted++;
     }
+    const blocked = [...this.results.values()].filter((row) => row.documentBusy);
     const total = this.plan.targets.length;
     const done = counts.committed + counts.checked + counts.unchanged + counts.skipped;
     return {
@@ -130,6 +142,12 @@ export class MaintenanceJob {
       complete: done === total,
       chaptersCompleted,
       counts,
+      ...(blocked.length && {
+        blocked: blocked
+          .slice(0, 16)
+          .map(({ type, id, part, documentBusy }) => ({ type, id, part, documentBusy })),
+        blockedCount: blocked.length,
+      }),
     };
   }
   finish(ctx: RunContext) {
