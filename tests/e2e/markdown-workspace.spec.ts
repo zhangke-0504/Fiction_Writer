@@ -393,6 +393,7 @@ test('inline writing restores each novel’s last actual session model on reentr
     await checkSuggestion(b.model, '重启后第一部仍用乙。');
 
     await button(page, '设置').click();
+    await button(page, '模型配置').click();
     const remove = button(page, `删除配置 ${b.name}`);
     await remove.click();
     await expect(remove).toHaveCount(0);
