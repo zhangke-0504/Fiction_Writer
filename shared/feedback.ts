@@ -66,6 +66,9 @@ interface FeedbackParams {
   documentBrokenReferences: { references: string[] };
   documentChanged: { document: string };
   documentFileChanged: { document: string };
+  documentBusyWriting: { document: string; session: string };
+  documentBusyPending: { document: string; session: string };
+  documentBusyDecision: { document: string; session: string };
   documentInvalidReferences: { document: string; references: string[] };
   documentClueNeedsChapters: { document: string };
   runAttachmentInvalid: { path: string };
@@ -184,6 +187,7 @@ type TextFeedbackId =
   | 'runSelectWorkspace'
   | 'runSessionMissing'
   | 'runWorkspaceBusy'
+  | 'runSessionBusy'
   | 'runSessionDeleting'
   | 'runWorkspaceDeleting'
   | 'runRecoveredInterrupted'

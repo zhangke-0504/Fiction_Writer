@@ -69,6 +69,7 @@ const reasons = new Set([
   'cancelled',
   'timeout',
   'conflict',
+  'document_busy',
   'partial_write',
   'io_failure',
   'result_limit',

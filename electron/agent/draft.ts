@@ -73,6 +73,25 @@ type DraftRecovery = { spanId: string; maxTokens: number } & (
   | { reason: 'timeout'; timeoutPhase: Exclude<DeadlinePhase, 'headers'> }
 );
 
+type DraftChapterOptions = {
+  skill?: string;
+  agentDirected?: boolean;
+  expectedRevision?: string;
+  guard?: Guard[];
+  retryIncomplete?: boolean;
+  whole?: boolean;
+  plan?: ChapterPlan;
+  insertion?: ChapterInsertion;
+  expectedPlacement?: string;
+  initialView?: Awaited<ReturnType<WorkspaceService['readIndexed']>>;
+  budgetPurpose?: ModelRequest['budgetPurpose'];
+  directProse?: boolean;
+  resumeCheckpoint?: string | true;
+  originalAuthorLine?: number;
+  onSatisfied?: (revision: string) => void;
+  captureInsertion?: (scene: InsertedScene) => void;
+};
+
 export async function draftChapter(
   workspace: WorkspaceService,
   ctx: RunContext,
@@ -80,24 +99,24 @@ export async function draftChapter(
   chapterId: string,
   mode: ChapterAction,
   prompt: string | WritingIntent,
-  options: {
-    skill?: string;
-    agentDirected?: boolean;
-    expectedRevision?: string;
-    guard?: Guard[];
-    retryIncomplete?: boolean;
-    whole?: boolean;
-    plan?: ChapterPlan;
-    insertion?: ChapterInsertion;
-    expectedPlacement?: string;
-    initialView?: Awaited<ReturnType<WorkspaceService['readIndexed']>>;
-    budgetPurpose?: ModelRequest['budgetPurpose'];
-    directProse?: boolean;
-    resumeCheckpoint?: string | true;
-    originalAuthorLine?: number;
-    onSatisfied?: (revision: string) => void;
-    captureInsertion?: (scene: InsertedScene) => void;
-  } = {},
+  options: DraftChapterOptions = {},
+) {
+  const bookId = ctx.session.bookId;
+  const write = () => generateChapter(workspace, ctx, model, chapterId, mode, prompt, options);
+  ctx.signal.throwIfAborted();
+  return bookId
+    ? workspace.withWriterDocument(bookId, ctx.session.id, { type: 'chapter', id: chapterId }, write)
+    : write();
+}
+
+async function generateChapter(
+  workspace: WorkspaceService,
+  ctx: RunContext,
+  model: ModelProvider,
+  chapterId: string,
+  mode: ChapterAction,
+  prompt: string | WritingIntent,
+  options: DraftChapterOptions,
 ) {
   const bookId = ctx.session.bookId,
     spanId = randomUUID();
@@ -733,7 +752,11 @@ export async function draftChapter(
       trace,
       false,
       options.agentDirected ? undefined : placement,
-      { origin: reviewOrigin(ctx, bookId), coupled: changes.length > 1 },
+      {
+        origin: reviewOrigin(ctx, bookId),
+        writerSessionId: ctx.session.id,
+        coupled: changes.length > 1,
+      },
     );
     if (result.error) {
       partial = result.committed.length > 0;

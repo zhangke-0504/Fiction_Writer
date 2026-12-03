@@ -64,7 +64,7 @@ function workspaceError(error: unknown) {
 export function Workspace({
   bookId,
   refresh,
-  preview,
+  previews,
   drafts,
   layout,
   back,
@@ -74,7 +74,7 @@ export function Workspace({
 }: {
   bookId: string;
   refresh: UiRefreshContext;
-  preview?: ChapterPreview;
+  previews: ChapterPreview[];
   drafts: Drafts;
   layout: WorkspaceLayout;
   back: () => void;
@@ -148,12 +148,13 @@ export function Workspace({
   const draftKey = `${bookId}/${selection.type}/${selection.id}`,
     draft = drafts.get(draftKey);
   const live =
-    !draft &&
-    current?.type === 'chapter' &&
-    preview?.bookId === bookId &&
-    preview.chapterId === current.id &&
-    preview.base === current.revision
-      ? preview
+    !draft && current?.type === 'chapter'
+      ? previews.find(
+          (preview) =>
+            preview.bookId === bookId &&
+            preview.chapterId === current.id &&
+            preview.base === current.revision,
+        )
       : undefined;
   const conflict = !!draft && !!current && draft.base !== current.revision;
   const manuscriptText = live?.content ?? draft?.text ?? manuscript?.body ?? '';

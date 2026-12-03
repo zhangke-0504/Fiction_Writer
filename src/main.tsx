@@ -103,16 +103,13 @@ function App({
   const [reviewDocument, setReviewDocument] = useState<ActiveDocument>();
   const panelSessionId =
     aiOpen && reviewSession?.bookId === editorBook ? reviewSession?.sessionId : undefined;
-  const activeReview = view.sessions.find(
-    ({ session, run }) => session.bookId === editorBook && !session.missing && run?.status === 'running',
+  const activeRuns = view.sessions.flatMap(({ session, run }) =>
+    session.bookId === editorBook && !session.missing && run?.status === 'running' ? [run.id] : [],
   );
   const { editorReview, panelReview } = useEditReview({
     bookId: editorBook,
     panelSessionId,
-    activeRun:
-      editorBook && activeReview?.run
-        ? { bookId: editorBook, sessionId: activeReview.session.id, runId: activeReview.run.id }
-        : undefined,
+    activeRuns,
     document: reviewDocument?.bookId === editorBook ? reviewDocument?.doc : undefined,
     previewOnly: reviewDocument?.bookId === editorBook && !!reviewDocument?.previewOnly,
     refresh,
@@ -171,7 +168,9 @@ function App({
     if (open && editorBook)
       api.diagnostic('ui.section', { section: 'harness', workspaceRef: editorBook });
   }, [open, editorBook]);
-  const preview = view.sessions.find((s) => s.run?.preview?.bookId === bookId)?.run?.preview;
+  const previews = view.sessions.flatMap(({ run }) =>
+    run?.status === 'running' && run.preview && run.preview.bookId === editorBook ? [run.preview] : [],
+  );
   const dreamLibrary = useRef<LibraryView | undefined>(undefined);
   const onLibraryLoaded = useCallback((library: LibraryView) => {
     const first = dreamLibrary.current === undefined;
@@ -297,7 +296,7 @@ function App({
                 key={bookId}
                 bookId={bookId}
                 refresh={refresh}
-                preview={preview}
+                previews={previews}
                 back={back}
                 drafts={drafts}
                 onChapter={setChapter}

@@ -73,10 +73,17 @@ export interface InvalidReference {
   field: ReferenceField;
   target: { type: DocType | 'beat'; id: string };
 }
+export interface DocumentBusy {
+  document: DocRef;
+  title?: string;
+  owners: { sessionId: string; label?: string }[];
+  stage: 'writing' | 'pending' | 'decision';
+}
 export interface WriteReport {
   committed: DocRef[];
   pending: DocRef[];
   invalidReferences?: InvalidReference[];
+  documentBusy?: DocumentBusy;
   reason?: string;
   error?: string;
   errorFeedback?: FeedbackMessage;

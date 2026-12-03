@@ -183,7 +183,10 @@ export class FileTools {
         ctx.signal,
         expect,
         ctx.diagnostic,
-        { origin: reviewOrigin(ctx, managed.bookId) },
+        {
+          origin: reviewOrigin(ctx, managed.bookId),
+          writerSessionId: ctx.session.bookId === managed.bookId ? ctx.session.id : undefined,
+        },
       );
     if (Buffer.byteLength(content) > MAX_FILE) throw new Error('文本文件超出大小限制');
     await mkdir(dirname(path), { recursive: true });
@@ -365,6 +368,7 @@ export class FileTools {
               managed.doc,
               ctx.signal,
               ctx.diagnostic,
+              { writerSessionId: ctx.session.bookId === managed.bookId ? ctx.session.id : undefined },
             );
             if (report.error)
               throw new DiagnosticFailure(report.reason ?? 'unknown', JSON.stringify(report));

@@ -77,6 +77,7 @@ const reason = one(
   'backend_exit',
   'unavailable',
   'busy',
+  'document_busy',
   'missing',
   'invalid_request',
   'invalid_options',
