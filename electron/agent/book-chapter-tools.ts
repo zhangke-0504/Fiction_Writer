@@ -109,7 +109,7 @@ export function bookChapterTools(
     {
       name: 'book_patch_chapter',
       description:
-        '按作者要求，使用现存章节的 revision 和唯一原文做精确修改。同章多处互不重叠可一起提交。paragraphGap 只收整相邻两段之间过长的纯 LF 分隔，不能和 edits 混用。',
+        '按作者要求，用当前 revision 和唯一原文直接提交精确修改。拟替换文字时贴合原叙述视角、人物口吻和两侧文脉；只改词句、事实或格式时不顺带改稿。同章多处互不重叠可一起提交。paragraphGap 只收整相邻两段之间过长的纯 LF 分隔，不能和 edits 混用。',
       discovery: {
         purpose: '精确修改已有章节中的短文、移动片段或整理一处段间空白',
         aliases: ['修订指定原句', '删除旧段', '缩短段间空白'],
@@ -138,7 +138,10 @@ export function bookChapterTools(
         {
           chapterId: id,
           mode: { type: 'string', enum: ['draft', 'append', 'replace', 'insert'] },
-          direction: str('本章的情节安排、视角和篇幅；不要粘贴整本大纲。', 16_000),
+          direction: str(
+            '给当前章的情节变化、人物选择、视角、衔接及作者指定的篇幅；不要粘贴整本大纲。',
+            16_000,
+          ),
           revision,
           insertion: object({
             revision,
@@ -196,6 +199,7 @@ export function bookChapterTools(
             {
               agentDirected: true,
               skill: await skills.load('write-chapter', ctx.diagnostic),
+              proseReference: await skills.loadChapterProseReference(ctx.diagnostic),
               expectedRevision: current?.revision,
               plan: { subjectIds, clueIds },
               insertion,
