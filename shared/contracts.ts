@@ -94,7 +94,7 @@ export interface DesktopDocumentWriteReport extends WriteReport {
 }
 export type Protocol = 'chat' | 'responses' | 'messages';
 export type Effort = 'low' | 'medium' | 'high';
-export type CapabilitySource = 'provider' | 'provider-fallback' | 'generic-fallback';
+export type CapabilitySource = 'provider' | 'provider-fallback' | 'generic-fallback' | 'manual';
 export type CapabilityIssue =
   'not_supported' | 'unavailable' | 'auth' | 'timeout' | 'invalid' | 'model_missing';
 export interface ModelCapabilities {
@@ -104,6 +104,7 @@ export interface ModelCapabilities {
   source: CapabilitySource;
   issue?: CapabilityIssue;
 }
+export type ManualModelLimits = Partial<Pick<ModelCapabilities, 'contextWindow' | 'maxOutputTokens'>>;
 export interface ModelProfile {
   id: string;
   name: string;
@@ -111,6 +112,7 @@ export interface ModelProfile {
   model: string;
   protocol: Protocol;
   providerId?: ProviderId;
+  manualLimits?: ManualModelLimits;
   capabilities?: ModelCapabilities;
 }
 export interface CheckResult {

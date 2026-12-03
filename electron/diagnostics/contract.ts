@@ -515,7 +515,7 @@ const diag = new Map<string, Definition>(
         'inline-completion',
       ),
       budgetBasis: one('first-whole-skill', 'active-whole-skill'),
-      capabilitySource: one('provider', 'provider-fallback', 'generic-fallback'),
+      capabilitySource: one('provider', 'provider-fallback', 'generic-fallback', 'manual'),
       contextWindow: sequence,
       maxOutputTokens: sequence,
       estimatedInput: count,

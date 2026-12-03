@@ -2,7 +2,7 @@ import { test, expect, _electron as electron } from '@playwright/test';
 import { createServer } from 'node:http';
 import { mkdir, readFile, rename, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { ModelProfile, RuntimeView, Session } from '../../shared/contracts';
+import type { CheckResult, ModelProfile, RuntimeView, Session } from '../../shared/contracts';
 import { firstWindowInChinese } from './interface-language';
 
 test('encrypted profiles, routing selection, effort fallback and attachment snapshot', async ({}, testInfo) => {
@@ -349,5 +349,133 @@ test('model settings hard-delete saved rows without discarding unrelated drafts'
     expect(await readFile(profileFile, 'utf8')).toBe('[]');
   } finally {
     await app.close();
+  }
+});
+
+test('custom model limits round-trip and never gate or trigger discovery during connection tests', async ({}, info) => {
+  const root = info.outputPath('app');
+  const profileFile = join(root, 'state', 'profiles.json');
+  const key = 'synthetic-custom-limits-key';
+  const requests: { method?: string; url?: string; model?: string; maxTokens?: number }[] = [];
+  const server = createServer(async (req, res) => {
+    const entry: (typeof requests)[number] = { method: req.method, url: req.url };
+    requests.push(entry);
+    if (req.method !== 'POST' || req.url !== '/v1/chat/completions') {
+      res.writeHead(404).end();
+      return;
+    }
+    if (req.headers.authorization !== `Bearer ${key}`) {
+      res.writeHead(401).end();
+      return;
+    }
+    let source = '';
+    for await (const bytes of req) source += bytes;
+    const body = JSON.parse(source);
+    entry.model = body.model;
+    entry.maxTokens = body.max_tokens;
+    const last = body.messages.at(-1);
+    const callsTool = body.tools?.length && last.role !== 'tool';
+    const delta = callsTool
+      ? {
+          tool_calls: [
+            { index: 0, id: 'fixture-call', function: { name: 'fixture_value', arguments: '{}' } },
+          ],
+        }
+      : { content: last.role === 'tool' ? JSON.parse(last.content).value : 'FW_OK' };
+    const event = { choices: [{ index: 0, delta, finish_reason: callsTool ? 'tool_calls' : 'stop' }] };
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as import('node:net').AddressInfo).port;
+  const launch = () =>
+    electron.launch({ args: ['.'], env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root } });
+  let app: Awaited<ReturnType<typeof launch>> | undefined;
+  try {
+    app = await launch();
+    let page = await firstWindowInChinese(app);
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const advanced = () => page.getByText('高级选项', { exact: true }).click();
+    const context = () => page.getByLabel('上下文窗口（token）');
+    const output = () => page.getByLabel('单次最大输出（token）');
+    const request = <T>(method: string, args?: unknown) =>
+      page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
+    const openModels = async () => {
+      await button('设置').click();
+      await button('模型配置').click();
+    };
+    const connectionPassed = () =>
+      expect(page.getByText('已连接 · 流式工具往返通过', { exact: true })).toBeVisible();
+    await openModels();
+    await page.getByRole('button', { name: /DeepSeek/ }).click();
+    await advanced();
+    await expect(context()).toHaveCount(0);
+    await expect(output()).toHaveCount(0);
+    await button('返回供应商列表').click();
+    await page.getByRole('button', { name: /自定义配置/ }).click();
+    await page.getByLabel('名称').fill('自定义额度测试');
+    await page.getByLabel('模型 ID').fill('limits-fixture');
+    await page.getByLabel('API Key').fill(key);
+    await page.getByLabel('API 请求地址').fill(`http://127.0.0.1:${port}/v1`);
+    await advanced();
+    await expect(context()).toHaveAttribute('placeholder', '留空使用 64,000');
+    await expect(output()).toHaveAttribute('placeholder', '留空使用 8,192');
+    await expect(context()).toHaveValue('');
+    await expect(output()).toHaveValue('');
+    await context().fill('0');
+    await button('保存').click();
+    await expect(page.getByRole('alert')).toHaveText('上下文窗口必须是正整数（token）');
+    await button('测试连接').click();
+    await connectionPassed();
+    expect(requests).toHaveLength(3);
+    expect(await request('profiles.list')).toEqual([]);
+    await expect(readFile(profileFile, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // These valid values are too small for the ordinary budget once its input reserve is applied.
+    await context().fill('1000');
+    await output().fill('200');
+    await button('保存').click();
+    await expect(page.getByText('配置已保存', { exact: true })).toBeVisible();
+    await expect(page.getByText('上下文窗口 1,000（手填）')).toBeVisible();
+    await expect(page.getByText('单次最大输出 200（手填）')).toBeVisible();
+    expect(requests).toHaveLength(3);
+    const [saved] = await request<ModelProfile[]>('profiles.list');
+    expect(saved.manualLimits).toEqual({ contextWindow: 1_000, maxOutputTokens: 200 });
+    const beforeProbe = await readFile(profileFile, 'utf8');
+    expect(await request<CheckResult>('profiles.check', { id: saved.id })).toEqual({
+      connection: true,
+      tools: true,
+    });
+    expect(await readFile(profileFile, 'utf8')).toBe(beforeProbe);
+    expect(requests).toEqual(
+      Array(6).fill({
+        method: 'POST',
+        url: '/v1/chat/completions',
+        model: 'limits-fixture',
+        maxTokens: 1_024,
+      }),
+    );
+
+    await app.close();
+    app = undefined;
+    app = await launch();
+    page = await firstWindowInChinese(app);
+    await openModels();
+    await expect(page.getByRole('heading', { name: '自定义额度测试' })).toBeVisible();
+    await advanced();
+    await expect(context()).toHaveValue('1000');
+    await expect(output()).toHaveValue('200');
+    await context().fill('');
+    await button('保存').click();
+    await expect(page.getByText('上下文窗口 64,000（默认）')).toBeVisible();
+    await expect(page.getByText('单次最大输出 200（手填）')).toBeVisible();
+    const [updated] = await request<ModelProfile[]>('profiles.list');
+    expect(updated.id).toBe(saved.id);
+    expect(updated.manualLimits).toEqual({ maxOutputTokens: 200 });
+    expect(requests).toHaveLength(6);
+  } finally {
+    await app?.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });
