@@ -12,6 +12,7 @@ import {
   type ModelRequest,
 } from './model.js';
 import type { RunContext } from './runs.js';
+import type { AttachmentExcerpt } from './session-attachments.js';
 import { reviewOrigin } from './review-origin.js';
 import type { WorkspaceService, Guard } from '../workspace.js';
 import { chapterContext, projectChapter } from './chapter-context.js';
@@ -90,6 +91,8 @@ type DraftChapterOptions = {
   originalAuthorLine?: number;
   onSatisfied?: (revision: string) => void;
   captureInsertion?: (scene: InsertedScene) => void;
+  attachmentExcerpts?: readonly AttachmentExcerpt[];
+  onAttachmentDispatch?: (included: readonly AttachmentExcerpt[]) => void;
 };
 
 export async function draftChapter(
@@ -298,9 +301,13 @@ async function generateChapter(
     });
     const structural = context.blocks.filter(({ group }) => group === 'book' || group === 'outline');
     const evidence = context.blocks.filter(({ group }) => group !== 'book' && group !== 'outline');
+    const references = (options.attachmentExcerpts ?? []).map((value): WritingBlock => ({
+      group: 'reference',
+      value,
+    }));
     const blocks = [...structural, ...context.memory(memory), ...evidence];
     const compile = (supplement: WritingBlock[], correction?: string, unitLength?: number) =>
-      buildWritingRequest(model, scope, scopedIntent, [...supplement, ...blocks], {
+      buildWritingRequest(model, scope, scopedIntent, [...references, ...supplement, ...blocks], {
         budgetPurpose,
         outputTarget: outputTarget(unitLength),
         project: projectChapter,
@@ -408,6 +415,7 @@ async function generateChapter(
                 planModelBudget(model, budgetPurpose, request.request.outputTarget).maxTokens,
               );
             reportDispatch(dispatchedSpanId);
+            options.onAttachmentDispatch?.(attached.attachmentReferences?.excerpts ?? []);
             const dispatchedTrace = diagnosticScope(trace, { spanId: dispatchedSpanId });
             reportAttachedMemory?.(dispatchedTrace, attached.memory);
             if (options.skill) applySkill(dispatchedTrace, 'write-chapter', options.skill, mode);
