@@ -1329,7 +1329,10 @@ export async function checkProvider(
   diagnostic = noDiagnostic,
 ): Promise<CheckResult> {
   const report = diagnosticScope(safeReporter(diagnostic), { lane: 'probe', profileRef: profile.id });
-  const provider = createProvider(profile, key, 'high', 18_000);
+  // A custom probe verifies connectivity and tool support, not the configured token limits.
+  const probeProfile =
+    profile.providerId === 'custom' ? { ...profile, manualLimits: undefined } : profile;
+  const provider = createProvider(probeProfile, key, 'high', 18_000);
   const system = 'You are a connectivity fixture. Follow the request using only fixture values.';
   const request: ModelRequest = {
     system,

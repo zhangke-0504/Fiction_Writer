@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdtempDisposable, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -13,6 +13,7 @@ import {
 import { planModelBudget } from '../electron/agent/context-budget.js';
 import { createProvider } from '../electron/agent/provider.js';
 import { ProfileStore } from '../electron/agent/profiles.js';
+import { feedbackOf } from '../electron/feedback.js';
 
 const profile: ModelProfile = {
   id: 'existing',
@@ -292,4 +293,109 @@ test('Zhipu unknown models, proxies and Messages retain generic limits', async (
     assert.deepEqual(savedCapabilities(profile), genericFallback);
     assert.deepEqual(await discoverCapabilities(profile, key, unexpectedLookup), genericFallback);
   }
+});
+
+test('custom limits save independently, survive reload and feed the existing request budget', async () => {
+  await using dir = await mkdtempDisposable(join(tmpdir(), 'fw-custom-model-limits-'));
+  const path = join(dir.path, 'profiles.json');
+  const input = { ...profile, providerId: 'custom' as const };
+  const legacy = JSON.stringify([{ ...input, cipher, capabilities: discovered }]);
+  await writeFile(path, legacy);
+  const open = async () => {
+    const store = new ProfileStore(
+      dir.path,
+      async () => key,
+      async () => assert.fail('custom limits must never use provider discovery'),
+    );
+    await store.init();
+    return store;
+  };
+  const store = await open();
+  assert.deepEqual(store.list(), [{ ...input, capabilities: genericFallback }]);
+  assert.equal(await readFile(path, 'utf8'), legacy);
+
+  for (const [limits, window, output] of [
+    [undefined, 64_000, 8_192],
+    [{ contextWindow: 96_000 }, 96_000, 8_192],
+    [{ maxOutputTokens: 4_000 }, 64_000, 4_000],
+    [{ contextWindow: 120_000, maxOutputTokens: 20_000 }, 120_000, 20_000],
+  ] as const) {
+    const saved = await store.save({ ...input, manualLimits: limits });
+    assert.equal(saved.id, input.id);
+    assert.deepEqual(saved.manualLimits, limits);
+    assert.deepEqual(
+      saved.capabilities,
+      limits
+        ? {
+            contextWindow: window,
+            maxOutputTokens: output,
+            source: 'manual',
+          }
+        : genericFallback,
+    );
+    const stored = JSON.parse(await readFile(path, 'utf8'))[0];
+    assert.deepEqual(stored.manualLimits, limits);
+    assert.equal(stored.capabilities, undefined);
+  }
+
+  const restarted = await open();
+  const resolved = await restarted.resolve(input.id);
+  assert.deepEqual(resolved.profile, store.list()[0]);
+  const provider = createProvider(resolved.profile, resolved.key);
+  const standard = planModelBudget(provider);
+  assert.equal(standard.capabilities.source, 'manual');
+  assert.equal(standard.maxTokens, 8_192);
+  assert.equal(standard.inputTokens, 110_608);
+  const writing = planModelBudget(provider, 'long-writing');
+  assert.equal(writing.maxTokens, 20_000);
+  assert.equal(writing.inputTokens, 98_800);
+  const cleared = await restarted.save(input);
+  assert.deepEqual(cleared, { ...input, capabilities: genericFallback });
+  assert.deepEqual((await open()).list(), [cleared]);
+  assert.equal(planModelBudget(provider, 'long-writing').maxTokens, 20_000);
+});
+
+test('invalid manual limits leave the saved profile unchanged and presets ignore them', async () => {
+  await using dir = await mkdtempDisposable(join(tmpdir(), 'fw-invalid-model-limits-'));
+  const path = join(dir.path, 'profiles.json');
+  const store = new ProfileStore(
+    dir.path,
+    async () => key,
+    async () => assert.fail('unexpected discovery'),
+  );
+  await store.init();
+  const { id: _, ...input } = profile;
+  const custom = { ...input, providerId: 'custom' as const };
+  const saved = await store.save({ ...custom, cipher, manualLimits: { maxOutputTokens: 2_048 } });
+  const before = await readFile(path, 'utf8');
+  for (const [manualLimits, message] of [
+    [{ contextWindow: 0 }, 'profileContextWindowInvalid'],
+    [{ contextWindow: Number.MAX_SAFE_INTEGER + 1 }, 'profileContextWindowInvalid'],
+    [{ contextWindow: '32000' }, 'profileContextWindowInvalid'],
+    [{ maxOutputTokens: 1.5 }, 'profileMaxOutputInvalid'],
+    [{ maxOutputTokens: -1 }, 'profileMaxOutputInvalid'],
+    [{ contextWindow: 4_096 }, 'profileOutputExceedsContext'],
+    [{ maxOutputTokens: 64_001 }, 'profileOutputExceedsContext'],
+    [{ contextWindow: 8_192, maxOutputTokens: 8_193 }, 'profileOutputExceedsContext'],
+    [[], 'requestInvalid'],
+  ] as const) {
+    await assert.rejects(
+      store.save({ ...custom, id: saved.id, manualLimits }),
+      (error) => feedbackOf(error)?.id === message,
+    );
+  }
+  assert.deepEqual(store.list(), [saved]);
+  assert.equal(await readFile(path, 'utf8'), before);
+
+  const preset = await store.save({
+    ...input,
+    providerId: 'zhipu',
+    baseUrl: zhipuChat.baseUrl,
+    protocol: 'chat',
+    model: zhipuChat.model,
+    cipher,
+    manualLimits: { contextWindow: 32_000, maxOutputTokens: 2_048 },
+  });
+  assert.equal(preset.manualLimits, undefined);
+  assert.deepEqual(preset.capabilities, glmFallback);
 });

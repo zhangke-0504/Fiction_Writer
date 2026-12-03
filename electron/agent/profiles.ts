@@ -15,10 +15,23 @@ import {
   discoverCapabilities,
   fallbackCapabilities,
   isOfficialDeepSeek,
+  parseManualLimits,
   savedCapabilities,
 } from './provider-capabilities.js';
 
-type Settings = Omit<ModelProfile, 'id' | 'capabilities'> & { id?: string; cipher?: string };
+type Settings = Omit<ModelProfile, 'id' | 'capabilities' | 'manualLimits'> & {
+  id?: string;
+  cipher?: string;
+};
+type SaveSettings = Settings & { manualLimits?: unknown };
+
+const manualLimitErrors = {
+  format: ['无效请求', 'requestInvalid'],
+  contextWindow: ['上下文窗口必须是正整数（token）', 'profileContextWindowInvalid'],
+  maxOutputTokens: ['单次最大输出必须是正整数（token）', 'profileMaxOutputInvalid'],
+  order: ['单次最大输出不能超过上下文窗口（含默认额度）', 'profileOutputExceedsContext'],
+} as const;
+
 export function baseAddress(value: string) {
   let url: URL;
   try {
@@ -39,12 +52,18 @@ export function baseAddress(value: string) {
   url.pathname = url.pathname.replace(/\/+$/, '');
   return url.toString().replace(/\/$/, '');
 }
-function view({ cipher: _, ...stored }: StoredProfile): ModelProfile {
+function view({ cipher: _, manualLimits, ...stored }: StoredProfile): ModelProfile {
   const protocol = officialMessagesRoute(stored.baseUrl) ? 'messages' : stored.protocol;
   const providerId =
     stored.providerId ??
     (isOfficialDeepSeek({ baseUrl: stored.baseUrl, protocol }) ? 'deepseek' : 'custom');
-  const profile = { ...stored, providerId, protocol };
+  const limits = providerId === 'custom' ? parseManualLimits(manualLimits) : undefined;
+  const profile = {
+    ...stored,
+    providerId,
+    protocol,
+    ...(limits && typeof limits !== 'string' && { manualLimits: limits }),
+  };
   return { ...profile, capabilities: savedCapabilities(profile) };
 }
 
@@ -147,21 +166,26 @@ export class ProfileStore {
     }
     this.stored = records;
   }
-  save(input: Settings, requestId?: string): Promise<ModelProfile> {
+  save(input: SaveSettings, requestId?: string): Promise<ModelProfile> {
     return this.enqueue(async () => {
       const { prior, profile, cipher } = this.prepare(input);
-      if (cipher && canDiscover(profile)) {
+      if (profile.providerId === 'custom') {
+        const manual = parseManualLimits(input.manualLimits);
+        if (typeof manual === 'string') {
+          const [message, id] = manualLimitErrors[manual];
+          throw new FeedbackError(message, { id });
+        }
+        if (manual) profile.manualLimits = manual;
+      } else if (cipher && canDiscover(profile)) {
         if (!input.cipher && prior) assertCredentialOrigin(prior.baseUrl, profile.baseUrl);
         const key = await this.decrypt(cipher, requestId);
         profile.capabilities = await this.discover(profile, key);
       } else {
         profile.capabilities = fallbackCapabilities(profile);
       }
-      await this.persist([
-        ...this.stored.filter((row) => row.id !== profile.id),
-        { ...profile, cipher },
-      ]);
-      return profile;
+      const record = { ...profile, cipher };
+      await this.persist([...this.stored.filter((row) => row.id !== profile.id), record]);
+      return view(record);
     });
   }
   remove(id: string): Promise<void> {

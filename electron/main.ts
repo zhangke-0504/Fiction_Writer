@@ -437,7 +437,9 @@ async function invoke(method: string, args: unknown, requestId?: string) {
       }
     }
     const profile = { id, name, model, baseUrl, protocol, providerId, cipher };
-    return request(method, method === 'profiles.check' ? { draft: profile } : profile, requestId);
+    if (method === 'profiles.check') return request(method, { draft: profile }, requestId);
+    const manualLimits = 'manualLimits' in input ? input.manualLimits : undefined;
+    return request(method, { ...profile, manualLimits }, requestId);
   }
   if (method === 'runtime.snapshot') {
     const selectedWorker = workerId;
