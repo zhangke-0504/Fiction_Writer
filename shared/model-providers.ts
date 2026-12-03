@@ -1,5 +1,7 @@
 import type { Protocol } from './contracts.js';
 
+export const defaultModelLimits = { contextWindow: 64_000, maxOutputTokens: 8_192 } as const;
+
 export const providerPresets = [
   { id: 'deepseek', baseUrl: 'https://api.deepseek.com/anthropic', protocol: 'messages' },
   { id: 'openai', baseUrl: 'https://api.openai.com/v1', protocol: 'responses' },

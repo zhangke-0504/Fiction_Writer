@@ -1,6 +1,11 @@
 import { useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import type { CheckResult, ModelProfile, ProviderId } from '../shared/contracts';
-import { providerPresets, requiresProviderKey, type PresetProviderId } from '../shared/model-providers';
+import {
+  defaultModelLimits,
+  providerPresets,
+  requiresProviderKey,
+  type PresetProviderId,
+} from '../shared/model-providers';
 import claudeLogo from './assets/providers/claude.svg?no-inline';
 import deepseekLogo from './assets/providers/deepseek.svg?no-inline';
 import geminiLogo from './assets/providers/gemini.png';
@@ -194,7 +199,12 @@ function ModelSettings({
   const preset = providerPresets.find((entry) => entry.id === current);
   const presetName = preset && shell.modelProviderNames[preset.id];
   const providerId = edited?.providerId ?? preset?.id ?? 'custom';
+  const custom = providerId === 'custom';
   const keyRequired = !edited && requiresProviderKey(providerId);
+  const limitFields = [
+    { name: 'contextWindow', label: shell.contextWindow, feedbackId: 'profileContextWindowInvalid' },
+    { name: 'maxOutputTokens', label: shell.maxOutput, feedbackId: 'profileMaxOutputInvalid' },
+  ] as const;
   const capabilities = edited?.capabilities;
   const disabled = checking || saving || deleting;
   const issue = feedback(result?.issueFeedback, result?.issue);
@@ -208,11 +218,22 @@ function ModelSettings({
     setResult(undefined);
     setReveal(false);
   }
-  function formValues(form: HTMLFormElement) {
+  function formValues(form: HTMLFormElement, purpose: 'save' | 'check') {
     const invalid = Array.from(form.elements).find(
-      (field): field is HTMLInputElement => field instanceof HTMLInputElement && !field.validity.valid,
+      (field): field is HTMLInputElement =>
+        field instanceof HTMLInputElement &&
+        !field.validity.valid &&
+        (purpose === 'save' || !limitFields.some(({ name }) => name === field.name)),
     );
     if (invalid) {
+      const limit = limitFields.find(({ name }) => name === invalid.name);
+      if (limit) {
+        const advanced = invalid.closest('details');
+        if (advanced) advanced.open = true;
+        setError(feedback({ id: limit.feedbackId }));
+        invalid.focus();
+        return;
+      }
       const fields: Record<string, string> = {
         name: shell.profileName,
         model: shell.modelId,
@@ -225,7 +246,19 @@ function ModelSettings({
       invalid.focus();
       return;
     }
-    return { ...Object.fromEntries(new FormData(form)), id: edited?.id, providerId };
+    const { contextWindow, maxOutputTokens, ...values } = Object.fromEntries(new FormData(form));
+    return {
+      ...values,
+      id: edited?.id,
+      providerId,
+      ...(purpose === 'save' &&
+        custom && {
+          manualLimits: {
+            contextWindow: contextWindow ? Number(contextWindow) : undefined,
+            maxOutputTokens: maxOutputTokens ? Number(maxOutputTokens) : undefined,
+          },
+        }),
+    };
   }
   function formChanged() {
     editRevision.current += 1;
@@ -236,7 +269,7 @@ function ModelSettings({
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (disabled) return;
-    const values = formValues(e.currentTarget);
+    const values = formValues(e.currentTarget, 'save');
     if (!values) return;
     setSaving(true);
     setError(undefined);
@@ -257,7 +290,7 @@ function ModelSettings({
   }
   async function check(form: HTMLFormElement | null) {
     if (!form || disabled) return;
-    const draft = formValues(form);
+    const draft = formValues(form, 'check');
     if (!draft) return;
     const revision = editRevision.current;
     setChecking(true);
@@ -391,13 +424,13 @@ function ModelSettings({
               </h2>
               {capabilities && (
                 <div className="profile-capabilities" aria-label={shell.modelLimits}>
-                  <span>
-                    {shell.contextWindow} <strong>{shell.number(capabilities.contextWindow)}</strong>
-                  </span>
-                  <span>
-                    {shell.maxOutput} <strong>{shell.number(capabilities.maxOutputTokens)}</strong>
-                  </span>
-                  <small>{shell.limitSources[capabilities.source]}</small>
+                  {limitFields.map(({ name, label }) => (
+                    <span key={name}>
+                      {label} <strong>{shell.number(capabilities[name])}</strong>
+                      {custom && shell.limitValueSource(edited?.manualLimits?.[name] !== undefined)}
+                    </span>
+                  ))}
+                  {!custom && <small>{shell.limitSources[capabilities.source]}</small>}
                 </div>
               )}
               <form
@@ -478,6 +511,26 @@ function ModelSettings({
                       ))}
                     </select>
                   </label>
+                  {custom && (
+                    <div className="form-grid">
+                      {limitFields.map(({ name, label }) => (
+                        <label key={name}>
+                          {shell.tokenLimitLabel(label)}
+                          <input
+                            type="number"
+                            name={name}
+                            min={1}
+                            max={Number.MAX_SAFE_INTEGER}
+                            step={1}
+                            defaultValue={edited?.manualLimits?.[name]}
+                            placeholder={shell.limitDefaultPlaceholder(
+                              shell.number(defaultModelLimits[name]),
+                            )}
+                          />
+                        </label>
+                      ))}
+                    </div>
+                  )}
                 </details>
                 <div className="wide">
                   <ErrorText text={error} />
