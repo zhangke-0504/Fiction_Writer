@@ -1,9 +1,11 @@
 import type {
   CapabilityIssue,
+  ManualModelLimits,
   ModelCapabilities,
   ModelProfile,
   ProviderId,
 } from '../../shared/contracts.js';
+import { defaultModelLimits } from '../../shared/model-providers.js';
 
 const deepseekOrigin = 'https://api.deepseek.com';
 const zhipuChatBase = 'https://open.bigmodel.cn/api/paas/v4';
@@ -85,8 +87,7 @@ function adapterFor(profile: ModelProfile) {
 export const canDiscover = (profile: ModelProfile) => adapterFor(profile) !== undefined;
 
 export const genericCapabilities = {
-  contextWindow: 64_000,
-  maxOutputTokens: 8_192,
+  ...defaultModelLimits,
   source: 'generic-fallback',
 } as const satisfies ModelCapabilities;
 
@@ -110,7 +111,33 @@ function validLimits(contextWindow: unknown, maxOutputTokens: unknown, maxInputT
   );
 }
 
+export function parseManualLimits(
+  value: unknown,
+): ManualModelLimits | undefined | 'format' | 'contextWindow' | 'maxOutputTokens' | 'order' {
+  if (value === undefined) return;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return 'format';
+  const { contextWindow, maxOutputTokens } = value as Record<string, unknown>;
+  if (contextWindow !== undefined && !validTokenLimit(contextWindow)) return 'contextWindow';
+  if (maxOutputTokens !== undefined && !validTokenLimit(maxOutputTokens)) return 'maxOutputTokens';
+  if (contextWindow === undefined && maxOutputTokens === undefined) return;
+  if (
+    (maxOutputTokens ?? defaultModelLimits.maxOutputTokens) >
+    (contextWindow ?? defaultModelLimits.contextWindow)
+  )
+    return 'order';
+  return {
+    ...(contextWindow !== undefined && { contextWindow }),
+    ...(maxOutputTokens !== undefined && { maxOutputTokens }),
+  };
+}
+
 export function savedCapabilities(profile: ModelProfile): ModelCapabilities {
+  if (profile.providerId === 'custom') {
+    const manual = parseManualLimits(profile.manualLimits);
+    return manual && typeof manual !== 'string'
+      ? { ...genericCapabilities, ...manual, source: 'manual' }
+      : fallbackCapabilities(profile);
+  }
   const documented = documentedZhipuCapabilities(profile);
   if (documented) return documented;
   const c = profile.capabilities;
