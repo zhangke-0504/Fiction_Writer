@@ -76,6 +76,12 @@ interface FeedbackParams {
 
 type TextFeedbackId =
   | 'aigcModelMismatch'
+  | 'aigcModelConnectionTimeout'
+  | 'aigcModelConnectionFailed'
+  | 'aigcModelTransferFailed'
+  | 'aigcModelFileFailed'
+  | 'aigcModelLoadFailed'
+  | 'aigcModelSaveFailed'
   | 'providerQuotaExhausted'
   | 'runNarrowGoalInactive'
   | 'draftCommitIncomplete'

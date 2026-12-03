@@ -87,10 +87,16 @@ const fetchWithElectron: typeof fetch = (input, init) =>
 const aigcLocal = new AigcLocalModel(
   join(dirname(stateRoot), 'models', 'aigc_text_detector'),
   aigcAssets,
-  fetchWithElectron,
+  test && process.env.FW_E2E_AIGC_TIMEOUT === '1'
+    ? async () => {
+        throw new Error('net::ERR_CONNECTION_TIMED_OUT');
+      }
+    : fetchWithElectron,
 );
-const aigcSettings = new AigcSettings(stateRoot, (progress, signal) =>
-  aigcLocal.prepare(progress, signal),
+const aigcSettings = new AigcSettings(
+  stateRoot,
+  (update, signal) => aigcLocal.prepare(update, signal),
+  diagnostic,
 );
 const aigcApi = createAigcApiScorer(fetchWithElectron);
 let aigcTokenizer: ReturnType<typeof loadAigcTokenizer> | undefined;

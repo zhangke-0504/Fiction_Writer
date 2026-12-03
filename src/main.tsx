@@ -6,7 +6,7 @@ import type { EditReviewScope } from '../shared/edit-review';
 import { InterfaceLanguageContext, languageRegistry, useLanguage } from './i18n';
 import { useRuntime } from './runtime';
 import { api, reportTheme } from './bridge';
-import { Settings, type SettingsCategory } from './Settings';
+import { defaultSettingsCategory, Settings, type SettingsCategory } from './Settings';
 import {
   CompletionProfileContext,
   readCompletionPreferences,
@@ -211,10 +211,10 @@ function App({
     setBook(undefined);
     setSettings(undefined);
   };
-  const showSettings = () => {
+  const showSettings = (category: SettingsCategory = defaultSettingsCategory) => {
     setCompletionVisit(undefined);
     setOpen(false);
-    setSettings('models');
+    setSettings(category);
   };
   useEffect(() => {
     if (!editorBook) return;
@@ -253,7 +253,7 @@ function App({
           <button
             className={settingsOpen ? 'active' : ''}
             lang={display.language}
-            onClick={showSettings}
+            onClick={() => showSettings()}
           >
             <Icon name="sliders" />
             {actions.settings}
@@ -355,7 +355,7 @@ function App({
             bookId={editorBook}
             chapter={chapter}
             profiles={profiles}
-            settings={showSettings}
+            settings={() => showSettings('models')}
             backendError={error}
             editReview={panelReview}
             onReviewSession={setReviewSession}

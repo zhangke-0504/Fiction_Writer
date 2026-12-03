@@ -460,6 +460,7 @@ test('Harness keeps its scroll regions and composer accessible in a short window
     await expect(panel.locator('.session-row').last()).toBeInViewport();
 
     await button(page, '设置').click();
+    await button(page, '模型配置').click();
     await button(page, '新建配置').click();
     await page.getByRole('button', { name: /自定义配置/ }).click();
     await page.getByText('高级选项', { exact: true }).click();

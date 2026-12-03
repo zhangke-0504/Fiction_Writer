@@ -86,20 +86,32 @@ export function GeneralSettings({
         </div>
         {download && (
           <div className="model-download">
-            <p role="status">{shell.aigcDownloading}</p>
-            <progress
-              aria-label={shell.aigcDownloadProgress}
-              max={download.totalBytes}
-              value={download.totalBytes ? download.receivedBytes : undefined}
-            />
-            <small>{shell.number(Math.round(download.receivedBytes / 100_000) / 10)} MB</small>
+            <p role="status">
+              {download.phase === 'retrying'
+                ? shell.aigcRetrying(download.nextAttempt)
+                : download.phase === 'connecting'
+                  ? shell.aigcConnecting
+                  : download.phase === 'transferring'
+                    ? shell.aigcDownloading
+                    : shell.aigcPreparing}
+            </p>
+            {download.phase === 'transferring' && (
+              <>
+                <progress
+                  aria-label={shell.aigcDownloadProgress}
+                  max={download.totalBytes}
+                  value={download.receivedBytes}
+                />
+                <small>{shell.number(Math.round(download.receivedBytes / 100_000) / 10)} MB</small>
+              </>
+            )}
           </div>
         )}
         <ErrorText
           text={
             error ??
             (downloadError &&
-              shell.aigcDownloadFailed(feedback(downloadError.feedback, downloadError.text)))
+              shell.aigcDownloadFailed(feedback(downloadError.feedback), downloadError.diagnosticId))
           }
         />
       </section>
