@@ -8,7 +8,7 @@ import {
   type FormEvent,
   type ReactNode,
 } from 'react';
-import { api } from './bridge';
+import { api, revealAttachment } from './bridge';
 import { EditReviewPanel } from './EditReviewPanel';
 import { HarnessMarkdown } from './HarnessMarkdown';
 import { useLanguage } from './i18n';
@@ -55,6 +55,11 @@ function runStatusText(run: RunInfo, { harness, code, feedback }: ReturnType<typ
   if (run.effort === 'default') text += ` · ${harness.defaultEffort}`;
   const error = feedback(run.errorFeedback, run.error);
   if (error) text = harness.runError(text, error);
+  const progress = run.progress;
+  if (progress?.step === 'storyConsistency')
+    text += ` · ${harness.consistencyProgress(progress.done, progress.total)}`;
+  if (progress?.step === 'chapterHumanization')
+    text += ` · ${harness.humanizationProgress(progress.done, progress.total)}`;
   if (run.status === 'running') return text;
 
   const { whole, local } = run.progress ?? {};
@@ -82,11 +87,47 @@ function runStatusText(run: RunInfo, { harness, code, feedback }: ReturnType<typ
     .join(' · ');
 }
 
-function ChatMessage({ line, toolText }: { line: ChatLine; toolText?: string }) {
-  const { harness } = useLanguage();
+function ChatMessage({
+  line,
+  toolText,
+  sessionId,
+}: {
+  line: ChatLine;
+  toolText?: string;
+  sessionId?: string;
+}) {
+  const { actions, harness } = useLanguage();
+  const [attachmentError, setAttachmentError] = useState<DisplayFeedback>();
+  const reveal = async (attachmentId: string) => {
+    if (!sessionId) return;
+    setAttachmentError(undefined);
+    try {
+      await revealAttachment({ sessionId, attachmentId });
+    } catch (error) {
+      setAttachmentError(errorDetails(error));
+    }
+  };
   return (
     <article className={`chat-line ${line.role}`}>
       <strong>{harness.roles[line.role]}</strong>
+      {line.role === 'user' && !!line.attachments?.length && (
+        <div className="attachment-list chat-attachments">
+          {line.attachments.map(({ id, name }) => (
+            <button
+              key={id}
+              type="button"
+              className="attachment chat-attachment"
+              aria-label={actions.revealAttachment(name)}
+              title={actions.revealAttachment(name)}
+              onClick={() => void reveal(id)}
+            >
+              <Icon name="attach" size={13} />
+              {name}
+            </button>
+          ))}
+        </div>
+      )}
+      {attachmentError && <ErrorText text={attachmentError} />}
       {line.role === 'assistant' ? (
         <HarnessMarkdown text={line.text} />
       ) : (
@@ -156,7 +197,7 @@ function ToolActivity({ lines }: { lines: ChatLine[] }) {
   );
 }
 
-function ChatTranscript({ messages }: { messages: ChatLine[] }) {
+function ChatTranscript({ messages, sessionId }: { messages: ChatLine[]; sessionId: string }) {
   const entries: ReactNode[] = [];
   let i = 0;
   while (i < messages.length) {
@@ -166,7 +207,7 @@ function ChatTranscript({ messages }: { messages: ChatLine[] }) {
       while (messages[i]?.role === 'tool') i++;
       entries.push(<ToolActivity key={start} lines={messages.slice(start, i)} />);
     } else {
-      entries.push(<ChatMessage key={start} line={line} />);
+      entries.push(<ChatMessage key={start} line={line} sessionId={sessionId} />);
     }
   }
   return entries;
@@ -502,7 +543,13 @@ export function Harness({
             role="region"
             tabIndex={0}
           >
-            {current && <ChatTranscript key={current.session.id} messages={current.messages} />}
+            {current && (
+              <ChatTranscript
+                key={current.session.id}
+                messages={current.messages}
+                sessionId={current.session.id}
+              />
+            )}
             {current?.streaming && <ChatMessage line={{ role: 'assistant', text: current.streaming }} />}
             {!current?.messages.length && (
               <div className="chat-empty">

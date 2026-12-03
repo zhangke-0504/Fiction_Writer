@@ -124,9 +124,15 @@ export interface Session extends Target {
   missing?: boolean;
 }
 export type RunStatus = 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted';
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  path: string;
+}
 export interface ChatLine {
   role: 'user' | 'assistant' | 'tool' | 'status';
   text: string;
+  attachments?: ChatAttachment[];
 }
 export interface ChapterPreview {
   bookId: string;

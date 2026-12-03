@@ -131,7 +131,7 @@
 #### Scenario: Select a provider, effort and referenced file
 
 - **WHEN** 用户在侧栏中用某条模型配置开始一轮，附加一份有效的本地文件，再在运行中切换页面和配置选择
-- **THEN** 本轮只按发起时所选配置和工作目录运行，使用所附文件。后一轮才应用新选择，附件若缺失或超限应在发送前报告
+- **THEN** 本轮只按发起时所选配置、工作目录和附件运行，后一轮才应用新选择。缺失的当次所选文件等既有选择错误仍在发送前报告；有效的本地文本仅超过内联正文大小时，作为引用接受，不因此拒绝发送
 
 #### Scenario: Discuss a book without writing any files
 
@@ -153,6 +153,29 @@
 - **WHEN** 一个已搬迁的小说 Session 正在运行，用户从当前书库删除对应作品，之后在回收站确认清理
 - **THEN** 系统先停止该作品的活跃运行并将作品移入回收站，保留所有关联会话及其历史
 - **AND** 确认清理后，系统按作品 ID 硬删除关联会话，包括仍记录搬迁前工作目录的会话，再删除回收站中的作品目录，不删除搬迁前的目录
+
+### Requirement: Persist local attachment references with author messages
+
+成功接收作者消息时，会话 SHALL 与该条消息保存本次附件的稳定引用和显示文件名，该引用在本机解析为作者所附原文件的路径。聊天 SHALL 在对应的作者文字上方渲染可操作的文件卡片；重新打开应用或会话时仍可查看。未发送的附件仍能移除，启动被拒的输入及附件仍能重试；无附件的旧消息无需迁移。不因相同文件名而混用不同引用。
+
+有效的大本地文本 SHALL 能作为引用发送，不在入口读取和发送整个文件。小文本仍可作为当次参考；持久会话不复制附件正文，也不因打开会话或附件存在而自动派发。后续仅在作者明确引用或接续对应任务时按会话引用重新取得需要的数据。会话持久引用 SHALL 可独立于模型历史投影取用；附件记录或获取数据不授予修改权限，也不成为其它任务的运行前置条件。
+
+点击卡片 SHALL 通过桌面桥接打开原文件所在的 Windows 资源管理器目录并选中文件，不用默认编辑器打开文件本身。路径不可用时 SHALL 保留卡片并明确提示，不擅自定位同名文件。附件内容与原路径不写入诊断日志。
+
+#### Scenario: Retain a large text reference without uploading the file
+
+- **WHEN** 作者附上超过现有内联额度的大 UTF-8 文本并发送，然后重开同一会话
+- **THEN** 消息按原顺序出现，文件名卡片仍在该消息上方；启动不因文件的内联大小被拒绝，模型和会话日志没有该文件全文，工具仍能从引用定向读取所需文本
+
+#### Scenario: Reveal the original file or explain that it is unavailable
+
+- **WHEN** 作者激活历史消息上的附件卡片，两个历史附件可能同名，或其中一个附件已移走
+- **THEN** 存在的附件在资源管理器定位并选中原文件，不启动编辑器；失效的卡片仍在并说明原路径不可用，不打开其它文件
+
+#### Scenario: Leave unrelated conversation independent of a stale attachment
+
+- **WHEN** 同一会话以前附过文件，文件后来不可用，作者发送无关任务且没有重新附加或引用它
+- **THEN** 旧卡片仍可见，当前消息照常运行，不读取旧附件，也不把旧附件自动作为本轮参考
 
 ### Requirement: Remember the selected model configuration for each novel session
 
