@@ -39,9 +39,30 @@ Writer SHALL 按作品 ID、Session ID 和 Run ID 记录可审阅的 AI 正文�
 - **WHEN** 作者重开旧会话，历史回复提及生成了某个主体或伏笔，但没有可核对的首次说明提交记录
 - **THEN** 该 Run 不从当前已有说明补造审阅项，已记录且仍待处理的其他改动可以继续审阅
 
+### Requirement: Keep a document occupied until its pending AI edits settle
+
+已确认提交且仍待审的文档 SHALL 继续为其来源 Session 占用，包括该 Run 已完成、失败、停止或中断时。占用 SHALL 从在途写入连续交接至待审状态；发布延迟不得放行另一 Session 的写入。仍有待审项或相关写入、保留、撤回决定尚在处理时 SHALL 保持占用。成功结清最后一项且相关操作收口后 SHALL 立即释放该文档，与同书其他文档或该 Run 是否结束无关。撤回失败、冲突或部分完成只结算已实际处理的部分。原 Session 的写入 SHALL 无须等待作者决定，仍遵循现有审阅范围及修订核对。
+
+重启 SHALL 从现有审阅记录恢复实际未结清成员的占用，不恢复未完成生成或重放写入、撤回。不根据猜测的提交结果生成占用；旧记录中不同 Session 已在同一文档存在未决改动时，系统 SHALL 拒绝该文档的 Agent 写入直到异会话待审冲突结清，仍允许原有审阅决定，不阻挡其他文档。会话或作品硬删除完成后 SHALL 移除其记录所对应的占用，不把删除审阅记录视为撤回稿件。
+
+#### Scenario: Keep other sessions out while review is pending
+
+- **WHEN** Session 1 提交了可保留或撤回的改动，随后该 Run 停止或结束，或应用重启后恢复该文档的待审记录
+- **THEN** Session 2 仍可打开和读取该文档，但写入即时报告该文档正在等待 Session 1 的审阅，已有文件内容和待审归属不变
+
+#### Scenario: Do not release during publication or a review decision
+
+- **WHEN** Session 1 已落盘但审阅尚未发布，或作者的保留、撤回决定仍未处理完，Session 2 尝试修改该文档
+- **THEN** Session 2 的写入被拒绝，不会在阶段切换的间隙写入或事后自动执行
+
+#### Scenario: Release only after the final unresolved edit
+
+- **WHEN** 作者只保留文档的部分改动，或撤回失败后该文档仍有待审项，随后成功保留或撤回最后一项
+- **THEN** 部分处理时异会话仍不能写，最后一项实际结清且没有相关在途操作后可以按当前修订发起新写入，即使原 Run 仍在处理其他文档
+
 ### Requirement: Navigate a run's pending edits across manuscripts
 
-工作区 SHALL 在作者未明确选择其他待审 Run 时，以当前作品正在运行的 Run 作为编辑区的审阅对象。该 Run 结束后，仍可审阅它已发布的待处理改动。关闭 Harness 侧栏、进入会话历史或在侧栏查看其他 Session SHALL 保留当前作品编辑区的审阅能力。作者明确选择同一作品中的较早待审 Run 时，编辑区 SHALL 保留该选择。
+工作区 SHALL 保留作者明确选择的待审 Run。未明确选择时，编辑区 SHALL 根据当前文档查找实际含有该文档待审改动的 Run，先选适用的活跃 Run，否则选该文档最近的待审 Run；不得因同书其他 Run 正在运行而隐藏当前文档的待审改动。关闭 Harness 侧栏、进入会话历史或在侧栏查看其他 Session SHALL 保留当前作品编辑区的审阅能力。
 
 Harness SHALL 在输入框上方显示其所选 Session 的当前待审 Run 和文档清单。在该 Session 可选择较早的待审 Run，默认显示最近一轮仍有待审改动的 Run。作者在侧栏明确选择轮次或定位改动时，工作区 SHALL 同步选择对应的 Run。编辑区和侧栏审阅同一 Run 时 SHALL 同步决策结果。侧栏查看其他 Session 时 SHALL 只显示并处理该 Session 的待审改动。清单、导航、单块决定及批量决定 SHALL 始终绑定明确的作品、Session 和 Run。
 
@@ -55,7 +76,7 @@ Harness SHALL 在输入框上方显示其所选 Session 的当前待审 Run 和�
 
 切回「源码」或「分屏」时，工作区 SHALL 恢复适用的差异标记与逐块操作，保留仍有效的导航选择并遵循既有阅读位置恢复规则，不因切换模式而重新跳转到旧定位。可并排显示时，分屏 SHALL 在源码侧显示审阅差异、在预览侧渲染 Markdown；空间不足时 SHALL 沿用临时源码布局。切换模式本身 MUST NOT 保存或丢弃草稿、写入正文、保留或撤回待审改动，也不得清除待审清单。
 
-当前审阅 Run 结清且当前会话还有其他待审 Run 时，Harness SHALL 保留可用的待审清单和对应作用域。仍待决的冲突 SHALL 保持可见。侧栏所选会话的待审项全部结清后 SHALL 隐藏待审面板及完成反馈。编辑区所选 Run 的待审项结清后 SHALL 隐藏该轮的审阅标记及操作。正在运行的 Run 结清当前批次后 SHALL 继续接收该轮后续提交，出现新的待审项时 SHALL 恢复适用的审阅清单、标记和操作。
+当前审阅 Run 结清且当前会话还有其他待审 Run 时，Harness SHALL 保留可用的待审清单和对应作用域。仍待决的冲突 SHALL 保持可见。侧栏所选会话的待审项全部结清后 SHALL 隐藏待审面板及完成反馈。编辑区所选 Run 的待审项结清后 SHALL 隐藏该轮的审阅标记及操作；若当前文档仍有其他 Run 的待审项，按当前文档的选择规则显示该 Run 的适用审阅。正在运行的 Run 结清当前批次后 SHALL 继续接收该轮后续提交，出现新的待审项时 SHALL 恢复适用的审阅清单、标记和操作。
 
 #### Scenario: Review the active novel while viewing another conversation
 
@@ -109,6 +130,11 @@ Harness SHALL 在输入框上方显示其所选 Session 的当前待审 Run 和�
 
 - **WHEN** 作者在 Run 仍运行时结清已发布的所有待审项，同一 Run 随后又提交并发布一次正文改动
 - **THEN** 暂无待审项时隐藏该轮的待审面板和编辑区审阅控件。下一次发布后，该轮重新显示新的待审项并提供保留和撤回
+
+#### Scenario: Find a document’s own review across concurrent runs
+
+- **WHEN** 同书两个 Session 分别发布章节甲和乙的待审改动，作者在两个章节之间切换，而侧栏保持在其中一个 Session
+- **THEN** 未显式选定其他审阅 Run 时，编辑区各自显示当前章的实际待审改动，侧栏仍只显示其所选 Session 的待审记录；一个 Run 结束或审阅完成不误清另一个 Run 的待审项
 
 ### Requirement: Keep or undo only the selected pending AI changes
 

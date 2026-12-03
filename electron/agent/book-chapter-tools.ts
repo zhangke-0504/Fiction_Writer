@@ -15,6 +15,7 @@ import { draftChapter, DraftCommitFailure } from './draft.js';
 import { object, str, ToolFailure, type LocalTool } from './local-tool.js';
 import type { ModelProvider } from './model.js';
 import { reviewOrigin } from './review-origin.js';
+import { writerDocument } from './writer-document.js';
 import type { RunContext } from './runs.js';
 import type { SkillCatalog } from './skills.js';
 import { WritingContextFailure, writingIssueDetails, type ChapterAction } from './writing-request.js';
@@ -63,6 +64,7 @@ export function bookChapterTools(
       undefined,
       {
         origin: reviewOrigin(ctx, bookId),
+        writerSessionId: ctx.session.id,
         async onCommitted(_doc, next) {
           committedRevision = next;
         },
@@ -72,7 +74,7 @@ export function bookChapterTools(
       throw new ToolFailure(report.reason ?? 'io_failure', report.error, report, report.errorFeedback);
     return { type, id, revision: committedRevision, status: 'committed' };
   };
-  return [
+  const tools: LocalTool[] = [
     {
       name: 'book_patch_asset',
       description:
@@ -185,4 +187,13 @@ export function bookChapterTools(
       },
     },
   ];
+  return tools.map((tool) =>
+    writerDocument(workspace, bookId, tool, ({ kind, id, chapterId }) =>
+      tool.name !== 'book_patch_asset'
+        ? { type: 'chapter', id: chapterId }
+        : kind === 'subject' || kind === 'clue'
+          ? { type: kind, id }
+          : undefined,
+    ),
+  );
 }

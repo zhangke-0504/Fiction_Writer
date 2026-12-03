@@ -3,6 +3,7 @@ import { diagnosticScope, noDiagnostic, type ReportDiagnostic } from '../../shar
 import { classified, DiagnosticFailure, elapsed, safeReporter } from '../diagnostics/trace.js';
 import type { FeedbackMessage } from '../../shared/feedback.js';
 import { feedbackOf } from '../feedback.js';
+import { DocumentBusyError } from '../document-occupancy.js';
 import { runAgentLoop, type AgentTool, type StreamFn } from '@earendil-works/pi-agent-core';
 import {
   createAssistantMessageEventStream,
@@ -370,6 +371,7 @@ async function runLoop<Context extends ReadToolContext>(
         const payload = JSON.stringify({
           ...result,
           ...(e instanceof ToolFailure && { value: e.value }),
+          ...(e instanceof DocumentBusyError && { value: { documentBusy: e.busy } }),
         });
         return {
           content: [

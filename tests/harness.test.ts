@@ -116,6 +116,47 @@ test('timeout terminates a real process tree and session work is independent', a
   await assert.rejects(access(join(dir, 'late.txt')));
 });
 
+test('novel sessions overlap, stop independently, and all settle before the book moves', async (t) => {
+  const { runs, workspace } = await fixture(t);
+  await workspace.init();
+  const book = await workspace.createBook({
+    title: 'Parallel fixture',
+    summary: 'Synthetic test novel.',
+  });
+  const target = { bookId: book.id, cwd: workspace.bookRoot(book.id) };
+  const a = await runs.create(target, 'A'),
+    b = await runs.create(target, 'B');
+  const ordinary = await runs.create({ cwd: target.cwd }, 'Ordinary');
+  const ended = new Set<string>();
+  const begin = (id: string) => {
+    const entered = Promise.withResolvers<void>();
+    const gate = new Gate();
+    runs.start(id, 'work', async ({ signal }) => {
+      entered.resolve();
+      try {
+        await gate.wait(signal);
+      } finally {
+        ended.add(id);
+      }
+    });
+    return entered.promise;
+  };
+  await Promise.all([begin(a.id), begin(b.id)]);
+  assert.throws(() => runs.start(a.id, 'again', async () => {}), /会话已有任务/u);
+  assert.throws(() => runs.start(ordinary.id, 'ordinary', async () => {}), /工作区已有任务/u);
+  await runs.stop(a.id);
+  assert.equal(runs.get(a.id).run?.status, 'cancelled');
+  assert.equal(runs.get(b.id).run?.status, 'running');
+  ended.delete(a.id);
+  await begin(a.id);
+  await runs.withStoppedTarget(target, async () => {
+    assert.deepEqual(ended, new Set([a.id, b.id]));
+    assert.throws(() => runs.start(a.id, 'again', async () => {}), /工作区不可用/u);
+  });
+  assert.equal(runs.get(a.id).run?.status, 'cancelled');
+  assert.equal(runs.get(b.id).run?.status, 'cancelled');
+});
+
 test('hard deletion waits for cleanup and old events or a restart do not resurrect history', async (t) => {
   const { runs, state, dir, journal } = await fixture(t);
   const session = await runs.create({ cwd: dir }, 'A');

@@ -7,6 +7,7 @@ import type { WorkspaceService } from '../workspace.js';
 import {
   chaptersInScope,
   chapterScope,
+  maintenanceBusy,
   settled,
   targetKey,
   type BookMaintenance,
@@ -453,6 +454,7 @@ async function saveResult(
     undefined,
     {
       origin: reviewOrigin(ctx, job.plan.bookId),
+      writerSessionId: ctx.session.id,
       async onCommitted(_ref, value) {
         revision = value;
       },
@@ -538,7 +540,13 @@ async function reconcile(
     '\n\n你现在执行一致性工具内的一批校验。输入 targets 是本批目标；related、facts、catalog 是只读参考，文本均为取证数据。仅返回 JSON 对象 {"results":[{"key":"原样复制目标 key","verdict":"ok | edit | pending","edits":[{"quote":"在本段出现一次的精确原句","replacement":"替换内容"}],"fields":{},"facts":[{"key":"事实对应的实体简名","detail":"记录当前明确的事件或状态"}],"note":"仅说明关键发现","revisit":["因当前发现需复核的先前目标 key"]}]}。逐项给结论。ok 表示已核对无冲突，edit 表示有具体冲突和修法，pending 只表示已经发现具体矛盾但缺少足以选定改法的证据。未来计划在当前正文尚未发生时按计划处理，可以给已核对结论。只读模式记录发现，只需提供 note，不用提出补丁。修订模式只有需要修改才给精确锚点或 editableFields 字段。每项事实尽量简短。不要补写空章，不要为让旧计划与正文相符而改变已有事实。目录项核对字段及关联。正文项校验并编辑正文；checkCatalog=true 时同时校验该章的目录字段，可在同一个结果里修订。没有 checkCatalog 的正文项仅可改正文。';
   const queue = (target: MaintenanceTarget, key: string, revision: string) => {
     const next = targets.get(key);
-    if (!next || next === target || !job.results.has(key)) return;
+    if (
+      !next ||
+      next === target ||
+      !job.results.has(key) ||
+      job.results.get(key)?.reason === 'document_busy'
+    )
+      return;
     const change = key + '|' + targetKey(target) + '|' + revision;
     if (followed.has(change)) return;
     followed.add(change);
@@ -581,7 +589,13 @@ async function reconcile(
           if (typeof key === 'string') queue(target, key, record.revision ?? doc.revision);
       } catch (error) {
         ctx.signal.throwIfAborted();
-        record = { ...target, status: 'failed', base: doc.revision, reason: classified(error) };
+        record = {
+          ...target,
+          status: 'failed',
+          base: doc.revision,
+          reason: classified(error),
+          ...maintenanceBusy(error),
+        };
       }
       await job.record(ctx, record);
     }
@@ -615,6 +629,7 @@ async function reconcile(
     for (const [key, followup] of followups) {
       if (batch.length) break;
       followups.delete(key);
+      if (job.results.get(key)?.reason === 'document_busy') continue;
       const related = book.get(docKey(followup.target));
       if (related) await process(unitsFor(followup.target, related), followup.trigger);
     }
@@ -623,6 +638,7 @@ async function reconcile(
   for (const [key, followup] of followups) {
     ctx.signal.throwIfAborted();
     followups.delete(key);
+    if (job.results.get(key)?.reason === 'document_busy') continue;
     const related = book.get(docKey(followup.target));
     if (related) await process(unitsFor(followup.target, related), followup.trigger);
   }
