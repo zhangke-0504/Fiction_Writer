@@ -76,6 +76,7 @@ type DraftRecovery = { spanId: string; maxTokens: number } & (
 
 type DraftChapterOptions = {
   skill?: string;
+  proseReference?: string;
   agentDirected?: boolean;
   expectedRevision?: string;
   guard?: Guard[];
@@ -135,6 +136,7 @@ async function generateChapter(
     action: mode,
     whole: options.whole,
     chapterSkill: options.skill,
+    proseReference: options.proseReference,
   };
   let attempted = false,
     previewed = false,
@@ -418,7 +420,8 @@ async function generateChapter(
             options.onAttachmentDispatch?.(attached.attachmentReferences?.excerpts ?? []);
             const dispatchedTrace = diagnosticScope(trace, { spanId: dispatchedSpanId });
             reportAttachedMemory?.(dispatchedTrace, attached.memory);
-            if (options.skill) applySkill(dispatchedTrace, 'write-chapter', options.skill, mode);
+            if (request.chapterSkill)
+              applySkill(dispatchedTrace, 'write-chapter', request.chapterSkill, mode);
           },
           directProse: options.directProse ?? isDraftMode(mode),
           signal: ctx.signal,

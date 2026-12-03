@@ -34,7 +34,13 @@ export type WritingBlock = {
   sources?: readonly WritingTarget[];
 };
 export type WritingScope =
-  | { kind: 'chapter'; action: ChapterAction; whole?: boolean; chapterSkill?: string }
+  | {
+      kind: 'chapter';
+      action: ChapterAction;
+      whole?: boolean;
+      chapterSkill?: string;
+      proseReference?: string;
+    }
   | { kind: AssetKind; action: AssetAction };
 
 const sharedRules =
@@ -179,19 +185,22 @@ export function buildWritingRequest(
       : scope.kind === 'subject'
         ? 'write-subject'
         : 'write-clue';
-  const system = [
-    sharedRules,
-    templates[scope.kind],
-    scope.kind === 'chapter' ? scope.chapterSkill : undefined,
-    scope.kind === 'chapter' ? chapterActions[scope.action] : assetActions[scope.action],
-    scope.kind === 'chapter' && scope.whole ? wholeLength : undefined,
-    options.correction,
-    scope.kind === 'chapter'
-      ? 'earlierStory 是已保存的前文，plans 是尚未发生的安排，后接条件不是已发生事实。'
-      : '按 targetId 为各目标分别使用对应资料；仅 book 是共用的。未提供可用说明时不把猜测写成已有事实。只用 submit_story_descriptions 返回候选，不输出分析、整章正文或其他调用。',
-  ]
-    .filter(Boolean)
-    .join('\n\n');
+  const systemFor = (chapterSkill?: string) =>
+    [
+      sharedRules,
+      templates[scope.kind],
+      chapterSkill,
+      scope.kind === 'chapter' ? chapterActions[scope.action] : assetActions[scope.action],
+      scope.kind === 'chapter' && scope.whole ? wholeLength : undefined,
+      options.correction,
+      scope.kind === 'chapter'
+        ? 'earlierStory 是已保存的前文，plans 是尚未发生的安排，后接条件不是已发生事实。'
+        : '按 targetId 为各目标分别使用对应资料；仅 book 是共用的。未提供可用说明时不把猜测写成已有事实。只用 submit_story_descriptions 返回候选，不输出分析、整章正文或其他调用。',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+  let chapterSkill = scope.kind === 'chapter' ? scope.chapterSkill : undefined;
+  let system = systemFor(chapterSkill);
   const tools: ToolSpec[] = scope.kind === 'chapter' ? [] : [assetResultTool];
   const direction = writingDirection(intent);
   const project = options.project ?? groupedWritingData;
@@ -233,6 +242,15 @@ export function buildWritingRequest(
       omitted.push(block);
     }
   }
+  // Prose craft is optional; do not trade evidence or output allowance for the reference.
+  if (scope.kind === 'chapter' && scope.proseReference) {
+    const completeSkill = [chapterSkill, scope.proseReference].filter(Boolean).join('\n\n');
+    const fullSystem = systemFor(completeSkill);
+    if (inputEstimate(fullSystem, history, tools) <= limit) {
+      system = fullSystem;
+      chapterSkill = completeSkill;
+    }
+  }
   const request: RequestParts = {
     system,
     history,
@@ -240,6 +258,13 @@ export function buildWritingRequest(
     budgetPurpose: options.budgetPurpose,
     outputTarget,
   };
-  return { request, included, omitted, template, fingerprint: digest(system).slice(0, 16) };
+  return {
+    request,
+    included,
+    omitted,
+    template,
+    chapterSkill,
+    fingerprint: digest(system).slice(0, 16),
+  };
 }
 export type WritingRequest = ReturnType<typeof buildWritingRequest>;
