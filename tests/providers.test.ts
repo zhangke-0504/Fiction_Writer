@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { randomUUID } from 'node:crypto';
+import { getGlobalDispatcher } from 'undici';
 import { appendFile, mkdtemp, readFile, rm, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -77,6 +78,95 @@ const ctx = (): ModelRequest => ({
   signal: AbortSignal.timeout(3000),
   onText: () => {},
 });
+
+test('ordinary model requests dispatch a 20-minute budget without changing shorter deadlines', async (t) => {
+  const { profile } = await fixture(t, 'responses', (_body, res, req) => {
+    if (req.url?.endsWith('/messages')) return messagesText(res, 'OK');
+    if (req.url?.endsWith('/chat/completions'))
+      return sse(res, chat({ content: 'OK' }), chat({}, 'stop'));
+    sse(
+      res,
+      { type: 'response.output_text.delta', delta: 'OK' },
+      { type: 'response.completed', response: { output: [] } },
+    );
+  });
+  const active = getGlobalDispatcher();
+  const dispatch = t.mock.method(active, 'dispatch');
+  const trace = collectDiagnostics();
+  const request = { ...ctx(), diagnostic: trace.report };
+  for (const protocol of ['chat', 'responses', 'messages'] as const) {
+    const reply = await createProvider({ ...profile, protocol }, key).turn({
+      ...request,
+      mainAgentTurn: protocol === 'responses',
+    });
+    assert.equal(reply.text, 'OK');
+  }
+  const provider = createProvider(profile, key);
+  await provider.turn({ ...request, controlRecovery: true });
+  await provider.turn({ ...request, chapterDraftStream: true });
+  await createProvider(profile, key, 'low', 5_000).turn({
+    ...request,
+    budgetPurpose: 'inline-completion',
+  });
+
+  assert.deepEqual(trace.rejected, []);
+  const budgets = trace.rows.filter(({ event }) => event === 'model.budget_dispatched');
+  assert.deepEqual(
+    budgets.map(({ fields }) => fields.totalTimeoutMs),
+    [1_200_000, 1_200_000, 1_200_000, 240_000, 300_000, 5_000],
+  );
+  assert.equal(getGlobalDispatcher(), active);
+  assert.equal(dispatch.mock.callCount(), budgets.length);
+  const options = dispatch.mock.calls.map(({ arguments: [opts] }) => opts);
+  for (const { headersTimeout, bodyTimeout } of options.slice(0, 3)) {
+    assert.equal(headersTimeout, 1_200_000);
+    assert.equal(bodyTimeout, 1_200_000);
+  }
+  for (const { headersTimeout, bodyTimeout } of options.slice(3)) {
+    assert.ok((headersTimeout ?? 0) <= 300_000);
+    assert.ok((bodyTimeout ?? 0) <= 300_000);
+  }
+});
+
+for (const stop of ['total', 'cancelled'] as const) {
+  test(`ordinary main-agent requests distinguish ${stop} before upstream headers`, async (t) => {
+    const total = new AbortController();
+    const author = new AbortController();
+    const realTimeout = AbortSignal.timeout;
+    t.mock.method(AbortSignal, 'timeout', (ms: number) =>
+      ms === 1_200_000 ? total.signal : realTimeout(ms),
+    );
+    const { profile, requests } = await fixture(t, 'responses', () => {
+      // A deterministic stop while waiting on headers, without a real twenty-minute wait.
+      (stop === 'total' ? total : author).abort();
+    });
+    const trace = collectDiagnostics();
+    const reply = createProvider(profile, key).turn({
+      ...ctx(),
+      mainAgentTurn: true,
+      signal: AbortSignal.any([author.signal, AbortSignal.timeout(3_000)]),
+      diagnostic: trace.report,
+      dispatchBudget: new ModelDispatchBudget(),
+    });
+    if (stop === 'total') {
+      await assert.rejects(
+        reply,
+        (error) =>
+          error instanceof ProviderWholeBookDeadline && !error.reachedHeaders && !error.successfulSse,
+      );
+    } else {
+      await assert.rejects(reply, { name: 'AbortError' });
+    }
+    assert.equal(requests.length, 1);
+    assert.deepEqual(trace.rejected, []);
+    const finished = trace.rows.at(-1)!;
+    assert.equal(finished.event, 'model.finished');
+    assert.equal(finished.fields.reason, stop === 'total' ? 'timeout' : 'cancelled');
+    assert.equal(finished.fields.timeoutPhase, stop === 'total' ? 'total' : undefined);
+    assert.equal(finished.fields.failureStage, 'before_headers');
+    assert.equal(finished.fields.httpStatus, undefined);
+  });
+}
 
 for (const variant of [
   'headers',
@@ -698,6 +788,7 @@ test('auth diagnostics never include provider response body and ordinary chat ca
     trace.rows.map((e) => e.event),
     ['model.started', 'model.budget_dispatched', 'model.http', 'model.finished', 'probe.finished'],
   );
+  assert.equal(trace.rows[1].fields.totalTimeoutMs, 18_000);
   assert.equal(trace.rows[3].fields.httpStatus, 401);
   assert.equal(trace.rows[3].fields.reason, 'auth');
   assert.equal(trace.rows[3].fields.lane, 'probe');

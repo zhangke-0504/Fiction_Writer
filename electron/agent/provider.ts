@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
+import { getGlobalDispatcher } from 'undici';
 import { diagnosticScope, noDiagnostic, type ReportDiagnostic } from '../../shared/diagnostics.js';
 import { classified, DiagnosticFailure, elapsed, safeReporter } from '../diagnostics/trace.js';
 import type { CheckResult, Effort, ModelProfile } from '../../shared/contracts.js';
@@ -108,11 +109,14 @@ function connectionFailureFrom(error: unknown): ConnectionFailure {
 const redirectStatuses = new Set([301, 302, 303, 307, 308]);
 const connectionBackoffs = [250, 500, 1_000, 2_000, 4_000];
 
+const undiciDefaultResponseTimeoutMs = 300_000;
+
 async function fetchModel(
   url: string,
   headers: Record<string, string>,
   body: string,
   signal: AbortSignal,
+  totalMs: number,
   assertTime: () => void,
   dispatched: () => void,
 ): Promise<Response> {
@@ -120,7 +124,22 @@ async function fetchModel(
   const requestSignal = AbortSignal.any([signal, cleanup.signal]);
   let pending: Promise<Response>;
   try {
-    pending = fetch(url, { method: 'POST', headers, redirect: 'manual', body, signal: requestSignal });
+    // Keep the active connection pool and proxy; only extend this fetch's response timers.
+    const dispatcher =
+      totalMs > undiciDefaultResponseTimeoutMs
+        ? getGlobalDispatcher().compose(
+            (dispatch) => (options, handler) =>
+              dispatch({ ...options, headersTimeout: totalMs, bodyTimeout: totalMs }, handler),
+          )
+        : undefined;
+    pending = fetch(url, {
+      method: 'POST',
+      headers,
+      redirect: 'manual',
+      body,
+      signal: requestSignal,
+      ...(dispatcher && { dispatcher }),
+    });
   } catch {
     assertTime();
     throw new ProviderConnectionError('unknown');
@@ -185,7 +204,7 @@ export class ProviderOutputLimit extends ProviderTerminalError {
 }
 export class MessagesOutputLimit extends ProviderOutputLimit {}
 
-const defaultRequestTimeoutMs = 120_000;
+const defaultRequestTimeoutMs = 1_200_000;
 export interface StreamDeadlines {
   headersMs: number;
   firstPayloadMs: number;
@@ -921,7 +940,7 @@ export function createProvider(
   profile: ModelProfile,
   key: string | undefined,
   effort: Effort = 'high',
-  timeoutMs = defaultRequestTimeoutMs,
+  timeoutMs?: number,
   streamDeadlines?: StreamDeadlines,
 ): ModelProvider {
   const configuration = settings(profile, effort);
@@ -934,7 +953,7 @@ export function createProvider(
   const compactConfiguration = lowEffort.used === 'low' ? lowEffort : configuration;
   const explicitDeadlines =
     streamDeadlines ??
-    (timeoutMs !== defaultRequestTimeoutMs
+    (timeoutMs !== undefined
       ? { headersMs: timeoutMs, firstPayloadMs: timeoutMs, idleMs: timeoutMs, totalMs: timeoutMs }
       : undefined);
   const messages = profile.protocol === 'messages';
@@ -1048,11 +1067,10 @@ export function createProvider(
         request.signal.throwIfAborted();
         if (maxTokens < 1 || estimatedInput > inputTokens) throw contextOverflow();
         const turnTimeout =
-          timeoutMs !== defaultRequestTimeoutMs
-            ? timeoutMs
-            : deepSeekMessages && purpose === 'long-writing' && maxTokens > 8_192
-              ? 180_000
-              : timeoutMs;
+          timeoutMs ??
+          (deepSeekMessages && purpose === 'long-writing' && maxTokens > 8_192
+            ? 180_000
+            : defaultRequestTimeoutMs);
         const defaults = request.chapterDraftStream
           ? defaultChapterDraftDeadlines
           : request.controlRecovery
@@ -1144,7 +1162,7 @@ export function createProvider(
           signal = deadlines && progress ? AbortSignal.any([chainSignal, progress.signal]) : chainSignal;
           try {
             assertTime();
-            response = await fetchModel(url, hdr, body, signal, assertTime, () => {
+            response = await fetchModel(url, hdr, body, signal, totalMs, assertTime, () => {
               failureStage = 'before_headers';
               budget?.recordDispatch();
               report('model.budget_dispatched', {
