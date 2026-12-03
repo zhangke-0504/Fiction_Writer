@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { copyFile, mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +9,8 @@ import { bookApplyChangesTool } from '../electron/agent/book-write-tools.js';
 import { readBookContext } from '../electron/agent/book-read-tools.js';
 import { bookChapterTools } from '../electron/agent/book-chapter-tools.js';
 import { BookWork } from '../electron/agent/book-work.js';
+import type { ModelProvider } from '../electron/agent/model.js';
+import { buildWritingRequest, type WritingBlock } from '../electron/agent/writing-request.js';
 import { ProviderOutputLimit, ProviderWholeBookDeadline } from '../electron/agent/provider.js';
 import { SkillCatalog } from '../electron/agent/skills.js';
 import { runAgent } from '../electron/agent/loop.js';
@@ -301,7 +304,155 @@ test('fill never replaces a nonempty description and stale updates leave the aut
   assert.equal((await workspace.readDocument(id, ref)).body, 'Author changed the note.');
 });
 
-const skills = new SkillCatalog(fileURLToPath(new URL('../skills', import.meta.url)));
+const skillsPath = fileURLToPath(new URL('../skills', import.meta.url));
+const skills = new SkillCatalog(skillsPath);
+const guideFiles = [
+  'chapter-guide.md',
+  'dialogue-writing.md',
+  'content-expansion.md',
+  'hook-techniques.md',
+  'character-building.md',
+];
+const fingerprint = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16);
+
+for (const mode of ['draft', 'append', 'insert', 'replace'] as const) {
+  test(`the ${mode} chapter request includes all five complete prose guides`, async (t) => {
+    const { id, session, runs, workspace } = await fixture(t);
+    const ref = { type: 'chapter', id: 'one' } as const;
+    const left = '阿连低头，把灯笼搁到台阶上。';
+    const right = '天已经亮了。';
+    const original = `${left}\n\n${right}`;
+    const next = '铜扣从他的手指间滑落，碰在石面上。';
+    const author = mode === 'replace' ? '明确重写第一章。' : '只处理第一章。';
+    await workspace.writeChanges(id, [
+      {
+        ...ref,
+        expect: null,
+        fields: { title: '灯笼', order: 1 },
+        body: mode === 'draft' ? '' : original,
+      },
+    ]);
+    const { revision } = await workspace.readDocument(id, ref);
+    const short = await skills.load('write-chapter');
+    const preface = (await readFile(join(skillsPath, 'write-chapter', 'PROSE.md'), 'utf8')).trim();
+    const fullGuides = await Promise.all(
+      guideFiles.map(async (name) =>
+        (await readFile(join(skillsPath, 'write-chapter', 'references', name), 'utf8')).trim(),
+      ),
+    );
+    const complete = [short, [preface, ...fullGuides].join('\n\n---\n\n')].join('\n\n');
+    assert.ok(fullGuides.every((text) => text.length > 1000));
+    assert.ok(!short.includes(preface));
+    let turns = 0;
+    const model: ModelProvider = new ScriptedProvider([
+      ({ system, history, tools }) => {
+        turns++;
+        assert.ok(system.includes(complete));
+        assert.ok(JSON.stringify(history).includes(author));
+        assert.deepEqual(tools, []);
+        return { role: 'assistant', text: next, calls: [] };
+      },
+    ]);
+    model.capabilities = { contextWindow: 128_000, maxOutputTokens: 8192, source: 'manual' };
+    const { report, rows } = collectDiagnostics();
+    const tool = bookChapterTools(workspace, id, model, skills, author).find(
+      ({ name }) => name === 'book_generate_chapter',
+    )!;
+    runs.start(session.id, author, async (ctx) => {
+      const saved = await tool.execute(
+        {
+          chapterId: ref.id,
+          mode,
+          ...(mode === 'replace' && { revision }),
+          ...(mode === 'insert' && { insertion: { revision, quote: left, place: 'after' } }),
+        },
+        { ...ctx, diagnostic: report },
+      );
+      assert.equal(saved.revision, (await workspace.readDocument(id, ref)).revision);
+    });
+    await runs.wait(session.id);
+    assert.equal(runs.get(session.id)?.run?.status, 'completed', runs.get(session.id)?.run?.error);
+    assert.equal(turns, 1);
+    assert.equal(
+      (await workspace.readDocument(id, ref)).body,
+      mode === 'append'
+        ? `${original}\n\n${next}`
+        : mode === 'insert'
+          ? `${left}\n\n${next}\n\n${right}`
+          : next,
+    );
+    const dispatch = rows.find(({ event }) => event === 'skill.applied');
+    assert.equal(dispatch?.fields.reason, mode);
+    assert.equal(dispatch?.fields.fingerprint, fingerprint(complete));
+    assert.ok(dispatch?.fields.spanId);
+  });
+}
+
+test('a reference that does not fit does not displace evidence or output in the chapter request', async () => {
+  const provider: ModelProvider = new ScriptedProvider([]);
+  provider.inputTokenBudget = 4096;
+  const short = await skills.load('write-chapter');
+  const proseReference = await skills.loadChapterProseReference();
+  assert.ok(proseReference);
+  const scope = { kind: 'chapter', action: 'draft', chapterSkill: short } as const;
+  const intent = { author: '起草新章。' };
+  const blocks: WritingBlock[] = [
+    { group: 'book', required: true, value: { style: '跟随老人看得见的事。' } },
+    { group: 'previous', value: '把灯留在台阶上。' },
+  ];
+  const options = { budgetPurpose: 'chapter-writing', outputTarget: 3000 } as const;
+  const baseline = buildWritingRequest(provider, scope, intent, blocks, options);
+  const withReference = buildWritingRequest(
+    provider,
+    { ...scope, proseReference },
+    intent,
+    blocks,
+    options,
+  );
+  assert.deepEqual(baseline.included, blocks);
+  assert.equal(baseline.request.outputTarget, options.outputTarget);
+  assert.deepEqual(withReference, baseline);
+  assert.equal(withReference.chapterSkill, short);
+});
+
+test('the chapter tool writes with the short skill if optional prose assets are missing', async (t) => {
+  const { id, session, runs, root, workspace } = await fixture(t);
+  const shortRoot = join(root, 'skills');
+  await mkdir(join(shortRoot, 'write-chapter'), { recursive: true });
+  await copyFile(
+    join(skillsPath, 'write-chapter', 'SKILL.md'),
+    join(shortRoot, 'write-chapter', 'SKILL.md'),
+  );
+  const shortCatalog = new SkillCatalog(shortRoot);
+  const short = await shortCatalog.load('write-chapter');
+  const ref = { type: 'chapter', id: 'one' } as const;
+  await workspace.writeChanges(id, [
+    { ...ref, expect: null, fields: { title: '灯笼', order: 1 }, body: '' },
+  ]);
+  const text = '灯笼其实早熄了。';
+  const model = new ScriptedProvider([
+    ({ system }) => {
+      assert.ok(system.includes(short));
+      assert.ok(!system.includes('## 中文小说正文写作参考'));
+      return { role: 'assistant', text, calls: [] };
+    },
+  ]);
+  const { report, rows } = collectDiagnostics();
+  const tool = bookChapterTools(workspace, id, model, shortCatalog, '起草第一章。').find(
+    ({ name }) => name === 'book_generate_chapter',
+  )!;
+  runs.start(session.id, '起草第一章。', async (ctx) => {
+    await tool.execute({ chapterId: ref.id, mode: 'draft' }, { ...ctx, diagnostic: report });
+  });
+  await runs.wait(session.id);
+  assert.equal(runs.get(session.id)?.run?.status, 'completed', runs.get(session.id)?.run?.error);
+  assert.equal((await workspace.readDocument(id, ref)).body, text);
+  assert.equal(rows.find(({ event }) => event === 'skill.failed')?.fields.skill, 'write-chapter');
+  assert.equal(
+    rows.find(({ event }) => event === 'skill.applied')?.fields.fingerprint,
+    fingerprint(short),
+  );
+});
 
 for (const reason of ['length', 'timeout'] as const) {
   test(`a complete usual write can execute after ${reason} without a recovery-specific argument cap`, async (t) => {
@@ -396,11 +547,14 @@ test('inserting new prose has no editorial veto and precise edits still protect 
     await assert.rejects(patch.execute({ chapterId: 'one', revision: original.revision, edits }, ctx), {
       diagnosticReason: 'conflict',
     });
-    await patch.execute({ chapterId: 'one', revision: inserted.revision, edits }, ctx);
+    // The only scripted model turn was consumed by insert, not by the patch.
+    const receipt = await patch.execute({ chapterId: 'one', revision: inserted.revision, edits }, ctx);
+    const patched = await workspace.readDocument(id, ref);
+    assert.equal(patched.revision, receipt.revision);
+    assert.equal(patched.body, inserted.body.replace(edits[0].quote, edits[0].replacement));
   });
   await runs.wait(session.id);
   assert.equal(runs.get(session.id)?.run?.status, 'completed', runs.get(session.id)?.run?.error);
-  assert.ok((await workspace.readDocument(id, ref)).body.includes('The wind fell still.'));
 });
 
 test('work notes survive restart as context without dispatching or materializing any chapter', async (t) => {

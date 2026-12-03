@@ -5,6 +5,13 @@ import { open, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parse } from 'yaml';
 import { object, str, type LocalTool } from './loop.js';
+const chapterGuideFiles = [
+  'chapter-guide.md',
+  'dialogue-writing.md',
+  'content-expansion.md',
+  'hook-techniques.md',
+  'character-building.md',
+] as const;
 const names = ['story-consistency', 'write-chapter', 'generate-novel', 'humanizer'] as const;
 export type SkillName = (typeof names)[number];
 const fingerprint = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16);
@@ -144,6 +151,25 @@ export class SkillCatalog {
     } catch (error) {
       report('skill.failed', { skill: name, reason: classified(error) });
       throw error;
+    }
+  }
+
+  /** Local, optional references for the chapter writer, not main-agent tool history. */
+  async loadChapterProseReference(diagnostic = noDiagnostic) {
+    const dir = join(this.directory, 'write-chapter');
+    try {
+      const files = [
+        join(dir, 'PROSE.md'),
+        ...chapterGuideFiles.map((file) => join(dir, 'references', file)),
+      ];
+      const texts = await Promise.all(files.map((file) => readFile(file, 'utf8')));
+      const sections = texts.map((text) => text.trim());
+      if (sections.some((section) => !section))
+        throw new DiagnosticFailure('invalid_skill', '内置写章参考为空');
+      return sections.join('\n\n---\n\n');
+    } catch (error) {
+      safeReporter(diagnostic)('skill.failed', { skill: 'write-chapter', reason: classified(error) });
+      return undefined;
     }
   }
 

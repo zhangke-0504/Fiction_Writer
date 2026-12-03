@@ -22,6 +22,16 @@ const appResources = [
     (skill) => `skills/${skill}/SKILL.md`,
   ),
   'skills/humanizer/LICENSE',
+  'skills/write-chapter/PROSE.md',
+  'skills/write-chapter/NOTICE.md',
+  'skills/write-chapter/LICENSE',
+  ...[
+    'chapter-guide',
+    'dialogue-writing',
+    'content-expansion',
+    'hook-techniques',
+    'character-building',
+  ].map((guide) => `skills/write-chapter/references/${guide}.md`),
 ];
 const licenses = ['licenses/fonts/LICENSE-Inter.txt', 'licenses/fonts/LICENSE-NotoSansSC.txt'];
 const electronFiles = new Set([

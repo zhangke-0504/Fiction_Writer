@@ -11,6 +11,10 @@ files:
   - skills/generate-novel/SKILL.md
   - skills/story-consistency/SKILL.md
   - skills/write-chapter/SKILL.md
+  - skills/write-chapter/PROSE.md
+  - skills/write-chapter/NOTICE.md
+  - skills/write-chapter/LICENSE
+  - skills/write-chapter/references/*.md
   - skills/humanizer/SKILL.md
   - skills/humanizer/LICENSE
   - electron/assets/fiction-writer.ico

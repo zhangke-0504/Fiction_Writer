@@ -570,6 +570,20 @@ Harness SHALL 为实际模型请求估算输入预算，对旧文本和完整的
 - **WHEN** 作者缩小范围或禁止改稿，或者其指代在多个方案间有实质歧义
 - **THEN** 遵从新限制；对未能定位的事项读回核实或说明歧义，不修改无关稿件、不因笼统同意整章覆盖
 
+### Requirement: Use a shared default total timeout for ordinary model requests
+
+未选择其它时限策略的模型请求 SHALL 使用 1,200 秒的单一绝对总时限，适用于所有支持的协议、供应商和工作区。客户端传输自身的默认响应头等待和响应体等待 MUST NOT 提前截断这类请求。收到响应头、SSE 数据或进行连接补发不重置总时限；作者取消仍立即生效。明确配置的调用时限、分阶段截止和任务级边界 SHALL 沿用各自策略。
+
+#### Scenario: A slow ordinary request starts with the extended deadline
+
+- **WHEN** 普通模型请求在 Chat、Responses 或 Messages 上实际派发，且调用方未指定不同策略
+- **THEN** 派发诊断记录 `totalTimeoutMs: 1200000`；客户端默认的较短 HTTP 等待不提前终止该请求
+
+#### Scenario: Preserve cancellation, failures and independent deadlines
+
+- **WHEN** 作者在请求尚未结束时停止、请求到达本地总时限、网关提前返回错误，或调用方使用连接探测、行内补全或分阶段流策略
+- **THEN** 停止、本地时限及外部错误分别沿用各自分类；独立短时限和恢复规则不因共享默认值改变
+
 ### Requirement: Recover transient model connection failures before response headers
 
 主 Agent 和写章正文请求遇到已分类的响应头前暂态连接故障时，Harness SHALL 在同一 Run 使用原模型和原出站请求补发，覆盖 Chat Completions、Messages、Responses 及其适用的供应商或兼容端点。暂态连接故障包括由稳定底层代码确认的暂态 DNS、底层建连超时及套接字中断，区别于证书、永久 DNS、未知连接原因和应用内部异常。Writer 自己的请求时限、作者取消、重定向、HTTP 状态响应、响应头后的流故障、输入超限、输出触限和坏工具参数 SHALL 由各自的路径处理。重定向 MUST 被拒绝。
