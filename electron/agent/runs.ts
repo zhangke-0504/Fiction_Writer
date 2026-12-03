@@ -104,6 +104,8 @@ export interface RunContext {
 interface Active {
   controller: AbortController;
   settled: Promise<void>;
+  directory: string;
+  novel: boolean;
   exiting?: boolean;
 }
 interface SessionRemoval {
@@ -129,7 +131,6 @@ export class RunManager {
   private readonly bookWorkNotes = new Map<string, BookWorkNote>();
   private readonly bookEdits = new Map<string, BookEdit>();
   private readonly active = new Map<string, Active>();
-  private readonly reserved = new Set<string>();
   private readonly deleting = new Map<string, Promise<void>>();
   private readonly uncertain = new Map<string, { reason: string; feedback?: FeedbackMessage }>();
   private readonly unavailable = new Set<string>();
@@ -400,6 +401,9 @@ export class RunManager {
       });
     return structuredClone(view);
   }
+  sessionLabel(id: string) {
+    return this.states.get(id)?.session.label;
+  }
   attachment(sessionId: string, attachmentId: string): ChatAttachment | undefined {
     const view = this.states.get(sessionId);
     if (!view || this.deleting.has(sessionId)) return;
@@ -454,7 +458,12 @@ export class RunManager {
       });
     const uncertain = this.uncertain.get(id);
     if (uncertain) throw new FeedbackError(uncertain.reason, uncertain.feedback);
-    if (this.reserved.has(key))
+    if (this.active.has(id))
+      throw new DiagnosticFailure('busy', '该会话已有任务在运行', {
+        feedback: { id: 'runSessionBusy' },
+      });
+    const novel = !!view.session.bookId;
+    if ([...this.active.values()].some((run) => run.directory === key && (!novel || !run.novel)))
       throw new DiagnosticFailure('busy', '该工作区已有任务在运行', {
         feedback: { id: 'runWorkspaceBusy' },
       });
@@ -521,8 +530,7 @@ export class RunManager {
     view.run = run;
     view.streaming = '';
     view.session.updated = new Date().toISOString();
-    this.reserved.add(key);
-    const active: Active = { controller: cancel, settled: Promise.resolve() };
+    const active: Active = { controller: cancel, settled: Promise.resolve(), directory: key, novel };
     this.active.set(id, active);
     trace('run.started', { effort });
     active.settled = (async () => {
@@ -706,7 +714,6 @@ export class RunManager {
           elapsedMs: elapsed(started),
         });
         this.active.delete(id);
-        this.reserved.delete(key);
         this.changed(id);
       }
     })();

@@ -1,7 +1,8 @@
-import type { Change, DocRef, Fields, InvalidReference } from '../../shared/contracts.js';
+import type { Change, DocRef, DocumentBusy, Fields, InvalidReference } from '../../shared/contracts.js';
 import { chapterPlacementFingerprint, digest, docKey, isId, renderDocument } from '../documents.js';
 import { classified } from '../diagnostics/trace.js';
 import type { WorkspaceService } from '../workspace.js';
+import { DocumentBusyError } from '../document-occupancy.js';
 import { bookDocumentIdSchema, bookRevisionSchema } from './book-read-tools.js';
 import { object, str, ToolFailure, type LocalTool } from './local-tool.js';
 import { reviewOrigin } from './review-origin.js';
@@ -21,7 +22,13 @@ type Mutation = {
 type Result = DocRef &
   (
     | { status: 'committed' | 'unchanged'; revision: string }
-    | { status: 'failed'; reason: string; error: string; invalidReferences?: InvalidReference[] }
+    | {
+        status: 'failed';
+        reason: string;
+        error: string;
+        invalidReferences?: InvalidReference[];
+        documentBusy?: DocumentBusy;
+      }
   );
 
 const fieldSchema = object(
@@ -86,13 +93,18 @@ async function applyBookChanges(
     ctx.signal.throwIfAborted();
     const ref = { type: op.type, id: op.id };
     try {
-      results.push(await applyOne(workspace, bookId, ref, op, ctx));
+      results.push(
+        await workspace.withWriterDocument(bookId, ctx.session.id, ref, () =>
+          applyOne(workspace, bookId, ref, op, ctx),
+        ),
+      );
     } catch (error) {
       results.push({
         ...ref,
         status: 'failed',
         reason: classified(error, ctx.signal),
         error: error instanceof Error ? error.message.slice(0, 600) : '写入失败。',
+        ...(error instanceof DocumentBusyError && { documentBusy: error.busy }),
       });
     }
   }
@@ -104,7 +116,9 @@ async function applyBookChanges(
   if (failed.length)
     throw new ToolFailure(
       committed.length ? 'partial_write' : failed[0].reason,
-      '部分操作未保存，请查看分项结果。',
+      failed.length === 1 && failed[0].documentBusy && !committed.length
+        ? failed[0].error
+        : '部分操作未保存，请查看分项结果。',
       value,
     );
   return value;
@@ -185,6 +199,7 @@ async function applyOne(
     placement,
     {
       origin: reviewOrigin(ctx, bookId),
+      writerSessionId: ctx.session.id,
       async onCommitted(doc, committedRevision) {
         if (docKey(doc) === key && committedRevision) actualRevision = committedRevision;
       },
@@ -197,6 +212,7 @@ async function applyOne(
     status: 'failed',
     reason: report.reason ?? 'io_failure',
     error: report.error?.slice(0, 600) ?? '写入未提交。',
+    ...(report.documentBusy && { documentBusy: report.documentBusy }),
     ...(report.invalidReferences && { invalidReferences: report.invalidReferences.slice(0, 8) }),
   };
 }
