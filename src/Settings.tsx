@@ -39,6 +39,7 @@ const providerLogos: Record<PresetProviderId, string> = {
 };
 
 export type SettingsCategory = (typeof categories)[number]['id'];
+export const defaultSettingsCategory = categories[0].id;
 
 export function Settings({
   category,

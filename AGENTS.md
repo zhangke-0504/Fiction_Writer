@@ -52,7 +52,7 @@ A backup provider configuration is available locally at `design/20261123/ds_conf
 
 Search logs on the machine where the error occurred. On Windows, the app writes `frontend-YYYY-MM-DD.jsonl` and `backend-YYYY-MM-DD.jsonl` to `data/state/logs` under the project root for source runs or the selected installation root for installed runs. The installed EXE is in its `app/` subdirectory, not the data root. It keeps today plus the previous 29 local calendar days and prunes while running. A hard crash can lose unflushed records.
 
-Run this PowerShell query from the project root or the selected installation root (the parent of `app/`). Paste the diagnostic ID from the Harness error to search both daily log streams.
+Run this PowerShell query from the project root or the selected installation root (the parent of `app/`). Paste the diagnostic ID from the Harness or local detector settings error to search both daily log streams.
 
 ```powershell
 $logDir = Join-Path (Get-Location) 'data\state\logs'
@@ -64,6 +64,7 @@ Get-ChildItem -LiteralPath $logDir -File |
 
 Use the [logging spec](openspec/specs/local-diagnostic-logging/spec.md) and [event contract](electron/diagnostics/contract.ts) to interpret events. Share only the diagnostic ID and reviewed events needed for triage; do not post raw logs, credentials, provider configurations, or manuscript text.
 
+- **Local detector preparation:** Search the `downloadId` shown in Settings → General in the backend log. Join `aigc.local_prepare.started`, `aigc.local_download.*`, and `aigc.local_prepare.finished`; check the terminal phase, outcome, elapsed time, and any observed status or byte count. A response header is not a completed transfer. A failure while waiting for headers does not identify a redirect hop.
 - **Runs and writes:** A rejected start has a `requestId`; an accepted run has a `runId`. Use the `requestId` in `run.started` to find events preceding the accepted run. Follow a tool by `callId` and a model request by `spanId`. A tool candidate or a finished run does not prove a write; verify the tool receipt and `workspace.document.committed`.
 - **Delegated tasks:** Join `task.accepted`, `task.finished`, and `task.wait_status` by `runId` and `taskId`. Use the child `lane: task` and model `spanId` to compare actual dispatch and finish, not just task acceptance. `task.wait_finished.timedOut` ends only that wait. `task.report_dispatch` with `delivery: full` marks handoff to the parent request, not model receipt, parent-read source evidence, or a write.
 - **Managed edits:** Match the ordinary tool call by `callId` to actual workspace commits and revisions. Direct material writes have no generation or reviewer request. A version conflict or bad anchor is a per-item result; compare actual commits in mixed batches.

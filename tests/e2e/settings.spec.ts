@@ -95,6 +95,7 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     const request = <T>(method: string, args?: unknown) =>
       page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
     await page.getByRole('button', { name: '设置', exact: true }).click();
+    await page.getByRole('button', { name: '模型配置', exact: true }).click();
     await expect(page.getByRole('heading', { name: '选择供应商' })).toBeVisible();
     const deepSeek = page.getByRole('button', { name: /DeepSeek/ });
     const deepSeekLogo = deepSeek.locator('img');
@@ -315,6 +316,7 @@ test('model settings hard-delete saved rows without discarding unrelated drafts'
       return ids;
     });
     await button('设置').click();
+    await button('模型配置').click();
     await expect(page.getByRole('heading', { name: '配置甲', exact: true })).toBeVisible();
     await model.fill('unsaved-model');
     const removeB = button('删除配置 配置乙');

@@ -292,6 +292,12 @@ export const feedbackZh: FeedbackResource = {
   providerHttpFailed: ({ status }) => `HTTP ${status}：接口未接受请求，请核对地址、模型 ID 与协议`,
   aigcModelDownloadHttp: ({ status }) => `模型下载请求失败（HTTP ${status}）。`,
   aigcModelMismatch: '下载的模型与指定版本不一致。',
+  aigcModelConnectionTimeout: '连接模型下载服务超时。请检查网络后重试。',
+  aigcModelConnectionFailed: '无法连接模型下载服务。请检查网络后重试。',
+  aigcModelTransferFailed: '模型下载中断或无法写入。请检查网络和磁盘后重试。',
+  aigcModelFileFailed: '无法访问或保存模型文件。请检查模型目录和磁盘空间。',
+  aigcModelLoadFailed: '无法加载本地模型。',
+  aigcModelSaveFailed: '无法保存本地检测方式。请检查数据目录权限。',
   providerQuotaExhausted: '智谱账户余额不足，请充值后重试。',
 };
 
@@ -509,5 +515,16 @@ export const feedbackEn: FeedbackResource = {
     `HTTP ${status}: The endpoint rejected the request. Check the address, model ID, and protocol.`,
   aigcModelDownloadHttp: ({ status }) => `The model download failed (HTTP ${status}).`,
   aigcModelMismatch: 'The download does not match the requested model version.',
+  aigcModelConnectionTimeout:
+    'The connection to the model download service timed out. Check your network and try again.',
+  aigcModelConnectionFailed:
+    'Could not connect to the model download service. Check your network and try again.',
+  aigcModelTransferFailed:
+    'The model download was interrupted or could not be written. Check your network and disk, then try again.',
+  aigcModelFileFailed:
+    'Could not access or save the model file. Check the model directory and available disk space.',
+  aigcModelLoadFailed: 'Could not load the local model.',
+  aigcModelSaveFailed:
+    'Could not save the local detection mode. Check permissions on the data directory.',
   providerQuotaExhausted: 'The Zhipu account has insufficient funds. Add funds and try again.',
 };
