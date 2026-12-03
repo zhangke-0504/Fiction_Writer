@@ -4,6 +4,8 @@ const readTools = new Set([
   'list_files',
   'search_text',
   'read_file',
+  'session_list_attachments',
+  'session_read_attachment',
   'book_get_context',
   'book_search_text',
   'aigc_text_detector',

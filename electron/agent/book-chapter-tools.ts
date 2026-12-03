@@ -17,6 +17,13 @@ import type { ModelProvider } from './model.js';
 import { reviewOrigin } from './review-origin.js';
 import { writerDocument } from './writer-document.js';
 import type { RunContext } from './runs.js';
+import {
+  attachmentReferenceSchema,
+  restoreAttachmentExcerpt,
+  type AttachmentExcerpt,
+  type AttachmentLookup,
+  type AttachmentReference,
+} from './session-attachments.js';
 import type { SkillCatalog } from './skills.js';
 import { WritingContextFailure, writingIssueDetails, type ChapterAction } from './writing-request.js';
 
@@ -34,6 +41,10 @@ const gap = object({
   right: str('后一段的精确段首', patchFragmentLimit),
 });
 const relatedIds = { type: 'array', maxItems: 32, uniqueItems: true, items: id };
+type AttachmentUse = {
+  reference: AttachmentReference;
+  status: 'not_dispatched' | 'omitted_budget' | 'dispatched' | 'unavailable' | 'changed';
+};
 
 export function bookChapterTools(
   workspace: WorkspaceService,
@@ -41,6 +52,7 @@ export function bookChapterTools(
   model: ModelProvider,
   skills: SkillCatalog,
   author: string,
+  attachment?: AttachmentLookup,
 ): LocalTool[] {
   const read = async (ref: DocRef, expected: string, ctx: RunContext) => {
     if (ctx.session.bookId !== bookId || !isId(ref.id))
@@ -117,7 +129,7 @@ export function bookChapterTools(
     {
       name: 'book_generate_chapter',
       description:
-        '按作者当前要求流式写一个实际存在的章节。只准备目录或资料时不要用。draft 只写空章，append 保留旧稿，replace 仅用于明确重写；insert 用当前修订和唯一原文插入，不修改两侧。direction 给这一次要写的情节、篇幅和必要关联，可按章推进。resume 只在明确继续此私有断点时传 true。',
+        '按作者当前要求流式写一个实际存在的章节。只准备目录或资料时不要用。draft 只写空章，append 保留旧稿，replace 仅用于明确重写；insert 用当前修订和唯一原文插入，不修改两侧。direction 给这一次要写的情节、篇幅和必要关联，可按章推进。resume 只在明确继续此私有断点时传 true。可选 attachmentRefs 仅提供本章相关的附件选段。',
       discovery: {
         purpose: '流式起草、续写、重写指定章节或插入新增段落',
         aliases: ['生成章节正文', '续写下章', '插入过渡'],
@@ -136,11 +148,17 @@ export function bookChapterTools(
           resume: { type: 'boolean' },
           subjectIds: relatedIds,
           clueIds: relatedIds,
+          attachmentRefs: {
+            type: 'array',
+            maxItems: 8,
+            description: '可选：传 session_read_attachment 返回的 reference，勿粘贴原文。',
+            items: attachmentReferenceSchema,
+          },
         },
         ['chapterId', 'mode'],
       ),
       async execute(
-        { chapterId, mode, direction, revision, insertion, subjectIds, clueIds, resume },
+        { chapterId, mode, direction, revision, insertion, subjectIds, clueIds, resume, attachmentRefs },
         ctx,
       ) {
         if (ctx.session.bookId !== bookId || !isId(chapterId))
@@ -153,6 +171,20 @@ export function bookChapterTools(
           : undefined;
         const checkpoint =
           resume && isDraftMode(action) ? await ctx.chapterDrafts?.load(chapterId, action) : undefined;
+        const excerpts = new Map<AttachmentExcerpt, AttachmentUse>();
+        const referenceResults: AttachmentUse[] = [];
+        for (const reference of (attachmentRefs ?? []) as AttachmentReference[]) {
+          const selection =
+            attachment &&
+            (await restoreAttachmentExcerpt(attachment, ctx.session.id, reference, ctx.signal));
+          if (selection?.status === 'ok') {
+            const result: AttachmentUse = { reference, status: 'not_dispatched' };
+            referenceResults.push(result);
+            excerpts.set(selection.excerpt, result);
+          } else {
+            referenceResults.push({ reference, status: selection?.status ?? 'unavailable' });
+          }
+        }
         try {
           const saved = await draftChapter(
             workspace,
@@ -169,9 +201,24 @@ export function bookChapterTools(
               insertion,
               retryIncomplete: true,
               resumeCheckpoint: checkpoint?.id,
+              ...(excerpts.size && {
+                attachmentExcerpts: [...excerpts.keys()],
+                onAttachmentDispatch(included: readonly AttachmentExcerpt[]) {
+                  for (const [excerpt, result] of excerpts) {
+                    if (included.includes(excerpt)) result.status = 'dispatched';
+                    else if (result.status === 'not_dispatched') result.status = 'omitted_budget';
+                  }
+                },
+              }),
             },
           );
-          return { type: saved.type, id: saved.id, revision: saved.revision, status: 'saved' };
+          return {
+            type: saved.type,
+            id: saved.id,
+            revision: saved.revision,
+            status: 'saved',
+            ...(referenceResults.length && { attachmentRefs: referenceResults }),
+          };
         } catch (error) {
           if (error instanceof WritingContextFailure)
             throw new ToolFailure(error.diagnosticReason, error.message, writingIssueDetails(error));
