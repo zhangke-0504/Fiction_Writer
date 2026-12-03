@@ -1219,6 +1219,19 @@ dialog::backdrop {
   font-size: var(--text-xs);
   background: var(--soft);
 }
+.chat-attachments {
+  margin-block: 5px;
+}
+.chat-attachment {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  text-align: start;
+  border-radius: var(--radius-control);
+}
+.chat-attachment svg {
+  flex: none;
+}
 @container (max-width: 155px) {
   .workspace-brand {
     padding: 8px 8px 10px;

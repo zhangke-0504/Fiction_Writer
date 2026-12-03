@@ -10,11 +10,14 @@ import {
 } from 'electron';
 import type { IpcMainEvent, IpcMainInvokeEvent, UtilityProcess } from 'electron';
 import { randomUUID } from 'node:crypto';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
+import { stat } from 'node:fs/promises';
 import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
+  attachmentRevealMethod,
   displayThemeMethod,
+  type AttachmentRevealArgs,
   type DesktopReply,
   type DisplayThemeArgs,
   type InterfaceTheme,
@@ -344,13 +347,30 @@ async function invoke(method: string, args: unknown, requestId?: string) {
       })
       .then((result) => (result.canceled ? [] : result.filePaths));
   }
-  if (method === 'shutdown' || method === 'internal.bookDirectory')
+  if (method === 'shutdown' || method.startsWith('internal.'))
     throw new DiagnosticFailure('invalid_request', '无效请求', { feedback: { id: 'requestInvalid' } });
   if (method === displayThemeMethod) {
     const theme = themeOf((args as DisplayThemeArgs | undefined)?.theme);
     if (!theme)
       throw new DiagnosticFailure('invalid_request', '无效请求', { feedback: { id: 'requestInvalid' } });
     if (window && !window.isDestroyed()) applyWindowTheme(window, theme);
+    return;
+  }
+  if (method === attachmentRevealMethod) {
+    const { sessionId, attachmentId } = (args ?? {}) as Partial<AttachmentRevealArgs>;
+    const path =
+      typeof sessionId === 'string' && typeof attachmentId === 'string'
+        ? await request('internal.attachmentPath', { sessionId, attachmentId })
+        : undefined;
+    if (
+      typeof path !== 'string' ||
+      !isAbsolute(path) ||
+      !(await stat(path).catch(() => undefined))?.isFile()
+    )
+      throw new DiagnosticFailure('unavailable', '原附件路径不可用', {
+        feedback: { id: 'attachmentUnavailable' },
+      });
+    shell.showItemInFolder(path);
     return;
   }
   if (method === 'book.openDirectory') {

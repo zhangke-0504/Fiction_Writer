@@ -14,7 +14,8 @@ import {
   unlink,
   writeFile,
 } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import type { ChatAttachment } from '../../shared/contracts.js';
 import type { WorkspaceService } from '../workspace.js';
 import { runCommand, CommandStopError } from './commands.js';
 import { object, str, type LocalTool, type ReadToolContext } from './local-tool.js';
@@ -132,17 +133,34 @@ export class FileTools {
     if (paths.length > 8)
       throw new FeedbackError('最多添加 8 个参考文件', { id: 'runTooManyAttachments' });
     let budget = 96_000;
-    const refs: { path: string; text: string }[] = [];
+    const refs: { attachment: ChatAttachment; text?: string }[] = [];
     for (const selection of paths) {
       try {
         const path = await realpath(selection);
-        if (this.isPrivate(path) || blockedPath(path) || !(await stat(path)).isFile())
+        const file = await stat(path);
+        if (this.isPrivate(path) || blockedPath(path) || !file.isFile())
           throw new Error('不是可附加的普通文件');
-        const text = await readText(path, AbortSignal.timeout(5000), Math.min(32_000, budget));
+        const attachment = { id: randomUUID(), name: basename(selection), path };
+        const inlineLimit = Math.min(32_000, budget);
+        if (file.size > inlineLimit) {
+          // Inspect a prefix without treating a trailing partial UTF-8 character as an error.
+          const handle = await open(path, 'r');
+          try {
+            const { buffer, bytesRead } = await handle.read({ buffer: Buffer.alloc(4096), position: 0 });
+            const prefix = buffer.subarray(0, bytesRead);
+            if (prefix.includes(0)) throw new Error('只支持 UTF-8 文本文件');
+            new TextDecoder('utf-8', { fatal: true }).decode(prefix, { stream: true });
+          } finally {
+            await handle.close();
+          }
+          refs.push({ attachment });
+          continue;
+        }
+        const text = await readText(path, AbortSignal.timeout(5000), inlineLimit);
         budget -= Buffer.byteLength(text);
-        refs.push({ path, text });
+        refs.push({ attachment, text });
       } catch {
-        throw new FeedbackError(`无法附加文件（文件缺失、不为 UTF-8 文本或超限）：${selection}`, {
+        throw new FeedbackError(`无法附加文件（文件缺失或无法作为 UTF-8 文本读取）：${selection}`, {
           id: 'runAttachmentInvalid',
           params: { path: selection },
         });

@@ -111,6 +111,7 @@ type TextFeedbackId =
   | 'bookTrashNotFound'
   | 'bookDirectoryUnavailable'
   | 'bookDirectoryOpenFailed'
+  | 'attachmentUnavailable'
   | 'bookDeleteRecordReadFailed'
   | 'bookDeleteRecordWriteFailed'
   | 'bookDeleteRecordClearFailed'

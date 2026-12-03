@@ -4,6 +4,7 @@ import { lstat, mkdir, open, readdir, readFile, unlink, writeFile } from 'node:f
 import { join, normalize } from 'node:path';
 import type {
   ChapterPreview,
+  ChatAttachment,
   ChatLine,
   LocalWritingProgress,
   RunInfo,
@@ -399,6 +400,15 @@ export class RunManager {
       });
     return structuredClone(view);
   }
+  attachment(sessionId: string, attachmentId: string): ChatAttachment | undefined {
+    const view = this.states.get(sessionId);
+    if (!view || this.deleting.has(sessionId)) return;
+    for (const line of view.messages) {
+      if (line.role !== 'user' || !Array.isArray(line.attachments)) continue;
+      const match = line.attachments.find((item) => item?.id === attachmentId);
+      if (match && typeof match.name === 'string' && typeof match.path === 'string') return match;
+    }
+  }
   reviewAccess(bookId: string, sessionId: string) {
     const state = this.states.get(sessionId);
     if (
@@ -426,6 +436,7 @@ export class RunManager {
     effort?: RunInfo['effort'],
     report = this.diagnostic,
     expectedEpoch?: number,
+    attachments: ChatAttachment[] = [],
   ) {
     const view = this.states.get(id);
     if (!view || this.deleting.has(id))
@@ -518,7 +529,7 @@ export class RunManager {
       try {
         await this.append(view, { run: { ...run } });
         if (prompt) {
-          await pushLine({ role: 'user', text: prompt });
+          await pushLine({ role: 'user', text: prompt, ...(attachments.length && { attachments }) });
           authorLine = view.messages.length - 1;
         }
         cancel.signal.throwIfAborted();

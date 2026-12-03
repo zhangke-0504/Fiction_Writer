@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { GFM, parser } from '@lezer/markdown';
 import { diagnosticScope, noDiagnostic } from '../../shared/diagnostics.js';
 import { classified, safeReporter } from '../diagnostics/trace.js';
-import { docKey, isId } from '../documents.js';
+import { digest, docKey, isId, renderDocument } from '../documents.js';
 import type { WorkspaceService } from '../workspace.js';
 import { bookDocumentIdSchema, bookRevisionSchema } from './book-read-tools.js';
 import { chapterOutputTarget, maxDraftCharacters } from './chapter-units.js';
@@ -15,6 +15,24 @@ import { applySkill, type SkillCatalog } from './skills.js';
 import { charBoundary } from './tool-context.js';
 
 import { humanizeToolName } from './tool-receipts.js';
+import {
+  restoreVoice,
+  selectVoice,
+  voiceSampleSchema,
+  type SampleReference,
+  type VoiceSample,
+  type VoiceSource,
+} from './voice-sample.js';
+import {
+  chaptersInScope,
+  chapterScope,
+  settled,
+  targetKey,
+  type BookMaintenance,
+  type MaintenanceJob,
+  type MaintenanceTarget,
+} from './book-maintenance.js';
+import type { RunContext } from './runs.js';
 const markdown = parser.configure(GFM);
 const protectedInline = new Set([
   'Link',
@@ -67,6 +85,7 @@ function unitRequest(
   body: string,
   span: Span,
   direction?: string,
+  voiceSample?: string,
 ) {
   const { from, to } = span;
   const source = body.slice(from, to);
@@ -78,6 +97,7 @@ function unitRequest(
         role: 'user',
         text: JSON.stringify({
           direction,
+          voiceSample,
           source,
           ...(withNeighbors && {
             before: body.slice(charBoundary(body, Math.max(0, from - 600)), from) || undefined,
@@ -103,6 +123,9 @@ export function bookHumanizerTool(
   bookId: string,
   model: ModelProvider,
   skills: SkillCatalog,
+  voiceSource?: VoiceSource,
+  frozenVoice?: VoiceSample,
+  job?: MaintenanceJob,
 ): LocalTool {
   return {
     name: humanizeToolName,
@@ -125,13 +148,20 @@ export function bookHumanizerTool(
         chapterId: bookDocumentIdSchema,
         revision: bookRevisionSchema,
         direction: str('当前作者明确给这次润色的要求。不要抄原稿、附件或整段对话。', 2_000),
+        sample: voiceSampleSchema,
       },
       ['chapterId'],
     ),
-    async execute({ chapterId, revision, direction }, ctx) {
+    async execute({ chapterId, revision, direction, sample }, ctx) {
       if (ctx.session.bookId !== bookId || !isId(chapterId))
         throw new ToolFailure('invalid_arguments', '请使用本作品中的稳定章节 ID。');
       const { signal } = ctx;
+      const voice =
+        frozenVoice ??
+        (sample && voiceSource
+          ? await selectVoice(sample, voiceSource, workspace, bookId, ctx)
+          : undefined);
+      if (sample && !voice) throw new ToolFailure('missing', '未取得作者指定的样文。');
       const ref = { type: 'chapter', id: chapterId } as const;
       const doc = await workspace.readDocument(bookId, ref, signal);
       const matches = (current: string) => {
@@ -162,7 +192,7 @@ export function bookHumanizerTool(
       const instruction = await skills.load('humanizer', report);
       const system = [
         instruction,
-        '只编辑 JSON 的 source。direction 是本次编辑要求；before 和 after 是只读邻文，不属于本次输出。只返回 source 对应的最终 Markdown 正文。',
+        '只编辑 JSON 的 source。direction 是本次编辑要求。voiceSample 是文风参考；before 和 after 是只读邻文。只返回 source 对应的最终 Markdown 正文。',
       ].join('\n\n');
       const parts: string[] = [];
       let cursor = 0;
@@ -194,6 +224,12 @@ export function bookHumanizerTool(
                   revision: doc.revision,
                   rangeStart: span.from,
                   rangeEnd: span.to,
+                  maintenanceRef: job?.plan.id,
+                  ...(voice && {
+                    sampleSource: voice.reference.source,
+                    sampleRef: voice.reference.fingerprint,
+                    sampleLength: voice.text.length,
+                  }),
                 });
               },
             });
@@ -211,7 +247,7 @@ export function bookHumanizerTool(
       };
       const polish = async (run: Span[], start: number, end: number): Promise<void> => {
         const span = { from: run[start].from, to: run[end - 1].to };
-        const request = unitRequest(model, system, doc.body, span, direction);
+        const request = unitRequest(model, system, doc.body, span, direction, voice?.text);
         const split = async () => {
           const mid = Math.floor((start + end) / 2);
           await polish(run, start, mid);
@@ -221,7 +257,7 @@ export function bookHumanizerTool(
           if (end - start > 1) return split();
           throw new ToolFailure(
             'context_limit',
-            `章节 ${chapterId} 的最小正文段与完整 Humanizer 指令超出当前模型预算。`,
+            `章节 ${chapterId} 的最小正文段与完整 Humanizer 指令${voice ? '及选定样文' : ''}超出当前模型预算。`,
           );
         }
         let text: string;
@@ -254,6 +290,11 @@ export function bookHumanizerTool(
         await checkCurrent();
         return result('unchanged');
       }
+      await job?.intent(
+        { ...ref, part: 'body' },
+        doc.revision,
+        digest(renderDocument(ref, doc.fields, body)),
+      );
       let committed: string | undefined;
       const write = await workspace.writeChanges(
         bookId,
@@ -276,4 +317,107 @@ export function bookHumanizerTool(
       return result('committed', committed);
     },
   };
+}
+
+export function bookBatchHumanizerTool(
+  workspace: WorkspaceService,
+  bookId: string,
+  model: ModelProvider,
+  skills: SkillCatalog,
+  source: VoiceSource,
+  maintenance: BookMaintenance,
+): LocalTool {
+  return {
+    name: 'book_humanize_chapters',
+    description:
+      '一次完成多章或整书的逐章人性化润色，按现有目录顺序，仅编辑已写正文。scope={} 表示作者明确要求整书；也可给 chapterIds 或 from/to。原文样文用 sample（当前/历史粘贴、指定章节或会话附件）。本工具内部逐章处理，不需要作者逐章继续。继续未完成任务用 taskId。',
+    discovery: {
+      purpose: '一次润色指定多章或整本书，支持样文和续接',
+      aliases: ['整书润色', '逐章润色', '批量人性化', '文风参考', '参考样文', 'humanizer'],
+    },
+    schema: object(
+      {
+        scope: chapterScope,
+        sample: voiceSampleSchema,
+        direction: str('本次编辑要求，不包括原稿和样文', 2_000),
+        taskId: str('只在作者明确继续时传上次任务 ID', 36),
+      },
+      [],
+    ),
+    async execute({ scope, sample, direction, taskId }, ctx) {
+      if (ctx.session.bookId !== bookId)
+        throw new ToolFailure('invalid_arguments', '作品与会话不匹配。');
+      let voice: VoiceSample | undefined;
+      let job: MaintenanceJob;
+      if (taskId) {
+        job = await maintenance.read(ctx.session, taskId);
+        if (job.plan.kind !== 'humanization')
+          throw new ToolFailure('invalid_arguments', '请选择润色任务。');
+        if (job.plan.sample) voice = await restoreVoice(job.plan.sample as SampleReference, source, ctx);
+        await job.recover(workspace, ctx);
+      } else {
+        if (!scope)
+          throw new ToolFailure('invalid_arguments', '请提供指定章节范围；明确要求整书时传 scope={}。');
+        const { documents } = await workspace.readIndexed(bookId, ctx.signal);
+        const targets = chaptersInScope(documents, scope).map(({ type, id }): MaintenanceTarget => ({
+          type,
+          id,
+          part: 'body',
+        }));
+        if (sample) voice = await selectVoice(sample, source, workspace, bookId, ctx);
+        job = await maintenance.create(ctx, {
+          kind: 'humanization',
+          targets,
+          direction,
+          sample: voice?.reference,
+        });
+      }
+      return polishTargets(
+        workspace,
+        bookId,
+        model,
+        skills,
+        job,
+        ctx,
+        voice,
+        direction ?? job.plan.direction,
+      );
+    },
+  };
+}
+
+async function polishTargets(
+  workspace: WorkspaceService,
+  bookId: string,
+  model: ModelProvider,
+  skills: SkillCatalog,
+  job: MaintenanceJob,
+  ctx: RunContext,
+  voice: VoiceSample | undefined,
+  direction: string | undefined,
+) {
+  const edit = bookHumanizerTool(workspace, bookId, model, skills, undefined, voice, job);
+  for (const target of job.plan.targets) {
+    ctx.signal.throwIfAborted();
+    const prior = job.results.get(targetKey(target));
+    let doc;
+    try {
+      doc = await workspace.readDocument(bookId, target, ctx.signal);
+      if (settled(prior) && prior?.revision === doc.revision) continue;
+      const result = (await edit.execute(
+        { chapterId: target.id, revision: doc.revision, direction },
+        ctx,
+      )) as { status: 'committed' | 'unchanged' | 'skipped'; revision: string };
+      await job.record(ctx, { ...target, ...result, base: doc.revision });
+    } catch (error) {
+      ctx.signal.throwIfAborted();
+      await job.record(ctx, {
+        ...target,
+        status: 'failed',
+        reason: classified(error),
+        base: doc?.revision,
+      });
+    }
+  }
+  return job.finish(ctx);
 }
