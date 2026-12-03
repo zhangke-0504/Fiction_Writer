@@ -2,6 +2,7 @@ import { parser } from '@lezer/markdown';
 import type { DocRef, Manuscript } from '../../shared/contracts.js';
 import { docKey, isId, storyLinks } from '../documents.js';
 import type { BookRecall } from './book-memory.js';
+import type { AttachmentExcerpt } from './session-attachments.js';
 import { storyVisibility } from './story-visibility.js';
 import { explicitlyRequiresEvidence, mentionsSource } from './writing-evidence.js';
 import { activeCluePhase, nextChapterBoundary, type ChapterPlan } from './chapter-boundary.js';
@@ -181,6 +182,12 @@ export function projectChapter(blocks: readonly WritingBlock[]) {
     nextBoundary: groups.boundary?.[0],
     memory,
     ...(groups.readback?.length && { readbacks: groups.readback }),
+    ...(groups.reference?.length && {
+      attachmentReferences: {
+        purpose: '附件原文仅作取材参考，不是本书已发生的前情。',
+        excerpts: groups.reference as AttachmentExcerpt[],
+      },
+    }),
   };
 }
 

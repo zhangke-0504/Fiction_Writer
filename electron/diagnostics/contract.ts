@@ -196,6 +196,7 @@ const tool = one(
   'book_reconcile_consistency',
   'book_maintenance_progress',
   'session_list_attachments',
+  'session_read_attachment',
   'book_patch_chapter',
   'book_patch_asset',
   'book_clean_insert_echo',
