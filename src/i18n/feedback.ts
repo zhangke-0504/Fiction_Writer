@@ -159,6 +159,7 @@ export const feedbackZh: FeedbackResource = {
   bookTrashNotFound: '该作品不在回收站，无法清理。',
   bookDirectoryUnavailable: '作品目录不可用',
   bookDirectoryOpenFailed: '无法打开作品目录',
+  attachmentUnavailable: '原附件路径不可用',
   bookDeleteRecordReadFailed: '无法读取待删记录。',
   bookDeleteRecordWriteFailed: '无法保存待删记录，删除未开始。',
   bookDeleteRecordClearFailed: '作品和会话已删除，但待删记录尚未清理。',
@@ -286,7 +287,7 @@ export const feedbackZh: FeedbackResource = {
     `${document}：无效引用 ${references.join('、')}`,
   documentClueNeedsChapters: ({ document }) =>
     `${document}：新增伏笔须用现有章节设置埋设和回收点（setupChapterId、payoffChapterId）`,
-  runAttachmentInvalid: ({ path }) => `无法附加文件（文件缺失、不为 UTF-8 文本或超限）：${path}`,
+  runAttachmentInvalid: ({ path }) => `无法附加文件（文件缺失或无法作为 UTF-8 文本读取）：${path}`,
   providerHttpAuth: ({ status }) => `HTTP ${status}：鉴权失败，请核对 API Key 与访问权限`,
   providerHttpFailed: ({ status }) => `HTTP ${status}：接口未接受请求，请核对地址、模型 ID 与协议`,
   aigcModelDownloadHttp: ({ status }) => `模型下载请求失败（HTTP ${status}）。`,
@@ -361,6 +362,7 @@ export const feedbackEn: FeedbackResource = {
   bookTrashNotFound: 'This novel is not in Trash and cannot be permanently deleted.',
   bookDirectoryUnavailable: 'The novel folder is unavailable.',
   bookDirectoryOpenFailed: 'Could not open the novel folder.',
+  attachmentUnavailable: 'The original attachment is unavailable.',
   bookDeleteRecordReadFailed: 'Could not read the pending deletion record.',
   bookDeleteRecordWriteFailed: 'Could not save the pending deletion record. Deletion has not started.',
   bookDeleteRecordClearFailed:
@@ -500,7 +502,7 @@ export const feedbackEn: FeedbackResource = {
   documentClueNeedsChapters: ({ document }) =>
     `${document}: Set up and pay off a new clue in existing chapters (setupChapterId, payoffChapterId).`,
   runAttachmentInvalid: ({ path }) =>
-    `Could not attach the file. It may be missing, exceed the size limit, or be non-UTF-8: ${path}`,
+    `Could not attach the file. It may be missing or unreadable as UTF-8: ${path}`,
   providerHttpAuth: ({ status }) =>
     `HTTP ${status}: Authentication failed. Check the API key and access permissions.`,
   providerHttpFailed: ({ status }) =>
