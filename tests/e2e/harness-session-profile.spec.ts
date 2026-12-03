@@ -177,6 +177,7 @@ test('deleting a model does not interrupt its active run or remove session histo
     await send('删除前的会话');
     await expect.poll(() => models).toEqual([first.model]);
     await button('设置').click();
+    await button('模型配置').click();
     const remove = button(`删除配置 ${first.name}`);
     await remove.click();
     await expect(remove).toHaveCount(0);

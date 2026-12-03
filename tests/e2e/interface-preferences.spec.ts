@@ -6,6 +6,7 @@ import {
   type Page,
 } from '@playwright/test';
 import type { BookSummary, Manuscript } from '../../shared/contracts';
+import { readDiagnostics } from './diagnostic-files';
 import { firstWindowInChinese } from './interface-language';
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
@@ -13,10 +14,10 @@ const categories = (page: Page) =>
   page.getByRole('navigation', { name: /^(设置分类|Settings categories)$/ });
 const rpc = <T>(page: Page, method: string, args: unknown) =>
   page.evaluate(([name, payload]) => window.fw.request<T>(name, payload), [method, args] as const);
-const launch = (root: string) =>
+const launch = (root: string, extra: Record<string, string> = {}) =>
   electron.launch({
     args: ['.'],
-    env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root, FW_E2E_SHOW_WINDOW: '0' },
+    env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root, FW_E2E_SHOW_WINDOW: '0', ...extra },
   });
 
 async function resize(app: ElectronApplication, page: Page, width: number, height: number) {
@@ -26,17 +27,19 @@ async function resize(app: ElectronApplication, page: Page, width: number, heigh
   await expect.poll(() => page.evaluate(() => [innerWidth, innerHeight])).toEqual(content);
 }
 
-test('settings defaults to models, keeps the model draft, and scrolls inside the content pane', async ({}, info) => {
+test('settings defaults to the first category, keeps the model draft, and scrolls inside the content pane', async ({}, info) => {
   const app = await launch(info.outputPath('app'));
   try {
     const page = await firstWindowInChinese(app);
     await resize(app, page, 760, 540);
-    await rpc<BookSummary>(page, 'book.create', { title: '设置入口测试', summary: '测试设置导航。' });
     await button(page, '设置').click();
     const nav = categories(page);
     await expect(nav.getByRole('button')).toHaveText(['常规', '模型配置', '语言', '主题', '关于']);
+    const general = nav.getByRole('button', { name: '常规' });
     const models = nav.getByRole('button', { name: '模型配置' });
-    await expect(models).toHaveAttribute('aria-current', 'page');
+    await expect(general).toHaveAttribute('aria-current', 'page');
+    await expect(page.getByRole('heading', { name: '常规', exact: true })).toBeVisible();
+    await models.click();
     await expect(page.getByRole('heading', { name: '选择供应商' })).toBeVisible();
 
     await page.getByRole('button', { name: /自定义配置/ }).click();
@@ -50,7 +53,9 @@ test('settings defaults to models, keeps the model draft, and scrolls inside the
     await nav.getByRole('button', { name: '主题' }).click();
     await expect(button(page, '日间')).toHaveAttribute('aria-pressed', 'true');
     await button(page, '设置').click();
-    await expect(models).toHaveAttribute('aria-current', 'page');
+    await expect(general).toHaveAttribute('aria-current', 'page');
+    await expect(model).toBeHidden();
+    await models.click();
     await expect(model).toHaveValue('unsaved-model');
 
     await page.getByText('高级选项', { exact: true }).click();
@@ -72,14 +77,25 @@ test('settings defaults to models, keeps the model draft, and scrolls inside the
     await expect(about).toHaveAttribute('aria-current', 'page');
     await expect(page.getByRole('heading', { name: '关于', exact: true })).toBeInViewport({ ratio: 1 });
     await button(page, '设置').click();
-    await expect(models).toHaveAttribute('aria-current', 'page');
+    await expect(general).toHaveAttribute('aria-current', 'page');
+    await expect(model).toBeHidden();
+    await models.click();
     await expect(model).toHaveValue('unsaved-model');
+  } finally {
+    await app.close();
+  }
+});
 
-    await button(page, '书库').click();
-    await button(page, '设置入口测试').click();
+test('the AI sidebar shortcut opens models rather than the default settings category', async ({}, info) => {
+  const app = await launch(info.outputPath('app'));
+  try {
+    const page = await firstWindowInChinese(app);
+    const title = '设置入口测试';
+    await rpc<BookSummary>(page, 'book.create', { title, summary: '测试设置导航。' });
+    await button(page, title).click();
     await button(page, 'AI').click();
     await button(page, '前往设置').click();
-    await expect(models).toHaveAttribute('aria-current', 'page');
+    await expect(button(page, '模型配置')).toHaveAttribute('aria-current', 'page');
     await expect(page.getByRole('heading', { name: '选择供应商' })).toBeVisible();
   } finally {
     await app.close();
@@ -92,8 +108,7 @@ test('General shows the default detector and restores an explicit completion cho
     const page = await app.firstWindow();
     const completion = page.getByRole('checkbox', { name: 'Inline writing suggestions' });
     await button(page, 'Settings').click();
-    await expect(completion).toHaveCount(0);
-    await button(page, 'General').click();
+    await expect(button(page, 'General')).toHaveAttribute('aria-current', 'page');
     await expect(completion).toBeChecked();
     await expect(button(page, 'Free Hugging Face API')).toHaveAttribute('aria-pressed', 'true');
     await expect(button(page, 'Local model')).toHaveAttribute('aria-pressed', 'false');
@@ -101,8 +116,41 @@ test('General shows the default detector and restores an explicit completion cho
 
     await page.reload();
     await button(page, 'Settings').click();
-    await button(page, 'General').click();
     await expect(completion).not.toBeChecked();
+  } finally {
+    await app.close();
+  }
+});
+
+test('General shows download retries and a diagnostic ID when they are exhausted', async ({}, info) => {
+  const root = info.outputPath('app');
+  const app = await launch(root, { FW_E2E_AIGC_TIMEOUT: '1' });
+  try {
+    const page = await app.firstWindow();
+    await button(page, 'Settings').click();
+    await expect(button(page, 'Free Hugging Face API')).toHaveAttribute('aria-pressed', 'true');
+    await button(page, 'Local model').click();
+    await expect(
+      page.getByRole('status').filter({ hasText: 'Waiting for download attempt 3' }),
+    ).toBeVisible();
+    const error = page.getByRole('alert');
+    await expect(error).toContainText('The connection to the model download service timed out.');
+    await expect(error).not.toContainText('ERR_CONNECTION_TIMED_OUT');
+    const id = (await error.textContent())?.match(/Diagnostic ID: ([a-f\d-]{36})/)?.[1];
+    expect(id).toBeTruthy();
+    await expect(button(page, 'Free Hugging Face API')).toHaveAttribute('aria-pressed', 'true');
+    await expect
+      .poll(async () => {
+        const events = await readDiagnostics(root, 'backend');
+        return events.find(
+          ({ event, fields }) => event === 'aigc.local_prepare.finished' && fields.downloadId === id,
+        )?.fields;
+      })
+      .toMatchObject({ phase: 'headers', outcome: 'failed', attempt: 3, reason: 'connection_timeout' });
+    await button(page, 'Language').click();
+    await button(page, '简体中文').click();
+    await button(page, '设置').click();
+    await expect(error).toContainText(`连接模型下载服务超时。请检查网络后重试。 诊断编号：${id}`);
   } finally {
     await app.close();
   }
@@ -224,6 +272,7 @@ test('Writer starts in English and restores changed language and theme preferenc
     await button(page, 'Settings').click();
     const modelCategory = button(page, 'Model Configuration');
     expect(await modelCategory.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+    await modelCategory.click();
     await page.getByRole('button', { name: /Custom Profile/ }).click();
     await expect(page.getByLabel('Model ID')).toBeVisible();
     await button(page, 'Save').scrollIntoViewIfNeeded();
