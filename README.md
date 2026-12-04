@@ -2,39 +2,19 @@
 
 简体中文 · [English](README.en.md)
 
-Fiction Writer 是一个面向 Windows 的本地 Markdown 小说编辑器。不配置模型，也能离线写作。
+Fiction Writer 是一款专为中文小说创作打造的 AI Harness 写作工具。
 
 ## 主要功能
 
 - **小说书库**：管理多部作品，整理人物、物品、场景、伏笔和全书大纲。
 - **章节编辑**：按章编写 Markdown 正文，稿件以本地文件保存。
-- **可选的 AI 写作助手（Harness）**：讨论剧情、整理设定、起草章节或整本小说。会话和记忆按作品隔离。
+- **AI 写作助手（Harness）**：讨论剧情、整理设定、起草章节或整本小说。会话和记忆按作品隔离。
 
 ## 安装（Windows x64）
 
 双击 `Fiction-Writer-Setup-1.0.1-x64.exe`，选择可写的安装根，例如 `D:\FictionWriter`。程序安装到根目录的 `app\`，从桌面或开始菜单快捷方式启动。用户不用安装 Node.js 或启动 Web 服务。
 
 小说、会话、日志和模型配置保存在同级的 `data\`。每个安装根使用自己的 `data\state\profiles.json`，其中包含加密的 API Key，请勿分享或提交该文件。语言、主题等界面偏好仍留在原 Electron 用户数据目录。升级时关闭 Writer 后运行新安装包，安装根不变；卸载保留 `data\`，重装时选择原根即可继续使用原数据。
-
-### 迁入已有数据
-
-先关闭 Writer，并把旧数据备份到程序目录之外。如果要在新安装根同时迁入书库和模型配置，**先迁入书库**，再迁入模型配置，然后正常启动。只需要迁模型配置，或已在目的地有书库时，跳过书库命令。
-
-```powershell
-$writer = 'D:\FictionWriter\app\Fiction Writer.exe'
-$oldData = 'D:\Backup\FictionWriter\data'
-Start-Process -FilePath $writer -ArgumentList ('--migrate-data --from-data "{0}"' -f $oldData) -Wait
-Start-Process -FilePath $writer -ArgumentList '--migrate-profiles' -Wait
-```
-
-模型配置迁入默认复制旧 Electron `userData\profiles.json`，不覆盖现有目标、不删除原件。如果旧配置已经保存在另一个根，可以显式指定该文件：
-
-```powershell
-$oldProfiles = 'D:\PreviousWriter\data\state\profiles.json'
-Start-Process -FilePath $writer -ArgumentList ('--migrate-profiles --from-profiles "{0}"' -f $oldProfiles) -Wait
-```
-
-安装不会自动搬运数据，迁入也不会联系模型供应商。跨 Windows 账户或电脑不保证原有密钥可以解密。需要回退时，应先保留新版写入的数据，再用旧程序打开未删除的原件。
 
 ## 从源码运行
 
@@ -45,7 +25,7 @@ npm ci
 npm run dev
 ```
 
-这会构建并启动 Electron 桌面窗口，无需另起 Web 服务。源码版使用项目自己的 `data/`。要导入旧 Electron 模型配置，请先关闭 Writer，再执行 `npm run migrate:profiles`；已有配置不会被覆盖。
+这会构建并启动 Electron 桌面窗口，无需另起 Web 服务。源码版使用项目自己的 `data/`。
 
 维护者可以从干净检出目录构建并验收 [Windows 安装包](docs/windows-release.md)。
 
@@ -73,6 +53,7 @@ Writer 默认使用英文。打开 **Settings** → **Language**，选择「简�
 - [CC Switch](https://github.com/farion1231/cc-switch)：新增模型配置的界面参考了它的供应商分组和两步流程：先选预设或自定义，再填写配置。
 - [VS Code](https://github.com/microsoft/vscode)：Writer 参考了它的 Markdown 并排预览、按源码行同步源码与预览滚动的做法，以及拖动分隔条调整侧栏宽度的交互。AI 改动审阅也参考了它的聊天编辑器：逐处跳转，以及在助手继续生成时保留或撤回已经写入的改动。
 - [GitHub Copilot](https://code.visualstudio.com/docs/editing/ai-powered-suggestions)：Writer 的行内续写参考了 Copilot 将光标前后的文本纳入补全请求的做法。
+- [chinese-novelist-skill](https://github.com/PenglongHuang/chinese-novelist-skill)：Writer 随附该项目的五份中文写作指南，作为章节开篇与结构、对话、内容扩展、悬念设置和人物塑造的参考。采用 [MIT 许可](skills/write-chapter/LICENSE)。
 - [Humanizer](https://github.com/blader/humanizer)：Writer 的内置章节润色 Skill 改编自该项目，用于减少小说正文的模板化表达，同时保留原剧情和人物口吻。采用 [MIT 许可](skills/humanizer/LICENSE)。
 - [AIGC Text Detector](https://github.com/YuchuanTian/AIGC_text_detector)：Writer 的章节 AI 文本检测使用该项目的中文 V3 模型和公开推理 API。采用 [Apache 2.0 许可](resources/aigc/LICENSE)。
 
