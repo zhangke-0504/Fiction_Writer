@@ -1,6 +1,6 @@
 import { createRoot } from 'react-dom/client';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { LibraryView, ModelProfile } from '../shared/contracts';
+import type { BookSummary, LibraryView, ModelProfile } from '../shared/contracts';
 import { bookDreamsStartMethod, type BookDreamProfileChoices } from '../shared/rpc';
 import type { EditReviewScope } from '../shared/edit-review';
 import { InterfaceLanguageContext, languageRegistry, useLanguage } from './i18n';
@@ -60,9 +60,10 @@ function App({
   setDisplay: (preferences: InterfacePreferences) => void;
 }) {
   const { actions, shell } = useLanguage();
-  const [bookId, setBook] = useState<string>(),
+  const [openedBook, setBook] = useState<Pick<BookSummary, 'id' | 'title'>>(),
     [open, setOpen] = useState(false),
     [settings, setSettings] = useState<SettingsCategory>();
+  const bookId = openedBook?.id;
   const [chapter, setChapter] = useState<ActiveChapter>(),
     [savedProfiles, setProfiles] = useState<ModelProfile[]>();
   const profiles = savedProfiles ?? noProfiles;
@@ -290,11 +291,12 @@ function App({
               completion={completion}
               setCompletion={setCompletion}
             />
-          ) : bookId ? (
+          ) : openedBook ? (
             <CompletionProfileContext.Provider value={completionProfile}>
               <Workspace
-                key={bookId}
-                bookId={bookId}
+                key={openedBook.id}
+                bookId={openedBook.id}
+                bookTitle={openedBook.title}
                 refresh={refresh}
                 previews={previews}
                 back={back}
@@ -318,7 +320,7 @@ function App({
               position={libraryPosition}
               setPosition={setLibraryPosition}
               onLoaded={onLibraryLoaded}
-              open={(id) => {
+              open={({ id, title }) => {
                 const remembered = readModelPreferences(id).lastSession?.profileId;
                 const profile = savedProfiles?.find((profile) => profile.id === remembered);
                 setCompletionVisit({
@@ -327,7 +329,7 @@ function App({
                   restoreProfileId: savedProfiles ? undefined : remembered,
                 });
                 setOpen(false);
-                setBook(id);
+                setBook({ id, title });
               }}
             />
           )}

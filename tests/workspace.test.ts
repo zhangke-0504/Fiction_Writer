@@ -1,11 +1,16 @@
 import { collectDiagnostics } from './diagnostic-fixture.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile, mkdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, mkdir, rm, rmdir } from 'node:fs/promises';
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { digest, renderDocument } from '../electron/documents.js';
+import {
+  digest,
+  parseDocumentMetadata,
+  readFrontmatter,
+  renderDocument,
+} from '../electron/documents.js';
 import { bookDraftAfterCommit, Drafts } from '../src/workspace-drafts.js';
 import { WorkspaceError, WorkspaceService } from '../electron/workspace.js';
 
@@ -25,6 +30,95 @@ test('creates and rebuilds a Markdown book without a database', async () => {
   const library = await restarted.listBooks();
   assert.equal(library.books[0]?.title, '潮汐之后');
   assert.match(await readFile(join(root, 'library', created.id, 'book.md'), 'utf8'), /title: 潮汐之后/);
+});
+test('short frontmatter costs one bounded read regardless of the body length', async (t) => {
+  const { root } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, 'chapter.md');
+  const header = Buffer.from('\ufeff---\r\ntitle: 第一章\r\norder: 1\r\n---\r\n');
+  for (const size of [6000, 60_000]) {
+    // Invalid bytes immediately after the header must not reach the UTF-8 decoder.
+    await writeFile(path, Buffer.concat([header, Buffer.alloc(size, 0xff)]));
+    const file = await fs.open(path, 'r');
+    try {
+      const read = t.mock.method(file, 'read');
+      const bytes = await readFrontmatter(file, header.length + size);
+      assert.deepEqual(bytes, header);
+      assert.deepEqual(parseDocumentMetadata({ type: 'chapter', id: 'chapter' }, bytes!), {
+        id: 'chapter',
+        title: '第一章',
+        order: 1,
+      });
+      assert.equal(read.mock.callCount(), 1);
+      assert.equal(read.mock.calls[0].arguments[2], 1024);
+    } finally {
+      await file.close();
+    }
+  }
+});
+test('navigation is ordered and reports local failures without taking full revisions', async (t) => {
+  const { root, service } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { id } = await service.createBook({ title: '目录测试', summary: '简介' });
+  const chapter = (name: string) => join(root, 'library', id, 'chapters', `${name}.md`);
+  const longHeader = chapter('wide-header');
+  await writeFile(longHeader, `---\ntitle: 第二章\norder: 2\ncomment: ${'z'.repeat(26_000)}\n---\n正文`);
+  await writeFile(chapter('first'), '\ufeff---\r\ntitle: 第一章\r\norder: 1\r\n---');
+  await writeFile(chapter('z-tie'), '---\ntitle: 并列\norder: 2\n---\n' + '文字'.repeat(20_000));
+  // A delimiter-like line crossing the first read boundary must not end the header.
+  await writeFile(
+    chapter('boundary'),
+    '---\ntitle: 边界\norder: 3\n#' +
+      ' '.repeat(1020 - Buffer.byteLength('---\ntitle: 边界\norder: 3\n#')) +
+      '\n---not-a-delimiter\n---\n正文',
+  );
+  await writeFile(chapter('bad'), '---\ntitle: [\n---\n');
+  const subjects = join(root, 'library', id, 'subjects');
+  await rmdir(subjects);
+  await writeFile(subjects, 'not a directory');
+
+  const fullReads = t.mock.method(fs, 'readFile');
+  const view = await service.readNavigation(id);
+  const chapters = view.documents.filter((doc) => doc.type === 'chapter');
+  // The invalid YAML on the deliberately ambiguous line is a local failure, not a truncated header.
+  assert.deepEqual(
+    chapters.map(({ id }) => id),
+    ['first', 'wide-header', 'z-tie'],
+  );
+  assert.ok(chapters.every((doc) => !('revision' in doc) && !('body' in doc)));
+  assert.deepEqual(view.unreadable.map(({ type, id }) => `${type}/${id}`).sort(), [
+    'chapter/bad',
+    'chapter/boundary',
+  ]);
+  assert.deepEqual(view.directories, { chapter: 'complete', subject: 'unreadable', clue: 'complete' });
+  assert.equal(view.diagnosticFeedback?.length, 3);
+  assert.deepEqual(
+    fullReads.mock.calls.map(({ arguments: [path] }) => path),
+    [longHeader],
+  );
+});
+test('deferred diagnostics preserve full reference checks and stop on cancellation', async (t) => {
+  const { root, service } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { id } = await service.createBook({ title: '诊断测试', summary: '简介' });
+  const chapter = join(root, 'library', id, 'chapters', 'one.md');
+  const body = '[断开的引用](chapters/missing.md)';
+  const original = renderDocument({ type: 'chapter', id: 'one' }, { title: '一', order: 1 }, body);
+  await writeFile(chapter, original);
+  const { documents: _, ...expected } = await service.readBook(id);
+  assert.equal((await service.readNavigation(id)).diagnostics.length, 0);
+  assert.deepEqual(await service.readDiagnostics(id, new AbortController().signal), expected);
+  assert.match(expected.diagnostics[0], /chapter\/missing/);
+  assert.equal(await readFile(chapter, 'utf8'), original);
+
+  const cancelled = new AbortController();
+  const originalRead = fs.readFile.bind(fs);
+  const reads = t.mock.method(fs, 'readFile', (...args: Parameters<typeof fs.readFile>) => {
+    cancelled.abort();
+    return originalRead(...args);
+  });
+  await assert.rejects(service.readDiagnostics(id, cancelled.signal), { name: 'AbortError' });
+  assert.equal(reads.mock.callCount(), 1);
 });
 test('desktop book writes report the committed revision without changing ordinary write receipts', async (t) => {
   const { root, service } = await setup();

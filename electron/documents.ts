@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { FileHandle } from 'node:fs/promises';
 import { parser } from '@lezer/markdown';
 import { parse as yaml, stringify } from 'yaml';
 import type { DocRef, DocType, Fields, InvalidReference, Manuscript } from '../shared/contracts.js';
@@ -46,10 +47,17 @@ const fieldName: Record<FeedbackDocumentField, string> = {
   clueTitle: '伏笔名称',
   relatedSubjects: '关联主体',
 };
+const invalidFormat = () =>
+  new WorkspaceError('文档格式无效', 'validation', { id: 'documentInvalidFormat' });
+
 export function validateFields(type: DocType, fields: Fields, body: string) {
-  if (!fields || typeof fields !== 'object' || Array.isArray(fields) || typeof body !== 'string')
-    throw new WorkspaceError('文档格式无效', 'validation', { id: 'documentInvalidFormat' });
-  if (Buffer.byteLength(body) > maxDocBytes)
+  if (typeof body !== 'string') throw invalidFormat();
+  validateDocument(type, fields, body);
+}
+
+function validateDocument(type: DocType, fields: Fields, body?: string) {
+  if (!fields || typeof fields !== 'object' || Array.isArray(fields)) throw invalidFormat();
+  if (body !== undefined && Buffer.byteLength(body) > maxDocBytes)
     throw new WorkspaceError('文档超过 2 MB', 'validation', { id: 'documentTooLarge' });
   const required = (value: unknown, field: FeedbackDocumentField) => {
     if (typeof value !== 'string' || !value.trim() || value.length > 500)
@@ -74,7 +82,7 @@ export function validateFields(type: DocType, fields: Fields, body: string) {
   };
   if (type === 'book') {
     required(fields.title, 'bookTitle');
-    if (!body.trim())
+    if (body !== undefined && !body.trim())
       throw new WorkspaceError('简介不能为空', 'validation', { id: 'documentSummaryRequired' });
     optional(fields.author, 'author');
     optional(fields.genre, 'genre');
@@ -110,32 +118,86 @@ export function validateFields(type: DocType, fields: Fields, body: string) {
       });
   }
 }
+const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
+const utf8Bom = Buffer.from('\ufeff');
+const openingDelimiter = Buffer.from('---');
+const closingDelimiter = Buffer.from('\n---');
+const missingFrontmatter = () =>
+  new WorkspaceError('缺少或未闭合的 YAML frontmatter', 'invalid_frontmatter', {
+    id: 'documentFrontmatterMissing',
+  });
+
+function frontmatterFields(ref: DocRef, header: string, body?: string): Fields {
+  let fields: Fields;
+  try {
+    fields = yaml(header) as Fields;
+  } catch {
+    throw new WorkspaceError('无法解析 YAML frontmatter', 'invalid_frontmatter', {
+      id: 'documentFrontmatterInvalid',
+    });
+  }
+  validateDocument(ref.type, fields, body);
+  if (fields.id !== undefined && fields.id !== ref.id)
+    throw new WorkspaceError('元数据 ID 与文件身份不同', 'invalid_frontmatter', {
+      id: 'documentIdMismatch',
+    });
+  return { ...fields, id: ref.id };
+}
+
+/** Stop at the closing line without decoding any body bytes from the same block. */
+export async function readFrontmatter(file: Pick<FileHandle, 'read'>, size: number) {
+  if (!size) throw missingFrontmatter();
+  const buffer = Buffer.allocUnsafe(Math.min(size, 24_000));
+  let length = 0;
+  while (length < buffer.length) {
+    const { bytesRead } = await file.read(
+      buffer,
+      length,
+      Math.min(buffer.length - length, 1024),
+      length,
+    );
+    length += bytesRead;
+    const atEnd = bytesRead === 0 || length === size;
+    if (length < 8 && !atEnd) continue;
+    // ASCII delimiters and the UTF-8 BOM can be recognized byte for byte.
+    const prefix = buffer.subarray(0, length);
+    const start = prefix.subarray(0, 3).equals(utf8Bom) ? 3 : 0;
+    const openingEnd = start + openingDelimiter.length;
+    const lf = (offset: number) => (prefix[offset] === 0x0d ? offset + 1 : offset);
+    if (!prefix.subarray(start, openingEnd).equals(openingDelimiter) || prefix[lf(openingEnd)] !== 0x0a)
+      throw missingFrontmatter();
+    for (
+      let line = prefix.indexOf(closingDelimiter, lf(openingEnd) + 1);
+      line !== -1;
+      line = prefix.indexOf(closingDelimiter, line + closingDelimiter.length)
+    ) {
+      const end = line + closingDelimiter.length;
+      const newline = lf(end);
+      if (prefix[newline] === 0x0a) return prefix.subarray(0, newline + 1);
+      if (atEnd && end === length) return prefix;
+    }
+    if (atEnd) throw missingFrontmatter();
+  }
+  // An unusually long header can still be valid under the whole-file limit.
+  return undefined;
+}
+
+export function parseDocumentMetadata(ref: DocRef, header: Uint8Array): Fields {
+  const match = frontmatter.exec(new TextDecoder('utf-8', { fatal: true }).decode(header));
+  if (!match) throw missingFrontmatter();
+  return frontmatterFields(ref, match[1]);
+}
+
 export function parseDocument(ref: DocRef, bytes: Uint8Array): Manuscript {
   if (bytes.byteLength > maxDocBytes + 24_000)
     throw new WorkspaceError('文档超过大小限制', undefined, { id: 'markdownTooLarge' });
   const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes),
     revision = digest(bytes);
   if (ref.type === 'outline') return { ...ref, fields: {}, body: text, revision };
-  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)([\s\S]*)$/.exec(text);
-  if (!match)
-    throw new WorkspaceError('缺少或未闭合的 YAML frontmatter', 'invalid_frontmatter', {
-      id: 'documentFrontmatterMissing',
-    });
-  let fields: Fields;
-  try {
-    fields = yaml(match[1]) as Fields;
-  } catch {
-    throw new WorkspaceError('无法解析 YAML frontmatter', 'invalid_frontmatter', {
-      id: 'documentFrontmatterInvalid',
-    });
-  }
-  const body = match[2];
-  validateFields(ref.type, fields, body);
-  if (fields.id !== undefined && fields.id !== ref.id)
-    throw new WorkspaceError('元数据 ID 与文件身份不同', 'invalid_frontmatter', {
-      id: 'documentIdMismatch',
-    });
-  return { ...ref, fields: { ...fields, id: ref.id }, body, revision };
+  const match = frontmatter.exec(text);
+  if (!match) throw missingFrontmatter();
+  const body = text.slice(match[0].length);
+  return { ...ref, fields: frontmatterFields(ref, match[1], body), body, revision };
 }
 export function renderDocument(ref: DocRef, fields: Fields, body: string) {
   validateFields(ref.type, fields, body);

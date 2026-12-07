@@ -4,13 +4,16 @@ import { randomUUID } from 'node:crypto';
 import { watch, type BigIntStats, type FSWatcher } from 'node:fs';
 import { promises as fs } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { setImmediate as yieldToIo } from 'node:timers/promises';
 import type {
+  BookNavigationView,
   BookSummary,
   BookView,
   Change,
   DocRef,
-  DocSummary,
+  DocMetadata,
   DocType,
+  FileDiagnostics,
   InvalidReference,
   LibraryView,
   Manuscript,
@@ -30,6 +33,8 @@ import {
   itemFolders,
   maxDocBytes,
   parseDocument,
+  parseDocumentMetadata,
+  readFrontmatter,
   referenceErrors,
   referenceIssues,
   referenceKey,
@@ -86,13 +91,21 @@ async function fileIdentity(path: string) {
   const file = await fs.lstat(path, { bigint: true }).catch(() => undefined);
   if (file?.isFile()) return `${file.dev}:${file.ino}:${file.mtimeNs}:${file.ctimeNs}`;
 }
-const compare = (a: DocSummary, b: DocSummary) =>
+const compare = (a: DocMetadata, b: DocMetadata) =>
   a.type === 'chapter' && b.type === 'chapter'
     ? a.fields.order! - b.fields.order! || a.id.localeCompare(b.id)
     : docKey(a).localeCompare(docKey(b));
 
 function readDiagnostic(scope: string, message: string, feedback?: FeedbackMessage) {
   return { text: `${scope}: ${message}`, scope, feedback };
+}
+
+function documentReadDiagnostic(ref: DocRef, error: unknown) {
+  return readDiagnostic(
+    docKey(ref),
+    error instanceof WorkspaceError ? error.message : '无法读取 Markdown 文件',
+    error instanceof WorkspaceError ? error.feedback : { id: 'markdownUnreadable' },
+  );
 }
 
 function diagnosticView(entries: ReturnType<typeof readDiagnostic>[]) {
@@ -397,14 +410,18 @@ export class WorkspaceService {
     if (!beneath(root, await fs.realpath(dir)))
       throw new WorkspaceError('资产目录不在作品内', undefined, { id: 'assetDirectoryOutsideBook' });
   }
-  private async readBytes(root: string, path: string, signal?: AbortSignal) {
-    signal?.throwIfAborted();
+  private async checkedFile(root: string, path: string) {
     await this.checkFileParent(root, path);
     const info = await fs.lstat(path);
     if (!info.isFile() || info.isSymbolicLink())
       throw new WorkspaceError('不是普通 Markdown 文件', undefined, { id: 'documentNotRegularFile' });
     if (info.size > maxDocBytes + 24_000)
       throw new WorkspaceError('文档超过大小限制', undefined, { id: 'markdownTooLarge' });
+    return info;
+  }
+  private async readBytes(root: string, path: string, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    await this.checkedFile(root, path);
     return fs.readFile(path, { signal });
   }
   private async readAt(
@@ -459,9 +476,18 @@ export class WorkspaceService {
       index.set(key, { stamp, document: { ...document, fields: structuredClone(document.fields) } });
     return document;
   }
-  private async load(root: string, bookId: string, signal?: AbortSignal) {
-    const documents: Manuscript[] = [],
-      diagnostics: ReturnType<typeof readDiagnostic>[] = [];
+  private async enumerate(
+    root: string,
+    bookId: string,
+    signal?: AbortSignal,
+    includeUnreadable = false,
+  ) {
+    const diagnostics: ReturnType<typeof readDiagnostic>[] = [];
+    const directories: BookNavigationView['directories'] = {
+      chapter: 'complete',
+      subject: 'complete',
+      clue: 'complete',
+    };
     const refs: DocRef[] = [
       { type: 'book', id: bookId },
       { type: 'outline', id: 'outline' },
@@ -473,17 +499,24 @@ export class WorkspaceService {
         await this.checkFileParent(root, join(dir, '_'));
         const files = await fs.readdir(dir, { withFileTypes: true });
         for (const entry of files)
-          if (entry.isFile() && entry.name.endsWith('.md'))
+          if ((entry.isFile() || includeUnreadable) && entry.name.endsWith('.md'))
             refs.push({ type, id: entry.name.slice(0, -3) });
       } catch (e) {
         signal?.throwIfAborted();
-        if (!absent(e))
+        if (!absent(e)) {
+          directories[type] = 'unreadable';
           diagnostics.push(
             readDiagnostic(itemFolders[type], '无法读取目录', { id: 'assetDirectoryUnreadable' }),
           );
+        }
       }
     }
-    const index = this.indexedBooks.get(bookId);
+    return { refs, directories, diagnostics };
+  }
+  private async load(root: string, bookId: string, signal?: AbortSignal, background = false) {
+    const { refs, diagnostics } = await this.enumerate(root, bookId, signal);
+    const documents: Manuscript[] = [];
+    const index = background ? undefined : this.indexedBooks.get(bookId);
     const read = async (ref: DocRef) => {
       signal?.throwIfAborted();
       try {
@@ -494,22 +527,17 @@ export class WorkspaceService {
         };
       } catch (e) {
         signal?.throwIfAborted();
-        return {
-          diagnostic: readDiagnostic(
-            docKey(ref),
-            e instanceof WorkspaceError ? e.message : '无法读取 Markdown 文件',
-            e instanceof WorkspaceError ? e.feedback : { id: 'markdownUnreadable' },
-          ),
-        };
+        return { diagnostic: documentReadDiagnostic(ref, e) };
       }
     };
-    const width = index ? 64 : 1;
+    const width = background ? 2 : index ? 64 : 1;
     for (let offset = 0; offset < refs.length; offset += width) {
       const entries = await Promise.all(refs.slice(offset, offset + width).map(read));
       for (const { document, diagnostic } of entries) {
         if (document) documents.push(document);
         if (diagnostic) diagnostics.push(diagnostic);
       }
+      if (background) await yieldToIo(undefined, { signal });
     }
     if (index) {
       const present = new Set(documents.map(docKey));
@@ -519,9 +547,21 @@ export class WorkspaceService {
     return { documents, diagnostics };
   }
   async readAll(bookId: string, signal?: AbortSignal) {
+    return this.inspect(bookId, signal);
+  }
+  async readDiagnostics(bookId: string, signal: AbortSignal): Promise<FileDiagnostics> {
+    const { documents: _, ...diagnostics } = await this.inspect(bookId, signal, true);
+    return diagnostics;
+  }
+  private async inspect(bookId: string, signal?: AbortSignal, background = false) {
     await this.waitForWrites(bookId, signal);
     signal?.throwIfAborted();
-    const { documents, diagnostics } = await this.load(await this.checkedRoot(bookId), bookId, signal);
+    const { documents, diagnostics } = await this.load(
+      await this.checkedRoot(bookId),
+      bookId,
+      signal,
+      background,
+    );
     signal?.throwIfAborted();
     const keys = new Set(documents.map(docKey)),
       beats = storyBeats(documents.find((d) => d.type === 'outline')?.body ?? '');
@@ -531,6 +571,7 @@ export class WorkspaceService {
         readDiagnostic('outline/outline', '大纲情节点 ID 重复', { id: 'outlineDuplicateBeatIds' }),
       );
     for (const doc of documents) {
+      if (background) await yieldToIo(undefined, { signal });
       const broken = referenceErrors(doc, keys, beatIds);
       if (broken.length)
         diagnostics.push(
@@ -554,6 +595,53 @@ export class WorkspaceService {
   async readBook(bookId: string): Promise<BookView> {
     const { documents, ...diagnostics } = await this.readAll(bookId);
     return { documents: documents.map(({ body: _, ...summary }) => summary), ...diagnostics };
+  }
+  private async readMetadata(root: string, bookId: string, ref: DocRef): Promise<DocMetadata> {
+    const path = docPath(root, bookId, ref);
+    const info = await this.checkedFile(root, path);
+    if (ref.type === 'outline') return { ...ref, fields: {} };
+    const file = await fs.open(path, 'r');
+    let header: Uint8Array | undefined;
+    try {
+      header = await readFrontmatter(file, info.size);
+    } finally {
+      await file.close();
+    }
+    const fields = header
+      ? parseDocumentMetadata(ref, header)
+      : (await this.readAt(root, bookId, ref)).fields;
+    return { ...ref, fields };
+  }
+  async readNavigation(bookId: string): Promise<BookNavigationView> {
+    await this.waitForWrites(bookId);
+    const root = await this.checkedRoot(bookId);
+    const { refs, directories, diagnostics } = await this.enumerate(root, bookId, undefined, true);
+    const documents: DocMetadata[] = [],
+      unreadable: DocRef[] = [];
+    const width = 12;
+    for (let offset = 0; offset < refs.length; offset += width) {
+      const results = await Promise.all(
+        refs.slice(offset, offset + width).map(async (ref) => {
+          try {
+            return { document: await this.readMetadata(root, bookId, ref) };
+          } catch (e) {
+            // A disappearance after enumeration is not proof that the directory was complete.
+            const missingRootFile = (ref.type === 'book' || ref.type === 'outline') && absent(e);
+            return {
+              unreadable: missingRootFile ? undefined : ref,
+              diagnostic: documentReadDiagnostic(ref, e),
+            };
+          }
+        }),
+      );
+      for (const result of results) {
+        if (result.document) documents.push(result.document);
+        if (result.unreadable) unreadable.push(result.unreadable);
+        if (result.diagnostic) diagnostics.push(result.diagnostic);
+      }
+    }
+    documents.sort(compare);
+    return { documents, unreadable, directories, ...diagnosticView(diagnostics) };
   }
   async listBooks(): Promise<LibraryView> {
     const books: BookSummary[] = [],
