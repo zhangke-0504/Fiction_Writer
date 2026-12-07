@@ -25,13 +25,13 @@ export interface DocRef {
   type: DocType;
   id: string;
 }
-export interface Manuscript extends DocRef {
+export interface DocMetadata extends DocRef {
   fields: Fields;
-  body: string;
-  revision: string;
 }
-export interface DocSummary extends DocRef {
-  fields: Fields;
+export interface Manuscript extends DocSummary {
+  body: string;
+}
+export interface DocSummary extends DocMetadata {
   revision: string;
 }
 export interface BookSummary {
@@ -45,10 +45,18 @@ export interface TrashedBook extends BookSummary {
   trashedAt?: string;
   pendingPurge: boolean;
 }
-export interface BookView {
-  documents: DocSummary[];
+export interface FileDiagnostics {
   diagnostics: string[];
   diagnosticFeedback?: (DiagnosticFeedback | null)[];
+}
+export interface BookView extends FileDiagnostics {
+  documents: DocSummary[];
+}
+export interface BookNavigationView extends FileDiagnostics {
+  documents: DocMetadata[];
+  unreadable: DocRef[];
+  /** A directory may be completely enumerated while some entries are unreadable. */
+  directories: Record<'chapter' | 'subject' | 'clue', 'complete' | 'unreadable'>;
 }
 export interface LibraryView {
   books: BookSummary[];

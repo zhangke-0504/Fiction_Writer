@@ -111,7 +111,7 @@ export function Library({
   onLoaded,
 }: {
   refresh: UiRefreshContext;
-  open: (id: string) => void;
+  open: (book: BookSummary) => void;
   position: LibraryPosition;
   setPosition: (position: LibraryPosition) => void;
   onLoaded: (view: LibraryView) => void;
@@ -392,7 +392,7 @@ export function Library({
                     {b.title}
                   </span>
                 ) : (
-                  <button className="text-button book-title" title={b.title} onClick={() => open(b.id)}>
+                  <button className="text-button book-title" title={b.title} onClick={() => open(b)}>
                     {b.title}
                   </button>
                 )}
@@ -437,7 +437,7 @@ export function Library({
               ) : (
                 <BookActions
                   title={b.title}
-                  edit={() => open(b.id)}
+                  edit={() => open(b)}
                   remove={() => void mutate('book.delete', b.id)}
                   openDirectory={() => void openDirectory(b.id)}
                 />

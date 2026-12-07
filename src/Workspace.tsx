@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
@@ -13,17 +14,18 @@ import { startReload } from './diagnostics';
 import { useEditReviewMessages } from './EditReviewPanel';
 import { useLanguage } from './i18n';
 import { PaneSeparator } from './PaneSeparator';
+import { mergeFileDiagnostics, useBookDiagnostics } from './use-book-diagnostics';
 import { sameReviewDocument, type EditReview } from './use-edit-review';
 import { bookDraftAfterCommit, type Draft, type Drafts } from './workspace-drafts';
 import type { MarkdownMode, WorkspaceLayout } from './workspace-layout';
-import type { UiRefreshContext } from '../shared/diagnostics';
+import type { UiRefreshContext, UiReloadContext } from '../shared/diagnostics';
 import { Dialog, ErrorText, Icon, errorDetails, norm, type DisplayFeedback } from './ui';
 import type {
-  BookView,
+  BookNavigationView,
   ChapterPreview,
   DesktopDocumentWriteReport,
   DocRef,
-  DocSummary,
+  DocMetadata,
   DocType,
   Fields,
   Manuscript,
@@ -61,8 +63,15 @@ function workspaceError(error: unknown) {
   return error instanceof DocumentWriteFailure ? error.report : errorDetails(error);
 }
 
+type LoadedDocument = {
+  selection: DocRef;
+  doc: Manuscript;
+  origin?: ReturnType<typeof startReload>['origin'];
+};
+
 export function Workspace({
   bookId,
+  bookTitle,
   refresh,
   previews,
   drafts,
@@ -73,6 +82,7 @@ export function Workspace({
   editReview,
 }: {
   bookId: string;
+  bookTitle: string;
   refresh: UiRefreshContext;
   previews: ChapterPreview[];
   drafts: Drafts;
@@ -84,11 +94,17 @@ export function Workspace({
 }) {
   const { actions, workspace, feedback } = useLanguage();
   const reviewMessages = useEditReviewMessages();
-  const title = (doc?: DocSummary) => doc?.fields.title ?? doc?.fields.name ?? workspace.untitled;
-  const [view, setView] = useState<BookView>(),
-    [loaded, setLoaded] = useState<{
-      doc: Manuscript;
-      origin?: ReturnType<typeof startReload>['origin'];
+  const title = (doc?: DocMetadata) => doc?.fields.title ?? doc?.fields.name ?? workspace.untitled;
+  const [navigation, setNavigation] = useState<{
+      generation: UiReloadContext;
+      view?: BookNavigationView;
+      error?: DisplayFeedback;
+    }>(),
+    [loaded, setLoaded] = useState<LoadedDocument>(),
+    [documentRead, setDocumentRead] = useState<{
+      generation: UiReloadContext;
+      selection: DocRef;
+      error?: DisplayFeedback;
     }>(),
     [selection, setSelection] = useState<DocRef>({ type: 'book', id: bookId });
   const [error, setError] = useState<
@@ -105,6 +121,7 @@ export function Workspace({
   const [orphan, setOrphan] = useState<Draft>(),
     [, redraw] = useState(0);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
+  const [appliedReload, setAppliedReload] = useState<string>();
   const [wideEditor, setWideEditor] = useState(true);
   const writingArea = useRef<HTMLDivElement>(null);
   const propertiesFormElement = useRef<HTMLFormElement>(null);
@@ -113,18 +130,30 @@ export function Workspace({
   const chapterList = useRef<HTMLElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const assetListScroll = useRef({ subject: 0, clue: 0 });
-  const doc = loaded?.doc;
-  const bookReadOrigin = useRef<UiRefreshContext>({ reason: 'load' });
+  const generation = useMemo<UiReloadContext>(
+    () => ({ ...refresh, workspaceRef: bookId }),
+    [bookId, refresh, tick],
+  );
+  const navigationCurrent = navigation?.generation === generation;
+  const documentCurrent =
+    documentRead?.generation === generation && documentRead.selection === selection;
+  const documentError = documentCurrent ? documentRead.error : undefined;
+  const view = navigation?.view;
   const lastReadDocument = useRef<string>(undefined);
   const documents = view?.documents ?? [],
     book = documents.find((d) => d.type === 'book');
   const chapters = documents.filter((d) => d.type === 'chapter'),
     subjects = documents.filter((d) => d.type === 'subject'),
     clues = documents.filter((d) => d.type === 'clue');
-  const selected = documents.find((d) => matches(d, selection)),
-    current = doc && matches(doc, selection) ? doc : undefined;
-  const bookUnavailable = selection.type === 'book' && !!view && !selected;
-  const manuscript = bookUnavailable ? undefined : current;
+  const selected = documents.find((d) => matches(d, selection));
+  const current = loaded?.selection === selection ? loaded.doc : undefined;
+  const bookName = (current?.type === 'book' ? current.fields.title : book?.fields.title) ?? bookTitle;
+  const bookUnavailable = selection.type === 'book' && !!documentError;
+  const manuscript = current;
+  const chapterDirectory = navigationCurrent ? view?.directories.chapter : undefined;
+  const chapterDirectoryFailed = navigationCurrent && (!view || chapterDirectory === 'unreadable');
+  const chapterDirectoryPartial = view?.unreadable.some((doc) => doc.type === 'chapter');
+  const chapterOrderKnown = chapterDirectory === 'complete' && !chapterDirectoryPartial;
   const markdown = !!manuscript;
   const narrowSplit = layout.mode === 'split' && !wideEditor;
   const mode = narrowSplit ? 'source' : layout.mode;
@@ -140,7 +169,7 @@ export function Workspace({
   const assetType =
     selection.type === 'subject' || selection.type === 'clue' ? selection.type : undefined;
   const listType = selection.id ? undefined : assetType;
-  const assetList = !!listType;
+  const assetDirectory = listType && view?.directories[listType];
   const { type: selectionType, id: selectionId } = selection;
   useLayoutEffect(() => {
     if (content.current) content.current.scrollTop = listType ? assetListScroll.current[listType] : 0;
@@ -262,7 +291,7 @@ export function Workspace({
           error.pending.map(documentReference),
         )
       : { message, feedback: error.errorFeedback };
-  } else displayError = error;
+  } else displayError = error ?? documentError;
   const select = (ref: DocRef) => {
     editReview?.openDocument(ref);
     setDismissedReview(undefined);
@@ -273,28 +302,24 @@ export function Workspace({
   const refreshLocal = () => setTick((n) => n + 1);
   useEffect(() => {
     let active = true;
-    const context = { ...refresh, workspaceRef: bookId };
-    const reload = startReload('workspace', context);
-    void api.request<BookView>('book.read', { bookId }).then(
+    const reload = startReload('workspace', generation);
+    void api.request<BookNavigationView>('book.navigation.read', { bookId }).then(
       (v) => {
-        if (active) {
-          bookReadOrigin.current = context;
-          setView(v);
-        }
+        if (active) setNavigation({ generation, view: v });
         reload.finish(active ? 'ok' : 'superseded', {
           count: v.documents.length,
           issueCount: v.diagnostics.length,
         });
       },
       (e) => {
-        if (active) setError(workspaceError(e));
+        if (active) setNavigation({ generation, error: errorDetails(e) });
         reload.finish(active ? 'failed' : 'superseded');
       },
     );
     return () => {
       active = false;
     };
-  }, [bookId, refresh, tick]);
+  }, [bookId, generation]);
   useEffect(() => {
     onChapter?.(selection.type === 'chapter' ? { bookId, chapterId: selection.id } : undefined);
     api.diagnostic('ui.section', {
@@ -306,26 +331,28 @@ export function Workspace({
   }, [bookId, selection, onChapter]);
   useEffect(() => {
     if (!selection.id) {
-      setLoaded(undefined);
       lastReadDocument.current = undefined;
       return;
     }
     let active = true;
     const documentRef = `${selection.type}/${selection.id}`;
-    const origin = bookReadOrigin.current;
+    const origin = generation;
     const reason =
       lastReadDocument.current !== documentRef && origin.reason !== 'load' ? 'user' : origin.reason;
     lastReadDocument.current = documentRef;
     const reload = startReload('document', { ...origin, reason, workspaceRef: bookId, documentRef });
     void api.request<Manuscript>('book.doc.read', { bookId, doc: selection }).then(
       (d) => {
-        if (active) setLoaded({ doc: d, origin: reload.origin });
+        if (active) {
+          setLoaded({ selection, doc: d, origin: reload.origin });
+          setDocumentRead({ selection, generation });
+        }
         reload.finish(active ? 'ok' : 'superseded', { revision: d.revision });
       },
       (e) => {
         if (active) {
           setLoaded(undefined);
-          if (selected) setError(workspaceError(e));
+          setDocumentRead({ selection, generation, error: errorDetails(e) });
         }
         reload.finish(active ? 'failed' : 'superseded');
       },
@@ -333,14 +360,19 @@ export function Workspace({
     return () => {
       active = false;
     };
-  }, [bookId, selection, selected?.revision]);
+  }, [bookId, selection, generation]);
   const lastVisible = useRef('');
   const currentRef = current && `${current.type}/${current.id}`;
   const revision = current?.revision,
     base = draft?.base;
   const showingPreview = !!live,
     showingDraft = !!draft;
+  const reloadId = loaded?.selection === selection ? loaded.origin?.reloadId : undefined;
+  const markApplied = useCallback(() => {
+    if (reloadId) setAppliedReload(reloadId);
+  }, [reloadId]);
   const observeVisible = useCallback(() => {
+    markApplied();
     if (!currentRef || !revision || showingPreview) {
       lastVisible.current = '';
       return;
@@ -357,7 +389,29 @@ export function Workspace({
         reason: 'conflict',
       });
     else if (!showingDraft) api.diagnostic('ui.revision_applied', { ...context, revision });
-  }, [currentRef, revision, showingDraft, showingPreview, conflict, base, bookId, loaded?.origin]);
+  }, [
+    currentRef,
+    revision,
+    showingDraft,
+    showingPreview,
+    conflict,
+    base,
+    bookId,
+    loaded?.origin,
+    markApplied,
+  ]);
+  const bookDiagnostic = useBookDiagnostics(
+    bookId,
+    generation,
+    navigationCurrent &&
+      !!view &&
+      (!selectionId ||
+        (documentCurrent && (!!documentError || (!!reloadId && reloadId === appliedReload)))),
+  );
+  const fileDiagnostics = useMemo(
+    () => mergeFileDiagnostics(view, bookDiagnostic?.view),
+    [view, bookDiagnostic],
+  );
   useEffect(() => {
     if (!markdown) observeVisible();
   }, [markdown, observeVisible]);
@@ -369,16 +423,20 @@ export function Workspace({
   }, [bookId, currentRef, showingPreview]);
   useEffect(() => {
     if (
+      navigationCurrent &&
       view &&
       selection.id &&
+      selection.type !== 'book' &&
       !selected &&
-      !pendingDocument?.revision &&
-      ['chapter', 'subject', 'clue', 'outline'].includes(selection.type)
+      !view.unreadable.some((ref) => matches(ref, selection)) &&
+      (selection.type === 'outline' || view.directories[selection.type] === 'complete') &&
+      documentError &&
+      !pendingDocument?.revision
     ) {
       if (draft) {
         setOrphan(draft);
         drafts.delete(draftKey);
-        const { journalSeq, workerId } = bookReadOrigin.current;
+        const { journalSeq, workerId } = generation;
         api.diagnostic('ui.draft_preserved', {
           workspaceRef: bookId,
           documentRef: `${selection.type}/${selection.id}`,
@@ -394,7 +452,19 @@ export function Workspace({
           : { type: selection.type, id: '' },
       );
     }
-  }, [view, selected, selection, draft, drafts, draftKey, bookId, pendingDocument?.revision]);
+  }, [
+    view,
+    navigationCurrent,
+    selected,
+    selection,
+    documentError,
+    draft,
+    drafts,
+    draftKey,
+    bookId,
+    generation,
+    pendingDocument?.revision,
+  ]);
   useEffect(() => {
     if (editing?.type === 'book') return () => bookEditButton.current?.focus();
   }, [editing]);
@@ -430,11 +500,12 @@ export function Workspace({
     }
     setLoaded((old) =>
       old &&
+      old.selection === selection &&
       matches(old.doc, original) &&
       (old.doc.revision === original.revision ||
         old.doc.revision === committedRevision ||
         old.doc.revision === latest.revision)
-        ? { doc: latest }
+        ? { ...old, doc: latest, origin: undefined }
         : old,
     );
   }
@@ -475,7 +546,13 @@ export function Workspace({
         if (next.text === latest.body) drafts.delete(draftKey);
         else drafts.set(draftKey, { ...next, base: latest.revision, baseText: latest.body });
       }
-      setLoaded((old) => (old && matches(old.doc, manuscript) ? { doc: latest } : old));
+      setLoaded((old) =>
+        old?.selection === selection &&
+        matches(old.doc, manuscript) &&
+        old.doc.revision === manuscript.revision
+          ? { ...old, doc: latest, origin: undefined }
+          : old,
+      );
       refreshLocal();
     } catch (e) {
       setError(workspaceError(e));
@@ -501,7 +578,7 @@ export function Workspace({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
-  async function remove(item: DocSummary) {
+  async function remove(item: DocRef) {
     setError(undefined);
     try {
       check(await api.request<WriteReport>('book.doc.delete', { bookId, doc: item }));
@@ -512,6 +589,7 @@ export function Workspace({
     }
   }
   async function reorder(index: number, offset: number) {
+    if (!chapterOrderKnown) return;
     const a = chapters[index],
       b = chapters[index + offset];
     if (!a || !b) return;
@@ -604,8 +682,10 @@ export function Workspace({
       fields.name = text;
       fields.kind = String(values.get('kind')) as SubjectKind;
     } else fields.title = text;
-    if (type === 'chapter' && !original)
-      fields.order = 1 + Math.max(0, ...chapters.map((c) => c.fields.order ?? 0));
+    if (type === 'chapter' && !original) {
+      if (!chapterOrderKnown) return;
+      fields.order = 1 + chapters.reduce((max, c) => Math.max(max, c.fields.order ?? 0), 0);
+    }
     if (type === 'clue') {
       fields.subjectIds = values.getAll('subject').map(String);
       fields.setupChapterId = String(values.get('setup') ?? '') || undefined;
@@ -632,12 +712,11 @@ export function Workspace({
         if (pending?.base === original.revision && latest.body === original.body)
           drafts.set(key, { ...pending, base: latest.revision });
         setLoaded((old) =>
-          old && matches(old.doc, ref) && old.doc.revision === original.revision ? { doc: latest } : old,
+          old?.selection === selection && matches(old.doc, ref) && old.doc.revision === original.revision
+            ? { ...old, doc: latest, origin: undefined }
+            : old,
         );
       } else if (type === 'chapter') {
-        const nextView = await api.request<BookView>('book.read', { bookId });
-        bookReadOrigin.current = { reason: 'user' };
-        setView(nextView);
         select(ref);
       }
     } catch (e) {
@@ -647,7 +726,7 @@ export function Workspace({
       setSaving(false);
     }
   }
-  async function editAsset(item: DocSummary) {
+  async function editAsset(item: DocRef) {
     try {
       setError(undefined);
       setEditing({
@@ -661,8 +740,8 @@ export function Workspace({
   const openSection = (type: DocType) =>
     select({ type, id: type === 'outline' ? 'outline' : type === 'book' ? bookId : '' });
   const sectionTitle =
-    current && ['chapter', 'subject', 'clue'].includes(current.type)
-      ? title(current)
+    selection.id && ['chapter', 'subject', 'clue'].includes(selection.type) && (current || selected)
+      ? title(current ?? selected)
       : selection.type === 'chapter'
         ? workspace.chapters
         : actions.workspaceNavigation[selection.type];
@@ -691,8 +770,8 @@ export function Workspace({
               <Icon name="back" size={16} />
               {actions.backToLibrary}
             </button>
-            <strong className="workspace-title-text" title={book ? title(book) : undefined}>
-              {book ? title(book) : workspace.workspaceTitle}
+            <strong className="workspace-title-text" title={bookName}>
+              {bookName}
             </strong>
           </div>
           <div className="nav-block">
@@ -711,12 +790,16 @@ export function Workspace({
           <div className="nav-block chapters-nav">
             <div className="section-label">
               <span>
-                {workspace.chapters} <small>{workspace.number(chapters.length)}</small>
+                {workspace.chapters}{' '}
+                {view?.directories.chapter === 'complete' && (
+                  <small>{workspace.number(chapters.length)}</small>
+                )}
               </span>
               <button
                 className="icon-button"
                 aria-label={actions.newChapter}
                 title={actions.newChapter}
+                disabled={!chapterOrderKnown}
                 onClick={() => {
                   setError(undefined);
                   setEditing({ type: 'chapter' });
@@ -755,7 +838,19 @@ export function Workspace({
                   </div>
                 ) : null,
               )}
-              {!chapters.length && <p className="empty-mini">{workspace.noChapters}</p>}
+              {chapterDirectoryFailed ? (
+                <ErrorText text={navigation?.error ?? workspace.chapterListUnavailable} />
+              ) : !chapters.length && !navigationCurrent ? (
+                <p className="empty-mini" role="status">
+                  {workspace.chapterListLoading}
+                </p>
+              ) : chapterDirectoryPartial ? (
+                <p className="empty-mini" role="status">
+                  {workspace.chapterListPartial}
+                </p>
+              ) : chapterDirectory === 'complete' && !chapters.length ? (
+                <p className="empty-mini">{workspace.noChapters}</p>
+              ) : null}
             </section>
           </div>
         </aside>
@@ -785,6 +880,7 @@ export function Workspace({
                 {listType && (
                   <button
                     className="primary"
+                    disabled={!navigationCurrent || assetDirectory !== 'complete'}
                     onClick={() => {
                       setError(undefined);
                       setEditing({ type: listType });
@@ -825,7 +921,7 @@ export function Workspace({
                           className="icon-button"
                           aria-label={actions.moveChapterUp}
                           title={actions.moveChapterUp}
-                          disabled={chapters[0]?.id === current.id}
+                          disabled={!chapterOrderKnown || chapters[0]?.id === current.id}
                           onClick={() =>
                             void reorder(
                               chapters.findIndex((c) => c.id === current.id),
@@ -839,7 +935,7 @@ export function Workspace({
                           className="icon-button"
                           aria-label={actions.moveChapterDown}
                           title={actions.moveChapterDown}
-                          disabled={chapters.at(-1)?.id === current.id}
+                          disabled={!chapterOrderKnown || chapters.at(-1)?.id === current.id}
                           onClick={() =>
                             void reorder(
                               chapters.findIndex((c) => c.id === current.id),
@@ -901,9 +997,9 @@ export function Workspace({
           >
             <div className={markdown ? 'workspace-alerts scroll-region' : undefined}>
               {!editing && <ErrorText text={displayError} />}
-              {bookUnavailable && draft && (
+              {documentError && draft && (
                 <p className="notice">
-                  {workspace.bookFileUnavailable}
+                  {bookUnavailable ? workspace.bookFileUnavailable : workspace.documentUnavailable}
                   <button
                     className="text-button"
                     onClick={() => void navigator.clipboard.writeText(draft.text)}
@@ -949,7 +1045,21 @@ export function Workspace({
                 </p>
               )}
             </div>
-            {assetList &&
+            {!current && selectionId && !documentCurrent && (
+              <p className="empty-mini" role="status">
+                {workspace.documentLoading}
+              </p>
+            )}
+            {listType &&
+              assetDirectory !== 'complete' &&
+              (navigationCurrent ? (
+                <ErrorText text={workspace.assetListUnavailable} />
+              ) : (
+                <p className="empty-mini" role="status">
+                  {workspace.assetListLoading}
+                </p>
+              ))}
+            {assetDirectory === 'complete' &&
               (selection.type === 'subject' ? (
                 <div className="asset-groups">
                   {subjectKinds.map((kind) => {
@@ -1062,6 +1172,7 @@ export function Workspace({
                       isOutline={manuscript.type === 'outline'}
                       onChange={() => {}}
                       readOnly
+                      onApplied={savedReview ? markApplied : undefined}
                       review={{
                         controller: editReview,
                         document: reviewDocument,
@@ -1117,12 +1228,13 @@ export function Workspace({
                 )}
               </div>
             )}
-            {!!view?.diagnostics.length && (
+            {bookDiagnostic?.error && <ErrorText text={bookDiagnostic.error} />}
+            {!!fileDiagnostics.length && (
               <button
                 className="text-button muted workspace-diagnostics"
                 onClick={() => setShowDiagnostics(true)}
               >
-                {actions.fileDiagnostics} ({workspace.number(view.diagnostics.length)})
+                {actions.fileDiagnostics} ({workspace.number(fileDiagnostics.length)})
               </button>
             )}
           </div>
@@ -1135,11 +1247,10 @@ export function Workspace({
           close={() => setShowDiagnostics(false)}
         >
           <div className="diagnostics">
-            {view?.diagnostics.map((message, index) => {
-              const detail = view.diagnosticFeedback?.[index];
+            {fileDiagnostics.map(({ message, detail }) => {
               const translated = detail ? feedback(detail.feedback, message) : message;
               return (
-                <p key={`${index}-${message}`}>
+                <p key={message}>
                   {detail && translated !== message
                     ? workspace.diagnosticLine(detail.scope, translated)
                     : message}
@@ -1152,7 +1263,7 @@ export function Workspace({
       {editing && (
         <Dialog
           title={editingTitle!}
-          kicker={book ? title(book) : workspace.workspaceTitle}
+          kicker={bookName}
           close={() => {
             if (!saving) {
               setEditing(undefined);
@@ -1258,7 +1369,10 @@ export function Workspace({
               >
                 {actions.cancel}
               </button>
-              <button className="primary" disabled={saving}>
+              <button
+                className="primary"
+                disabled={saving || (editing.type === 'chapter' && !editing.item && !chapterOrderKnown)}
+              >
                 {editing.item ? actions.save : actions.create}
               </button>
             </footer>

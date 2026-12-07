@@ -87,6 +87,7 @@ const workspace = new WorkspaceService({
   onChange: (bookId, documents, changeId) =>
     journal.emit({ type: 'book-change', bookId, documents, changeId }),
 });
+let workspaceDiagnostic: { scanId: string; controller: AbortController } | undefined;
 const skills = new SkillCatalog(skillsPath);
 const aigcAssets = join(dirname(skillsPath), 'resources', 'aigc');
 const fetchWithElectron: typeof fetch = (input, init) =>
@@ -538,6 +539,22 @@ async function handle(
       return workspace.createBook(args, report);
     case 'book.read':
       return workspace.readBook(args.bookId);
+    case 'book.navigation.read':
+      return workspace.readNavigation(args.bookId);
+    case 'book.diagnostics.read': {
+      workspaceDiagnostic?.controller.abort();
+      const scan = { scanId: args.scanId as string, controller: new AbortController() };
+      workspaceDiagnostic = scan;
+      try {
+        return await workspace.readDiagnostics(args.bookId, scan.controller.signal);
+      } finally {
+        if (workspaceDiagnostic === scan) workspaceDiagnostic = undefined;
+      }
+    }
+    case 'book.diagnostics.cancel':
+      if (workspaceDiagnostic && workspaceDiagnostic.scanId === args?.scanId)
+        workspaceDiagnostic.controller.abort();
+      return;
     case 'internal.bookDirectory':
       return workspace.checkedRoot(args?.bookId);
     case 'internal.attachmentPath':
@@ -649,6 +666,7 @@ async function handle(
       return runs.remove(args.id, report);
     case 'shutdown':
       dreamLife.abort();
+      workspaceDiagnostic?.controller.abort();
       clearTimeout(dreamTimer);
       closeWatcher?.();
       inlineCompletion.cancel();
