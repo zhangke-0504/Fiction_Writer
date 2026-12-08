@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { RuntimeView } from '../shared/contracts';
+import { isId } from '../shared/workspace-id';
 import { api } from './bridge';
 import type { UiRefreshContext } from '../shared/diagnostics';
 import { startReload } from './diagnostics';
@@ -7,6 +8,8 @@ import { errorDetails, type DisplayFeedback } from './ui';
 
 /** Sequence gaps invalidate both the workspace projection and the run snapshot. */
 const emptyView: RuntimeView = { cursor: 0, sessions: [] };
+const knownWorker = (value: unknown) => (typeof value === 'string' && value.trim() ? value : undefined);
+
 export function useRuntime(bookId: string | undefined) {
   const [loaded, setLoaded] = useState<{ bookId: string | undefined; view: RuntimeView }>();
   const [refresh, setRefresh] = useState<UiRefreshContext>({ reason: 'load' });
@@ -20,6 +23,8 @@ export function useRuntime(bookId: string | undefined) {
       seen = 0,
       epoch = 0;
     let workerId: string | undefined;
+    // The latest reported identity alone does not establish which Worker owns `seen`.
+    let cursorWorker: string | undefined;
     let traceTrigger: UiRefreshContext | undefined = { reason: 'load' };
     let timer: ReturnType<typeof setTimeout> | undefined;
     const schedule = () => {
@@ -43,6 +48,9 @@ export function useRuntime(bookId: string | undefined) {
         if (!disposed && current === epoch) {
           workerId = snapshot.workerId ?? workerId;
           if (snapshot.cursor >= seen) {
+            cursorWorker = Number.isSafeInteger(snapshot.cursor)
+              ? knownWorker(snapshot.workerId)
+              : undefined;
             if (snapshot.cursor > seen) {
               // The snapshot can overtake a push. Refresh the file projection before treating it as seen.
               api.diagnostic('ui.sequence_gap', {
@@ -75,12 +83,17 @@ export function useRuntime(bookId: string | undefined) {
     };
     const off = api.subscribe((event) => {
       if (event.type === 'toggle-harness') return;
-      if (typeof event.workerId === 'string') workerId = event.workerId;
+      if (typeof event.workerId === 'string') {
+        if (event.workerId !== workerId) cursorWorker = undefined;
+        workerId = event.workerId;
+      }
       if (event.type === 'backend-reset') {
         seen = 0;
+        cursorWorker = undefined;
         epoch++;
       }
       let gap = false;
+      let unrelatedBookChange = false;
       const seq = typeof event.seq === 'number' ? event.seq : undefined;
       if (seq !== undefined) {
         // Receipt and application are distinct: an already-reconciled push may be ignored below.
@@ -104,9 +117,22 @@ export function useRuntime(bookId: string | undefined) {
             journalSeq: seq,
             via: 'push',
           });
+        const source = Number.isSafeInteger(seq) ? knownWorker(event.workerId) : undefined;
+        unrelatedBookChange =
+          event.type === 'book-change' &&
+          source !== undefined &&
+          source === cursorWorker &&
+          seq === seen + 1 &&
+          isId(bookId) &&
+          isId(event.bookId) &&
+          bookId.toLowerCase() !== event.bookId.toLowerCase();
         seen = seq;
+        cursorWorker = source;
       }
-      if (gap || (event.type !== 'runtime-change' && event.type !== 'review-change')) {
+      if (
+        gap ||
+        (!unrelatedBookChange && event.type !== 'runtime-change' && event.type !== 'review-change')
+      ) {
         const reason = gap
           ? 'sequence_gap'
           : event.type === 'book-change'
