@@ -4,15 +4,14 @@ import { parser } from '@lezer/markdown';
 import { parse as yaml, stringify } from 'yaml';
 import type { DocRef, DocType, Fields, InvalidReference, Manuscript } from '../shared/contracts.js';
 import type { FeedbackDocumentField, FeedbackMessage } from '../shared/feedback.js';
+import { isId } from '../shared/workspace-id.js';
 import { FeedbackError } from './feedback.js';
+
+export { isId };
 
 export const itemFolders = { subject: 'subjects', clue: 'foreshadowing', chapter: 'chapters' } as const;
 export const kinds = ['character', 'item', 'scene'];
 export const maxDocBytes = 2_000_000;
-export const isId = (value: unknown): value is string =>
-  typeof value === 'string' &&
-  /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value) &&
-  !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(value);
 export const docKey = (doc: DocRef) => `${doc.type}/${doc.id}`;
 export const digest = (data: string | Uint8Array) => createHash('sha256').update(data).digest('hex');
 
