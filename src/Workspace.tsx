@@ -10,6 +10,7 @@ import {
   type FormEvent,
 } from 'react';
 import { api } from './bridge';
+import { ChapterNavigation } from './ChapterNavigation';
 import { startReload } from './diagnostics';
 import { useEditReviewMessages } from './EditReviewPanel';
 import { useLanguage } from './i18n';
@@ -19,7 +20,7 @@ import { sameReviewDocument, type EditReview } from './use-edit-review';
 import { bookDraftAfterCommit, type Draft, type Drafts } from './workspace-drafts';
 import type { MarkdownMode, WorkspaceLayout } from './workspace-layout';
 import type { UiRefreshContext, UiReloadContext } from '../shared/diagnostics';
-import { Dialog, ErrorText, Icon, errorDetails, norm, type DisplayFeedback } from './ui';
+import { Dialog, ErrorText, Icon, errorDetails, type DisplayFeedback } from './ui';
 import type {
   BookNavigationView,
   ChapterPreview,
@@ -116,8 +117,7 @@ export function Workspace({
     >(),
     [tick, setTick] = useState(0),
     [saving, setSaving] = useState(false);
-  const [query, setQuery] = useState(''),
-    [editing, setEditing] = useState<EditingProperties>();
+  const [editing, setEditing] = useState<EditingProperties>();
   const [orphan, setOrphan] = useState<Draft>(),
     [, redraw] = useState(0);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
@@ -127,7 +127,6 @@ export function Workspace({
   const propertiesFormElement = useRef<HTMLFormElement>(null);
   const bookEditButton = useRef<HTMLButtonElement>(null);
   const writingDraftKey = useRef<string>(undefined);
-  const chapterList = useRef<HTMLElement>(null);
   const content = useRef<HTMLDivElement>(null);
   const assetListScroll = useRef({ subject: 0, clue: 0 });
   const generation = useMemo<UiReloadContext>(
@@ -140,10 +139,14 @@ export function Workspace({
   const documentError = documentCurrent ? documentRead.error : undefined;
   const view = navigation?.view;
   const lastReadDocument = useRef<string>(undefined);
-  const documents = view?.documents ?? [],
+  const directoryDocuments = view?.documents;
+  const chapters = useMemo(
+    () => directoryDocuments?.filter((d) => d.type === 'chapter') ?? [],
+    [directoryDocuments],
+  );
+  const documents = directoryDocuments ?? [],
     book = documents.find((d) => d.type === 'book');
-  const chapters = documents.filter((d) => d.type === 'chapter'),
-    subjects = documents.filter((d) => d.type === 'subject'),
+  const subjects = documents.filter((d) => d.type === 'subject'),
     clues = documents.filter((d) => d.type === 'clue');
   const selected = documents.find((d) => matches(d, selection));
   const current = loaded?.selection === selection ? loaded.doc : undefined;
@@ -152,8 +155,21 @@ export function Workspace({
   const manuscript = current;
   const chapterDirectory = navigationCurrent ? view?.directories.chapter : undefined;
   const chapterDirectoryFailed = navigationCurrent && (!view || chapterDirectory === 'unreadable');
-  const chapterDirectoryPartial = view?.unreadable.some((doc) => doc.type === 'chapter');
+  const unreadable = view?.unreadable;
+  const chapterDirectoryPartial = useMemo(
+    () => unreadable?.some((doc) => doc.type === 'chapter'),
+    [unreadable],
+  );
   const chapterOrderKnown = chapterDirectory === 'complete' && !chapterDirectoryPartial;
+  const chapterListStatus = chapterDirectoryFailed
+    ? 'failed'
+    : !chapters.length && !navigationCurrent
+      ? 'loading'
+      : chapterDirectoryPartial
+        ? 'partial'
+        : chapterDirectory === 'complete' && !chapters.length
+          ? 'empty'
+          : undefined;
   const markdown = !!manuscript;
   const narrowSplit = layout.mode === 'split' && !wideEditor;
   const mode = narrowSplit ? 'source' : layout.mode;
@@ -299,6 +315,16 @@ export function Workspace({
     setError(undefined);
     setSelection({ type: ref.type, id: ref.id });
   };
+  const latestSelect = useRef(select);
+  useLayoutEffect(() => {
+    latestSelect.current = select;
+  }, [select]);
+  // Keep the navigation props stable without capturing stale review or scroll state.
+  const selectChapter = useCallback((ref: DocRef) => latestSelect.current(ref), []);
+  const createChapter = useCallback(() => {
+    setError(undefined);
+    setEditing({ type: 'chapter' });
+  }, []);
   const refreshLocal = () => setTick((n) => n + 1);
   useEffect(() => {
     let active = true;
@@ -787,72 +813,16 @@ export function Workspace({
               </button>
             ))}
           </div>
-          <div className="nav-block chapters-nav">
-            <div className="section-label">
-              <span>
-                {workspace.chapters}{' '}
-                {view?.directories.chapter === 'complete' && (
-                  <small>{workspace.number(chapters.length)}</small>
-                )}
-              </span>
-              <button
-                className="icon-button"
-                aria-label={actions.newChapter}
-                title={actions.newChapter}
-                disabled={!chapterOrderKnown}
-                onClick={() => {
-                  setError(undefined);
-                  setEditing({ type: 'chapter' });
-                }}
-              >
-                <Icon name="plus" />
-              </button>
-            </div>
-            {!!chapters.length && (
-              <input
-                className="chapter-search"
-                aria-label={workspace.chapterSearch}
-                placeholder={workspace.chapterSearch}
-                value={query}
-                onChange={(e) => {
-                  setQuery(e.target.value);
-                  if (chapterList.current) chapterList.current.scrollTop = 0;
-                }}
-              />
-            )}
-            <section
-              className="chapter-list scroll-region"
-              aria-label={workspace.chapterList}
-              tabIndex={0}
-              ref={chapterList}
-            >
-              {chapters.map((c, i) =>
-                norm(title(c)).includes(norm(query)) ? (
-                  <div className={`chapter-row ${matches(selection, c) ? 'selected' : ''}`} key={c.id}>
-                    <button className="nav-item" onClick={() => select(c)}>
-                      <span aria-hidden="true" className="chapter-number">
-                        {workspace.number(i + 1)}
-                      </span>
-                      {title(c)}
-                    </button>
-                  </div>
-                ) : null,
-              )}
-              {chapterDirectoryFailed ? (
-                <ErrorText text={navigation?.error ?? workspace.chapterListUnavailable} />
-              ) : !chapters.length && !navigationCurrent ? (
-                <p className="empty-mini" role="status">
-                  {workspace.chapterListLoading}
-                </p>
-              ) : chapterDirectoryPartial ? (
-                <p className="empty-mini" role="status">
-                  {workspace.chapterListPartial}
-                </p>
-              ) : chapterDirectory === 'complete' && !chapters.length ? (
-                <p className="empty-mini">{workspace.noChapters}</p>
-              ) : null}
-            </section>
-          </div>
+          <ChapterNavigation
+            chapters={chapters}
+            selectedId={selection.type === 'chapter' ? selection.id : undefined}
+            showCount={view?.directories.chapter === 'complete'}
+            canCreate={chapterOrderKnown}
+            status={chapterListStatus}
+            error={chapterDirectoryFailed ? navigation?.error : undefined}
+            onSelect={selectChapter}
+            onCreate={createChapter}
+          />
         </aside>
         <PaneSeparator
           label={workspace.resizeNavigation}
