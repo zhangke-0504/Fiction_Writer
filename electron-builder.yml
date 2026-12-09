@@ -2,6 +2,8 @@ appId: org.fictionwriter.desktop
 # Keep productName in the installer config, not package.json: the app keeps its fiction-writer userData.
 productName: Fiction Writer
 asar: true
+# Releases are uploaded manually; do not infer updater metadata from the Git remote.
+publish: null
 directories:
   output: release
 files:
