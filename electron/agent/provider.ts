@@ -3,13 +3,14 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { getGlobalDispatcher } from 'undici';
 import { diagnosticScope, noDiagnostic, type ReportDiagnostic } from '../../shared/diagnostics.js';
 import { classified, DiagnosticFailure, elapsed, safeReporter } from '../diagnostics/trace.js';
-import type { CheckResult, Effort, ModelProfile } from '../../shared/contracts.js';
+import type { CheckResult, Effort, ModelProfile, ThinkingOptionId } from '../../shared/contracts.js';
 import type { FeedbackMessage } from '../../shared/feedback.js';
 import { localOllamaMessagesBase, officialMessagesRoute } from '../../shared/model-providers.js';
 import { FeedbackError } from '../feedback.js';
 import type { AssistantTurn, ModelProvider, ModelRequest, ToolCall, ToolSpec } from './model.js';
 import { contextOverflow, inputEstimate, planModelBudget } from './context-budget.js';
 import { isOfficialDeepSeek, isOfficialZhipuChat, savedCapabilities } from './provider-capabilities.js';
+import { legacyThinkingOptions, mapBuiltInThinking } from '../../shared/thinking-capabilities.js';
 import { ModelStreamReadError, sse } from './sse.js';
 
 const operation = { chat: '/chat/completions', responses: '/responses', messages: '/messages' } as const;
@@ -188,8 +189,8 @@ class ProviderTerminalError extends ProviderError {
 
 /** An accepted provider terminal event explicitly identifies the output token limit. */
 export class ProviderOutputLimit extends ProviderTerminalError {
-  /** Whether this stop changed subsequent eligible prose requests to low reasoning. */
-  proseReasoningAdapted = false;
+  /** The existing minimum-unit retry opportunity, independent of any effort change. */
+  retryMinimumProse = false;
 
   constructor(stop: OutputStop = 'messages_max_tokens') {
     super(
@@ -483,7 +484,7 @@ function assertCalls(calls: ToolCall[], request: ModelRequest, report: ReportDia
     );
   }
 }
-function settings(profile: ModelProfile, effort: Effort) {
+function legacySettings(profile: ModelProfile, effort: Effort) {
   const name = profile.model.toLowerCase();
   if (profile.protocol === 'chat' && /^deepseek-v4-(flash|pro)$/.test(name) && effort === 'high')
     return { used: effort, fields: { thinking: { type: 'enabled' }, reasoning_effort: 'high' } };
@@ -503,6 +504,7 @@ function settings(profile: ModelProfile, effort: Effort) {
     };
   return { used: 'default' as const, fields: {} };
 }
+
 function toolDefinitions(tools: ToolSpec[], protocol: ModelProfile['protocol']) {
   return tools.map(({ name, description, schema }) =>
     protocol === 'messages'
@@ -553,9 +555,13 @@ function chatBody(
     if (turn.role === 'tool')
       messages.push({ role: 'tool', tool_call_id: turn.id, content: JSON.stringify(turn.result) });
   }
-  const tokenField = /^(o[134](?:-|$)|gpt-5)/.test(profile.model)
-    ? 'max_completion_tokens'
-    : 'max_tokens';
+  const tokenField =
+    /^(o[134](?:-|$)|gpt-5)/.test(profile.model) ||
+    (profile.providerId === 'openai' &&
+      profile.baseUrl === 'https://api.openai.com/v1' &&
+      /^gpt-6(?:[.-]|$)/u.test(profile.model))
+      ? 'max_completion_tokens'
+      : 'max_tokens';
   return { messages, [tokenField]: maxTokens };
 }
 function responsesBody(request: ModelRequest, maxTokens: number) {
@@ -939,18 +945,55 @@ async function parseMessages(
 export function createProvider(
   profile: ModelProfile,
   key: string | undefined,
-  effort: Effort = 'high',
+  selection?: ThinkingOptionId,
   timeoutMs?: number,
   streamDeadlines?: StreamDeadlines,
 ): ModelProvider {
-  const configuration = settings(profile, effort);
+  if (!profile.providerId || profile.providerId === 'custom') {
+    const effort = legacyThinkingOptions.find((option) => option === selection) ?? 'high';
+    return createUtilityProvider(profile, key, effort, timeoutMs, streamDeadlines);
+  }
+  const thinking = mapBuiltInThinking(profile, selection);
+  if (!thinking)
+    throw new DiagnosticFailure('invalid_options', '所选模型不支持此思考选项', {
+      feedback: { id: 'runOptionsInvalid' },
+    });
+  // Keep the existing writing budget class separate from the native effort on the wire.
+  const budgetEffort = legacyThinkingOptions.find((option) => option === thinking.option) ?? 'high';
+  const effort = legacySettings(profile, budgetEffort).used;
+  return makeProvider(
+    profile,
+    key,
+    { used: effort, fields: thinking.fields },
+    timeoutMs,
+    streamDeadlines,
+    thinking,
+  );
+}
+
+/** Preserve the separate reasoning policy for probes, editor completion and book dreams. */
+export function createUtilityProvider(
+  profile: ModelProfile,
+  key: string | undefined,
+  effort: Effort,
+  timeoutMs?: number,
+  streamDeadlines?: StreamDeadlines,
+): ModelProvider {
+  return makeProvider(profile, key, legacySettings(profile, effort), timeoutMs, streamDeadlines);
+}
+
+function makeProvider(
+  profile: ModelProfile,
+  key: string | undefined,
+  configuration: { used: Effort | 'default'; fields: Record<string, unknown> },
+  timeoutMs: number | undefined,
+  streamDeadlines: StreamDeadlines | undefined,
+  thinking?: NonNullable<ReturnType<typeof mapBuiltInThinking>>,
+): ModelProvider {
+  const capabilities = savedCapabilities(profile);
   const officialZhipuChat = isOfficialZhipuChat(profile);
-  // GLM-5.3 supports low effort but its official endpoint requires thinking to stay enabled.
-  const officialGlm53 = officialZhipuChat && /^glm-5\.3(?:-flash)?$/i.test(profile.model);
-  const lowEffort = officialGlm53
-    ? { used: 'low' as const, fields: { thinking: { type: 'enabled' }, reasoning_effort: 'low' } }
-    : settings(profile, 'low');
-  const compactConfiguration = lowEffort.used === 'low' ? lowEffort : configuration;
+  const chapterRetrySupported = officialZhipuChat && /^glm-5\.3(?:-flash)?$/iu.test(profile.model);
+  const legacyLow = thinking ? undefined : legacySettings(profile, 'low');
   const explicitDeadlines =
     streamDeadlines ??
     (timeoutMs !== undefined
@@ -969,12 +1012,13 @@ export function createProvider(
     profile.protocol === 'messages' &&
     isOfficialDeepSeek(profile) &&
     /^deepseek-(?:flash|v4-(?:flash|pro))$/i.test(profile.model);
-  // The worker creates a fresh provider for each Run.
-  let useLowChapterReasoning = false;
-  let directMainToolHistory = false;
+  // Keep the previous number of eligible minimum-unit retries, without mutating effort.
+  let chapterRetryReported = false;
+  let legacyDirectToolHistory = false;
   const provider: ModelProvider = {
     effort: configuration.used,
-    capabilities: savedCapabilities(profile),
+    ...(thinking && { thinkingOption: thinking.option }),
+    capabilities,
     textHistoryInPrompt: profile.protocol === 'chat' && /^deepseek-v4-/i.test(profile.model),
     async turn(request) {
       const originalSpanId = request.spanId ?? randomUUID();
@@ -988,21 +1032,25 @@ export function createProvider(
       const connectionFields = () =>
         budget ? { connectionOriginSpanId: originalSpanId, connectionAttempt } : {};
       let started = performance.now();
-      const compactReasoning =
-        request.budgetPurpose === 'scope-verification' ||
-        (request.chapterReadback && request.budgetPurpose === 'readback') ||
-        (request.controlRecovery &&
-          (request.budgetPurpose === 'control-recovery' || request.budgetPurpose === 'scoped-recovery'));
       const timedChapterProse = request.chapterDraftStream && !request.tools.length;
-      const adaptableChapterDraft =
-        officialGlm53 && timedChapterProse && request.budgetPurpose === 'long-writing';
-      const requestSettings =
-        compactReasoning || (adaptableChapterDraft && useLowChapterReasoning)
-          ? compactConfiguration
-          : configuration;
+      const legacyCompact =
+        !thinking &&
+        (request.budgetPurpose === 'scope-verification' ||
+          (request.chapterReadback && request.budgetPurpose === 'readback') ||
+          (request.controlRecovery &&
+            (request.budgetPurpose === 'control-recovery' ||
+              request.budgetPurpose === 'scoped-recovery')));
+      const requestSettings = legacyCompact && legacyLow?.used === 'low' ? legacyLow : configuration;
+      const legacyDirect =
+        !thinking &&
+        deepSeekMessages &&
+        ((request.directProse && !request.tools.length) ||
+          (request.directToolResult && request.tools.length === 1) ||
+          (request.mainAgentTurn && (request.compactRecovery || legacyDirectToolHistory)));
       const startedFields = {
         protocol: profile.protocol,
-        effort: requestSettings.used,
+        effort: thinking?.option ?? requestSettings.used,
+        thinkingOption: thinking?.option,
         messageCount: request.history.length,
         toolCount: request.tools.length,
       };
@@ -1017,8 +1065,10 @@ export function createProvider(
         const reason = classified(cause, request.signal);
         const metrics = progress?.metrics;
         if (
-          !useLowChapterReasoning &&
-          adaptableChapterDraft &&
+          !chapterRetryReported &&
+          chapterRetrySupported &&
+          timedChapterProse &&
+          request.budgetPurpose === 'long-writing' &&
           cause instanceof ProviderOutputLimit &&
           reason === 'output_limit' &&
           metrics &&
@@ -1028,8 +1078,8 @@ export function createProvider(
               metrics.textChars !== undefined &&
               metrics.textChars <= maxIncompleteProseChars))
         ) {
-          useLowChapterReasoning = true;
-          cause.proseReasoningAdapted = true;
+          chapterRetryReported = true;
+          cause.retryMinimumProse = true;
         }
         report('model.finished', {
           ...connectionFields(),
@@ -1093,18 +1143,13 @@ export function createProvider(
             : profile.protocol === 'responses'
               ? responsesBody(request, maxTokens)
               : messagesBody(request, maxTokens);
-        const thinkingDisabled =
-          deepSeekMessages &&
-          ((request.directProse && !request.tools.length) ||
-            (request.directToolResult && request.tools.length === 1) ||
-            (request.mainAgentTurn && (request.compactRecovery || directMainToolHistory)));
         const body = JSON.stringify({
           ...params,
           model: profile.model,
           stream: true,
           ...requestSettings.fields,
           ...(officialOpenAIResponses && { include: ['reasoning.encrypted_content'] }),
-          ...(thinkingDisabled && { thinking: { type: 'disabled' } }),
+          ...(legacyDirect && { thinking: { type: 'disabled' } }),
           ...(request.tools.length ? { tools: toolDefinitions(request.tools, profile.protocol) } : {}),
         });
         if (budget && !budget.available)
@@ -1113,12 +1158,27 @@ export function createProvider(
           });
         const budgetFields = {
           purpose,
+          requestForm:
+            request.directProse && !request.tools.length
+              ? 'direct-prose'
+              : request.directToolResult && request.tools.length === 1
+                ? 'direct-tool-result'
+                : undefined,
           capabilitySource: capabilities.source,
           contextWindow: capabilities.contextWindow,
           maxOutputTokens: capabilities.maxOutputTokens,
           estimatedInput,
           maxTokens,
-          ...((compactReasoning || deadlines) && { effort: requestSettings.used }),
+          ...(thinking
+            ? {
+                effort: thinking.option,
+                thinkingOption: thinking.option,
+                dispatchedThinkingOption: thinking.option,
+                thinkingMapping: thinking.option === 'default' ? 'default' : 'mapped',
+                thinkingMappingSource: thinking.source,
+              }
+            : (legacyCompact || deadlines) && { effort: requestSettings.used }),
+          ...((legacyDirect || thinking?.option === 'off') && { thinkingDisabled: true }),
         };
         const transportStarted = performance.now();
         const totalMs = deadlines?.totalMs ?? turnTimeout;
@@ -1170,7 +1230,6 @@ export function createProvider(
                 ...connectionFields(),
                 dispatchCount: budget?.count,
                 totalTimeoutMs: totalMs,
-                ...(thinkingDisabled && { thinkingDisabled: true }),
               });
               if (connectionAttempt > 1) reportRetry('dispatched', 'network');
               request.onDispatch?.(spanId);
@@ -1291,16 +1350,9 @@ export function createProvider(
           display('', true);
           if (key && JSON.stringify(result).includes(key))
             throw error('模型返回了受保护的凭据信息，已拒绝写入', { id: 'providerCredentialExposed' });
-          // DeepSeek Messages requires thinking blocks in active tool history when thinking is on.
-          // A direct tool response did not emit them. Keep this Run's main loop in the same mode;
-          // separate chapter/child requests and new Runs still use their own settings.
-          if (
-            request.mainAgentTurn &&
-            request.compactRecovery &&
-            thinkingDisabled &&
-            result.calls.length
-          )
-            directMainToolHistory = true;
+          // Only the old custom/auxiliary path can carry an opted-out compact tool turn.
+          if (legacyDirect && request.mainAgentTurn && request.compactRecovery && result.calls.length)
+            legacyDirectToolHistory = true;
           report('model.finished', {
             ...connectionFields(),
             outcome: 'ok',
@@ -1350,7 +1402,7 @@ export async function checkProvider(
   // A custom probe verifies connectivity and tool support, not the configured token limits.
   const probeProfile =
     profile.providerId === 'custom' ? { ...profile, manualLimits: undefined } : profile;
-  const provider = createProvider(probeProfile, key, 'high', 18_000);
+  const provider = createUtilityProvider(probeProfile, key, 'high', 18_000);
   const system = 'You are a connectivity fixture. Follow the request using only fixture values.';
   const request: ModelRequest = {
     system,

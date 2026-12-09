@@ -102,6 +102,25 @@ export interface DesktopDocumentWriteReport extends WriteReport {
 }
 export type Protocol = 'chat' | 'responses' | 'messages';
 export type Effort = 'low' | 'medium' | 'high';
+export const thinkingOptionIds = [
+  'default',
+  'off',
+  'on',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+] as const;
+export type ThinkingOptionId = (typeof thinkingOptionIds)[number];
+export type ThinkingCapabilityMode = 'effort' | 'toggle' | 'mandatory' | 'default';
+export interface ThinkingCapabilities {
+  options: ThinkingOptionId[];
+  defaultOption: ThinkingOptionId;
+  mode: ThinkingCapabilityMode;
+  source: 'provider' | 'provider-fallback' | 'generic-fallback';
+}
 export type CapabilitySource = 'provider' | 'provider-fallback' | 'generic-fallback' | 'manual';
 export type CapabilityIssue =
   'not_supported' | 'unavailable' | 'auth' | 'timeout' | 'invalid' | 'model_missing';
@@ -111,6 +130,7 @@ export interface ModelCapabilities {
   maxInputTokens?: number;
   source: CapabilitySource;
   issue?: CapabilityIssue;
+  thinking?: ThinkingCapabilities;
 }
 export type ManualModelLimits = Partial<Pick<ModelCapabilities, 'contextWindow' | 'maxOutputTokens'>>;
 export interface ModelProfile {
@@ -185,6 +205,7 @@ export interface RunInfo {
   error?: string;
   errorFeedback?: FeedbackMessage;
   effort?: Effort | 'default';
+  thinkingOption?: ThinkingOptionId;
   taskOutcome?: TaskOutcome;
   preview?: ChapterPreview;
   progress?: WorkProgress;
@@ -203,7 +224,9 @@ export interface RuntimeView {
 export interface StartRun {
   id: string;
   profileId?: string;
+  /** Deprecated input retained for old callers; new Runs send thinkingOption. */
   effort?: Effort;
+  thinkingOption?: ThinkingOptionId;
   prompt: string;
   attachments?: string[];
   chapterId?: string;

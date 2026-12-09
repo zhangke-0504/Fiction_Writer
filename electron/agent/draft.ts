@@ -474,14 +474,14 @@ async function generateChapter(
       dispatchBudget: ModelDispatchBudget,
       used: readonly Guard[],
       origin?: DraftRecovery,
-      adapted = false,
+      retried = false,
     ) => {
       try {
         return await generate(request, dispatchBudget, used, origin);
       } catch (error) {
         ctx.signal.throwIfAborted();
         if (
-          adapted ||
+          retried ||
           !dispatchBudget.available ||
           !options.retryIncomplete ||
           classified(error) !== 'incomplete_stream'
@@ -569,7 +569,7 @@ async function generateChapter(
       }
       const state = checkpoint;
       let recoveryOrigin: DraftRecovery | undefined;
-      let adaptedUnitId: string | undefined;
+      let retriedUnitId: string | undefined;
       let dispatch: { unitId: string; budget: ModelDispatchBudget } | undefined;
       const split = async (unit: ChapterUnit, origin?: DraftRecovery) => {
         const plan = compile(supplement);
@@ -634,15 +634,15 @@ async function generateChapter(
           await split(unit);
           continue;
         }
-        const adapted = adaptedUnitId === unit.id;
+        const retried = retriedUnitId === unit.id;
         if (dispatch?.unitId !== unit.id)
           dispatch = { unitId: unit.id, budget: new ModelDispatchBudget() };
         const { budget } = dispatch;
         const used = [...(unit.sources ?? []), ...writingSources(request.included)];
-        attemptSpan = unit.path || adapted ? randomUUID() : spanId;
+        attemptSpan = unit.path || retried ? randomUUID() : spanId;
         let turn: AssistantTurn;
         try {
-          turn = await getProse(request, budget, used, recoveryOrigin, adapted);
+          turn = await getProse(request, budget, used, recoveryOrigin, retried);
         } catch (error) {
           ctx.signal.throwIfAborted();
           let origin: DraftRecovery;
@@ -676,12 +676,12 @@ async function generateChapter(
               chapterDraftStream &&
               dispatchedSpan === attemptSpan &&
               budget.available &&
-              !adapted &&
+              !retried &&
               error instanceof ProviderOutputLimit &&
-              error.proseReasoningAdapted
+              error.retryMinimumProse
             ) {
               await checkRetry(used);
-              adaptedUnitId = unit.id;
+              retriedUnitId = unit.id;
               recoveryOrigin = origin;
               continue;
             }

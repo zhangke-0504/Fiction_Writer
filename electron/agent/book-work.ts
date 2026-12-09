@@ -48,7 +48,7 @@ export class BookWork {
     return {
       name: 'book_work_note',
       description:
-        '可选：记下当前长篇目标及下一位置，以便中断后回读；不传 summary 则读会话笔记和旧目标，可用 offset 查看保留的已知 ID。不写稿、不预登记章节、不产生权限。chapters 是完整目标章数，不是剩余数；delivery=catalog 表示本次只准备，prose 表示交付正文。只记录简短提要，不抄附件或文稿。',
+        '记下当前长篇目标及下一位置，以便分批交付和中断后回读；不传 summary 则读会话笔记和旧目标，可用 offset 查看保留的已知 ID。不写稿、不预登记章节、不产生权限。对明确的整书请求，保存完整目标章数（chapters）和 delivery=prose 作为工作指针；这不是审批、开工条件或完成门槛。chapters 是完整目标章数，不是剩余数；delivery=catalog 表示本次只准备，prose 表示交付正文。只记录简短提要，不抄附件或文稿。',
       discovery: {
         purpose: '在当前会话记住长篇总目标和下一位置',
         aliases: ['保存长篇待办', '保存续写笔记'],

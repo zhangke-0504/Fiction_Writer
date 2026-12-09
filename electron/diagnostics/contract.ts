@@ -1,4 +1,5 @@
 import { createHmac } from 'node:crypto';
+import { thinkingOptionIds } from '../../shared/contracts.js';
 import { diagnosticMethods, requestIdPattern, type DiagnosticSource } from '../../shared/diagnostics.js';
 
 type Scalar = string | number | boolean;
@@ -486,7 +487,10 @@ const diag = new Map<string, Definition>(
     'session.legacy_cleanup_failed': worker({ reason }, 'warn'),
     'session.workspace_unavailable': worker({}),
     'run.rejected': worker({ reason }, 'warn'),
-    'run.started': worker({ effort: one('low', 'medium', 'high', 'default') }),
+    'run.started': worker({
+      effort: one(...thinkingOptionIds),
+      thinkingOption: one(...thinkingOptionIds),
+    }),
     'run.finished': worker({ ...final }),
     'run.recovered': worker({ ...final }),
     'run.stop_requested': worker({ reason }),
@@ -494,13 +498,19 @@ const diag = new Map<string, Definition>(
     'model.started': worker({
       ...connectionAttempt,
       protocol: one('chat', 'responses', 'messages'),
-      effort: one('low', 'medium', 'high', 'default'),
+      effort: one(...thinkingOptionIds),
+      thinkingOption: one(...thinkingOptionIds),
       messageCount: count,
       toolCount: count,
     }),
     'model.budget_dispatched': worker({
       ...connectionAttempt,
+      thinkingOption: one(...thinkingOptionIds),
+      dispatchedThinkingOption: one(...thinkingOptionIds),
       thinkingDisabled: bool,
+      thinkingMapping: one('mapped', 'default'),
+      thinkingMappingSource: one('provider', 'provider-fallback', 'generic-fallback'),
+      requestForm: one('direct-prose', 'direct-tool-result'),
       dispatchCount: connectionCount,
       purpose: one(
         'standard',
@@ -522,7 +532,7 @@ const diag = new Map<string, Definition>(
       estimatedInput: count,
       maxTokens: sequence,
       totalTimeoutMs: duration,
-      effort: one('low', 'medium', 'high', 'default'),
+      effort: one(...thinkingOptionIds),
     }),
     'model.connection_retry': worker({
       ...connectionAttempt,

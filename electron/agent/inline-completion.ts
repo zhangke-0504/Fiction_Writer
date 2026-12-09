@@ -1,7 +1,7 @@
 import { inlineCompletionLimits, type InlineCompletionRequest } from '../../shared/inline-completion.js';
 import { diagnosticScope, requestIdPattern, type ReportDiagnostic } from '../../shared/diagnostics.js';
 import type { ModelProfile } from '../../shared/contracts.js';
-import { createProvider } from './provider.js';
+import { createUtilityProvider } from './provider.js';
 
 const timeoutMs = 5_000;
 const instructions = [
@@ -59,7 +59,7 @@ export class InlineCompletion {
       const { profile, key } = await this.resolveProfile(input.profileId, requestId);
       signal.throwIfAborted();
       const { before, after } = input;
-      const provider = createProvider(profile, key, 'low', timeoutMs);
+      const provider = createUtilityProvider(profile, key, 'low', timeoutMs);
       const reply = await provider.turn({
         system: instructions,
         history: [{ role: 'user', text: JSON.stringify({ before, after }) }],
