@@ -1,4 +1,4 @@
-import type { Effort, ModelCapabilities, ToolResult } from '../../shared/contracts.js';
+import type { Effort, ModelCapabilities, ThinkingOptionId, ToolResult } from '../../shared/contracts.js';
 import type { ReportDiagnostic } from '../../shared/diagnostics.js';
 export interface ToolSpec {
   name: string;
@@ -58,9 +58,9 @@ export interface ModelRequest {
   chapterDraftStream?: boolean;
   /** Observe local main-agent timeouts without changing the request deadline. */
   mainAgentTurn?: boolean;
-  /** A fresh, bounded continuation; supported transports can use a shorter reasoning mode. */
+  /** A fresh, bounded continuation at the run-selected thinking option. */
   compactRecovery?: boolean;
-  /** Prefer supported low reasoning when selecting chapter evidence for a draft. */
+  /** Marks a whole-book evidence selection in the legacy provider path. */
   chapterReadback?: boolean;
   /** A prose-only subrequest may use the endpoint's documented direct generation option. */
   directProse?: boolean;
@@ -79,6 +79,7 @@ export interface ModelRequest {
 }
 export interface ModelProvider {
   effort: Effort | 'default';
+  thinkingOption?: ThinkingOptionId;
   capabilities?: ModelCapabilities;
   /** Optional additional limit of the active protocol / mode. */
   outputTokenLimit?: number;

@@ -23,7 +23,8 @@ import { RunManager } from './agent/runs.js';
 import { Gate, ScriptedProvider } from './agent/scripted.js';
 import { draftChapter } from './agent/draft.js';
 import { ProfileStore } from './agent/profiles.js';
-import { createProvider, checkProvider } from './agent/provider.js';
+import { legacyThinkingOptions, resolveThinkingCapabilities } from '../shared/thinking-capabilities.js';
+import { createProvider, createUtilityProvider, checkProvider } from './agent/provider.js';
 import { InlineCompletion } from './agent/inline-completion.js';
 import { FileTools } from './agent/files.js';
 import { readAttachmentTool, sessionAttachmentsTool } from './agent/session-attachments.js';
@@ -244,7 +245,7 @@ async function checkBookDreams(signal: AbortSignal) {
         workspace,
         runs,
         id,
-        createProvider(profile, key, 'low'),
+        createUtilityProvider(profile, key, 'low'),
         signal,
         diagnosticScope(diagnostic, { workspaceRef: id }),
       );
@@ -269,17 +270,13 @@ const inlineCompletion = new InlineCompletion(async (profileId, requestId) => {
 });
 
 async function startSession(args: StartRun, report: ReportDiagnostic, requestId?: string) {
-  const { id, profileId, chapterId, attachments, effort = 'high' } = args;
+  const { id, profileId, chapterId, attachments, effort: legacyEffort } = args;
   const view = runs.get(id);
   const epoch = runs.targetEpoch(view.session);
   await ensureProfiles();
   if (!profileId)
     throw new DiagnosticFailure('profile_missing', '请选择已保存的模型配置', {
       feedback: { id: 'profileRequired' },
-    });
-  if (!['low', 'medium', 'high'].includes(effort))
-    throw new DiagnosticFailure('invalid_options', '运行选项无效', {
-      feedback: { id: 'runOptionsInvalid' },
     });
   if (view.session.missing || !(await stat(view.session.cwd).catch(() => undefined))?.isDirectory())
     throw new DiagnosticFailure('unavailable', '工作区已不存在', {
@@ -304,7 +301,22 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
       );
     }),
   ]);
-  const provider = createProvider(profile, key, effort);
+  const thinking = resolveThinkingCapabilities(profile);
+  if (legacyEffort !== undefined && !legacyThinkingOptions.includes(legacyEffort))
+    throw new DiagnosticFailure('invalid_options', '运行选项无效', {
+      feedback: { id: 'runOptionsInvalid' },
+    });
+  const thinkingOption =
+    args.thinkingOption === undefined
+      ? legacyEffort && thinking.options.includes(legacyEffort)
+        ? legacyEffort
+        : thinking.defaultOption
+      : args.thinkingOption;
+  if (!thinking.options.includes(thinkingOption))
+    throw new DiagnosticFailure('invalid_options', '所选模型不支持此思考选项', {
+      feedback: { id: 'runOptionsInvalid' },
+    });
+  const provider = createProvider(profile, key, thinkingOption);
   const selectedChapterId =
     view.session.bookId && isId(chapterId)
       ? (
@@ -448,6 +460,7 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
     report,
     epoch,
     currentMessage.attachments,
+    provider.thinkingOption,
   );
   if (view.session.bookId) dreamProfiles.set(view.session.bookId, [profileId]);
   return started;

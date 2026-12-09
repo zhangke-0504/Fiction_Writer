@@ -4,8 +4,17 @@ import type {
   ModelCapabilities,
   ModelProfile,
   ProviderId,
+  ThinkingCapabilities,
 } from '../../shared/contracts.js';
 import { defaultModelLimits } from '../../shared/model-providers.js';
+import {
+  canonicalDeepSeekModel,
+  deepSeekThinkingDeclaration,
+  isOfficialDeepSeek,
+  savedThinkingDeclaration,
+} from '../../shared/thinking-capabilities.js';
+
+export { isOfficialDeepSeek };
 
 const deepseekOrigin = 'https://api.deepseek.com';
 const zhipuChatBase = 'https://open.bigmodel.cn/api/paas/v4';
@@ -21,13 +30,6 @@ const documentedZhipuCodingChatModels = new Set(['glm-5.4', 'glm-5.3-flash']);
 const capabilityIssues = ['not_supported', 'unavailable', 'auth', 'timeout', 'invalid', 'model_missing'];
 const validTokenLimit = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
-
-export function isOfficialDeepSeek(profile: Pick<ModelProfile, 'baseUrl' | 'protocol'>): boolean {
-  const base = profile.baseUrl;
-  return (profile.protocol === 'messages' ? ['/anthropic', '/anthropic/v1'] : ['', '/v1']).some(
-    (path) => base === deepseekOrigin + path,
-  );
-}
 
 export function isOfficialZhipuChat(profile: ModelProfile): boolean {
   return (
@@ -49,21 +51,14 @@ function documentedZhipuCapabilities(
   }
 }
 
-function canonicalDeepSeekModel(profile: ModelProfile) {
-  const id = profile.model;
-  if (id === 'deepseek-v4-flash' || id === 'deepseek-v4-flash-vision-exp') return 'deepseek-flash';
-  if (profile.protocol === 'messages' && id.startsWith('claude'))
-    return id.startsWith('claude-opus') ? 'deepseek-v4-pro' : 'deepseek-flash';
-  return id;
-}
-
 type TokenLimits = Pick<ModelCapabilities, 'contextWindow' | 'maxOutputTokens' | 'maxInputTokens'>;
+type Discovered = { limits?: TokenLimits; thinking?: ThinkingCapabilities };
 type Adapter = {
   matches: (profile: ModelProfile) => boolean;
   fallback: (profile: ModelProfile) => TokenLimits | undefined;
   endpoint: string;
   headers: (key: string) => HeadersInit;
-  parse: (profile: ModelProfile, payload: unknown) => TokenLimits | 'invalid' | 'model_missing';
+  parse: (profile: ModelProfile, payload: unknown) => Discovered | 'invalid' | 'model_missing';
 };
 
 const capabilityAdapters: Partial<Record<ProviderId, Adapter>> = {
@@ -138,6 +133,7 @@ export function savedCapabilities(profile: ModelProfile): ModelCapabilities {
       ? { ...genericCapabilities, ...manual, source: 'manual' }
       : fallbackCapabilities(profile);
   }
+  const thinking = savedThinkingDeclaration(profile);
   const documented = documentedZhipuCapabilities(profile);
   if (documented) return documented;
   const c = profile.capabilities;
@@ -153,12 +149,16 @@ export function savedCapabilities(profile: ModelProfile): ModelCapabilities {
       source: c.source,
       ...(c.maxInputTokens === undefined ? {} : { maxInputTokens: c.maxInputTokens }),
       ...(c.issue && capabilityIssues.includes(c.issue) ? { issue: c.issue } : {}),
+      ...(thinking && { thinking }),
     };
   }
-  return fallbackCapabilities(profile);
+  return { ...fallbackCapabilities(profile), ...(thinking && { thinking }) };
 }
 
-function parseDeepSeekLimits(profile: ModelProfile, payload: unknown) {
+function parseDeepSeekLimits(
+  profile: ModelProfile,
+  payload: unknown,
+): Discovered | 'invalid' | 'model_missing' {
   const entries = (payload as { data?: unknown } | null)?.data;
   if (!Array.isArray(entries)) return 'invalid';
   const lookup = (id: string) => entries.filter((entry: { id?: unknown } | null) => entry?.id === id);
@@ -166,18 +166,26 @@ function parseDeepSeekLimits(profile: ModelProfile, payload: unknown) {
   const exact = lookup(profile.model);
   const matches = exact.length ? exact : lookup(canonicalDeepSeekModel(profile));
   if (!matches.length) return 'model_missing';
-  const { context_window: contextWindow, max_output_tokens: maxOutputTokens } = matches[0] as {
+  if (matches.length !== 1) return 'invalid';
+  const {
+    context_window: contextWindow,
+    max_output_tokens: maxOutputTokens,
+    effort,
+  } = matches[0] as {
     context_window?: unknown;
     max_output_tokens?: unknown;
+    effort?: { supported_levels?: unknown; default_level?: unknown };
   };
-  if (
-    matches.length !== 1 ||
-    !validTokenLimit(contextWindow) ||
-    !validTokenLimit(maxOutputTokens) ||
-    maxOutputTokens > contextWindow
-  )
-    return 'invalid';
-  return { contextWindow, maxOutputTokens };
+  const limits =
+    validTokenLimit(contextWindow) &&
+    validTokenLimit(maxOutputTokens) &&
+    maxOutputTokens <= contextWindow
+      ? { contextWindow, maxOutputTokens }
+      : undefined;
+  return {
+    limits,
+    thinking: deepSeekThinkingDeclaration(profile, effort?.supported_levels, effort?.default_level),
+  };
 }
 
 const maxResponseBytes = 256 * 1024;
@@ -228,8 +236,12 @@ export async function discoverCapabilities(
     return fallback(response.status === 401 || response.status === 403 ? 'auth' : 'unavailable');
   }
   try {
-    const limits = adapter.parse(profile, await boundedJson(response, signal));
-    return typeof limits === 'string' ? fallback(limits) : { ...limits, source: 'provider' };
+    const result = adapter.parse(profile, await boundedJson(response, signal));
+    if (typeof result === 'string') return fallback(result);
+    return {
+      ...(result.limits ? { ...result.limits, source: 'provider' as const } : fallback('invalid')),
+      ...(result.thinking && { thinking: result.thinking }),
+    };
   } catch {
     return fallback(signal.aborted ? 'timeout' : 'invalid');
   }

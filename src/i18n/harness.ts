@@ -1,4 +1,4 @@
-import type { ChatLine, Effort, RunStatus, TaskOutcome } from '../../shared/contracts';
+import type { ChatLine, RunStatus, TaskOutcome, ThinkingOptionId } from '../../shared/contracts';
 import type { formatMessages } from './format';
 
 type Formatting = ReturnType<typeof formatMessages>;
@@ -25,7 +25,17 @@ export const harnessZh = {
   model: '模型',
   noModel: '无模型',
   thinkingLevel: '思考等级',
-  efforts: { low: '低', medium: '中', high: '高' } satisfies Record<Effort, string>,
+  thinkingOptions: {
+    default: '使用模型默认值',
+    off: '关闭思考',
+    on: '开启思考',
+    minimal: '极低',
+    low: '低',
+    medium: '中',
+    high: '高',
+    xhigh: '超高',
+    max: '最高',
+  } satisfies Record<ThinkingOptionId, string>,
   roles: { user: '你', assistant: 'Agent', tool: '工具', status: '状态' } satisfies Record<
     ChatLine['role'],
     string
@@ -88,7 +98,17 @@ export const harnessEn: HarnessMessages = {
   model: 'Model',
   noModel: 'No model',
   thinkingLevel: 'Reasoning level',
-  efforts: { low: 'Low', medium: 'Medium', high: 'High' },
+  thinkingOptions: {
+    default: 'Use model default',
+    off: 'Off',
+    on: 'On',
+    minimal: 'Minimal',
+    low: 'Low',
+    medium: 'Medium',
+    high: 'High',
+    xhigh: 'Extra high',
+    max: 'Maximum',
+  } satisfies Record<ThinkingOptionId, string>,
   roles: { user: 'You', assistant: 'Agent', tool: 'Tool', status: 'Status' },
   runStatuses: {
     running: 'Running',

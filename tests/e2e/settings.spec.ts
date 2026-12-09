@@ -202,7 +202,8 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     await expect(panel.getByText('第一段', { exact: true })).toBeVisible();
     expect((await sessionsFor(first.id)).map(({ session }) => session.id)).toEqual([id]);
     await panel.getByLabel('模型').selectOption(b.id);
-    await panel.getByLabel('思考等级').selectOption('low');
+    await expect(panel.getByLabel('思考等级')).toHaveValue('default');
+    await expect(panel.getByLabel('思考等级').locator('option')).toHaveText(['使用模型默认值']);
     await writeFile(text, '已变更', 'utf8');
     release();
     await expect(panel.getByText('第一段已完成', { exact: true })).toBeVisible();

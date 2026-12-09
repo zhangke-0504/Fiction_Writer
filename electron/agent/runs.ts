@@ -441,6 +441,7 @@ export class RunManager {
     report = this.diagnostic,
     expectedEpoch?: number,
     attachments: ChatAttachment[] = [],
+    thinkingOption?: RunInfo['thinkingOption'],
   ) {
     const view = this.states.get(id);
     if (!view || this.deleting.has(id))
@@ -477,7 +478,12 @@ export class RunManager {
     const local = view.run?.progress?.local;
     const previousLocalWork =
       view.session.bookId && local?.remaining?.length ? structuredClone(local) : undefined;
-    const run: RunInfo = { id: randomUUID(), status: 'running', effort };
+    const run: RunInfo = {
+      id: randomUUID(),
+      status: 'running',
+      effort,
+      ...(thinkingOption && { thinkingOption }),
+    };
     const trace = diagnosticScope(this.sessionTrace(view.session, report), { runId: run.id });
     const started = performance.now();
     let reason = 'complete';
@@ -532,7 +538,7 @@ export class RunManager {
     view.session.updated = new Date().toISOString();
     const active: Active = { controller: cancel, settled: Promise.resolve(), directory: key, novel };
     this.active.set(id, active);
-    trace('run.started', { effort });
+    trace('run.started', { effort, thinkingOption });
     active.settled = (async () => {
       try {
         await this.append(view, { run: { ...run } });

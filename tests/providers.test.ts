@@ -2431,7 +2431,7 @@ for (const protocol of ['chat', 'responses', 'messages'] as const) {
   });
 }
 
-test('length recovery reduces research payload and completes normal tools on the same DeepSeek Messages budget', async (t) => {
+test('length recovery reduces research payload and completes normal tools on the same DeepSeek Messages budget and maximum effort', async (t) => {
   const trace = collectDiagnostics();
   const requestBodies: {
     thinking?: { type: string };
@@ -2470,8 +2470,19 @@ test('length recovery reduces research payload and completes normal tools on the
       ...messagesEnd('max_tokens'),
     ],
     [
-      ...messagesTool(0, 'book_apply_changes', { id: 'first' }),
-      ...messagesTool(1, 'book_apply_changes', { id: 'second' }),
+      {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'thinking', thinking: '' },
+      },
+      {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'thinking_delta', thinking: 'PRIVATE_RECOVERY_THINKING' },
+      },
+      { type: 'content_block_stop', index: 0 },
+      ...messagesTool(1, 'book_apply_changes', { id: 'first' }),
+      ...messagesTool(2, 'book_apply_changes', { id: 'second' }),
       ...messagesEnd('tool_use'),
     ],
     [...recoveryText('First two notes saved.'), ...messagesEnd('end_turn')],
@@ -2485,11 +2496,13 @@ test('length recovery reduces research payload and completes normal tools on the
     {
       id: 'fixture',
       name: 'fixture',
+      providerId: 'deepseek',
       model: 'deepseek-flash',
       protocol: 'messages',
       baseUrl: 'https://api.deepseek.com/anthropic',
     },
     key,
+    'max',
   );
   const run = harnessFixture(trace);
   run.session.bookId = 'fixture-book';
@@ -2527,9 +2540,11 @@ test('length recovery reduces research payload and completes normal tools on the
   assert.deepEqual(writes, ['first', 'second']);
   assert.equal(requestBodies.length, 5);
   const [, , before, after, next] = requestBodies;
-  assert.equal(before.thinking, undefined);
-  assert.deepEqual(after.thinking, { type: 'disabled' });
-  assert.deepEqual(next.thinking, { type: 'disabled' });
+  for (const body of requestBodies) {
+    assert.deepEqual(body.thinking, { type: 'enabled' });
+    assert.deepEqual(body.output_config, { effort: 'max' });
+  }
+  assert.match(JSON.stringify(next.messages), /PRIVATE_RECOVERY_THINKING/);
   assert.equal(after.max_tokens, before.max_tokens);
   assert.deepEqual(after.tools, before.tools);
   assert.match(after.system, /一份短小完整的资料/);
@@ -2553,17 +2568,20 @@ test('length recovery reduces research payload and completes normal tools on the
     ({ event, fields }) => event === 'model.budget_dispatched' && fields.turn === 3,
   );
   assert.ok(Number(recovery.fields.estimatedInput) < Number(original.fields.estimatedInput));
-  assert.equal(recovery.fields.thinkingDisabled, true);
+  assert.equal(recovery.fields.dispatchedThinkingOption, 'max');
   const nextDispatch = trace.rows.find(
     ({ event, fields }) => event === 'model.budget_dispatched' && fields.turn === 4,
   );
-  assert.equal(nextDispatch?.fields.thinkingDisabled, true);
+  assert.equal(nextDispatch?.fields.dispatchedThinkingOption, 'max');
   const stop = trace.rows.find(
     ({ event, fields }) => event === 'model.finished' && fields.spanId === original.fields.spanId,
   )!;
   assert.equal(stop.fields.stopSource, 'messages_max_tokens');
   assert.equal(stop.fields.reasoningDeltas, 1);
   assert.equal(stop.fields.argumentDeltas, 1);
-  assert.doesNotMatch(JSON.stringify(trace.rows), /PRIVATE_INCOMPLETE|fixture\.invalid/);
+  assert.doesNotMatch(
+    JSON.stringify(trace.rows),
+    /PRIVATE_(?:INCOMPLETE|RECOVERY_THINKING)|fixture\.invalid/,
+  );
   assert.deepEqual(trace.rejected, []);
 });

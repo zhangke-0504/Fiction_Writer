@@ -53,7 +53,7 @@ export function bookApplyChangesTool(workspace: WorkspaceService, bookId: string
   return {
     name: 'book_apply_changes',
     description:
-      '直接保存你写好的主体、伏笔、大纲 Markdown 或章节目录，不生成章节正文。用到网页原文时，把 web_fetch 的 citation 放在对应 body/append 的相关段落旁，同次保存。新建用 create；补空说明用 fill；已存文档的 update/fill 传当前 revision。大纲可用 append 追加，不与 body 混用。章节只传标题、顺序或情节点。可选埋设/回收章未确定就省略，不造关联。先提交依赖项。按分项结果核对实际保存与缺项。',
+      '直接保存你写好的主体、伏笔、大纲 Markdown 或章节目录，不生成章节正文。已成形的大纲小节或独立资料可直接保存，无需等全书计划和目录齐备。用到网页原文时，把 web_fetch 的 citation 放在对应 body/append 的相关段落旁，同次保存。新建用 create；补空说明用 fill；已存文档的 update/fill 传当前 revision。大纲可用 append 追加，不与 body 混用。章节只传标题、顺序或情节点。可选埋设/回收章未确定就省略，不造关联。先提交依赖项。按分项结果核对实际保存与缺项。',
     discovery: {
       purpose: '保存主体、伏笔说明、大纲或章节目录',
       aliases: ['新建主体', '新增伏笔', '生成故事资料', '写入大纲', '新建章节目录', '调整章序'],

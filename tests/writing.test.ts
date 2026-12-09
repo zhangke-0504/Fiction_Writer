@@ -583,16 +583,16 @@ for (const changed of ['target', 'source', 'placement'] as const) {
 }
 
 for (const variant of ['saved', 'still-limited', 'source-changed'] as const) {
-  test(`a minimum whole-book unit retries once after real reasoning adaptation (${variant})`, async (t) => {
+  test(`a minimum whole-book unit retries once after an eligible output limit (${variant})`, async (t) => {
     const { workspace, id, runs, session } = await fixture(t);
     const before = await workspace.readDocument(id, chapterTwo);
     const trace = collectDiagnostics();
     const firstFragment = '她握着钥匙走进门内。';
     const finalFragment = '门后的灯照见了潮痕。';
     const minimumRequests: ModelRequest[] = [];
-    const adaptedStop = () => {
+    const eligibleStop = () => {
       const limit = new ProviderOutputLimit('chat_length');
-      limit.proseReasoningAdapted = true;
+      limit.retryMinimumProse = true;
       return limit;
     };
     const model = new ScriptedProvider([
@@ -603,17 +603,17 @@ for (const variant of ['saved', 'still-limited', 'source-changed'] as const) {
         minimumRequests.push(request);
         assert.match(request.system, /约 120 字/);
         assert.ok(request.system.includes(firstFragment));
-        request.onText('TRUNCATED_REASONING_ADAPTATION');
+        request.onText('TRUNCATED_MINIMUM_UNIT');
         if (variant === 'source-changed') {
           const precedent = await workspace.readDocument(id, { type: 'chapter', id: 'one' });
           const result = await workspace.writeDocument(id, { ...precedent, body: '前章刚改了。' });
           assert.equal(result.error, undefined);
         }
-        throw adaptedStop();
+        throw eligibleStop();
       },
       (request) => {
         minimumRequests.push(request);
-        if (variant === 'still-limited') throw adaptedStop();
+        if (variant === 'still-limited') throw eligibleStop();
         return text(finalFragment);
       },
     ]);
@@ -646,7 +646,7 @@ for (const variant of ['saved', 'still-limited', 'source-changed'] as const) {
       assert.equal(origin.system, retry.system);
       assert.deepEqual(origin.history, retry.history);
       assert.equal(origin.outputTarget, retry.outputTarget);
-      assert.doesNotMatch(JSON.stringify(retry.history), /TRUNCATED_REASONING_ADAPTATION/);
+      assert.doesNotMatch(JSON.stringify(retry.history), /TRUNCATED_MINIMUM_UNIT/);
       const recovery = trace.rows.find(
         ({ event, fields }) => event === 'model.output_limit_recovery' && fields.spanId === retry.spanId,
       );

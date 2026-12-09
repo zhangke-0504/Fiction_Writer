@@ -28,7 +28,7 @@ function chatStream(
   });
 }
 
-test('compact control requests, scope verification, and chapter readback use supported low reasoning', async (t) => {
+test('compact control requests, scope verification, and chapter readback preserve the selected effort', async (t) => {
   const trace = collectDiagnostics();
   const base: ModelRequest = {
     system: 'Control fixture',
@@ -69,40 +69,31 @@ test('compact control requests, scope verification, and chapter readback use sup
   await createProvider(
     { ...profile, providerId: 'openai', model: 'gpt-5-mini', baseUrl: 'https://api.openai.com/v1' },
     undefined,
+    'high',
   ).turn(verify);
   assert.deepEqual(
     bodies.map(({ model, thinking, reasoning_effort }) => [model, thinking?.type, reasoning_effort]),
     [
+      ['glm-5.3', 'enabled', 'max'],
+      ['glm-5.3', 'enabled', 'max'],
+      ['glm-5.3', 'enabled', 'max'],
+      ['glm-5.3', 'enabled', 'max'],
+      ['glm-5.3', 'enabled', 'max'],
+      ['glm-5.3-flash', 'enabled', 'max'],
       ['glm-5.3', undefined, undefined],
-      ['glm-5.3', 'enabled', 'low'],
+      ['glm-5.3', 'enabled', 'max'],
       ['glm-5.3', undefined, undefined],
       ['glm-5.3', undefined, undefined],
-      ['glm-5.3', 'enabled', 'low'],
-      ['glm-5.3-flash', 'enabled', 'low'],
-      ['glm-5.3', undefined, undefined],
-      ['glm-5.3', 'enabled', 'low'],
-      ['glm-5.3', undefined, undefined],
-      ['glm-5.3', undefined, undefined],
-      ['gpt-5-mini', undefined, 'low'],
+      ['gpt-5-mini', undefined, 'high'],
     ],
   );
   assert.deepEqual(
     trace.rows
       .filter(({ event }) => event === 'model.budget_dispatched')
-      .map(({ fields }) => fields.effort),
-    [
-      undefined,
-      'low',
-      undefined,
-      'default',
-      'low',
-      'low',
-      'default',
-      'low',
-      'default',
-      'default',
-      'low',
-    ],
+      .map(({ fields }) => [fields.thinkingOption, fields.dispatchedThinkingOption]),
+    ['max', 'max', 'max', 'max', 'max', 'max', 'default', 'max', 'default', 'default', 'high'].map(
+      (choice) => [choice, choice],
+    ),
   );
   assert.deepEqual(
     bodies.slice(0, 2).map(({ max_tokens }) => max_tokens),
@@ -111,7 +102,7 @@ test('compact control requests, scope verification, and chapter readback use sup
   assert.deepEqual(trace.rejected, []);
 });
 
-test('scoped recovery uses the compact budget and supported low reasoning', async (t) => {
+test('scoped recovery keeps its compact budget without changing the selected effort', async (t) => {
   const trace = collectDiagnostics();
   const sent: {
     max_tokens: number;
@@ -142,24 +133,24 @@ test('scoped recovery uses the compact budget and supported low reasoning', asyn
   assert.deepEqual(
     sent.map((body) => [body.max_tokens, body.reasoning_effort, body.thinking?.type]),
     [
-      [8_192, undefined, undefined],
-      [65_536, undefined, undefined],
-      [65_536, undefined, undefined],
-      [4_096, 'low', 'enabled'],
-      [4_096, undefined, undefined],
+      [8_192, 'max', 'enabled'],
+      [65_536, 'max', 'enabled'],
+      [65_536, 'max', 'enabled'],
+      [4_096, 'max', 'enabled'],
+      [4_096, 'max', 'enabled'],
       [4_096, undefined, undefined],
     ],
   );
   assert.deepEqual(
     trace.rows
       .filter(({ event }) => event === 'model.budget_dispatched')
-      .map(({ fields }) => [fields.purpose, fields.maxTokens, fields.effort]),
+      .map(({ fields }) => [fields.purpose, fields.maxTokens, fields.dispatchedThinkingOption]),
     [
-      ['standard', 8_192, undefined],
-      ['long-writing', 65_536, undefined],
-      ['long-writing', 65_536, 'default'],
-      ['scoped-recovery', 4_096, 'low'],
-      ['scoped-recovery', 4_096, undefined],
+      ['standard', 8_192, 'max'],
+      ['long-writing', 65_536, 'max'],
+      ['long-writing', 65_536, 'max'],
+      ['scoped-recovery', 4_096, 'max'],
+      ['scoped-recovery', 4_096, 'max'],
       ['scoped-recovery', 4_096, 'default'],
     ],
   );
@@ -174,10 +165,10 @@ const draftCases: {
   textChars?: number;
   reasoningDeltas?: number;
   stop?: 'stop' | 'missing';
-  useLow?: boolean;
+  eligibleRetry?: boolean;
 }[] = [
-  { label: 'official GLM-5.3', useLow: true },
-  { label: 'official GLM-5.3-Flash', profile: { model: 'glm-5.3-flash' }, useLow: true },
+  { label: 'official GLM-5.3', eligibleRetry: true },
+  { label: 'official GLM-5.3-Flash', profile: { model: 'glm-5.3-flash' }, eligibleRetry: true },
   { label: 'GLM gateway', profile: { baseUrl: 'https://fixture.invalid/v1' } },
   { label: 'different official model', profile: { model: 'glm-4.7' } },
   { label: 'tiny prose with little reasoning', text: '客栈', textChars: 2, reasoningDeltas: 127 },
@@ -186,7 +177,7 @@ const draftCases: {
     text: ' \n' + '客'.repeat(32) + '\t',
     textChars: 32,
     reasoningDeltas: 128,
-    useLow: true,
+    eligibleRetry: true,
   },
   { label: '33 characters in one event', text: '客'.repeat(33), textChars: 33, reasoningDeltas: 128 },
   {
@@ -203,7 +194,7 @@ const draftCases: {
 ];
 
 for (const row of draftCases) {
-  test(`chapter reasoning uses the visible text count at a length stop (${row.label})`, async (t) => {
+  test(`minimum-unit retry evidence does not change effort (${row.label})`, async (t) => {
     const trace = collectDiagnostics();
     const activeProfile = { ...profile, ...row.profile };
     const draft: ModelRequest = {
@@ -226,7 +217,8 @@ for (const row of draftCases) {
     }[] = [];
     t.mock.method(globalThis, 'fetch', async (_url: unknown, init: RequestInit) => {
       bodies.push(JSON.parse(String(init.body)));
-      if (bodies.length === 2 && row.useLow) return chatStream({ reasoning_content: 'Plan' }, 'length');
+      if (bodies.length === 2 && row.eligibleRetry)
+        return chatStream({ reasoning_content: 'Plan' }, 'length');
       return bodies.length === 1
         ? chatStream(
             { content: row.text },
@@ -242,51 +234,41 @@ for (const row of draftCases) {
     else
       await assert.rejects(first, (cause: unknown) => {
         assert.ok(cause instanceof ProviderOutputLimit);
-        assert.equal(cause.proseReasoningAdapted, row.useLow ?? false);
+        assert.equal(cause.retryMinimumProse, row.eligibleRetry ?? false);
         assert.equal(cause.stopSource, 'chat_length');
         assert.equal(cause.feedback?.id, 'chatOutputLimit');
         return true;
       });
-    if (row.useLow)
+    if (row.eligibleRetry)
       await assert.rejects(provider.turn(draft), {
-        proseReasoningAdapted: false,
+        retryMinimumProse: false,
         stopSource: 'chat_length',
       });
     assert.equal((await provider.turn(draft)).text, 'A complete scene.');
-    if (row.useLow) {
+    if (row.eligibleRetry) {
       await provider.turn({ ...draft, chapterDraftStream: false, budgetPurpose: 'chapter-writing' });
       await provider.turn({ ...draft, chapterDraftStream: false });
       await createProvider(activeProfile, undefined).turn(draft);
     }
+    const expected = row.profile?.baseUrl || row.profile?.model === 'glm-4.7' ? undefined : 'max';
     assert.ok(bodies.every((body) => body.model === activeProfile.model && body.max_tokens === 4_096));
-    assert.deepEqual(
-      bodies.map(({ thinking, reasoning_effort }) => [thinking?.type, reasoning_effort]),
-      row.useLow
-        ? [
-            [undefined, undefined],
-            ['enabled', 'low'],
-            ['enabled', 'low'],
-            [undefined, undefined],
-            [undefined, undefined],
-            [undefined, undefined],
-          ]
-        : [
-            [undefined, undefined],
-            [undefined, undefined],
-          ],
-    );
+    for (const body of bodies) {
+      assert.equal(body.thinking?.type, expected ? 'enabled' : undefined);
+      assert.equal(body.reasoning_effort, expected);
+    }
     const budgets = trace.rows.filter(({ event }) => event === 'model.budget_dispatched');
-    assert.equal(budgets[1]?.fields.effort, row.useLow ? 'low' : 'default');
+    assert.ok(
+      budgets.every(({ fields }) => fields.dispatchedThinkingOption === (expected ?? 'default')),
+    );
     const terminal = trace.rows.find(({ event }) => event === 'model.finished')?.fields;
     assert.equal(
       terminal?.textChars,
       row.firstRequest?.chapterDraftStream === false ? undefined : (row.textChars ?? 0),
     );
-    if (row.useLow) {
+    if (row.eligibleRetry) {
       assert.equal(terminal?.providerStop, 'output_limit');
       assert.equal(terminal?.reasoningDeltas, row.reasoningDeltas ?? 1);
       assert.equal(terminal?.spanId, budgets[0]?.fields.spanId);
-      assert.equal(budgets.at(-1)?.fields.effort, 'default');
     }
     if (row.text) assert.equal(terminal?.textDeltas, 1);
     assert.deepEqual(trace.rejected, []);

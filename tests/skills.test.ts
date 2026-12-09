@@ -66,6 +66,20 @@ test('skill discovery ranks Chinese variants without loading instructions', asyn
     await assert.rejects(catalog.load(invalid), /只能加载/);
 });
 
+test('the novel Skill presents an optional direct outline entry before detailed planning', async () => {
+  const instructions = await catalog.load('generate-novel');
+  const opening = instructions.split('## 先理解作者要交付什么')[0];
+  assert.match(opening, /可以用一个直接的保存动作/u);
+  assert.match(instructions, /book_work_note.*chapters=N.*delivery=prose/u);
+  assert.match(instructions, /chapters\.withProse.*小于 N.*继续/u);
+  assert.match(instructions, /后续情节需要作者作决定时，先保存可交付的正文.*再提出具体问题/u);
+  assert.match(instructions, /作者在同一会话补充并明确继续后.*从已提交正文接着写/u);
+  assert.match(instructions, /\u76ee\u5f55\u6279\u6b21.*\u4e0d\u662f\u4ea4\u4ed8\u5b8c\u6210/u);
+  assert.match(opening, /book_apply_changes.*append/u);
+  assert.match(opening, /不必先生成逐章目录/u);
+  assert.match(opening, /保存次序和粒度由你按故事需要决定/u);
+});
+
 test('Humanizer is discoverable and keeps the complete adapted rule set', async () => {
   assert.equal((await catalog.search('给章节降 AI 味')).candidates[0]?.name, 'humanizer');
   const instructions = await catalog.load('humanizer');

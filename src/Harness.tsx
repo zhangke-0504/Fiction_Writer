@@ -22,19 +22,23 @@ import {
 } from './session-model-preferences';
 import { ErrorText, Icon, errorDetails, norm, type DisplayFeedback } from './ui';
 import type { EditReviewPanelController } from './use-edit-review';
+import {
+  isThinkingOption,
+  modelDefaultThinking,
+  resolveThinkingCapabilities,
+} from '../shared/thinking-capabilities';
 import type { ActiveChapter } from './Workspace';
 import type { EditReviewScope } from '../shared/edit-review';
 import type {
   ChatLine,
-  Effort,
   ModelProfile,
+  ThinkingOptionId,
   RunInfo,
   RuntimeView,
   Session,
   StartRun,
 } from '../shared/contracts';
 const basename = (path: string) => path.split(/[\\/]/).at(-1) || path;
-const efforts: Effort[] = ['low', 'medium', 'high'];
 
 function sessionTitle(session: Session, messages: ChatLine[] | undefined, newSessionTitle: string) {
   // Book session creation stores this default until the first author message supplies a title.
@@ -52,7 +56,10 @@ function runStatusLabel(run: RunInfo, messages: HarnessMessages) {
 
 function runStatusText(run: RunInfo, { harness, code, feedback }: ReturnType<typeof useLanguage>) {
   let text = runStatusLabel(run, harness);
-  if (run.effort === 'default') text += ` · ${harness.defaultEffort}`;
+  const applied = run.thinkingOption;
+  if (applied === 'default' || (!applied && run.effort === 'default'))
+    text += ` · ${harness.defaultEffort}`;
+  else if (applied) text += ` · ${harness.thinkingOptions[applied]}`;
   const error = feedback(run.errorFeedback, run.error);
   if (error) text = harness.runError(text, error);
   const progress = run.progress;
@@ -273,7 +280,7 @@ export function Harness({
     [historyOpen, setHistoryOpen] = useState(false),
     [query, setQuery] = useState('');
   const [prompt, setPrompt] = useState(''),
-    [effort, setEffort] = useState<Effort>('high');
+    [thinkingOption, setThinkingOption] = useState<ThinkingOptionId>();
   const [attachments, setAttachments] = useState<string[]>([]),
     [error, setError] = useState<DisplayFeedback>(),
     [busy, setBusy] = useState(false);
@@ -309,6 +316,16 @@ export function Harness({
     profiles.find((p) => p.id === sessionProfileId) ??
     profiles.find((p) => p.id === preferences.recent) ??
     profiles[0];
+  const thinking = profile ? resolveThinkingCapabilities(profile) : modelDefaultThinking;
+  const selectedThinkingOption =
+    thinkingOption && thinking.options.includes(thinkingOption)
+      ? thinkingOption
+      : thinking.defaultOption;
+  useEffect(() => {
+    // Discard unsupported selections rather than reviving them on a later switch.
+    if (thinkingOption !== undefined && selectedThinkingOption !== thinkingOption)
+      setThinkingOption(selectedThinkingOption);
+  }, [thinkingOption, selectedThinkingOption]);
   const completionSessionId = open && ready && !showList && !session?.missing ? session?.id : undefined;
   const completionProfileId = profile?.id;
   useLayoutEffect(() => {
@@ -368,6 +385,15 @@ export function Harness({
   }
   function selectProfile(profileId: string) {
     if (creatingSession.current) creatingSession.current.profileId = profileId;
+    const next = profiles.find((candidate) => candidate.id === profileId);
+    if (next) {
+      const nextThinking = resolveThinkingCapabilities(next);
+      setThinkingOption(
+        nextThinking.options.includes(selectedThinkingOption)
+          ? selectedThinkingOption
+          : nextThinking.defaultOption,
+      );
+    }
     rememberModelProfile(bookId, profileId, { sessionId: session?.id, explicit: true });
   }
   async function send(e: FormEvent) {
@@ -376,7 +402,7 @@ export function Harness({
     const options: Omit<StartRun, 'id'> = {
       profileId: profile.id,
       prompt: prompt.trim(),
-      effort,
+      thinkingOption: selectedThinkingOption,
       attachments: [...attachments],
       chapterId: hasChapter ? chapter.chapterId : undefined,
     };
@@ -661,12 +687,14 @@ export function Harness({
               </select>
               <select
                 aria-label={harness.thinkingLevel}
-                value={effort}
-                onChange={(e) => setEffort(e.target.value as Effort)}
+                value={selectedThinkingOption}
+                onChange={(e) => {
+                  if (isThinkingOption(e.target.value)) setThinkingOption(e.target.value);
+                }}
               >
-                {efforts.map((value) => (
+                {thinking.options.map((value) => (
                   <option key={value} value={value}>
-                    {harness.efforts[value]}
+                    {harness.thinkingOptions[value]}
                   </option>
                 ))}
               </select>
