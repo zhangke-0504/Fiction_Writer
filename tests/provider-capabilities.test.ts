@@ -5,6 +5,12 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { ModelProfile } from '../shared/contracts.js';
 import {
+  newProfileProviderId,
+  parseProfileBase,
+  profileProtocol,
+  providerPresets,
+} from '../shared/model-providers.js';
+import {
   canDiscover,
   discoverCapabilities,
   fallbackCapabilities,
@@ -69,6 +75,90 @@ test('unsupported endpoints and explicitly custom configurations never send capa
       issue: 'not_supported',
     });
   }
+});
+
+test('new grouped profiles classify the effective preset route rather than the initially filled address', () => {
+  for (const { id, baseUrl, protocol } of providerPresets)
+    assert.equal(newProfileProviderId(id, baseUrl, profileProtocol(baseUrl, protocol)), id);
+  assert.deepEqual(parseProfileBase(' https://API.DEEPSEEK.com:443/anthropic/v1/ '), {
+    baseUrl: 'https://api.deepseek.com/anthropic/v1',
+  });
+  assert.deepEqual(parseProfileBase('https://api.deepseek.com/anthropic?'), { issue: 'base' });
+  const base = 'https://api.deepseek.com/anthropic/v1';
+  assert.equal(newProfileProviderId('deepseek', base, profileProtocol(base, 'chat')), 'deepseek');
+  assert.equal(newProfileProviderId('deepseek', base, 'genai'), 'custom');
+  assert.equal(newProfileProviderId('claude', base, 'messages'), 'custom');
+  assert.equal(
+    newProfileProviderId('deepseek', 'https://api.deepseek.com.example/anthropic', 'messages'),
+    'custom',
+  );
+  assert.equal(
+    newProfileProviderId('zhipu', 'https://open.bigmodel.cn/api/coding/paas/v4', 'chat'),
+    'zhipu',
+  );
+  assert.equal(newProfileProviderId('ollama', 'http://127.0.0.1:11434/v1', 'chat'), 'ollama');
+  assert.equal(newProfileProviderId('ollama', 'http://127.0.0.1:11435/v1', 'chat'), 'custom');
+  assert.equal(newProfileProviderId('codex', 'https://api.openai.com/v1', 'responses'), 'custom');
+});
+
+test('one new profile flow keeps the official DeepSeek query and a custom gateway in the same group', async () => {
+  await using dir = await mkdtempDisposable(join(tmpdir(), 'fw-new-profile-'));
+  let queries = 0;
+  const store = new ProfileStore(
+    dir.path,
+    async (value) => {
+      assert.equal(value, cipher);
+      return key;
+    },
+    (definition, credential) =>
+      discoverCapabilities(definition, credential, async (url, init) => {
+        queries++;
+        assert.equal(url, 'https://api.deepseek.com/models');
+        assert.equal(new Headers(init?.headers).get('authorization'), `Bearer ${key}`);
+        return Response.json({ data: [models(profile.model)] });
+      }),
+  );
+  await store.init();
+  const draft = {
+    name: 'Preset parameters',
+    model: profile.model,
+    protocol: 'messages',
+    providerGroupId: 'deepseek',
+    baseUrl: 'https://API.DEEPSEEK.COM/anthropic/',
+    cipher,
+  } as const;
+  const official = await store.save(draft);
+  assert.equal(official.providerId, 'deepseek');
+  assert.equal(official.baseUrl, profile.baseUrl);
+  assert.equal(official.providerGroupId, undefined);
+  assert.deepEqual(official.capabilities, discovered);
+  assert.equal(queries, 1);
+
+  const customInput = {
+    ...draft,
+    name: 'Gateway parameters',
+    baseUrl: 'http://127.0.0.1:9/route/v1/',
+    manualLimits: { maxOutputTokens: 4_000 },
+  };
+  const check = await store.resolveDraft(customInput);
+  assert.equal(check.key, key);
+  assert.equal(check.profile.providerId, 'custom');
+  assert.equal(check.profile.providerGroupId, 'deepseek');
+  assert.equal(check.profile.protocol, 'messages');
+  assert.equal(check.profile.baseUrl, 'http://127.0.0.1:9/route/v1');
+  assert.equal(store.list().length, 1);
+  const custom = await store.save(customInput);
+  assert.equal(custom.providerId, 'custom');
+  assert.equal(custom.providerGroupId, 'deepseek');
+  assert.equal(custom.baseUrl, check.profile.baseUrl);
+  assert.deepEqual(custom.capabilities, {
+    contextWindow: 64_000,
+    maxOutputTokens: 4_000,
+    source: 'manual',
+  });
+  const legacyStyle = await store.save({ ...draft, providerId: 'custom' });
+  assert.equal(legacyStyle.providerId, 'custom');
+  assert.equal(queries, 1);
 });
 
 test('missing, ambiguous, oversized, invalid and failed metadata are bounded fallbacks', async () => {

@@ -8,9 +8,11 @@
 
 ### Requirement: Multiple model profiles and protocol adapters
 
-模型设置 SHALL 支持新增、编辑和保存多条具名配置。每条配置 SHALL 有名称、请求地址和手输的模型 ID，协议置于可展开区。Ollama 配置 SHALL 允许省略 API Key，其他新建配置 SHALL 要求 API Key。新建配置 SHALL 先展示供应商选择页。「模型厂商」 SHALL 提供 DeepSeek、OpenAI API、Claude API、智谱 GLM、Kimi、Qwen、火山引擎（方舟）、Gemini 和 Ollama。所有内置厂商 SHALL 在选择页和已保存配置列表使用随应用打包的官方品牌标识。用户 SHALL 可通过独立的「自定义配置」入口打开同一表单。已保存配置 SHALL 直接打开编辑。
+模型设置 SHALL 支持新增、编辑和保存多条具名配置。每条配置 SHALL 有名称、请求地址和手输的模型 ID，协议置于可展开区。使用已适配的 Ollama 本机接入的新建配置 SHALL 允许省略 API Key，其他新建配置 SHALL 要求 API Key。新建配置 SHALL 归属于作者打开表单时选中的内置供应商组，统一使用「新建」入口。「供应商」 SHALL 提供 DeepSeek、OpenAI API、Claude API、智谱 GLM、Kimi、Qwen、火山引擎（方舟）、Gemini、Ollama、Codex 和 Antigravity，并在供应商导航和对应的已保存配置中使用随应用打包的品牌标识。已保存配置 SHALL 可直接打开编辑。
 
-供应商标识与协议 SHALL 分开保存，自定义配置和内置厂商配置 SHALL 均可选择 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 和 Gemini 原生（GenAI）。各内置厂商的默认地址和协议不变，应用 MUST NOT 自动把已有配置切换到 GenAI。应用 MUST NOT 代理拦截请求或提供账号登录、远程模型选择或用量展示。保存时仅允许已适配的供应商查询选定模型的能力。各协议 SHALL 支持流式文本、完整工具调用和结果回传，并提供不读取作品的连接测试。自定义配置的连接测试 MUST NOT 查询、验证或写回供应商额度，也不以手填额度为测试前提；仅用受限的探针请求分别验证普通文本和工具往返。配置密钥 SHALL 由应用侧单独保护，MUST NOT 出现在配置详情、工具环境、Session 历史、日志或仓库。
+统一新建表单 SHALL 预填厂商名称及目录中已有的默认请求地址和协议。名称、模型 ID、地址、API Key 和协议 SHALL 可编辑，模型 ID 与 API Key 初始为空。Codex 与 Antigravity 的默认协议分别为 Responses 和 GenAI，请求地址初始为空。表单 SHALL 可选择 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 和 Gemini 原生（GenAI）。
+
+新建时 Writer SHALL 按所选组、规范化地址和生效协议判定接入类型。匹配同组已有内置预设配对或适配器明确支持的本机或官方入口时，SHALL 采用对应内置接入规则。其他组合 SHALL 保存为该组的自定义接入，使用本次提交的实际地址、模型、协议和适用凭据。供应商组 SHALL 独立于接入方式、请求地址及协议保存。应用 MUST NOT 自动把已有配置切换到 GenAI。应用 MUST NOT 代理拦截请求或提供账号登录、远程模型选择或用量展示。仅适用现有官方路由规则的内置接入才允许在保存时查询选定模型的能力。各协议 SHALL 支持流式文本、完整工具调用和结果回传，并提供不读取作品的连接测试。自定义配置的连接测试 MUST NOT 查询、验证或写回供应商额度，也不以手填额度为测试前提；仅用受限的探针请求分别验证普通文本和工具往返。配置密钥 SHALL 由应用侧单独保护，MUST NOT 出现在配置详情、工具环境、Session 历史、日志或仓库。
 
 #### Scenario: Configure and select distinct profiles
 
@@ -47,10 +49,15 @@
 - **WHEN** 作者保存一次有效配置，在两本新建的小说发起请求，重启应用后再次发送
 - **THEN** 所有请求复用该应用级配置及已保存的模型能力，不需按小说重新填写密钥或识别额度；小说目录不写入供应商凭据
 
-#### Scenario: Pick a vendor before setting up a profile
+#### Scenario: Open the prefilled form for the current vendor
 
-- **WHEN** 用户打开「新建配置」并选择任一厂商，或返回后选择「自定义配置」
-- **THEN** 厂商预设与自定义入口使用同一表单，选取厂商时预填对应默认地址和协议，两者均可编辑，模型仍手填；选择与返回不联网，已保存配置直接打开编辑
+- **WHEN** 作者选择一个供应商并点击该组的「新建」
+- **THEN** 表单按厂商目录预填可编辑的名称、请求地址和协议，模型 ID、API Key 和缺少预设的地址保持空白。打开、预填和返回只读取本地目录
+
+#### Scenario: Save a changed preset address as a custom connection in the same group
+
+- **WHEN** 作者在 DeepSeek 组点击「新建」，把预填的地址改成自选的 Messages 网关，并填写模型 ID、Key 和手填额度后保存
+- **THEN** 保存的配置归属仍为 DeepSeek，接入类型为自定义。保存采用输入的网关地址、协议和额度，后续探针及运行使用该网关和对应凭据。保存只根据本地手填额度或通用兜底确定有效额度
 
 #### Scenario: Use an official Anthropic base URL from Claude Code
 
@@ -64,7 +71,7 @@
 
 #### Scenario: Use a local Ollama profile without a credential
 
-- **WHEN** 用户用 Ollama 预设填写本机已安装的模型 ID，留空 Key 后保存、重新打开应用并发起请求
+- **WHEN** 用户在 Ollama 组点击「新建」，使用预填的本机地址，填写已安装的模型 ID，留空 Key 保存后重新打开应用并发起请求
 - **THEN** 配置可以加载和使用，按 Chat Completions 发送无鉴权请求，并在同一运行中回传收到的 `reasoning` 和工具结果。显式选择 Messages 时，本机入口使用 `/v1/messages`
 
 #### Scenario: Return the Gemini tool call signature
@@ -96,7 +103,7 @@
 
 打开空历史的侧栏和点击顶部 `+` SHALL 使用同一个新会话输入界面。提交首条消息时 SHALL 创建持久化 Session 并用其 ID 启动本轮。创建成功但启动被拒绝时 SHALL 保留输入、参考文件和已取得的会话 ID，允许向同一会话重试。小说 Session SHALL 固定绑定创建时的作品 ID，后台 SHALL 从当前书库解析该作品的实际工作目录。运行、工具和移入回收站时的运行清理 SHALL 使用同一个实际目录。普通目录 Session SHALL 固定绑定创建时的绝对目录。待删恢复和旧会话清理由会话生命周期规则处理。回收站中的小说 Session SHALL 保留历史，在发起运行时报告作品不可用；恢复小说后可按原 Session ID 重新打开会话，不自动发起运行。其余作品不可用的小说 Session SHALL 保留可读历史和既有缺失标记，并在发起运行时报告作品不可用。书库完成小说永久清理后 SHALL 移除该小说的会话。离开编辑页 SHALL 关闭侧栏，已开始的运行由后台继续持有。旧普通目录 Session SHALL 保留后端存储。标题 SHALL 源于该 Session 第一条已保存的非空作者消息，规整并限定显示长度，后续消息不改名。
 
-发送前 SHALL 支持选择已配置模型、该配置适用的思考选项及参考文件。内置配置 SHALL 按模型能力展示已确认可用的选项。首次选择该配置或切换后原选项不适用时，SHALL 选择已声明的默认档位。默认档位未知或能力不可调节时，SHALL 提供「使用模型默认值」。非 GenAI 的自定义配置 SHALL 沿用 `low`／`medium`／`high` 选择、默认 `high` 及无法映射时的现有提示。所有 GenAI 配置（内置或自定义）SHALL 仅提供「使用模型默认值」，模型请求 SHALL 省略思考控制字段。已接受的 Run SHALL 固定所选模型配置、思考选项、能力映射、目录及附件。Harness SHALL 以同一个自然语言发送入口处理讨论和任务。界面及发送请求 MUST NOT 要求对话、单章、整书或继续工作流的模式参数。选中章节如传入，只作为该绑定作品的当前上下文。
+发送前 SHALL 支持选择已配置模型、该配置适用的思考选项及参考文件。内置预设及已归组的自定义配置 SHALL 按已知模型、路由或协议能力展示可映射的选项。首次选择该配置或切换后原选项不适用时，SHALL 选择已声明的默认档位。能力未知或不可调节时，SHALL 只提供「使用模型默认值」，模型请求 SHALL 省略未经确认的思考控制字段；默认档位未知但有已确认档位时，SHALL 保留这些档位并初始选中「使用模型默认值」。未分组的非 GenAI 旧自定义配置 SHALL 沿用 `low`／`medium`／`high`、默认 `high` 及无法映射时的现有提示。未分组的 GenAI 旧配置 SHALL 继续使用模型默认值。已接受的 Run SHALL 固定所选模型配置、思考选项、能力映射、目录及附件。Harness SHALL 以同一个自然语言发送入口处理讨论和任务。界面及发送请求 MUST NOT 要求对话、单章、整书或继续工作流的模式参数。选中章节如传入，只作为该绑定作品的当前上下文。
 
 #### Scenario: Open the Harness only for the current editor
 
@@ -161,7 +168,7 @@
 
 #### Scenario: Switch between models with different thinking options
 
-- **WHEN** 作者从支持 `max` 的内置配置切换到另一个只支持关闭和启用的模型，或切换到能力未知的配置
+- **WHEN** 作者从支持 `max` 的配置切换到另一个只支持关闭和启用的模型，或切换到能力未知的已归组配置
 - **THEN** 选择器更新为新配置可用的选项，同时选中已声明的默认项或「使用模型默认值」
 
 ### Requirement: Persist local attachment references with author messages
@@ -652,20 +659,20 @@ Harness SHALL 为实际模型请求估算输入预算，对旧文本和完整的
 
 ### Requirement: Persist model limits while saving a global model profile
 
-保存模型配置 SHALL 为本次表单解析生效额度并将配置原子持久化。仅选用 DeepSeek 供应商且官方地址和协议匹配的配置 SHALL 在限定时间内在线查询。智谱供应商 ID 和 Chat 协议匹配且地址与模型构成下列组合时，配置 SHALL 使用官方文档对应的本地兜底，按 `1,000,000` 上下文、`131,072` 最大输出、`provider-fallback` 来源和 `not_supported` 查询状态解析。
+保存模型配置 SHALL 为本次表单解析生效额度并将配置原子持久化。仅 DeepSeek 内置接入且官方地址和协议匹配的配置 SHALL 在限定时间内在线查询。智谱内置接入使用 Chat 协议且地址与模型构成下列组合时，配置 SHALL 使用官方文档对应的本地兜底，按 `1,000,000` 上下文、`131,072` 最大输出、`provider-fallback` 来源和 `not_supported` 查询状态解析。
 
 - 标准 Chat 地址 `https://open.bigmodel.cn/api/paas/v4` 适用于 `glm-5.2`、`glm-5.3`、`glm-5.3-flash`、`glm-5.3-flashx` 和 `glm-5.3-flashx-legal`。
 - Coding Plan Chat 地址 `https://open.bigmodel.cn/api/coding/paas/v4` 适用于 `glm-5.4` 和 `glm-5.3-flash`。
 
 不匹配的智谱地址、协议或模型组合 SHALL 使用通用兜底，包括标准 Chat 地址上的 `glm-5.4`。自定义配置和中转端点 MUST NOT 因同名模型使用这些官方额度。查询不得将凭据转发给不匹配的站点或跨源复用旧 Key，不发送作品、生成请求或原始供应商错误。供应商能力缺失、无效或查询失败 SHALL 保存当前配置适用的兜底并显示来源，不要求另行点击检测。凭据保护或配置写入失败仍不得报告保存成功。
 
-自定义配置的新建和编辑表单 SHALL 在「高级选项」中提供可选的「上下文窗口」与「单次最大输出」字段，单位为 token。保存 MUST NOT 查询供应商能力。每项手填值 SHALL 独立保存与回显；每项留空或清空后保存 SHALL 分别使用通用兜底 `64,000` 与 `8,192`。设置页 SHALL 区分每项生效值来自手填还是默认。手填值须为正安全整数，合并后的最大输出须不超过上下文窗口；无效额度 SHALL 给出可定位的校验反馈且不修改原配置。旧自定义配置没有手填数据时 SHALL 直接使用通用兜底而无需重写。随后启动的 Run SHALL 使用保存后解析的生效额度。
+不论是否已有供应商归属，自定义接入的新建和编辑表单 SHALL 在「高级选项」中提供可选的「上下文窗口」与「单次最大输出」字段，单位为 token。保存 MUST NOT 查询供应商能力。每项手填值 SHALL 独立保存与回显；每项留空或清空后保存 SHALL 分别使用通用兜底 `64,000` 与 `8,192`。设置页 SHALL 区分每项生效值来自手填还是默认。手填值须为正安全整数，合并后的最大输出须不超过上下文窗口；无效额度 SHALL 给出可定位的校验反馈且不修改原配置。旧自定义配置没有手填数据时 SHALL 直接使用通用兜底而无需重写。自定义配置按表单实际地址、协议和所填额度保存，已存归属用于定位厂商列表。随后启动的 Run SHALL 使用保存后解析的生效额度。
 
 读取既有匹配的智谱配置 SHALL 使用当前本地额度，包括缺少能力字段或保存了旧通用兜底的配置。读取 SHALL 无须重写已保存配置。其他既有无能力字段的配置 SHALL 可用对应本地兜底加载。不在启动、建书或运行时自动查询。活动 Run SHALL 继续用启动时解析的配置。
 
 #### Scenario: Save provider-declared limits without a second action
 
-- **WHEN** 已选 DeepSeek 且地址与协议匹配，用户手填模型 ID 并点「保存」，官方查询返回多条模型中的匹配条目及有效额度
+- **WHEN** 作者在 DeepSeek 组点击「新建」，使用预填的官方地址和 Messages 协议，填写模型 ID 和 Key 后点击「保存」，官方查询返回多条模型中的匹配条目及有效额度
 - **THEN** 配置保存该模型的上下文窗口、最大输出及供应商来源并在设置页显示，不使用列表第一项替代、不生成正文、不额外要求测试连接
 
 #### Scenario: Resolve documented limits locally for official Zhipu Chat profiles
@@ -1128,17 +1135,19 @@ Writer SHALL 根据内置供应商标识、模型 ID、规范化 API 路由和�
 
 模型配置显式选择 Gemini 原生（GenAI）时，设置页探针和 Harness SHALL 使用同一原生适配器，以配置地址及其原有路径前缀请求对应模型的 `streamGenerateContent` SSE 操作。应用 MUST NOT 替换配置地址的源或版本前缀、自动回退到其他协议或自动尝试其他鉴权方式。请求 SHALL 使用适用的原生鉴权头，Key MUST NOT 进入 URL，且 MUST NOT 随请求重定向转发。
 
+在 Harness Run 具有已知 GenAI 映射且选中明确档位时，适配器 SHALL 把映射值放进 `generationConfig.thinkingConfig.thinkingLevel`，保留现有的 `generationConfig.maxOutputTokens`，MUST NOT 同时发送 `thinkingBudget` 或其他协议的档位字段。选择模型默认值或没有可确认的映射时 SHALL 省略 `thinkingConfig`。设置页探针 SHALL 保留原思考策略，不以探针成功推断网关接受该档位。
+
 适配器 SHALL 流式输出用户可见文本，消费完整的原生工具调用，并以 `functionResponse` 回传结果。模型返回需要接续的 `thoughtSignature` 时，应用 SHALL 在同一 Run 的后续请求中按原顺序回传携带签名的原始片段，不得改写签名或跨片段合并。服务端提供的原生调用 ID SHALL 与对应工具结果配对；没有原生 ID 时，应用 SHALL 仍能将结果对应到原始调用顺序，且不伪造远端 ID。原生接续状态 MUST NOT 进入持久化 Session 历史或日志。
 
 #### Scenario: Save and reload a custom GenAI profile
 
-- **WHEN** 作者在自定义配置中选择 GenAI、手动填写模型 ID 和请求地址，保存后重新打开应用
-- **THEN** 表单和 Harness 都读取 GenAI 协议，保留原地址、模型 ID、供应商标识和手填额度，且不自动查询模型列表或额度，也不改动其他配置
+- **WHEN** 作者在供应商组内点击「新建」，选择 GenAI 并手动填写模型 ID 和自定义请求地址，保存后重新打开应用
+- **THEN** 表单和 Harness 都读取 GenAI 协议，保留原地址、模型 ID、供应商归属和手填额度，且不自动查询模型列表或额度，也不改动其他配置
 
 #### Scenario: Explicitly select GenAI for a built-in vendor
 
-- **WHEN** 作者从内置厂商入口打开配置表单，显式选择 GenAI 并填写支持原生操作的地址，保存后重新打开
-- **THEN** 应用保留厂商标识及显式协议，用用户填写的基础地址派发 GenAI 请求；不按厂商品牌或原协议重写路由，也不发起该厂商旧协议的能力查询。作者另建该厂商配置时仍获得原预设默认值
+- **WHEN** 作者在内置厂商组点击「新建」，显式选择 GenAI 并填写支持原生操作的地址，保存后重新打开
+- **THEN** 应用保存所选厂商组和 GenAI 协议，用表单提交的基础地址派发原生请求，以该实际接入类型解析额度。下次在该组新建时读取厂商目录所定义的默认值
 
 #### Scenario: Use an existing profile with only the protocol changed
 
@@ -1154,3 +1163,58 @@ Writer SHALL 根据内置供应商标识、模型 ID、规范化 API 路由和�
 
 - **WHEN** 原生文本探针成功，但原生工具调用或结果回传失败
 - **THEN** 设置页报告文本连接成功、工具往返未通过，且不切换协议、地址或鉴权方式重试，也不把探针结果当作额度验证
+
+### Requirement: Preserve existing profile identity and provider grouping
+
+Writer SHALL 按已保存记录解析配置 ID、供应商归属和接入类型。已归组记录 SHALL 显示在对应厂商列表，无组的旧自定义配置 SHALL 在「未分组」供编辑、删除，并可继续在 Harness 使用。编辑 SHALL 按原配置 ID 保存，分组取自原记录。打开应用与浏览厂商列表 SHALL 只读取已存记录。小说 Session 和书级偏好 SHALL 按原配置 ID 恢复选择，活动 Run SHALL 继续使用启动时解析的配置和思考映射。
+
+#### Scenario: Restore an existing grouped profile after restart
+
+- **WHEN** 作者重启应用并打开先前选中过一条已归组自定义 GenAI 配置的小说 Session
+- **THEN** Session 按原 ID 恢复那条配置。设置在原厂商组加载同一条记录的名称、模型、地址、协议和手填额度，并可在相同来源继续使用已存凭据
+
+#### Scenario: Keep a legacy ungrouped connection available
+
+- **WHEN** Writer 加载带有旧版无组自定义配置的存储，作者在「未分组」编辑并保存该条记录
+- **THEN** 配置继续使用原 ID 并显示在「未分组」，已有 Session 可恢复该 ID，相应协议继续使用适用的旧版能力规则
+
+### Requirement: Dispatch mapped thinking options for provider-scoped custom profiles
+
+对于已归入供应商组的自定义配置，Writer SHALL 使用同一能力规则决定 Harness 显示的选项、接受的 Run 选项及原生派发字段。匹配 SHALL 考虑明确选择的供应商组、模型 ID 和生效协议。完全匹配该组现有官方路由规则的自定义配置 SHALL 复用其已知静态思考映射，不采用官方在线声明或额度。Writer MUST NOT 因使用自定义地址而禁止以下兼容映射，也 MUST NOT 仅以供应商名或模型同名推广到未经确认的其他组合。下表两个组合 SHALL 另外提供「使用模型默认值」，明确选中它时不发思考字段，且不等于关闭思考。无已知映射的已归组配置 SHALL 只提供「使用模型默认值」。该规则 MUST NOT 改变配置的实际地址、协议、模型 ID、鉴权或供应商额度来源。
+
+| 供应商组    | 模型 ID         | 生效协议  | 显式选项                                | 初始选中 | 请求字段与值                                                                      |
+| ----------- | --------------- | --------- | --------------------------------------- | -------- | --------------------------------------------------------------------------------- |
+| Codex       | `gpt-6.2-sol`   | Responses | `low`、`medium`、`high`、`xhigh`、`max` | `medium` | `reasoning.effort`，小写档位                                                      |
+| Antigravity | `gemini-4-neon` | GenAI     | `low`、`medium`、`high`、`xhigh`        | `high`   | `generationConfig.thinkingConfig.thinkingLevel`，`LOW`、`MEDIUM`、`HIGH`、`XHIGH` |
+
+Run SHALL 固定接受时的思考选项及映射，并将其用于主请求、正文直写、工具结果续接、读回、范围核验及符合既有资格的恢复和补派。发送端 SHALL 保持原生工具结果和思考接续片段的配对，MUST NOT 按用途或失败状态自动降档、关闭思考、重写路由或试探其他协议。请求预算、重试资格和恢复规则不变。Writer MUST NOT 把已知协议映射或连接探针报告为真实网关已采用该档位的证据。
+
+#### Scenario: Send the chosen Codex effort through a custom Responses endpoint
+
+- **WHEN** 作者在小说 Session 依次用 Codex 组的自定义 `gpt-6.2-sol` Responses 配置选择 `xhigh`、`max` 或「使用模型默认值」发送
+- **THEN** 前两档的首请求和工具续接实际发送 `reasoning.effort` 为相应的小写值，选择「使用模型默认值」时省略该字段；每次都使用同一个配置地址和原有 Responses 协议
+
+#### Scenario: Send the chosen Antigravity level in native GenAI requests
+
+- **WHEN** 作者通过 Antigravity 组的自定义 `gemini-4-neon` GenAI 配置分别选择四个显式档位或「使用模型默认值」，并收到需要工具回传的原生流式响应
+- **THEN** 首请求和工具续接的 `generationConfig.thinkingConfig.thinkingLevel` 分别是 `LOW`、`MEDIUM`、`HIGH`、`XHIGH`，保留原生签名、调用身份、路径前缀及输出额度，不附加 `thinkingBudget`；选择「使用模型默认值」时省略 `thinkingConfig`
+
+#### Scenario: Do not send unconfirmed effort to a different model or protocol
+
+- **WHEN** 作者选择已归组但模型、路由或协议不符合任何已知映射的配置
+- **THEN** 界面只提供「使用模型默认值」，发送时省略思考控制字段
+
+#### Scenario: Reject an out-of-range explicit effort before dispatch
+
+- **WHEN** 运行请求为 Antigravity 的 `gemini-4-neon` GenAI 配置明确提交 `max` 等不可用的档位
+- **THEN** 运行报告无效选择，不派发模型请求
+
+#### Scenario: Reuse an exact official-route thinking mapping without changing custom limits
+
+- **WHEN** 作者在 DeepSeek 组新建自定义接入，填写匹配既有规则的官方 Messages 地址和已知 `deepseek-flash` 模型 ID
+- **THEN** Harness 复用相应静态思考档位及 Messages 映射，但额度仍来自该自定义配置的手填值或通用兜底，Writer 不查询官方目录
+
+#### Scenario: Do not silently lower the selected effort after a rejection
+
+- **WHEN** 自定义网关拒绝所选档位，或所选档位下的请求进入符合既有条件的恢复路径
+- **THEN** 网关拒绝时 Writer 报告实际错误；只有符合现有规则时才补派。实际补派保持同一个档位和协议，不切换到模型默认值或较低档位

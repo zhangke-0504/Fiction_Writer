@@ -4,9 +4,19 @@ import {
   type ThinkingCapabilities,
   type ThinkingOptionId,
 } from './contracts.js';
-import { localOllamaMessagesBase, officialMessagesRoute } from './model-providers.js';
+import {
+  isArkApiBase,
+  isOfficialDeepSeek,
+  localOllamaMessagesBase,
+  moonshotOrigins,
+  officialMessagesRoute,
+  profileProviderGroup,
+  qwenOrigins,
+  zhipuStandardChatBases,
+  zhipuCodingChatBases,
+} from './model-providers.js';
 
-type ProfileRoute = Pick<ModelProfile, 'baseUrl' | 'protocol'>;
+export { isOfficialDeepSeek };
 type Choice = Exclude<ThinkingOptionId, 'default'>;
 type Wire = (option: Choice) => Record<string, unknown>;
 type ThinkingPolicy = ThinkingCapabilities & { wire: Wire };
@@ -22,14 +32,6 @@ export const modelDefaultThinking: ThinkingCapabilities = {
 
 export function isThinkingOption(value: unknown): value is ThinkingOptionId {
   return thinkingOptionIds.some((id) => id === value);
-}
-
-export function isOfficialDeepSeek({ baseUrl, protocol }: ProfileRoute): boolean {
-  if (protocol === 'genai') return false;
-  const base = baseUrl.replace(/\/+$/u, '');
-  return (protocol === 'messages' ? ['/anthropic', '/anthropic/v1'] : ['', '/v1']).some(
-    (path) => base === 'https://api.deepseek.com' + path,
-  );
 }
 
 // The Messages endpoint also documents automatic Claude-name translation.
@@ -109,6 +111,12 @@ const policy = (
   wire,
 });
 
+function allowModelDefault(match: ThinkingPolicy | undefined): ThinkingPolicy | undefined {
+  return match && !match.options.includes('default')
+    ? { ...match, options: ['default', ...match.options] }
+    : match;
+}
+
 const level = (choice: Choice) => (choice === 'off' ? 'none' : choice);
 const switchThinking = (choice: Choice) => ({
   thinking: { type: choice === 'off' ? 'disabled' : 'enabled' },
@@ -116,6 +124,8 @@ const switchThinking = (choice: Choice) => ({
 const chatEffort: Wire = (choice) => ({ reasoning_effort: level(choice) });
 const responsesEffort: Wire = (choice) => ({ reasoning: { effort: level(choice) } });
 const messagesEffort: Wire = (choice) => ({ output_config: { effort: choice } });
+// GenAI adds these fields within generationConfig rather than at the root.
+const genaiEffort: Wire = (choice) => ({ thinkingConfig: { thinkingLevel: choice.toUpperCase() } });
 const chatWithSwitch: Wire = (choice) => ({
   ...switchThinking(choice),
   ...(choice !== 'off' && choice !== 'on' ? chatEffort(choice) : {}),
@@ -124,14 +134,6 @@ const messagesWithSwitch: Wire = (choice) => ({
   ...switchThinking(choice),
   ...(choice !== 'off' ? messagesEffort(choice) : {}),
 });
-const moonshotOrigins = ['https://api.moonshot.cn', 'https://api.moonshot.ai'];
-const qwenOrigins = [
-  'https://maas.qianwenaiapi.com',
-  'https://dashscope.aliyuncs.com',
-  'https://dashscope-intl.aliyuncs.com',
-  'https://ap-southeast-1.maas.qwencloudapi.com',
-];
-
 function openAiPolicy(model: string, protocol: ModelProfile['protocol']): ThinkingPolicy | undefined {
   const responses = protocol === 'responses';
   const wire = responses ? responsesEffort : chatEffort;
@@ -169,13 +171,8 @@ function claudePolicy(model: string) {
 }
 
 function zhipuPolicy(model: string, base: string) {
-  const standard = ['https://open.bigmodel.cn/api/paas/v4', 'https://api.z.ai/api/paas/v4'].includes(
-    base,
-  );
-  const coding = [
-    'https://open.bigmodel.cn/api/coding/paas/v4',
-    'https://api.z.ai/api/coding/paas/v4',
-  ].includes(base);
+  const standard = zhipuStandardChatBases.includes(base);
+  const coding = zhipuCodingChatBases.includes(base);
   if (!standard && !coding) return;
   // The standard endpoint is not the Writer route for GLM-5.4.
   if ((coding && model === 'glm-5.4') || ['glm-5.3', 'glm-5.3-flash', 'glm-5.3-flashx'].includes(model))
@@ -240,10 +237,21 @@ function geminiPolicy(model: string) {
 }
 
 function thinkingPolicy(profile: ModelProfile): ThinkingPolicy | undefined {
-  const { protocol, model, providerId } = profile;
-  if (protocol === 'genai') return;
+  const { protocol, model } = profile;
+  const group = profileProviderGroup(profile);
+  if (protocol === 'genai') {
+    if (group === 'antigravity' && model.replace(/^models\//u, '') === 'gemini-4-neon')
+      return allowModelDefault(
+        policy(['low', 'medium', 'high', 'xhigh'], 'high', genaiEffort, 'mandatory'),
+      );
+    return;
+  }
   const base = profile.baseUrl.replace(/\/+$/u, '');
-  switch (providerId) {
+  switch (group) {
+    case 'codex':
+      if (model === 'gpt-6.2-sol' && protocol === 'responses')
+        return allowModelDefault(openAiPolicy(model, protocol));
+      return;
     case 'deepseek': {
       if (!isOfficialDeepSeek(profile)) return;
       const wire =
@@ -307,7 +315,7 @@ function thinkingPolicy(profile: ModelProfile): ThinkingPolicy | undefined {
       }
       return;
     case 'volcengine':
-      if (protocol !== 'messages' && /^https:\/\/ark\.[a-z0-9-]+\.volces\.com\/api\/v3$/u.test(base))
+      if (protocol !== 'messages' && isArkApiBase(base))
         return arkPolicy(model, protocol === 'chat' ? chatEffort : responsesEffort);
       return;
     case 'gemini':
@@ -330,9 +338,12 @@ function thinkingPolicy(profile: ModelProfile): ThinkingPolicy | undefined {
   }
 }
 
+export function usesLegacyThinking(profile: ModelProfile): boolean {
+  return profileProviderGroup(profile) === undefined;
+}
+
 export function resolveThinkingCapabilities(profile: ModelProfile): ThinkingCapabilities {
-  if (profile.protocol === 'genai') return modelDefaultThinking;
-  if (!profile.providerId || profile.providerId === 'custom')
+  if (usesLegacyThinking(profile) && profile.protocol !== 'genai')
     return {
       options: [...legacyThinkingOptions],
       defaultOption: 'high',
@@ -345,7 +356,7 @@ export function resolveThinkingCapabilities(profile: ModelProfile): ThinkingCapa
   return { options, defaultOption, mode, source };
 }
 
-export function mapBuiltInThinking(profile: ModelProfile, choice?: ThinkingOptionId) {
+export function mapThinking(profile: ModelProfile, choice?: ThinkingOptionId) {
   const match = thinkingPolicy(profile);
   const capability = match ?? modelDefaultThinking;
   const option = choice === undefined ? capability.defaultOption : choice;

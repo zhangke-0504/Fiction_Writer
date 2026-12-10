@@ -188,6 +188,10 @@ function App({
       () => {},
     );
   }, []);
+  function onProfileSaved(profile: ModelProfile) {
+    setProfiles((current) => [...(current ?? []).filter(({ id }) => id !== profile.id), profile]);
+    loadProfiles();
+  }
   async function removeProfile(id: string) {
     const remaining = await api.request<ModelProfile[]>('profiles.delete', { id });
     setProfiles(remaining);
@@ -284,7 +288,7 @@ function App({
               category={settings}
               setCategory={setSettings}
               profiles={profiles}
-              refresh={loadProfiles}
+              onProfileSaved={onProfileSaved}
               removeProfile={removeProfile}
               display={display}
               setDisplay={setDisplay}

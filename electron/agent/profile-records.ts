@@ -1,5 +1,5 @@
 import { modelProtocols, type ModelProfile } from '../../shared/contracts.js';
-import { isProviderId, requiresProviderKey } from '../../shared/model-providers.js';
+import { isProviderGroupId, isProviderId, requiresProviderKey } from '../../shared/model-providers.js';
 
 export const profileFileName = 'profiles.json';
 export type StoredProfile = ModelProfile & { cipher?: string };
@@ -24,6 +24,9 @@ export function parseStoredProfiles(text: string): StoredProfile[] {
         typeof item.model !== 'string' ||
         typeof item.baseUrl !== 'string' ||
         (item.providerId !== undefined && !isProviderId(item.providerId)) ||
+        (item.providerGroupId !== undefined &&
+          (!isProviderGroupId(item.providerGroupId) ||
+            (item.providerId !== undefined && item.providerId !== 'custom'))) ||
         (item.cipher === undefined
           ? requiresProviderKey(item.providerId ?? 'custom')
           : typeof item.cipher !== 'string') ||

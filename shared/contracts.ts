@@ -1,7 +1,7 @@
 import type { DiagnosticFeedback, FeedbackMessage } from './feedback.js';
-import type { ProviderId } from './model-providers.js';
+import type { ProviderGroupId, ProviderId } from './model-providers.js';
 
-export type { ProviderId } from './model-providers.js';
+export type { ProviderGroupId, ProviderId } from './model-providers.js';
 
 export type DocType = 'book' | 'outline' | 'subject' | 'clue' | 'chapter';
 export type SubjectKind = 'character' | 'item' | 'scene';
@@ -141,6 +141,8 @@ export interface ModelProfile {
   model: string;
   protocol: Protocol;
   providerId?: ProviderId;
+  /** Display and thinking family for a custom connection; not a preset or routing switch. */
+  providerGroupId?: ProviderGroupId;
   manualLimits?: ManualModelLimits;
   capabilities?: ModelCapabilities;
 }

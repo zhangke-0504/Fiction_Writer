@@ -390,7 +390,7 @@ async function invoke(method: string, args: unknown, requestId?: string) {
     return;
   }
   if (method === 'profiles.delete') {
-    const id = (args as { id?: unknown } | undefined)?.id;
+    const { id } = (args ?? {}) as { id?: unknown };
     if (typeof id !== 'string' || !id)
       throw new DiagnosticFailure('invalid_request', '无效请求', { feedback: { id: 'requestInvalid' } });
     return request(method, { id }, requestId);
@@ -402,7 +402,7 @@ async function invoke(method: string, args: unknown, requestId?: string) {
     const input = method === 'profiles.save' ? args : check?.draft;
     if (!input || typeof input !== 'object')
       throw new DiagnosticFailure('invalid_request', '无效请求', { feedback: { id: 'requestInvalid' } });
-    const { id, name, model, baseUrl, protocol, providerId, apiKey } = input as Record<
+    const { id, name, model, baseUrl, protocol, providerId, providerGroupId, apiKey } = input as Record<
       string,
       string | undefined
     >;
@@ -436,7 +436,7 @@ async function invoke(method: string, args: unknown, requestId?: string) {
         });
       }
     }
-    const profile = { id, name, model, baseUrl, protocol, providerId, cipher };
+    const profile = { id, name, model, baseUrl, protocol, providerId, providerGroupId, cipher };
     if (method === 'profiles.check') return request(method, { draft: profile }, requestId);
     const manualLimits = 'manualLimits' in input ? input.manualLimits : undefined;
     return request(method, { ...profile, manualLimits }, requestId);
