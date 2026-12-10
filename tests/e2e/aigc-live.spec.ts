@@ -5,7 +5,7 @@ import { copyFile, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from '
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { aigcScoreFingerprint } from '../../electron/agent/aigc-tool.js';
-import { parseStoredProfiles } from '../../electron/agent/profile-records.js';
+import { readSingleModelProfiles } from './model-fixtures';
 import { digest, renderDocument } from '../../electron/documents.js';
 import { WorkspaceService } from '../../electron/workspace.js';
 import { aigcSettingsMethods, type AigcSettingsView } from '../../shared/aigc.js';
@@ -50,7 +50,7 @@ test('live Star acceptance scores one, selected, and all saved chapters', async 
   test.setTimeout(60 * 60_000);
   const state = join('data', 'state');
   const weights = join('models', 'aigc_text_detector', 'model.safetensors');
-  const profile = parseStoredProfiles(await readFile(join(state, 'profiles.json'), 'utf8')).filter(
+  const profile = readSingleModelProfiles(await readFile(join(state, 'profiles.json'), 'utf8')).filter(
     ({ name }) => name.toLowerCase() === 'ds_for_test',
   );
   expect(profile.length).toBe(1);

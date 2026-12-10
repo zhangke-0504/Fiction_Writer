@@ -28,9 +28,10 @@ import {
   type NovelTaskState,
 } from '../electron/agent/novel-goal.js';
 import { isOfficialDeepSeek, isOfficialZhipuChat } from '../electron/agent/provider-capabilities.js';
+import { parseStoredProfiles } from '../electron/agent/profile-records.js';
 import { readReceipt, type ToolReceipt } from '../electron/agent/tool-receipts.js';
 import { WorkspaceService } from '../electron/workspace.js';
-import type { ChatLine, ModelProfile, RunInfo, RuntimeView } from '../shared/contracts.js';
+import type { ChatLine, ModelCatalog, ModelProfile, RunInfo, RuntimeView } from '../shared/contracts.js';
 import type { DesktopBridge } from '../shared/rpc.js';
 
 const project = fileURLToPath(new URL('../', import.meta.url));
@@ -51,6 +52,20 @@ let driverPhase = 'arguments';
 class AcceptanceError extends Error {}
 
 type StoredProfile = ModelProfile & { cipher: string };
+
+function readEncryptedModels(text: string): StoredProfile[] {
+  return parseStoredProfiles(text).profiles.flatMap(({ models, cipher, ...connection }) =>
+    cipher
+      ? models.map(({ model, capabilities, manualLimits }) => ({
+          ...connection,
+          model,
+          capabilities,
+          manualLimits,
+          cipher,
+        }))
+      : [],
+  );
+}
 type Manifest = {
   version: 1;
   createdAt: string;
@@ -150,9 +165,7 @@ async function prepare() {
   const appData = process.env.APPDATA;
   must(appData, 'Windows APPDATA is required to locate the original encrypted profile.');
   const userData = join(appData, 'fiction-writer');
-  const profiles = JSON.parse(
-    await readFile(join(userData, 'profiles.json'), 'utf8'),
-  ) as StoredProfile[];
+  const profiles = readEncryptedModels(await readFile(join(userData, 'profiles.json'), 'utf8'));
   const original = profiles.filter(
     (profile) => isOfficialZhipuChat(profile) && hasEncryptedKey(profile),
   );
@@ -423,7 +436,7 @@ function hasEncryptedKey(profile: StoredProfile) {
 async function readCopiedProfiles(root: string, manifest: Manifest) {
   const path = join(root, 'state', 'profiles.json');
   const contents = await readFile(path, 'utf8');
-  const [original, fallback, ...otherProfiles] = JSON.parse(contents) as StoredProfile[];
+  const [original, fallback, ...otherProfiles] = readEncryptedModels(contents);
   must(
     original?.id === manifest.profileId &&
       original.providerId === 'zhipu' &&
@@ -446,9 +459,9 @@ async function readCopiedProfiles(root: string, manifest: Manifest) {
 async function savedDeepSeekProfile() {
   const appData = process.env.APPDATA;
   must(appData, 'Windows APPDATA is required to locate the saved DeepSeek profile.');
-  const profiles = JSON.parse(
+  const profiles = readEncryptedModels(
     await readFile(join(appData, 'fiction-writer', 'profiles.json'), 'utf8'),
-  ) as StoredProfile[];
+  );
   const matching = profiles.filter(
     (profile) => officialDeepSeekMessages(profile) && hasEncryptedKey(profile),
   );
@@ -743,15 +756,15 @@ async function run(
       'The running app did not load the isolated Session.',
     );
     driverPhase = 'verify_profile';
-    const available = await bridge<ModelProfile[]>(page, 'profiles.list');
+    const available = await bridge<ModelCatalog>(page, 'profiles.list');
+    const connection = available.profiles.find((item) => item.id === profile.id);
+    const row = connection?.models.find((item) => item.model === profile.model);
     must(
-      available.some(
-        (item) =>
-          item.id === profile.id &&
-          item.providerId === profile.providerId &&
-          item.protocol === profile.protocol &&
-          item.baseUrl === profile.baseUrl,
-      ),
+      connection &&
+        row &&
+        connection.providerId === profile.providerId &&
+        connection.protocol === profile.protocol &&
+        connection.baseUrl === profile.baseUrl,
       'The isolated app does not expose the selected provider profile.',
     );
     if (preflight) {
@@ -760,10 +773,12 @@ async function run(
     }
     driverPhase = 'start_session';
     stop.signal.throwIfAborted();
+    if (available.activeProfileId !== profile.id)
+      await bridge(page, 'profiles.activate', { id: profile.id });
     restoreProfiles = undefined;
     ({ runId } = await bridge<{ runId: string }>(page, 'session.start', {
       id: sessionId,
-      profileId: profile.id,
+      model: { profileId: profile.id, modelEntryId: row.id },
       prompt: authorPrompt,
     }));
     events({ event: 'started', root, runId, provider });

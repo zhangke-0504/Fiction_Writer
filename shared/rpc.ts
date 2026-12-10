@@ -1,5 +1,6 @@
 import type { ReportableUiEvents, UiEventName } from './diagnostics.js';
 import type { FeedbackMessage } from './feedback.js';
+import type { ModelReference } from './contracts.js';
 export interface RpcRequest {
   id: number;
   method: string;
@@ -24,7 +25,7 @@ export interface AttachmentRevealArgs {
   attachmentId: string;
 }
 export const bookDreamsStartMethod = 'dreams.start';
-export type BookDreamProfileChoices = Record<string, string[]>;
+export type BookDreamProfileChoices = Record<string, ModelReference[]>;
 export interface DisplayThemeArgs {
   theme: unknown;
 }

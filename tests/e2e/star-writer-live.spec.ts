@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, realpath, unlink, writeFile } from 'node:fs/p
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { parseStoredProfiles } from '../../electron/agent/profile-records.js';
+import { readSingleModelProfiles } from './model-fixtures';
 import { WorkspaceService } from '../../electron/workspace.js';
 import type {
   LibraryView,
@@ -70,7 +70,7 @@ test('formal acceptance: prepare, sample 300 chapters, then deliver a 100-chapte
       throw new Error('The original A1 Run did not have a normal completion.');
     await watchAttachedA2(prepared, newTitle(firstSequence), attachedA2);
   }
-  const saved = parseStoredProfiles(await readFile('data/state/profiles.json', 'utf8')).filter(
+  const saved = readSingleModelProfiles(await readFile('data/state/profiles.json', 'utf8')).filter(
     ({ name }) => name === sourceProfile,
   );
   if (saved.length !== 1)

@@ -63,13 +63,51 @@ test('profile import preserves the source, stored ID and ciphertext even with ex
     return 'fixture-plaintext-only-in-memory';
   });
   await profiles.init();
-  assert.equal(profiles.list()[0].id, profile.id);
-  assert.ok(!('cipher' in profiles.list()[0]));
-  assert.equal((await profiles.resolve(profile.id)).key, 'fixture-plaintext-only-in-memory');
+  const catalog = profiles.snapshot();
+  assert.equal(catalog.activeProfileId, profile.id);
+  assert.equal(catalog.profiles[0].id, profile.id);
+  assert.ok(!('cipher' in catalog.profiles[0]));
+  assert.equal(
+    (
+      await profiles.resolve({
+        profileId: profile.id,
+        modelEntryId: catalog.profiles[0].models[0].id,
+      })
+    ).key,
+    'fixture-plaintext-only-in-memory',
+  );
   await writeFile(target, stored('destination edited'));
   await assert.rejects(migrateModelProfiles(paths), /不会覆盖/);
   assert.deepEqual(await readFile(target), stored('destination edited'));
   assert.deepEqual(await readFile(source), stored());
+});
+
+test('profile import preserves a versioned catalog and its explicit empty activation', async (t) => {
+  const paths = await fixture(t);
+  await mkdir(paths.userData);
+  const source = join(paths.userData, 'profiles.json');
+  const { model, ...connection } = profile;
+  const bytes = Buffer.from(
+    JSON.stringify(
+      {
+        version: 2,
+        activeProfileId: null,
+        profiles: [{ ...connection, models: [{ id: 'kept-row', model, thinkingOptions: [] }] }],
+      },
+      null,
+      4,
+    ) + '\r\n',
+  );
+  await writeFile(source, bytes);
+  const result = await migrateModelProfiles(paths);
+  assert.equal(result.outcome, 'migrated');
+  assert.deepEqual(await readFile(join(paths.stateRoot, 'profiles.json')), bytes);
+  const store = new ProfileStore(paths.stateRoot, async () =>
+    assert.fail('must not decrypt upon import'),
+  );
+  await store.init();
+  assert.equal(store.snapshot().activeProfileId, null);
+  assert.equal(store.snapshot().profiles[0].models[0].id, 'kept-row');
 });
 
 test('profile import reports missing and invalid sources without leaking file contents', async (t) => {

@@ -1,25 +1,38 @@
-import { useLayoutEffect, useRef, useState, type FormEvent } from 'react';
-import type { CheckResult, ModelProfile, Protocol, ProviderGroupId } from '../shared/contracts';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import type {
+  CheckResult,
+  ModelCatalog,
+  ModelCatalogConnection,
+  ModelEntrySettings,
+  ModelCapabilities,
+  ModelDirectoryRequest,
+  ModelDirectoryResult,
+  Protocol,
+  ThinkingOptionId,
+} from '../shared/contracts';
 import {
-  defaultModelLimits,
-  isProviderGroupId,
-  profileProviderGroup,
-  providerGroups,
-  newProfileProviderId,
+  canDeclareThinking,
+  effortOnly,
+  harnessThinkingOptions,
+  isThinkingOption,
+  manualThinkingFields,
+} from '../shared/thinking-capabilities';
+import { fallbackCapabilities, mergeDirectoryLimits } from '../shared/model-limits';
+import {
+  providerForRoute,
   parseProfileBase,
   profileProtocol,
+  requestModelId,
   requiresProviderKey,
 } from '../shared/model-providers';
-import antigravityLogo from './assets/providers/antigravity.svg?no-inline';
-import claudeLogo from './assets/providers/claude.svg?no-inline';
-import deepseekLogo from './assets/providers/deepseek.svg?no-inline';
-import geminiLogo from './assets/providers/gemini.png';
-import kimiLogo from './assets/providers/kimi.ico';
-import ollamaLogo from './assets/providers/ollama.png?no-inline';
-import openaiLogo from './assets/providers/openai.svg?no-inline';
-import qwenLogo from './assets/providers/qwen.png';
-import volcengineLogo from './assets/providers/volcengine.png?no-inline';
-import zhipuLogo from './assets/providers/zhipu.png?no-inline';
+import {
+  clientCompatibility,
+  isClientFamilyId,
+  modelClients,
+  type ClientFamilyId,
+} from '../shared/model-clients';
+import { ClientLogo } from './ClientLogo';
+import { ModelDirectoryPicker } from './ModelDirectoryPicker';
 import { languageRegistry, useLanguage } from './i18n';
 import { api } from './bridge';
 import { GeneralSettings } from './GeneralSettings';
@@ -36,20 +49,6 @@ const categories = [
   { id: 'about', icon: 'info', label: 'about' },
 ] as const;
 
-const providerLogos: Record<ProviderGroupId, string> = {
-  deepseek: deepseekLogo,
-  openai: openaiLogo,
-  claude: claudeLogo,
-  zhipu: zhipuLogo,
-  kimi: kimiLogo,
-  qwen: qwenLogo,
-  volcengine: volcengineLogo,
-  gemini: geminiLogo,
-  ollama: ollamaLogo,
-  codex: openaiLogo,
-  antigravity: antigravityLogo,
-};
-
 export type SettingsCategory = (typeof categories)[number]['id'];
 export const defaultSettingsCategory = categories[0].id;
 
@@ -57,8 +56,8 @@ export function Settings({
   category,
   setCategory,
   profiles,
-  onProfileSaved,
-  removeProfile,
+  activeProfileId,
+  onCatalogChanged,
   display,
   setDisplay,
   completion,
@@ -66,9 +65,9 @@ export function Settings({
 }: {
   category: SettingsCategory;
   setCategory: (category: SettingsCategory) => void;
-  profiles: ModelProfile[];
-  onProfileSaved: (profile: ModelProfile) => void;
-  removeProfile: (id: string) => Promise<ModelProfile[]>;
+  profiles: ModelCatalogConnection[];
+  activeProfileId: string | null;
+  onCatalogChanged: (catalog: ModelCatalog) => void;
   display: InterfacePreferences;
   setDisplay: (preferences: InterfacePreferences) => void;
   completion: CompletionPreferences;
@@ -109,8 +108,8 @@ export function Settings({
         <div className="model-settings-host" hidden={category !== 'models'}>
           <ModelSettings
             profiles={profiles}
-            onProfileSaved={onProfileSaved}
-            removeProfile={removeProfile}
+            activeProfileId={activeProfileId}
+            onCatalogChanged={onCatalogChanged}
           />
         </div>
         {category === 'general' && (
@@ -176,40 +175,31 @@ export const protocols = {
   messages: 'Anthropic Messages',
 };
 
-function ProviderMark({ id, name }: { id?: ProviderGroupId; name: string }) {
-  const logo = id && providerLogos[id];
-  return (
-    <span className={logo ? 'profile-icon profile-icon-branded' : 'profile-icon'} aria-hidden="true">
-      {logo ? <img src={logo} alt="" /> : Array.from(name)[0]?.toUpperCase()}
-    </span>
-  );
-}
+type SettingsGroup = ClientFamilyId | 'unassigned';
+const firstGroup = modelClients[0].id;
 
-type SettingsGroup = ProviderGroupId | 'unassigned';
-const firstGroup = providerGroups[0].id;
-
-function groupOf(profile: ModelProfile): SettingsGroup {
-  return profileProviderGroup(profile) ?? 'unassigned';
+function groupOf(profile: ModelCatalogConnection): SettingsGroup {
+  return profile.clientFamilyId ?? 'unassigned';
 }
 
 type ProfileEditor =
-  { kind: 'new'; group: ProviderGroupId } | { kind: 'edit'; group: SettingsGroup; id: string };
+  { kind: 'new'; group: ClientFamilyId } | { kind: 'edit'; group: SettingsGroup; id: string };
 
 function ModelSettings({
   profiles,
-  onProfileSaved,
-  removeProfile,
+  activeProfileId,
+  onCatalogChanged,
 }: {
-  profiles: ModelProfile[];
-  onProfileSaved: (profile: ModelProfile) => void;
-  removeProfile: (id: string) => Promise<ModelProfile[]>;
+  profiles: ModelCatalogConnection[];
+  activeProfileId: string | null;
+  onCatalogChanged: (catalog: ModelCatalog) => void;
 }) {
   const { actions, shell } = useLanguage();
   const [selectedGroup, setSelectedGroup] = useState<SettingsGroup>();
   const [editor, setEditor] = useState<ProfileEditor>();
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
-  const [deleting, setDeleting] = useState(false);
+  const [changing, setChanging] = useState(false);
   const [listError, setListError] = useState<DisplayFeedback>();
   const list = useRef<HTMLElement>(null);
   const newButton = useRef<HTMLButtonElement>(null);
@@ -223,13 +213,15 @@ function ModelSettings({
       ? firstGroup
       : (selectedGroup ?? (profiles[0] ? groupOf(profiles[0]) : firstGroup));
   const groupName = (id: SettingsGroup) =>
-    id === 'unassigned' ? shell.unassignedProfiles : shell.modelProviderNames[id];
-  const groups: SettingsGroup[] = providerGroups.map(({ id }) => id);
+    id === 'unassigned'
+      ? shell.unassignedProfiles
+      : modelClients.find((client) => client.id === id)!.label;
+  const groups: SettingsGroup[] = modelClients.map(({ id }) => id);
   if (hasUnassigned) groups.push('unassigned');
   const listed = profiles.filter((profile) => groupOf(profile) === group);
   const edited = editor?.kind === 'edit' ? listed.find(({ id }) => id === editor.id) : undefined;
   const editing = editor?.group === group && (editor.kind === 'new' || !!edited);
-  const busy = saving || deleting;
+  const busy = saving || changing;
 
   useLayoutEffect(() => {
     if (editing) {
@@ -273,27 +265,32 @@ function ModelSettings({
     setEditor(undefined);
   }
 
-  function showSaved(profile: ModelProfile) {
-    onProfileSaved(profile);
-    returnFocus.current = { id: profile.id, reveal: true };
+  function showSaved(catalog: ModelCatalog) {
+    onCatalogChanged(catalog);
+    const profile = edited
+      ? catalog.profiles.find(({ id }) => id === edited.id)
+      : catalog.profiles.at(-1);
+    if (profile) setSelectedGroup(groupOf(profile));
+    returnFocus.current = { id: profile?.id, reveal: true };
     setSaved(true);
     setEditor(undefined);
   }
 
-  async function remove(id: string) {
+  async function changeProfile(method: 'profiles.delete' | 'profiles.activate', id: string) {
     if (busy) return;
     setSelectedGroup(group);
-    setDeleting(true);
+    setChanging(true);
     setListError(undefined);
     setSaved(false);
     try {
-      const remaining = await removeProfile(id);
-      if (group === 'unassigned' && !remaining.some((p) => groupOf(p) === group))
+      const catalog = await api.request<ModelCatalog>(method, { id });
+      onCatalogChanged(catalog);
+      if (group === 'unassigned' && !catalog.profiles.some((p) => groupOf(p) === group))
         setSelectedGroup(firstGroup);
     } catch (error) {
       setListError(errorDetails(error));
     } finally {
-      setDeleting(false);
+      setChanging(false);
     }
   }
 
@@ -314,7 +311,7 @@ function ModelSettings({
             disabled={busy}
             onClick={() => chooseGroup(id)}
           >
-            <ProviderMark id={id === 'unassigned' ? undefined : id} name={groupName(id)} />
+            <ClientLogo id={id === 'unassigned' ? undefined : id} name={groupName(id)} />
             {groupName(id)}
           </button>
         ))}
@@ -325,7 +322,7 @@ function ModelSettings({
           value={group}
           disabled={busy}
           onChange={({ currentTarget: { value } }) => {
-            if (value === 'unassigned' || isProviderGroupId(value)) chooseGroup(value);
+            if (value === 'unassigned' || isClientFamilyId(value)) chooseGroup(value);
           }}
         >
           {groups.map((id) => (
@@ -349,7 +346,7 @@ function ModelSettings({
           ) : (
             <>
               <h1>
-                <ProviderMark id={group === 'unassigned' ? undefined : group} name={groupName(group)} />
+                <ClientLogo id={group === 'unassigned' ? undefined : group} name={groupName(group)} />
                 {groupName(group)}
               </h1>
               {group !== 'unassigned' && (
@@ -360,7 +357,7 @@ function ModelSettings({
                   disabled={busy}
                   onClick={() => openEditor({ kind: 'new', group })}
                 >
-                  <Icon name="plus" /> {actions.newProfile}
+                  <Icon name="plus" /> {shell.customProfile}
                 </button>
               )}
             </>
@@ -370,7 +367,6 @@ function ModelSettings({
           <ModelProfileForm
             key={edited?.id ?? group}
             group={group}
-            groupName={groupName(group)}
             edited={edited}
             saving={saving}
             setSaving={setSaving}
@@ -395,12 +391,27 @@ function ModelSettings({
                 {listed.map((profile) => (
                   <li className="settings-profile-row" key={profile.id}>
                     <div className="settings-profile-summary">
-                      <ProviderMark id={profileProviderGroup(profile)} name={profile.name} />
+                      <ClientLogo id={profile.clientFamilyId} name={profile.name} />
                       <span>
                         <strong>{profile.name}</strong>
-                        <small>{profile.model}</small>
+                        <small title={profile.models.map(({ model }) => model).join(', ')}>
+                          {profile.models.map(({ model }) => model).join(', ') || shell.emptyModelList}
+                        </small>
                       </span>
                     </div>
+                    {profile.id === activeProfileId ? (
+                      <span className="saved profile-active">
+                        <Icon name="check" size={15} /> {shell.profileInUse}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void changeProfile('profiles.activate', profile.id)}
+                      >
+                        {shell.activateProfile}
+                      </button>
+                    )}
                     <button
                       ref={(node) => {
                         if (node) editButtons.current.set(profile.id, node);
@@ -421,7 +432,7 @@ function ModelSettings({
                       disabled={busy}
                       aria-label={actions.deleteProfile(profile.name)}
                       title={actions.deleteProfile(profile.name)}
-                      onClick={() => void remove(profile.id)}
+                      onClick={() => void changeProfile('profiles.delete', profile.id)}
                     >
                       <Icon name="trash" size={15} />
                     </button>
@@ -438,89 +449,236 @@ function ModelSettings({
   );
 }
 
+type ModelDraft = {
+  key: string;
+  id?: string;
+  model: string;
+  contextWindow: string;
+  maxOutputTokens: string;
+  thinkingOptions?: ThinkingOptionId[];
+  defaultThinkingOption?: ThinkingOptionId;
+  manualThinking?: boolean;
+  confirmManualThinking?: boolean;
+};
+const modelLimitNames = ['contextWindow', 'maxOutputTokens'] as const;
+const newModel = (model = '', key: string = crypto.randomUUID()): ModelDraft => ({
+  key,
+  model,
+  contextWindow: '',
+  maxOutputTokens: '',
+});
 function ModelProfileForm({
   group,
-  groupName,
   edited,
   saving,
   setSaving,
   onSaved,
 }: {
   group: SettingsGroup;
-  groupName: string;
-  edited?: ModelProfile;
+  edited?: ModelCatalogConnection;
   saving: boolean;
   setSaving: (value: boolean) => void;
-  onSaved: (profile: ModelProfile) => void;
+  onSaved: (catalog: ModelCatalog) => void;
 }) {
-  const { actions, shell, feedback } = useLanguage();
-  const defaults = providerGroups.find(({ id }) => id === group);
-  const [address, setAddress] = useState(
-    edited?.baseUrl ?? (defaults && 'baseUrl' in defaults ? defaults.baseUrl : ''),
-  );
+  const { actions, shell, harness, feedback } = useLanguage();
+  const catalogId = useId();
+  const [draftId] = useState(() => crypto.randomUUID());
+  const defaults = modelClients.find(({ id }) => id === group);
+  const [clientFamilyId, setClientFamilyId] = useState(edited?.clientFamilyId ?? defaults?.id);
+  const [address, setAddress] = useState(edited?.baseUrl ?? '');
+  const [replacingKey, setReplacingKey] = useState(false);
   const [protocol, setProtocol] = useState<Protocol>(edited?.protocol ?? defaults?.protocol ?? 'chat');
+  const [models, setModels] = useState<ModelDraft[]>(() =>
+    (edited?.models ?? []).map((model) => ({
+      key: model.id,
+      id: model.id,
+      model: model.model,
+      contextWindow: String(model.manualLimits?.contextWindow ?? ''),
+      maxOutputTokens: String(model.manualLimits?.maxOutputTokens ?? ''),
+      thinkingOptions: model.thinkingOptions,
+      defaultThinkingOption: model.defaultThinkingOption,
+      manualThinking: model.manualThinking,
+    })),
+  );
   const [error, setError] = useState<string | DisplayFeedback>();
-  const [result, setResult] = useState<CheckResult>();
-  const [checking, setChecking] = useState(false);
+  const [result, setResult] = useState<{ key: string; checked: CheckResult }>();
+  const [checking, setChecking] = useState<string>();
   const [reveal, setReveal] = useState(false);
+  const formRef = useRef<HTMLFormElement>(null);
+  const [directory, setDirectory] = useState<ModelDirectoryResult>();
+  const [directoryError, setDirectoryError] = useState<DisplayFeedback>();
+  const [discovering, setDiscovering] = useState(false);
+  const [picker, setPicker] = useState<{ row?: string }>();
+  const directoryRevision = useRef(0);
+  useEffect(
+    () => () => {
+      directoryRevision.current++;
+    },
+    [],
+  );
   const editRevision = useRef(0);
   const details = parseProfileBase(address);
-  const providerId = edited
-    ? (edited.providerId ?? 'custom')
-    : group !== 'unassigned' && 'baseUrl' in details
-      ? newProfileProviderId(group, details.baseUrl, profileProtocol(details.baseUrl, protocol))
-      : 'custom';
-  const custom = providerId === 'custom';
+  const baseUrl = 'baseUrl' in details ? details.baseUrl : '';
+  const actualProtocol = profileProtocol(baseUrl, protocol);
+  const providerId = edited?.providerId ?? providerForRoute(baseUrl, actualProtocol);
+  const providerGroupId = edited
+    ? edited.providerGroupId
+    : clientCompatibility(clientFamilyId, actualProtocol);
   const keyRequired = !edited && requiresProviderKey(providerId);
-  const limitFields = [
-    { name: 'contextWindow', label: shell.contextWindow, feedbackId: 'profileContextWindowInvalid' },
-    { name: 'maxOutputTokens', label: shell.maxOutput, feedbackId: 'profileMaxOutputInvalid' },
-  ] as const;
-  const capabilities = edited?.capabilities;
-  const busy = saving || checking;
-  const issue = feedback(result?.issueFeedback, result?.issue);
+  const busy = saving || !!checking;
+  const limitLabels = { contextWindow: shell.contextWindow, maxOutputTokens: shell.maxOutput };
+  const issue = feedback(result?.checked.issueFeedback, result?.checked.issue);
+  const requestId = (model: string) => requestModelId(model, actualProtocol);
 
-  function formValues(form: HTMLFormElement, purpose: 'save' | 'check') {
+  function savedModel(row: ModelDraft) {
+    return !replacingKey && edited?.baseUrl === baseUrl && edited.protocol === actualProtocol
+      ? edited.models.find(
+          (model) => model.id === row.id && requestId(model.model) === requestId(row.model),
+        )
+      : undefined;
+  }
+  function availableOptions(row: ModelDraft) {
+    const saved = savedModel(row);
+    return saved && !!saved.manualThinking === !!row.manualThinking
+      ? saved.availableThinking
+      : harnessThinkingOptions(target(row));
+  }
+
+  function baseLimits(model: string, saved?: ModelCapabilities) {
+    const base = saved ?? fallbackCapabilities(target({ model }));
+    return mergeDirectoryLimits(
+      base,
+      directory?.models.find((entry) => entry.model === requestId(model)),
+    );
+  }
+
+  function target(row: Pick<ModelDraft, 'model' | 'manualThinking'>) {
+    return {
+      id: edited?.id ?? '',
+      name: edited?.name ?? '',
+      model: row.model.trim(),
+      baseUrl,
+      protocol: actualProtocol,
+      providerId,
+      providerGroupId,
+      manualThinking: row.manualThinking,
+    };
+  }
+
+  function invalidateDirectory(route = false) {
+    directoryRevision.current++;
+    setDiscovering(false);
+    setDirectory(undefined);
+    setDirectoryError(undefined);
+    if (route)
+      setModels((rows) =>
+        rows.map((row) => ({
+          ...row,
+          ...(row.manualThinking && {
+            manualThinking: false,
+            confirmManualThinking: false,
+            thinkingOptions: undefined,
+            defaultThinkingOption: undefined,
+          }),
+        })),
+      );
+  }
+
+  async function discover() {
+    const form = formRef.current;
+    if (!form) return;
+    const revision = ++directoryRevision.current;
+    setDiscovering(true);
+    setDirectoryError(undefined);
+    const draft: ModelDirectoryRequest = {
+      id: edited?.id,
+      baseUrl: address,
+      clientFamilyId,
+      protocol,
+      draftId,
+      apiKey: String(new FormData(form).get('apiKey') ?? ''),
+    };
+    try {
+      const result = await api.request<ModelDirectoryResult>('profiles.discover', draft);
+      if (revision !== directoryRevision.current) return;
+      if (!result.issue) setDirectory(result);
+      else setDirectory((old) => ({ ...result, ...(old && { models: old.models, token: old.token }) }));
+    } catch (error) {
+      if (revision === directoryRevision.current) setDirectoryError(errorDetails(error));
+    } finally {
+      if (revision === directoryRevision.current) setDiscovering(false);
+    }
+  }
+
+  function openDirectory(row?: string) {
+    setPicker({ row });
+    if (!directory?.models.length && !discovering) void discover();
+  }
+
+  function changeRequest(key: string, value: string) {
+    setModels((rows) =>
+      rows.map((row) =>
+        row.key !== key
+          ? row
+          : requestId(row.model) === requestId(value)
+            ? { ...row, model: value }
+            : newModel(value, row.key),
+      ),
+    );
+    formChanged();
+  }
+
+  function chooseDirectory(ids: string[]) {
+    if (picker?.row) changeRequest(picker.row, ids[0]);
+    else {
+      setModels((rows) => [
+        ...rows,
+        ...ids
+          .filter((id) => !rows.some(({ model }) => requestId(model) === id))
+          .map((id) => newModel(id)),
+      ]);
+      formChanged();
+    }
+    setPicker(undefined);
+  }
+
+  function formValues(form: HTMLFormElement, row?: ModelDraft) {
     const invalid = Array.from(form.elements).find(
       (field): field is HTMLInputElement =>
         field instanceof HTMLInputElement &&
-        !field.validity.valid &&
-        (purpose === 'save' || !limitFields.some(({ name }) => name === field.name)),
+        (!row || !field.dataset.row || (field.dataset.row === row.key && field.name === 'model')) &&
+        (!field.validity.valid || (field.required && !field.value.trim())),
     );
     if (invalid) {
-      const limit = limitFields.find(({ name }) => name === invalid.name);
-      if (limit) {
-        const advanced = invalid.closest('details');
-        if (advanced) advanced.open = true;
-        setError(feedback({ id: limit.feedbackId }));
-      } else {
-        const fields: Record<string, string> = {
-          name: shell.profileName,
-          model: shell.modelId,
-          apiKey: shell.apiKey,
-          baseUrl: shell.apiUrl,
-        };
-        setError(
-          invalid.validity.typeMismatch
-            ? shell.invalidApiUrl
-            : shell.requiredField(fields[invalid.name]),
-        );
-      }
+      const fields: Record<string, string> = {
+        name: shell.profileName,
+        model: shell.modelId,
+        apiKey: shell.apiKey,
+        baseUrl: shell.apiUrl,
+        website: shell.profileWebsite,
+      };
+      setError(
+        invalid.name === 'contextWindow'
+          ? feedback({ id: 'profileContextWindowInvalid' })
+          : invalid.name === 'maxOutputTokens'
+            ? feedback({ id: 'profileMaxOutputInvalid' })
+            : invalid.validity.typeMismatch
+              ? shell.invalidApiUrl
+              : shell.requiredField(fields[invalid.name]),
+      );
       invalid.focus();
       return;
     }
-    const { contextWindow, maxOutputTokens, ...values } = Object.fromEntries(new FormData(form));
+    const data = new FormData(form);
     return {
-      ...values,
+      name: data.get('name'),
+      apiKey: data.get('apiKey'),
+      baseUrl: address,
+      protocol,
       id: edited?.id,
-      providerGroupId: !edited && group !== 'unassigned' ? group : undefined,
-      ...(purpose === 'save' &&
-        custom && {
-          manualLimits: {
-            contextWindow: contextWindow ? Number(contextWindow) : undefined,
-            maxOutputTokens: maxOutputTokens ? Number(maxOutputTokens) : undefined,
-          },
-        }),
+      clientFamilyId,
+      notes: data.get('notes'),
+      website: data.get('website'),
     };
   }
 
@@ -530,16 +688,79 @@ function ModelProfileForm({
     setResult(undefined);
   }
 
+  function update(key: string, patch: Partial<ModelDraft>) {
+    setModels((rows) => rows.map((row) => (row.key === key ? { ...row, ...patch } : row)));
+    formChanged();
+  }
+
+  function focusField(form: HTMLFormElement, key: string, field: string) {
+    Array.from(form.elements)
+      .find(
+        (input): input is HTMLInputElement =>
+          input instanceof HTMLInputElement && input.dataset.row === key && input.name === field,
+      )
+      ?.focus();
+  }
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
-    const values = formValues(event.currentTarget, 'save');
+    const form = event.currentTarget;
+    const values = formValues(form);
     if (!values) return;
+    const names = new Set<string>();
+    const entries: ModelEntrySettings[] = [];
+    for (const row of models) {
+      const model = row.model.trim();
+      const id = requestId(model);
+      if (!id) {
+        setError(shell.requiredField(shell.modelId));
+        focusField(form, row.key, 'model');
+        return;
+      }
+      if (names.has(id)) {
+        setError(feedback({ id: 'profileDuplicateModel' }));
+        focusField(form, row.key, 'model');
+        return;
+      }
+      names.add(id);
+      const manualLimits = {
+        contextWindow: row.contextWindow ? Number(row.contextWindow) : undefined,
+        maxOutputTokens: row.maxOutputTokens ? Number(row.maxOutputTokens) : undefined,
+      };
+      const { contextWindow: context, maxOutputTokens: output } = manualLimits;
+      if (context !== undefined && output !== undefined && output > context) {
+        setError(feedback({ id: 'profileOutputExceedsContext' }));
+        focusField(form, row.key, row.maxOutputTokens ? 'maxOutputTokens' : 'contextWindow');
+        return;
+      }
+      entries.push({
+        id: row.id,
+        model,
+        manualLimits,
+        thinkingOptions:
+          row.thinkingOptions === undefined
+            ? undefined
+            : availableOptions(row).options.filter(
+                (option) => effortOnly(option) && row.thinkingOptions!.includes(option),
+              ),
+        defaultThinkingOption: row.defaultThinkingOption,
+        manualThinking: row.manualThinking,
+        confirmManualThinking: row.confirmManualThinking,
+      });
+    }
     setSaving(true);
     setError(undefined);
     setResult(undefined);
     try {
-      onSaved(await api.request<ModelProfile>('profiles.save', values));
+      onSaved(
+        await api.request<ModelCatalog>('profiles.save', {
+          ...values,
+          draftId,
+          models: entries,
+          directoryToken: directory?.token,
+        }),
+      );
     } catch (error) {
       setError(errorDetails(error));
     } finally {
@@ -547,63 +768,76 @@ function ModelProfileForm({
     }
   }
 
-  async function check(form: HTMLFormElement | null) {
+  async function check(form: HTMLFormElement | null, row: ModelDraft) {
     if (!form || busy) return;
-    const draft = formValues(form, 'check');
+    const draft = formValues(form, row);
     if (!draft) return;
     const revision = editRevision.current;
-    setChecking(true);
+    setChecking(row.key);
     setError(undefined);
     setResult(undefined);
     try {
-      const checked = await api.request<CheckResult>('profiles.check', { draft });
-      if (editRevision.current === revision) setResult(checked);
+      const checked = await api.request<CheckResult>('profiles.check', {
+        draft: { ...draft, model: row.model },
+      });
+      if (editRevision.current === revision) setResult({ key: row.key, checked });
     } catch (error) {
       if (editRevision.current === revision) setError(errorDetails(error));
     } finally {
-      setChecking(false);
+      setChecking(undefined);
     }
   }
 
   return (
-    <form className="settings-profile-form" onChange={formChanged} onSubmit={submit} noValidate>
+    <form
+      ref={formRef}
+      className="settings-profile-form"
+      onChange={formChanged}
+      onSubmit={submit}
+      noValidate
+    >
       <section
         className="settings-profile-fields scroll-region"
         aria-label={shell.profileForm}
         tabIndex={0}
       >
-        {capabilities && (
-          <div className="profile-capabilities" aria-label={shell.modelLimits}>
-            {limitFields.map(({ name, label }) => (
-              <span key={name}>
-                {label} <strong>{shell.number(capabilities[name])}</strong>
-                {custom && shell.limitValueSource(edited?.manualLimits?.[name] !== undefined)}
-              </span>
-            ))}
-            {!custom && <small>{shell.limitSources[capabilities.source]}</small>}
-          </div>
-        )}
         <div className="form-grid">
-          <label>
+          <label className="wide">
             {shell.profileName} <span className="required">*</span>
             <input
               name="name"
               required
               maxLength={100}
-              defaultValue={edited?.name ?? groupName}
+              defaultValue={edited?.name ?? ''}
               placeholder={shell.profileNamePlaceholder}
             />
           </label>
           <label>
-            {shell.modelId} <span className="required">*</span>
-            <input
-              name="model"
-              required
-              maxLength={200}
-              defaultValue={edited?.model}
-              placeholder={shell.modelIdPlaceholder}
-            />
+            {shell.profileNotes}
+            <input name="notes" maxLength={1000} defaultValue={edited?.notes} />
           </label>
+          <label>
+            {shell.profileWebsite}
+            <input name="website" type="url" maxLength={2048} defaultValue={edited?.website} />
+          </label>
+          {edited && (
+            <label className="wide">
+              {shell.modelProviders}
+              <select
+                value={clientFamilyId ?? ''}
+                onChange={({ currentTarget: { value } }) => {
+                  if (isClientFamilyId(value)) setClientFamilyId(value);
+                }}
+              >
+                {!clientFamilyId && <option value="">{shell.unassignedProfiles}</option>}
+                {modelClients.map(({ id, label }) => (
+                  <option key={id} value={id}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <div className="wide">
             <label>
               {shell.apiKey} {keyRequired && <span className="required">*</span>}
@@ -615,6 +849,10 @@ function ModelProfileForm({
                   required={keyRequired}
                   autoComplete="off"
                   maxLength={8192}
+                  onChange={(event) => {
+                    setReplacingKey(!!event.currentTarget.value.trim());
+                    invalidateDirectory();
+                  }}
                   placeholder={
                     edited
                       ? shell.apiKeyKeep
@@ -636,7 +874,10 @@ function ModelProfileForm({
               type="url"
               required
               value={address}
-              onChange={(event) => setAddress(event.currentTarget.value)}
+              onChange={(event) => {
+                setAddress(event.currentTarget.value);
+                invalidateDirectory(true);
+              }}
               placeholder="https://api.example.com/v1"
             />
             <small>{shell.apiUrlHelp}</small>
@@ -648,7 +889,10 @@ function ModelProfileForm({
               <select
                 name="protocol"
                 value={protocol}
-                onChange={(event) => setProtocol(event.currentTarget.value as Protocol)}
+                onChange={(event) => {
+                  setProtocol(event.currentTarget.value as Protocol);
+                  invalidateDirectory(true);
+                }}
               >
                 {Object.entries({ ...protocols, genai: shell.geminiNativeProtocol }).map(
                   ([id, name]) => (
@@ -659,49 +903,264 @@ function ModelProfileForm({
                 )}
               </select>
             </label>
-            {custom && (
-              <div className="form-grid">
-                {limitFields.map(({ name, label }) => (
-                  <label key={name}>
-                    {shell.tokenLimitLabel(label)}
-                    <input
-                      type="number"
-                      name={name}
-                      min={1}
-                      max={Number.MAX_SAFE_INTEGER}
-                      step={1}
-                      defaultValue={edited?.manualLimits?.[name]}
-                      placeholder={shell.limitDefaultPlaceholder(shell.number(defaultModelLimits[name]))}
-                    />
-                  </label>
-                ))}
-              </div>
-            )}
           </details>
         </div>
+        <section className="model-catalog" aria-label={shell.modelList}>
+          <header>
+            <h2>{shell.modelList}</h2>
+            <div className="model-catalog-actions">
+              <button type="button" disabled={busy} onClick={() => openDirectory()}>
+                <Icon name="search" size={15} /> {shell.chooseModels}
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => {
+                  setModels((rows) => [...rows, newModel()]);
+                  formChanged();
+                }}
+              >
+                <Icon name="plus" size={15} /> {shell.addModel}
+              </button>
+            </div>
+          </header>
+          {!models.length && <p className="muted">{shell.emptyModelList}</p>}
+          {models.map((row, index) => {
+            const saved = savedModel(row);
+            const limits = baseLimits(row.model.trim(), saved?.baseLimits);
+            const available = availableOptions(row);
+            const options = available.options.filter(effortOnly);
+            const selected = options.filter((option) => row.thinkingOptions?.includes(option) ?? true);
+            const preferred = row.defaultThinkingOption;
+            const canDeclare = row.model.trim() && canDeclareThinking(target(row));
+            const thinkingId = `${catalogId}-${row.key}`;
+            return (
+              <div
+                className="model-catalog-row"
+                key={row.key}
+                role="group"
+                aria-label={row.model || shell.modelRow(index + 1)}
+              >
+                <div className="model-row-grid">
+                  <div className="model-row-request">
+                    <label htmlFor={`${thinkingId}-request`}>{shell.modelId}</label>
+                    <div>
+                      <input
+                        id={`${thinkingId}-request`}
+                        name="model"
+                        data-row={row.key}
+                        required
+                        maxLength={200}
+                        value={row.model}
+                        onChange={(event) => changeRequest(row.key, event.currentTarget.value)}
+                        placeholder={shell.modelIdPlaceholder}
+                      />
+                      <button
+                        type="button"
+                        className="icon-button"
+                        title={shell.replaceModel}
+                        aria-label={shell.replaceModel}
+                        disabled={busy}
+                        onClick={() => openDirectory(row.key)}
+                      >
+                        <Icon name="down" size={15} />
+                      </button>
+                    </div>
+                  </div>
+                  {modelLimitNames.map((name) => (
+                    <label key={name}>
+                      <span>{limitLabels[name]}</span>
+                      <input
+                        type="number"
+                        aria-label={shell.tokenLimitLabel(limitLabels[name])}
+                        name={name}
+                        data-row={row.key}
+                        min={1}
+                        max={Number.MAX_SAFE_INTEGER}
+                        step={1}
+                        value={row[name]}
+                        onChange={(event) => update(row.key, { [name]: event.currentTarget.value })}
+                        placeholder={shell.number(limits[name])}
+                        title={shell.limitDefaultPlaceholder(shell.number(limits[name]))}
+                      />
+                      <small
+                        title={
+                          shell.limitSources[
+                            row[name] ? 'manual' : (limits.limitSources?.[name] ?? limits.source)
+                          ]
+                        }
+                      >
+                        {
+                          shell.limitSources[
+                            row[name] ? 'manual' : (limits.limitSources?.[name] ?? limits.source)
+                          ]
+                        }
+                      </small>
+                    </label>
+                  ))}
+                  <div>
+                    <span>{harness.thinkingLevel}</span>
+                    <button
+                      type="button"
+                      className="model-thinking-trigger"
+                      popoverTarget={thinkingId}
+                      aria-label={harness.thinkingLevel}
+                      disabled={busy || (!options.length && !canDeclare)}
+                    >
+                      <span title={selected.map((option) => harness.thinkingOptions[option]).join(', ')}>
+                        {selected.length
+                          ? selected.map((option) => harness.thinkingOptions[option]).join(', ')
+                          : shell.automaticThinking}
+                      </span>
+                      <Icon name="down" size={15} />
+                    </button>
+                    <div
+                      id={thinkingId}
+                      popover="auto"
+                      className="model-thinking-select"
+                      role="group"
+                      aria-label={harness.thinkingLevel}
+                    >
+                      {canDeclare && (
+                        <label className="model-thinking-choice">
+                          <input
+                            type="checkbox"
+                            checked={!!row.manualThinking}
+                            onChange={(event) =>
+                              update(row.key, {
+                                manualThinking: event.currentTarget.checked,
+                                confirmManualThinking: event.currentTarget.checked,
+                                thinkingOptions: undefined,
+                                defaultThinkingOption: undefined,
+                              })
+                            }
+                          />
+                          {shell.manualThinking(manualThinkingFields[actualProtocol])}
+                        </label>
+                      )}
+                      {options.length > 0 && (
+                        <>
+                          <small>
+                            {available.source === 'manual'
+                              ? shell.manualThinkingSource
+                              : shell.knownThinkingSource}
+                          </small>
+                          {options.map((option) => (
+                            <label className="model-thinking-choice" key={option}>
+                              <input
+                                type="checkbox"
+                                checked={selected.includes(option)}
+                                onChange={(event) =>
+                                  update(row.key, {
+                                    thinkingOptions: event.currentTarget.checked
+                                      ? [...selected, option]
+                                      : selected.filter((id) => id !== option),
+                                    defaultThinkingOption:
+                                      !event.currentTarget.checked && preferred === option
+                                        ? undefined
+                                        : preferred,
+                                  })
+                                }
+                              />
+                              {harness.thinkingOptions[option]}
+                            </label>
+                          ))}
+                          <label>
+                            {shell.preferredThinking}
+                            <select
+                              value={preferred ?? ''}
+                              disabled={!selected.length}
+                              onChange={(event) => {
+                                const value = event.currentTarget.value;
+                                update(row.key, {
+                                  defaultThinkingOption: isThinkingOption(value) ? value : undefined,
+                                });
+                              }}
+                            >
+                              <option value="">{shell.automaticThinking}</option>
+                              {selected.map((option) => (
+                                <option key={option} value={option}>
+                                  {harness.thinkingOptions[option]}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  <div className="model-row-actions">
+                    <button
+                      type="button"
+                      className="icon-button"
+                      disabled={busy}
+                      title={checking === row.key ? actions.testingConnection : actions.testConnection}
+                      aria-label={
+                        checking === row.key ? actions.testingConnection : actions.testConnection
+                      }
+                      onClick={(event) => void check(event.currentTarget.form, row)}
+                    >
+                      <Icon name="check" size={15} />
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-button"
+                      disabled={busy}
+                      title={shell.removeModel}
+                      aria-label={shell.removeModel}
+                      onClick={() => {
+                        setModels((rows) => rows.filter(({ key }) => key !== row.key));
+                        formChanged();
+                      }}
+                    >
+                      <Icon name="trash" size={15} />
+                    </button>
+                  </div>
+                </div>
+                {result?.key === row.key && (
+                  <p className={result.checked.tools ? 'saved' : 'notice'} role="status">
+                    {result.checked.connection ? shell.connected : shell.connectionFailed} ·{' '}
+                    {result.checked.tools ? shell.toolsPassed : shell.toolsFailed}
+                    {issue ? ` · ${issue}` : ''}
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        </section>
       </section>
       <footer className="settings-profile-footer">
         <ErrorText text={error} />
-        {result && (
-          <p className={result.tools ? 'saved' : 'notice'} role="status">
-            {result.connection ? shell.connected : shell.connectionFailed} ·{' '}
-            {result.tools ? shell.toolsPassed : shell.toolsFailed}
-            {issue ? ` · ${issue}` : ''}
-          </p>
-        )}
         <div className="dialog-actions">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={(event) => void check(event.currentTarget.form)}
-          >
-            {checking ? actions.testingConnection : actions.testConnection}
-          </button>
           <button className="primary" disabled={busy}>
             <Icon name="check" size={15} /> {saving ? actions.savingProfile : actions.save}
           </button>
         </div>
       </footer>
+      {picker && (
+        <ModelDirectoryPicker
+          result={directory}
+          error={directoryError}
+          busy={discovering}
+          single={!!picker.row}
+          configured={
+            new Set(models.filter(({ key }) => key !== picker.row).map(({ model }) => requestId(model)))
+          }
+          thinking={(entry) =>
+            availableOptions(
+              models.find((row) => requestId(row.model) === entry.model) ??
+                newModel(entry.model, entry.model),
+            )
+          }
+          baseLimits={(entry) => {
+            const row = models.find(({ model }) => requestId(model) === entry.model);
+            return baseLimits(entry.model, row && savedModel(row)?.baseLimits);
+          }}
+          refresh={() => void discover()}
+          close={() => setPicker(undefined)}
+          apply={chooseDirectory}
+        />
+      )}
     </form>
   );
 }

@@ -1,3 +1,4 @@
+import { modelFixtureRpc } from './model-fixtures';
 import {
   _electron as electron,
   expect,
@@ -32,8 +33,7 @@ const windowSizes = [
 ] as const;
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
-const rpc = <T>(page: Page, method: string, args?: unknown) =>
-  page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
+const rpc = <T>(page: Page, method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
 const launch = (root: string) =>
   electron.launch({
     // Hidden Electron can defer the compositor animation for native keyboard scrolling.
@@ -391,7 +391,7 @@ test('Harness keeps its scroll regions and composer accessible in a short window
     await expect(panel.locator('.session-row').last()).toBeInViewport();
     await expect(button(page, '新建会话')).toBeInViewport({ ratio: 1 });
     await button(page, '新建会话').click();
-    await panel.getByLabel('模型').selectOption(profile.id);
+    await expect(panel.getByLabel('模型').locator('option:checked')).toHaveText(profile.model);
     await field.fill('用本地夹具准备长对话');
     await send.click();
     await expect(feed.locator('article.assistant').last()).toContainText('对话回复 1');
@@ -461,8 +461,8 @@ test('Harness keeps its scroll regions and composer accessible in a short window
 
     await button(page, '设置').click();
     await button(page, '模型配置').click();
-    await page.getByRole('combobox', { name: '模型厂商' }).selectOption('codex');
-    await button(page, '新建').click();
+    await page.getByRole('combobox', { name: '客户端分类' }).selectOption('codex');
+    await button(page, '自定义配置').click();
     await page.getByText('高级选项', { exact: true }).click();
     await button(page, '保存').scrollIntoViewIfNeeded();
     await expect(button(page, '保存')).toBeInViewport({ ratio: 1 });

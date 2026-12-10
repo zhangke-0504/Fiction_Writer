@@ -1,3 +1,4 @@
+import { modelFixtureRpc } from './model-fixtures';
 import {
   _electron as electron,
   expect,
@@ -19,8 +20,7 @@ const longBody = Array.from(
   (_, index) => `第 ${index + 1} 段 ${'夜色沿着河岸延伸，穿过远处的长桥。'.repeat(6)}`,
 ).join('\n\n');
 
-const rpc = <T>(page: Page, method: string, args?: unknown) =>
-  page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
+const rpc = <T>(page: Page, method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
 const button = (page: Page | Locator, name: string) => page.getByRole('button', { name, exact: true });
 const navSeparator = (page: Page) => page.getByRole('separator', { name: '调整小说导航宽度' });
 const aiSeparator = (page: Page) => page.getByRole('separator', { name: '调整 AI 面板宽度' });
@@ -219,7 +219,7 @@ test('resizing and reopening AI retains an unsent draft, attachments and reading
     const panel = page.getByRole('complementary', { name: 'AI 面板' });
     const field = panel.getByLabel('给 Agent 的消息');
     const feed = panel.getByRole('region', { name: '对话消息' });
-    await panel.getByLabel('模型').selectOption(profile.id);
+    await expect(panel.getByLabel('模型').locator('option:checked')).toHaveText(profile.model);
     await field.fill('生成用于验收缩放的长回复');
     await button(panel, '发送').click();
     const bottomGap = () =>

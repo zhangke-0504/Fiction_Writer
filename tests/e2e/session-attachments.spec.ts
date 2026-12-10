@@ -1,3 +1,4 @@
+import { modelFixtureRpc } from './model-fixtures';
 import { _electron as electron, expect, test } from '@playwright/test';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -24,11 +25,15 @@ test('saved attachment cards resolve the original file after restart', async ({}
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk);
-    wires.push(Buffer.concat(chunks).toString('utf8'));
+    const wire = Buffer.concat(chunks).toString('utf8');
+    const dreams = wire.includes('你在整理同一本书');
+    if (!dreams) wires.push(wire);
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.end(
       'data: ' +
-        JSON.stringify({ choices: [{ index: 0, delta: { content: '已读' }, finish_reason: 'stop' }] }) +
+        JSON.stringify({
+          choices: [{ index: 0, delta: { content: dreams ? 'null' : '已读' }, finish_reason: 'stop' }],
+        }) +
         '\n\ndata: [DONE]\n\n',
     );
   });
@@ -40,8 +45,7 @@ test('saved attachment cards resolve the original file after restart', async ({}
     });
   let app = await launch();
   let page = await firstWindowInChinese(app);
-  const rpc = <T>(method: string, args?: unknown) =>
-    page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
+  const rpc = <T>(method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
   try {
     const address = server.address() as import('node:net').AddressInfo;
     const profile = await rpc<ModelProfile>('profiles.save', {

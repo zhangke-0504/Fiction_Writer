@@ -204,7 +204,7 @@ export function MarkdownEditor({
   useLayoutEffect(() => {
     const enabled = completionProfile && !hidden && !readOnly && !completionDisabled;
     view.current?.dispatch({
-      effects: completion.reconfigure(enabled ? inlineCompletion(completionProfile.id) : []),
+      effects: completion.reconfigure(enabled ? inlineCompletion(completionProfile) : []),
     });
   }, [completionProfile, hidden, readOnly, completionMode, completionDisabled, view]);
   return <div className="markdown-editor" hidden={hidden} ref={container} />;

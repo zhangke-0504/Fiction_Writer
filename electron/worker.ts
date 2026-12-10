@@ -5,7 +5,15 @@ import { net } from 'electron';
 import { bookDreamsStartMethod, type BookDreamProfileChoices, type RpcRequest } from '../shared/rpc.js';
 import { aigcSettingsMethods } from '../shared/aigc.js';
 import { inlineCompletionMethods, type InlineCompletionRequest } from '../shared/inline-completion.js';
-import type { Change, DocRef, Manuscript, StartRun, WriteReport } from '../shared/contracts.js';
+import type {
+  Change,
+  DocRef,
+  Manuscript,
+  ModelReference,
+  StartRun,
+  WriteReport,
+} from '../shared/contracts.js';
+import { isModelReference } from '../shared/model-reference.js';
 import type {
   EditReviewDecision,
   EditReviewDecisionResult,
@@ -23,8 +31,8 @@ import { RunManager } from './agent/runs.js';
 import { Gate, ScriptedProvider } from './agent/scripted.js';
 import { draftChapter } from './agent/draft.js';
 import { ProfileStore } from './agent/profiles.js';
-import { legacyThinkingOptions, resolveThinkingCapabilities } from '../shared/thinking-capabilities.js';
-import { createProvider, createUtilityProvider, checkProvider } from './agent/provider.js';
+import { legacyThinkingOptions } from '../shared/thinking-capabilities.js';
+import { createHarnessProvider, createUtilityProvider, checkProvider } from './agent/provider.js';
 import { InlineCompletion } from './agent/inline-completion.js';
 import { FileTools } from './agent/files.js';
 import { readAttachmentTool, sessionAttachmentsTool } from './agent/session-attachments.js';
@@ -168,7 +176,7 @@ function decrypt(cipher: string, requestId?: string) {
     post({ secretTicket: ticket, cipher, requestId });
   });
 }
-const profiles = new ProfileStore(stateRoot, decrypt);
+const profiles = new ProfileStore(stateRoot, decrypt, undefined, { publicMetadata: !test });
 function invalidate(reason: 'watcher' | 'command' | 'recovery', bookId?: string, report = diagnostic) {
   const changeId = randomUUID();
   const journalSeq = journal.emit({ type: 'book-change', bookId, changeId });
@@ -222,7 +230,7 @@ async function ensureProfiles() {
   if (error) throw error;
 }
 
-const dreamProfiles = new Map<string, string[]>();
+const dreamProfiles = new Map<string, ModelReference[]>();
 const dreamLife = new AbortController();
 const testDreamInterval = test ? Number(process.env.FW_TEST_DREAMS_INTERVAL_MS) : NaN;
 const dreamInterval =
@@ -233,14 +241,19 @@ let dreamTimer: ReturnType<typeof setTimeout> | undefined;
 async function checkBookDreams(signal: AbortSignal) {
   if (!dreamProfiles.size) return;
   await ensureProfiles();
-  const available = new Set(profiles.list().map(({ id }) => id));
+  const catalog = profiles.snapshot();
+  const active = catalog.profiles.find(({ id }) => id === catalog.activeProfileId);
+  if (!active) return;
+  const available = new Set(active.models.map(({ id }) => id));
   const { books } = await workspace.listBooks();
   for (const { id } of books) {
     if (signal.aborted) return;
-    const profileId = dreamProfiles.get(id)?.find((candidate) => available.has(candidate));
-    if (!profileId) continue;
+    const model = dreamProfiles
+      .get(id)
+      ?.find((candidate) => candidate.profileId === active.id && available.has(candidate.modelEntryId));
+    if (!model) continue;
     try {
-      const { profile, key } = await profiles.resolve(profileId);
+      const { profile, key } = await profiles.resolve(model);
       await consolidateBookDreams(
         workspace,
         runs,
@@ -264,17 +277,17 @@ function runBookDreams() {
     });
 }
 
-const inlineCompletion = new InlineCompletion(async (profileId, requestId) => {
+const inlineCompletion = new InlineCompletion(async (model, requestId) => {
   await ensureProfiles();
-  return profiles.resolve(profileId, requestId);
+  return profiles.resolve(model, requestId);
 });
 
 async function startSession(args: StartRun, report: ReportDiagnostic, requestId?: string) {
-  const { id, profileId, chapterId, attachments, effort: legacyEffort } = args;
+  const { id, model, chapterId, attachments, effort: legacyEffort } = args;
   const view = runs.get(id);
   const epoch = runs.targetEpoch(view.session);
   await ensureProfiles();
-  if (!profileId)
+  if (!isModelReference(model))
     throw new DiagnosticFailure('profile_missing', '请选择已保存的模型配置', {
       feedback: { id: 'profileRequired' },
     });
@@ -289,8 +302,8 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
     throw new DiagnosticFailure('input_validation', '请输入任务，且不超过 24,000 字符', {
       feedback: { id: 'runPromptInvalid' },
     });
-  const [{ profile, key }, references] = await Promise.all([
-    profiles.resolve(profileId, requestId),
+  const [{ profile, key, thinking, assertCurrent }, references] = await Promise.all([
+    profiles.resolve(model, requestId),
     files.attachments(attachments).catch((error) => {
       throw new DiagnosticFailure(
         'attachment_invalid',
@@ -301,7 +314,6 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
       );
     }),
   ]);
-  const thinking = resolveThinkingCapabilities(profile);
   if (legacyEffort !== undefined && !legacyThinkingOptions.includes(legacyEffort))
     throw new DiagnosticFailure('invalid_options', '运行选项无效', {
       feedback: { id: 'runOptionsInvalid' },
@@ -316,7 +328,7 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
     throw new DiagnosticFailure('invalid_options', '所选模型不支持此思考选项', {
       feedback: { id: 'runOptionsInvalid' },
     });
-  const provider = createProvider(profile, key, thinkingOption);
+  const provider = createHarnessProvider(profile, key, thinkingOption);
   const selectedChapterId =
     view.session.bookId && isId(chapterId)
       ? (
@@ -335,6 +347,7 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
     text: prompt,
     attachments: references.map(({ attachment }) => attachment),
   };
+  assertCurrent();
   const started = runs.start(
     id,
     prompt,
@@ -462,7 +475,7 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
     currentMessage.attachments,
     provider.thinkingOption,
   );
-  if (view.session.bookId) dreamProfiles.set(view.session.bookId, [profileId]);
+  if (view.session.bookId) dreamProfiles.set(view.session.bookId, [model]);
   return started;
 }
 const gates = new Map<string, Gate>();
@@ -540,10 +553,10 @@ async function handle(
     case 'library.list':
       return bookDeletions.libraryView();
     case bookDreamsStartMethod:
+      for (const [id, choices] of Object.entries((args ?? {}) as BookDreamProfileChoices)) {
+        if (Array.isArray(choices)) dreamProfiles.set(id, choices.filter(isModelReference));
+      }
       if (!dreaming && !dreamLife.signal.aborted) {
-        for (const [id, choices] of Object.entries(args as BookDreamProfileChoices)) {
-          if (!dreamProfiles.has(id)) dreamProfiles.set(id, choices);
-        }
         dreaming = true;
         runBookDreams();
       }
@@ -654,7 +667,7 @@ async function handle(
       return aigcSettings.choose(args?.mode);
     case 'profiles.list':
       await ensureProfiles();
-      return profiles.list();
+      return profiles.snapshot();
     case 'profiles.save': {
       await ensureProfiles();
       const profile = await profiles.save(args, requestId);
@@ -665,14 +678,22 @@ async function handle(
       await ensureProfiles();
       await profiles.remove(args.id);
       journal.emit({ type: 'profiles-change' });
-      return profiles.list();
+      return profiles.snapshot();
+    case 'profiles.activate':
+      await ensureProfiles();
+      await profiles.activate(args.id);
+      journal.emit({ type: 'profiles-change' });
+      return profiles.snapshot();
     case 'profiles.check': {
       await ensureProfiles();
       const { profile, key } = await (args.draft
         ? profiles.resolveDraft(args.draft, requestId)
-        : profiles.resolve(args.id, requestId));
+        : profiles.resolve(args.model, requestId, false));
       return checkProvider(profile, key, AbortSignal.timeout(58_000), report);
     }
+    case 'profiles.discover':
+      await ensureProfiles();
+      return profiles.discoverDraft(args, requestId);
     case 'session.stop':
       return runs.stop(args.id, report);
     case 'session.delete':

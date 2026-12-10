@@ -1,3 +1,4 @@
+import { catalogRpc, modelFixtureRpc } from './model-fixtures';
 import { _electron as electron, expect, test, type Locator, type Page } from '@playwright/test';
 import { access, readFile, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -8,7 +9,9 @@ import type {
   Change,
   DocRef,
   Manuscript,
-  ModelProfile,
+  ModelCatalog,
+  ModelCatalogConnection,
+  ModelEntry,
   RuntimeView,
   Session,
   WriteReport,
@@ -37,8 +40,7 @@ const source = (page: Page) => page.getByLabel('Markdown 编辑器', { exact: tr
 const preview = (page: Page) => page.getByRole('region', { name: 'Markdown 预览', exact: true });
 const previewHeading = (page: Page, name: string) =>
   preview(page).getByRole('heading', { name, exact: true });
-const rpc = <T>(page: Page, method: string, args?: unknown) =>
-  page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
+const rpc = <T>(page: Page, method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
 const readDoc = (page: Page, bookId: string, doc: DocRef) =>
   rpc<Manuscript>(page, 'book.doc.read', { bookId, doc });
 
@@ -118,7 +120,15 @@ async function completionFixture() {
     let json = '';
     for await (const bytes of request) json += bytes;
     const wire = JSON.parse(json);
-    const context = JSON.parse(wire.messages.at(-1).content);
+    const text = wire.messages.at(-1).content;
+    if (text === '确认测试模型' || JSON.stringify(wire).includes('你在整理同一本书')) {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.end(
+        'data: {"choices":[{"index":0,"delta":{"content":"null"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      );
+      return;
+    }
+    const context = JSON.parse(text);
     requests.push({ context, wire });
     response.writeHead(200, { 'content-type': 'text/event-stream' });
     const complete = () => {
@@ -149,15 +159,18 @@ async function completionFixture() {
   };
 }
 
-function saveCompletionProfile(page: Page, baseUrl: string, model = 'inline-fixture') {
-  return rpc<ModelProfile>(page, 'profiles.save', {
-    name: model,
-    model,
+async function saveCompletionProfile(page: Page, baseUrl: string, ...names: string[]) {
+  const catalog = await catalogRpc<ModelCatalog>(page, 'profiles.save', {
+    name: 'Completion fixture',
+    models: (names.length ? names : ['inline-fixture']).map((model) => ({ model })),
     baseUrl,
     protocol: 'chat',
     providerId: 'custom',
     apiKey: 'synthetic-completion-key',
   });
+  const profile = catalog.profiles.at(-1)!;
+  await catalogRpc(page, 'profiles.activate', { id: profile.id });
+  return profile;
 }
 
 const completionToggle = (page: Page) => page.getByRole('checkbox', { name: '自动续写' });
@@ -187,10 +200,17 @@ async function openCompletionSession(page: Page, bookId: string, sessionId: stri
   await expect(harnessModel(page)).toBeVisible();
 }
 
-async function initializeCompletion(page: Page, bookId: string, profile: ModelProfile) {
+async function initializeCompletion(page: Page, bookId: string, model: ModelEntry) {
   const session = await rpc<Session>(page, 'session.create', { bookId });
   await openCompletionSession(page, bookId, session.id);
-  await harnessModel(page).selectOption(profile.id);
+  if ((await harnessModel(page).inputValue()) !== model.id) {
+    await harnessModel(page).selectOption(model.id);
+  } else {
+    const panel = page.getByRole('complementary', { name: 'AI 面板' });
+    await panel.getByLabel('给 Agent 的消息').fill('确认测试模型');
+    await panel.getByRole('button', { name: '发送', exact: true }).click();
+    await expect(panel.getByRole('status')).toHaveText(/^已完成/);
+  }
   await button(page, '关闭 AI 侧栏').click();
   return session;
 }
@@ -204,7 +224,7 @@ test('inline writing stays transient until accepted in each of the four document
     await checkCompletionDefault(page);
     const outlineBody = '# 原始大纲\n\n最后一幕发生在夜里。';
     const bookId = await seedBook(page, outlineBody);
-    await initializeCompletion(page, bookId, profile);
+    await initializeCompletion(page, bookId, profile.models[0]);
     const documents = [
       { ref: chapter, body: chapterBody },
       { ref: outline, body: outlineBody },
@@ -265,7 +285,7 @@ test('inline writing cancels stale requests and yields to composition and focus 
     const profile = await saveCompletionProfile(page, fixture.url);
     await checkCompletionDefault(page);
     const bookId = await seedBook(page);
-    await initializeCompletion(page, bookId, profile);
+    await initializeCompletion(page, bookId, profile.models[0]);
     await openDocument(page, chapter);
     const editor = source(page);
     const suggestion = editor.locator('.cm-inline-writing-suggestion');
@@ -336,10 +356,13 @@ test('inline writing restores each novel’s last actual session model on reentr
     await expect(ghost(page)).toHaveCount(0);
   };
   try {
-    await saveCompletionProfile(page, fixture.url, 'fixture-model-one');
-    await saveCompletionProfile(page, fixture.url, 'fixture-model-two');
-    const [a, b] = await rpc<ModelProfile[]>(page, 'profiles.list');
-    expect(a.providerId).toBe(b.providerId);
+    const connection: ModelCatalogConnection = await saveCompletionProfile(
+      page,
+      fixture.url,
+      'fixture-model-one',
+      'fixture-model-two',
+    );
+    const [a, b] = connection.models;
     await page.evaluate((profileId) => {
       localStorage.setItem(
         'fiction-writer.inline-completion',
@@ -392,18 +415,34 @@ test('inline writing restores each novel’s last actual session model on reentr
     await button(page, bookTitle).click();
     await checkSuggestion(b.model, '重启后第一部仍用乙。');
 
+    await saveCompletionProfile(page, fixture.url, b.model);
+    await openCompletionSession(page, bookId, sessionB.id);
+    await expect(harnessModel(page).locator('option:checked')).toHaveText(b.model);
+    await button(page, '关闭 AI 侧栏').click();
+    await checkUnavailable('另一个接入的同名模型不能续写。');
+    await catalogRpc(page, 'profiles.activate', { id: connection.id });
+    await checkSuggestion(b.model, '恢复原接入后继续用乙。');
+
     await button(page, '设置').click();
     await button(page, '模型配置').click();
-    const remove = button(page, `删除配置 ${b.name}`);
-    await remove.click();
-    await expect(remove).toHaveCount(0);
+    const editOriginal = page
+      .getByRole('listitem')
+      .filter({ hasText: '使用中' })
+      .getByRole('button', { name: '编辑配置 Completion fixture', exact: true });
+    await editOriginal.click();
+    const row = page.getByRole('group', { name: b.model, exact: true });
+    await row.getByRole('button', { name: '移除模型' }).click();
+    await button(page, '保存').click();
+    await expect(editOriginal).toBeVisible();
     await button(page, '书库').click();
     await button(page, bookTitle).click();
     await checkUnavailable('乙已删除，不能擅自换用甲。');
     await openCompletionSession(page, bookId, sessionB.id);
     await expect(harnessModel(page)).toHaveValue(a.id);
     await button(page, '关闭 AI 侧栏').click();
-    await checkSuggestion(a.model, '打开已有会话后使用实际配置。');
+    await checkUnavailable('仅打开已失效的会话也不擅自换模型。');
+    await initializeCompletion(page, bookId, a);
+    await checkSuggestion(a.model, '明确确认后再用实际模型。');
   } finally {
     await app.close();
     await fixture.close();

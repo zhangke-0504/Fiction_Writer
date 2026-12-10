@@ -1,4 +1,5 @@
-﻿import {
+import { modelFixtureRpc, readSingleModelProfiles } from './model-fixtures';
+import {
   _electron as electron,
   test,
   type ElectronApplication,
@@ -10,7 +11,6 @@ import { access, appendFile, mkdir, mkdtempDisposable, readFile, writeFile } fro
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { parseStoredProfiles } from '../../electron/agent/profile-records.js';
 import { WorkspaceService } from '../../electron/workspace.js';
 import type { BookSummary, ModelProfile, RuntimeView } from '../../shared/contracts.js';
 import { isOfficialDeepSeek, resolveThinkingCapabilities } from '../../shared/thinking-capabilities.js';
@@ -28,13 +28,12 @@ const initialPrompt =
   '基于附件设定写一部 50 章小说。请按以下顺序把成果保存到当前作品：先完成大纲，然后生成主体资料，接着生成伏笔，再创建第 1 到 50 章的完整目录，最后把这 50 章的正式正文写完。一个阶段可以分批保存，完成前一阶段后再开始下一阶段。情节和写法由你结合附件决定。';
 const continuationPrompt =
   '后续情节请沿用附件和已确定的设定，按现稿的逻辑自行决定。保持原定的五个阶段顺序和 50 章目标，保留已经保存的成果，从下一处缺项接着做。继续。';
-const rpc = <T>(page: Page, method: string, args?: unknown) =>
-  page.evaluate(([name, value]) => window.fw.request<T>(name, value), [method, args] as const);
+const rpc = <T>(page: Page, method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
 
 class AcceptanceFailure extends Error {}
 
 async function seedProfile(root: string) {
-  const candidates = parseStoredProfiles(await readFile('data/state/profiles.json', 'utf8')).filter(
+  const candidates = readSingleModelProfiles(await readFile('data/state/profiles.json', 'utf8')).filter(
     ({ name }) => name === profileName,
   );
   const stored = candidates[0];

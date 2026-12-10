@@ -1,3 +1,4 @@
+import { modelFixtureRpc } from './model-fixtures';
 import {
   test,
   expect,
@@ -5,7 +6,7 @@ import {
   type ElectronApplication,
   type Page,
 } from '@playwright/test';
-import { readFile, stat } from 'node:fs/promises';
+import { appendFile, readFile, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
@@ -18,8 +19,7 @@ type Wire = {
   messages: { role: string; content: string }[];
   tools?: { function: { name: string } }[];
 };
-const rpc = <T>(page: Page, method: string, args?: unknown) =>
-  page.evaluate(([name, payload]) => window.fw.request<T>(name, payload), [method, args] as const);
+const rpc = <T>(page: Page, method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
 const title = '雾松下的灯';
 const oldHabit = '这里让她扶住窗框，不用旁白把她的慌张讲出来。我喜欢让举动说明情绪。';
 const nextHabit = '你帮我审稿时先指出问题和原因，别直接重写整段。';
@@ -118,15 +118,16 @@ test('Dreams catches up at startup and updates an open app on the next interval'
         protocol: 'chat',
         apiKey: 'fixture-key',
       });
-    const defaultProfile = await profile('default-fixture');
+    await profile('default-fixture');
     const selected = await profile('chosen-dreams-fixture');
     const other = await rpc<Session>(page, 'session.create', { bookId: b });
-    await rpc(page, 'session.start', { id: other.id, profileId: defaultProfile.id, prompt: unrelated });
-    await settled(page, b, other.id);
     await page.getByRole('button', { name: title, exact: true }).click();
     await page.getByRole('button', { name: 'AI', exact: true }).click();
     const panel = page.getByRole('complementary', { name: 'AI 面板' });
-    await panel.getByLabel('模型', { exact: true }).selectOption(selected.id);
+    await rpc(page, 'profiles.activate', { id: selected.id });
+    await expect(panel.getByLabel('模型', { exact: true }).locator('option:checked')).toHaveText(
+      selected.model,
+    );
     await panel.getByRole('textbox', { name: '给 Agent 的消息' }).fill(oldHabit);
     await panel.getByRole('button', { name: '发送', exact: true }).click();
     await settled(page, a);
@@ -135,6 +136,16 @@ test('Dreams catches up at startup and updates an open app on the next interval'
     expect(dreams).toHaveLength(0);
     await app.close();
     app = undefined;
+    // Simulate imported history without authorizing a model for the other book.
+    await appendFile(
+      join(root, 'state', 'sessions', `${other.id}.jsonl`),
+      [
+        { session: other, line: { role: 'user', text: unrelated } },
+        { session: other, line: { role: 'assistant', text: '收到。' } },
+      ]
+        .map((record) => JSON.stringify(record) + '\n')
+        .join(''),
+    );
 
     app = await launch(interval);
     page = await firstWindowInChinese(app);

@@ -1,3 +1,4 @@
+import { modelFixtureRpc } from './model-fixtures';
 import { test, expect, _electron as electron } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -49,7 +50,7 @@ test('a legacy profile and new vendor form can use GenAI at the submitted addres
       protocol: 'responses',
       manualLimits: { contextWindow: 1000, maxOutputTokens: 200 },
     };
-    const saved = await page.evaluate((args) => window.fw.request<ModelProfile>('profiles.save', args), {
+    const saved = await modelFixtureRpc<ModelProfile>(page, 'profiles.save', {
       ...custom,
       apiKey: key,
     });
@@ -64,14 +65,14 @@ test('a legacy profile and new vendor form can use GenAI at the submitted addres
     const protocol = () => page.getByLabel('上游协议');
     const passed = () => expect(page.getByRole('status')).toHaveText('已连接 · 流式工具往返通过');
     await openModels();
-    await expect(button('未分组')).toHaveAttribute('aria-current', 'true');
-    await expect(button('新建')).toHaveCount(0);
+    await expect(button('已有配置')).toHaveAttribute('aria-current', 'true');
+    await expect(button('自定义配置')).toHaveCount(0);
     await button('编辑配置 Existing custom').click();
     await advanced();
     await expect(protocol()).toHaveValue('responses');
     await protocol().selectOption('genai');
     await expect(page.getByLabel('API 请求地址')).toHaveValue(baseUrl);
-    await expect(page.getByLabel('模型 ID')).toHaveValue(custom.model);
+    await expect(page.getByLabel('请求模型')).toHaveValue(custom.model);
     await expect(page.getByLabel('API Key')).toHaveValue('');
     failTools = true;
     await button('测试连接').click();
@@ -83,23 +84,26 @@ test('a legacy profile and new vendor form can use GenAI at the submitted addres
     expect(await readFile(path, 'utf8')).toBe(before);
     await button('保存').click();
     await expect(page.getByText('配置已保存', { exact: true })).toBeVisible();
-    const [after] = JSON.parse(await readFile(path, 'utf8'));
-    expect(after).toEqual({ ...JSON.parse(before)[0], protocol: 'genai' });
+    const [after] = JSON.parse(await readFile(path, 'utf8')).profiles;
+    expect(after).toMatchObject({
+      id: saved.id,
+      protocol: 'genai',
+      models: [{ model: custom.model, manualLimits: custom.manualLimits }],
+    });
     expect(after.id).toBe(saved.id);
 
     await page
-      .getByRole('navigation', { name: '模型厂商' })
-      .getByRole('button', { name: 'Gemini', exact: true })
+      .getByRole('navigation', { name: '客户端分类' })
+      .getByRole('button', { name: 'Gemini CLI', exact: true })
       .click();
-    await button('新建').click();
+    await button('自定义配置').click();
     await advanced();
-    await expect(protocol()).toHaveValue('chat');
-    await expect(page.getByLabel('API 请求地址')).toHaveValue(
-      'https://generativelanguage.googleapis.com/v1beta/openai',
-    );
+    await expect(protocol()).toHaveValue('genai');
+    await expect(page.getByLabel('API 请求地址')).toHaveValue('');
     await page.getByLabel('名称').fill('Gemini gateway');
     await page.getByLabel('API 请求地址').fill(baseUrl);
-    await page.getByLabel('模型 ID').fill('built-in-model');
+    await button('添加模型').click();
+    await page.getByLabel('请求模型').fill('built-in-model');
     await page.getByLabel('API Key').fill(key);
     await protocol().selectOption({ label: 'Gemini 原生（GenAI）' });
     await button('测试连接').click();
@@ -122,13 +126,13 @@ test('a legacy profile and new vendor form can use GenAI at the submitted addres
     page = await firstWindowInChinese(app);
     await openModels();
     await page
-      .getByRole('navigation', { name: '模型厂商' })
-      .getByRole('button', { name: 'Gemini', exact: true })
+      .getByRole('navigation', { name: '客户端分类' })
+      .getByRole('button', { name: 'Gemini CLI', exact: true })
       .click();
     await button('编辑配置 Gemini gateway').click();
     await advanced();
     await expect(protocol()).toHaveValue('genai');
-    expect(await page.evaluate(() => window.fw.request<ModelProfile[]>('profiles.list'))).toEqual([
+    expect(await modelFixtureRpc<ModelProfile[]>(page, 'profiles.list')).toEqual([
       expect.objectContaining({
         id: saved.id,
         providerId: 'custom',
@@ -138,7 +142,7 @@ test('a legacy profile and new vendor form can use GenAI at the submitted addres
       expect.objectContaining({
         name: 'Gemini gateway',
         providerId: 'custom',
-        providerGroupId: 'gemini',
+        clientFamilyId: 'gemini-cli',
         protocol: 'genai',
         baseUrl,
       }),

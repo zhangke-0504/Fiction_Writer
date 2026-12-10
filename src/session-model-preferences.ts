@@ -1,8 +1,11 @@
-type SessionModel = { sessionId: string; profileId: string };
+import type { ModelReference } from '../shared/contracts';
+import { isModelReference, legacyModelReference, sameModel } from '../shared/model-reference';
 
+type SessionModel = { sessionId: string; model: ModelReference };
+type SessionPick = { model: ModelReference; confirmed: boolean };
 type ModelPreferences = {
-  recent?: string;
-  sessions: Record<string, string>;
+  recent: Record<string, ModelReference>;
+  sessions: Record<string, Record<string, SessionPick>>;
   lastSession?: SessionModel;
 };
 
@@ -10,28 +13,51 @@ const prefix = 'fiction-writer.session-model.';
 const books = new Map<string, ModelPreferences>();
 const listeners = new Set<() => void>();
 
+function readModel(value: unknown) {
+  if (isModelReference(value)) return value;
+  if (typeof value === 'string' && value) return legacyModelReference(value);
+}
+function pairs(value: unknown) {
+  return value && typeof value === 'object' ? Object.entries(value) : [];
+}
+
 export function readModelPreferences(bookId: string): ModelPreferences {
   const cached = books.get(bookId);
   if (cached) return cached;
-
-  let preferences: ModelPreferences = { sessions: {} };
+  let preferences: ModelPreferences = { recent: {}, sessions: {} };
   try {
-    const saved = JSON.parse(localStorage.getItem(prefix + bookId) ?? 'null') as {
-      recent?: unknown;
-      sessions?: Record<string, unknown>;
-      lastSession?: { sessionId?: unknown; profileId?: unknown };
-    } | null;
+    const saved = JSON.parse(localStorage.getItem(prefix + bookId) ?? 'null');
+    const recent = readModel(saved?.recent);
     const lastSession = saved?.lastSession;
+    const lastModel = readModel(lastSession?.model ?? lastSession?.profileId);
     preferences = {
-      recent: typeof saved?.recent === 'string' ? saved.recent : undefined,
+      recent: recent
+        ? { [recent.profileId]: recent }
+        : Object.fromEntries(
+            pairs(saved?.recent).flatMap(([id, reference]) =>
+              isModelReference(reference) && reference.profileId === id ? [[id, reference]] : [],
+            ),
+          ),
       sessions: Object.fromEntries(
-        Object.entries(saved?.sessions ?? {}).filter(
-          (entry): entry is [string, string] => typeof entry[1] === 'string',
-        ),
+        pairs(saved?.sessions).map(([id, value]) => {
+          const model = readModel(value);
+          return [
+            id,
+            model
+              ? { [model.profileId]: { model, confirmed: true } }
+              : Object.fromEntries(
+                  pairs(value).flatMap(([id, pick]) =>
+                    isModelReference(pick?.model) && pick.model.profileId === id
+                      ? [[id, { model: pick.model, confirmed: pick.confirmed === true }]]
+                      : [],
+                  ),
+                ),
+          ];
+        }),
       ),
       lastSession:
-        typeof lastSession?.sessionId === 'string' && typeof lastSession.profileId === 'string'
-          ? { sessionId: lastSession.sessionId, profileId: lastSession.profileId }
+        typeof lastSession?.sessionId === 'string' && lastModel
+          ? { sessionId: lastSession.sessionId, model: lastModel }
           : undefined,
     };
   } catch {
@@ -58,16 +84,37 @@ function saveModelPreferences(bookId: string, preferences: ModelPreferences) {
   for (const listener of listeners) listener();
 }
 
-export function rememberModelProfile(
+export function rememberSessionModel(
   bookId: string,
-  profileId: string,
-  { sessionId, explicit }: { sessionId?: string; explicit?: true },
+  model: ModelReference,
+  { sessionId, explicit, confirmed }: { sessionId?: string; explicit?: boolean; confirmed?: boolean },
 ) {
   const prior = readModelPreferences(bookId);
+  const picks = sessionId
+    ? Object.hasOwn(prior.sessions, sessionId)
+      ? prior.sessions[sessionId]
+      : undefined
+    : undefined;
+  const priorPick = picks && Object.hasOwn(picks, model.profileId) ? picks[model.profileId] : undefined;
   saveModelPreferences(bookId, {
     ...prior,
-    recent: explicit ? profileId : prior.recent,
-    sessions: sessionId ? { ...prior.sessions, [sessionId]: profileId } : prior.sessions,
+    recent: explicit ? { ...prior.recent, [model.profileId]: model } : prior.recent,
+    sessions: sessionId
+      ? {
+          ...prior.sessions,
+          [sessionId]: {
+            ...picks,
+            [model.profileId]: {
+              model,
+              confirmed: !!(
+                explicit ||
+                confirmed ||
+                (priorPick?.confirmed && sameModel(priorPick.model, model))
+              ),
+            },
+          },
+        }
+      : prior.sessions,
   });
 }
 
@@ -75,9 +122,27 @@ export function rememberLastSessionModel(bookId: string, lastSession: SessionMod
   const prior = readModelPreferences(bookId);
   if (
     prior.lastSession?.sessionId !== lastSession.sessionId ||
-    prior.lastSession.profileId !== lastSession.profileId
+    !sameModel(prior.lastSession.model, lastSession.model)
   )
     saveModelPreferences(bookId, { ...prior, lastSession });
+}
+
+export function confirmedBookModels(bookId: string): ModelReference[] {
+  const { recent, lastSession, sessions } = readModelPreferences(bookId);
+  const unique = new Map<string, ModelReference>();
+  const candidates = [
+    ...Object.values(recent).reverse(),
+    lastSession?.model,
+    ...Object.values(sessions)
+      .reverse()
+      .flatMap((picks) =>
+        Object.values(picks).flatMap(({ model, confirmed }) => (confirmed ? [model] : [])),
+      ),
+  ];
+  for (const model of candidates) {
+    if (model) unique.set(JSON.stringify([model.profileId, model.modelEntryId]), model);
+  }
+  return [...unique.values()];
 }
 
 export function forgetSessionModelProfile(bookId: string, sessionId: string) {

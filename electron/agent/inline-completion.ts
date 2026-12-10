@@ -1,6 +1,7 @@
 import { inlineCompletionLimits, type InlineCompletionRequest } from '../../shared/inline-completion.js';
 import { diagnosticScope, requestIdPattern, type ReportDiagnostic } from '../../shared/diagnostics.js';
-import type { ModelProfile } from '../../shared/contracts.js';
+import type { ModelProfile, ModelReference } from '../../shared/contracts.js';
+import { isModelReference } from '../../shared/model-reference.js';
 import { createUtilityProvider } from './provider.js';
 
 const timeoutMs = 5_000;
@@ -12,7 +13,7 @@ const instructions = [
 ].join(' ');
 
 type ResolveProfile = (
-  id: string,
+  model: ModelReference,
   requestId?: string,
 ) => Promise<{
   profile: ModelProfile;
@@ -23,8 +24,7 @@ function valid(input: InlineCompletionRequest | undefined): input is InlineCompl
   return (
     typeof input?.id === 'string' &&
     requestIdPattern.test(input.id) &&
-    typeof input.profileId === 'string' &&
-    Boolean(input.profileId) &&
+    isModelReference(input.model) &&
     typeof input.before === 'string' &&
     input.before.length <= inlineCompletionLimits.before &&
     typeof input.after === 'string' &&
@@ -56,7 +56,7 @@ export class InlineCompletion {
     this.active = { id: input.id, controller };
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]);
     try {
-      const { profile, key } = await this.resolveProfile(input.profileId, requestId);
+      const { profile, key } = await this.resolveProfile(input.model, requestId);
       signal.throwIfAborted();
       const { before, after } = input;
       const provider = createUtilityProvider(profile, key, 'low', timeoutMs);

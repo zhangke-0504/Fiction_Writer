@@ -1,6 +1,12 @@
 import { createRoot } from 'react-dom/client';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { BookSummary, LibraryView, ModelProfile } from '../shared/contracts';
+import type {
+  BookSummary,
+  LibraryView,
+  ModelCatalog,
+  ModelCatalogConnection,
+  ModelReference,
+} from '../shared/contracts';
 import { bookDreamsStartMethod, type BookDreamProfileChoices } from '../shared/rpc';
 import type { EditReviewScope } from '../shared/edit-review';
 import { InterfaceLanguageContext, languageRegistry, useLanguage } from './i18n';
@@ -22,12 +28,17 @@ import { Library, type LibraryPosition } from './Library';
 import { Workspace, type ActiveChapter, type ActiveDocument } from './Workspace';
 import { Harness } from './Harness';
 import { PaneSeparator } from './PaneSeparator';
-import { Icon } from './ui';
+import { Icon, errorDetails, type DisplayFeedback } from './ui';
+import { sameModel } from '../shared/model-reference';
 import darkBrand from './assets/brand/fiction-writer-brand-dark.svg?no-inline';
 import lightBrand from './assets/brand/fiction-writer-brand-light.svg?no-inline';
 import { useEditReview } from './use-edit-review';
 import { Drafts } from './workspace-drafts';
-import { readModelPreferences, rememberLastSessionModel } from './session-model-preferences';
+import {
+  confirmedBookModels,
+  readModelPreferences,
+  rememberLastSessionModel,
+} from './session-model-preferences';
 import {
   readWorkspacePreferences,
   saveWorkspacePreferences,
@@ -38,16 +49,23 @@ import '@fontsource-variable/noto-sans-sc';
 import './tokens.css';
 import './styles.css';
 
-const noProfiles: ModelProfile[] = [];
-type CompletionVisit = { bookId: string; profileId?: string; restoreProfileId?: string };
+const noProfiles: ModelCatalogConnection[] = [];
+type CompletionVisit = { bookId: string; model?: ModelReference; initialized: boolean };
+
+function usable(active: ModelCatalogConnection | undefined, model: ModelReference | undefined) {
+  return !!(
+    active &&
+    model &&
+    active.id === model.profileId &&
+    active.models.some(({ id }) => id === model.modelEntryId)
+  );
+}
 
 function startBookDreams(library: LibraryView) {
   const choices: BookDreamProfileChoices = {};
   for (const { id } of [...library.books, ...library.trash]) {
-    const { recent, lastSession, sessions } = readModelPreferences(id);
-    const candidates = [recent, lastSession?.profileId, ...Object.values(sessions).reverse()];
-    const saved = candidates.filter((profile): profile is string => !!profile);
-    if (saved.length) choices[id] = [...new Set(saved)];
+    const saved = confirmedBookModels(id);
+    if (saved.length) choices[id] = saved;
   }
   void api.request<void>(bookDreamsStartMethod, choices).catch(() => {});
 }
@@ -65,8 +83,10 @@ function App({
     [settings, setSettings] = useState<SettingsCategory>();
   const bookId = openedBook?.id;
   const [chapter, setChapter] = useState<ActiveChapter>(),
-    [savedProfiles, setProfiles] = useState<ModelProfile[]>();
-  const profiles = savedProfiles ?? noProfiles;
+    [catalog, setCatalog] = useState<ModelCatalog>();
+  const [catalogError, setCatalogError] = useState<DisplayFeedback>();
+  const profiles = catalog?.profiles ?? noProfiles;
+  const activeConnection = profiles.find(({ id }) => id === catalog?.activeProfileId);
   const [completion, setCompletion] = useState(readCompletionPreferences);
   const [completionVisit, setCompletionVisit] = useState<CompletionVisit>();
   const [libraryPosition, setLibraryPosition] = useState<LibraryPosition>({
@@ -75,20 +95,31 @@ function App({
     pageSize: 1,
   });
   const editorBook = settings ? undefined : bookId;
-  const completionProfile =
-    completion.enabled && completionVisit?.bookId === editorBook
-      ? profiles.find((profile) => profile.id === completionVisit?.profileId)
+  const completionModel =
+    !catalogError &&
+    completion.enabled &&
+    completionVisit?.bookId === editorBook &&
+    usable(activeConnection, completionVisit?.model)
+      ? completionVisit?.model
       : undefined;
   const onCompletionSession = useCallback(
-    (bookId: string, sessionId: string, profileId: string) => {
-      rememberLastSessionModel(bookId, { sessionId, profileId });
+    (bookId: string, sessionId: string, model: ModelReference, explicit: boolean) => {
+      if (catalogError || !usable(activeConnection, model)) return;
+      const previous = readModelPreferences(bookId).lastSession;
+      if (previous?.sessionId !== sessionId || !sameModel(previous.model, model)) {
+        rememberLastSessionModel(bookId, { sessionId, model });
+        void api
+          .request(bookDreamsStartMethod, { [bookId]: confirmedBookModels(bookId) })
+          .catch(() => {});
+      }
       setCompletionVisit((visit) => {
-        if (visit?.bookId !== bookId || visit.profileId) return visit;
-        const restored = profiles.find((profile) => profile.id === visit.restoreProfileId);
-        return { bookId, profileId: restored?.id ?? profileId };
+        if (visit?.bookId !== bookId || visit.initialized) return visit;
+        if (usable(activeConnection, visit.model)) return { ...visit, initialized: true };
+        if (visit.model && !explicit) return visit;
+        return { bookId, model, initialized: true };
       });
     },
-    [profiles],
+    [activeConnection, catalogError],
   );
   const aiOpen = open && !!editorBook;
   const desktop = useRef<HTMLDivElement>(null);
@@ -128,13 +159,12 @@ function App({
   useLayoutEffect(() => saveWorkspacePreferences(preferences), [preferences]);
   useLayoutEffect(() => saveCompletionPreferences(completion), [completion]);
   useLayoutEffect(() => {
-    if (!savedProfiles) return;
+    if (catalogError) return;
     setCompletionVisit((visit) => {
-      if (!visit?.restoreProfileId) return visit;
-      const profile = savedProfiles.find(({ id }) => id === visit.restoreProfileId);
-      return { bookId: visit.bookId, profileId: profile?.id };
+      if (!visit || visit.initialized || !usable(activeConnection, visit.model)) return visit;
+      return { ...visit, initialized: true };
     });
-  }, [savedProfiles]);
+  }, [activeConnection, catalogError]);
   useLayoutEffect(() => {
     setSizing(undefined);
   }, [editorBook, aiOpen]);
@@ -181,29 +211,29 @@ function App({
   const profileLoad = useRef(0);
   const loadProfiles = useCallback(() => {
     const load = ++profileLoad.current;
-    void api.request<ModelProfile[]>('profiles.list').then(
+    void api.request<ModelCatalog>('profiles.list').then(
       (items) => {
-        if (load === profileLoad.current) setProfiles(items);
+        if (load === profileLoad.current) {
+          setCatalog(items);
+          setCatalogError(undefined);
+        }
       },
-      () => {},
+      (error) => {
+        if (load === profileLoad.current) setCatalogError(errorDetails(error));
+      },
     );
   }, []);
-  function onProfileSaved(profile: ModelProfile) {
-    setProfiles((current) => [...(current ?? []).filter(({ id }) => id !== profile.id), profile]);
+  function onCatalogChanged(catalog: ModelCatalog) {
+    setCatalog(catalog);
+    setCatalogError(undefined);
     loadProfiles();
-  }
-  async function removeProfile(id: string) {
-    const remaining = await api.request<ModelProfile[]>('profiles.delete', { id });
-    setProfiles(remaining);
-    // Reconcile newer changes if a notification arrived while this request was in flight.
-    loadProfiles();
-    return remaining;
   }
   useEffect(() => {
     loadProfiles();
     return api.subscribe((e) => {
       if (e.type === 'backend-reset') {
-        setProfiles(undefined);
+        setCatalog(undefined);
+        setCatalogError(undefined);
         if (dreamLibrary.current) startBookDreams(dreamLibrary.current);
       }
       if (e.type === 'profiles-change' || e.type === 'backend-reset') loadProfiles();
@@ -216,8 +246,6 @@ function App({
     setSettings(undefined);
   };
   const showSettings = (category: SettingsCategory = defaultSettingsCategory) => {
-    setCompletionVisit(undefined);
-    setOpen(false);
     setSettings(category);
   };
   useEffect(() => {
@@ -264,6 +292,11 @@ function App({
           </button>
         </nav>
         <div className="topbar-end">
+          {settings && openedBook && (
+            <button type="button" onClick={() => setSettings(undefined)}>
+              <Icon name="back" /> {shell.backToNovel}
+            </button>
+          )}
           {editorBook && (
             <button
               className={open ? 'pressed' : ''}
@@ -288,15 +321,15 @@ function App({
               category={settings}
               setCategory={setSettings}
               profiles={profiles}
-              onProfileSaved={onProfileSaved}
-              removeProfile={removeProfile}
+              activeProfileId={catalog?.activeProfileId ?? null}
+              onCatalogChanged={onCatalogChanged}
               display={display}
               setDisplay={setDisplay}
               completion={completion}
               setCompletion={setCompletion}
             />
           ) : openedBook ? (
-            <CompletionProfileContext.Provider value={completionProfile}>
+            <CompletionProfileContext.Provider value={completionModel}>
               <Workspace
                 key={openedBook.id}
                 bookId={openedBook.id}
@@ -325,12 +358,11 @@ function App({
               setPosition={setLibraryPosition}
               onLoaded={onLibraryLoaded}
               open={({ id, title }) => {
-                const remembered = readModelPreferences(id).lastSession?.profileId;
-                const profile = savedProfiles?.find((profile) => profile.id === remembered);
+                const remembered = readModelPreferences(id).lastSession?.model;
                 setCompletionVisit({
                   bookId: id,
-                  profileId: profile?.id,
-                  restoreProfileId: savedProfiles ? undefined : remembered,
+                  model: remembered,
+                  initialized: usable(activeConnection, remembered),
                 });
                 setOpen(false);
                 setBook({ id, title });
@@ -349,17 +381,19 @@ function App({
             onResize={(width, commit) => resizeSidebar('ai', width, commit)}
           />
         )}
-        {editorBook && (
+        {bookId && (
           <Harness
-            key={editorBook}
-            open={open}
+            key={bookId}
+            open={aiOpen}
             width={aiWidth}
             close={() => setOpen(false)}
             view={view}
             ready={ready}
-            bookId={editorBook}
+            bookId={bookId}
             chapter={chapter}
-            profiles={profiles}
+            activeConnection={activeConnection}
+            catalogReady={!!catalog}
+            catalogError={catalogError}
             settings={() => showSettings('models')}
             backendError={error}
             editReview={panelReview}

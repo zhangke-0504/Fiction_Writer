@@ -1,8 +1,8 @@
 import { createContext } from 'react';
-import type { ModelProfile } from '../shared/contracts';
+import type { ModelReference } from '../shared/contracts';
 
 export type CompletionPreferences = { enabled: boolean };
-export const CompletionProfileContext = createContext<ModelProfile | undefined>(undefined);
+export const CompletionProfileContext = createContext<ModelReference | undefined>(undefined);
 
 const storageKey = 'fiction-writer.inline-completion';
 

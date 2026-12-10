@@ -10,6 +10,8 @@ import {
   localOllamaMessagesBase,
   moonshotOrigins,
   officialMessagesRoute,
+  providerForRoute,
+  requestModelId,
   profileProviderGroup,
   qwenOrigins,
   zhipuStandardChatBases,
@@ -240,7 +242,7 @@ function thinkingPolicy(profile: ModelProfile): ThinkingPolicy | undefined {
   const { protocol, model } = profile;
   const group = profileProviderGroup(profile);
   if (protocol === 'genai') {
-    if (group === 'antigravity' && model.replace(/^models\//u, '') === 'gemini-4-neon')
+    if (group === 'antigravity' && requestModelId(model, protocol) === 'gemini-4-neon')
       return allowModelDefault(
         policy(['low', 'medium', 'high', 'xhigh'], 'high', genaiEffort, 'mandatory'),
       );
@@ -249,8 +251,7 @@ function thinkingPolicy(profile: ModelProfile): ThinkingPolicy | undefined {
   const base = profile.baseUrl.replace(/\/+$/u, '');
   switch (group) {
     case 'codex':
-      if (model === 'gpt-6.2-sol' && protocol === 'responses')
-        return allowModelDefault(openAiPolicy(model, protocol));
+      if (protocol === 'responses') return allowModelDefault(openAiPolicy(model, protocol));
       return;
     case 'deepseek': {
       if (!isOfficialDeepSeek(profile)) return;
@@ -366,4 +367,123 @@ export function mapThinking(profile: ModelProfile, choice?: ThinkingOptionId) {
     fields: option !== 'default' && match ? match.wire(option) : {},
     source: capability.source,
   };
+}
+
+export function selectedThinkingCapabilities(
+  available: ThinkingCapabilities,
+  selected?: readonly ThinkingOptionId[],
+): ThinkingCapabilities {
+  const options =
+    selected === undefined ? available.options : available.options.filter((id) => selected.includes(id));
+  if (!options.length) return modelDefaultThinking;
+  return {
+    ...available,
+    options,
+    defaultOption: options.includes(available.defaultOption) ? available.defaultOption : options[0],
+  };
+}
+
+export function effortOnly(option: ThinkingOptionId): option is Exclude<Choice, 'off' | 'on'> {
+  return option !== 'off' && option !== 'on' && option !== 'default';
+}
+
+export const manualThinkingFields = {
+  responses: 'reasoning.effort',
+  chat: 'reasoning_effort',
+  messages: 'thinking.type=adaptive + output_config.effort',
+  genai: 'generationConfig.thinkingConfig.thinkingLevel',
+} as const;
+
+function manualPolicy(protocol: ModelProfile['protocol']): ThinkingPolicy {
+  const basic = ['low', 'medium', 'high'] as const;
+  const adaptive: Wire = (choice) => ({ thinking: { type: 'adaptive' }, ...messagesEffort(choice) });
+  const result =
+    protocol === 'genai'
+      ? policy(['minimal', ...basic, 'xhigh'], 'high', genaiEffort)
+      : protocol === 'messages'
+        ? policy([...basic, 'xhigh', 'max'], 'medium', adaptive)
+        : policy(
+            ['minimal', ...basic, 'xhigh', 'max'],
+            'medium',
+            protocol === 'responses' ? responsesEffort : chatEffort,
+          );
+  return { ...result, source: 'manual' };
+}
+
+function confirmedHarnessPolicy(profile: ModelProfile): ThinkingPolicy | undefined {
+  const policy = thinkingPolicy(profile);
+  if (policy || profile.providerId !== 'custom') return policy;
+  const official = providerForRoute(profile.baseUrl, profile.protocol);
+  if (official !== 'custom')
+    return thinkingPolicy({ ...profile, providerId: official, providerGroupId: undefined });
+}
+
+function harnessPolicy(profile: ModelProfile): ThinkingPolicy | undefined {
+  return (
+    confirmedHarnessPolicy(profile) ??
+    (profile.manualThinking ? manualPolicy(profile.protocol) : undefined)
+  );
+}
+
+/** The original narrow adapter allowance for ungrouped legacy connections. */
+export function legacyEffortCompatible(profile: ModelProfile): boolean {
+  const model = profile.model.toLowerCase();
+  return (
+    (profile.protocol === 'messages' && /^claude-(opus-4-[678]|sonnet-4-6)(?:-|$)/.test(model)) ||
+    ((profile.protocol === 'chat' || profile.protocol === 'responses') &&
+      /^(gpt-5(?:$|[.\-])|o[134](?:$|-))/.test(model) &&
+      !/chat-latest|pro|nano/.test(model))
+  );
+}
+
+export function canDeclareThinking(profile: ModelProfile): boolean {
+  return (
+    !confirmedHarnessPolicy(profile) && !(usesLegacyThinking(profile) && legacyEffortCompatible(profile))
+  );
+}
+
+export function harnessThinkingOptions(profile: ModelProfile): ThinkingCapabilities {
+  const match = harnessPolicy(profile);
+  if (!match)
+    return usesLegacyThinking(profile) && legacyEffortCompatible(profile)
+      ? resolveThinkingCapabilities(profile)
+      : modelDefaultThinking;
+  const options = match.options.filter(effortOnly);
+  if (!options.length) return { ...modelDefaultThinking, mode: match.mode, source: match.source };
+  return {
+    options,
+    defaultOption: options.find((id) => id === match.defaultOption) ?? options[0],
+    mode: match.mode,
+    source: match.source,
+  };
+}
+
+export function selectedHarnessThinking(
+  available: ThinkingCapabilities,
+  selected?: readonly ThinkingOptionId[],
+  preferred?: ThinkingOptionId,
+): ThinkingCapabilities {
+  const choices = selectedThinkingCapabilities(available, selected);
+  return preferred && effortOnly(preferred) && choices.options.includes(preferred)
+    ? { ...choices, defaultOption: preferred }
+    : choices;
+}
+
+export function mapHarnessThinking(profile: ModelProfile, selection: ThinkingOptionId) {
+  if (selection === 'off' || selection === 'on') return;
+  const match = harnessPolicy(profile);
+  if (!match) {
+    return selection === 'default'
+      ? { option: selection, fields: {}, source: 'generic-fallback' as const }
+      : undefined;
+  }
+  const option =
+    selection === 'default'
+      ? (match.options.find((id) => id === match.defaultOption && effortOnly(id)) ??
+        match.options.find(effortOnly) ??
+        match.options.find((id) => id === 'on') ??
+        'default')
+      : selection;
+  if (option !== 'default' && !match.options.includes(option)) return;
+  return { option, fields: option === 'default' ? {} : match.wire(option), source: match.source };
 }

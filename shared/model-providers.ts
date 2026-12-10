@@ -2,6 +2,11 @@ import type { Protocol } from './contracts.js';
 
 export const defaultModelLimits = { contextWindow: 64_000, maxOutputTokens: 8_192 } as const;
 
+export function requestModelId(model: string, protocol: Protocol): string {
+  const id = model.trim();
+  return protocol === 'genai' ? id.replace(/^models\//u, '').trim() : id;
+}
+
 export const zhipuChatBase = 'https://open.bigmodel.cn/api/paas/v4';
 export const zhipuCodingChatBase = 'https://open.bigmodel.cn/api/coding/paas/v4';
 export const zhipuStandardChatBases = [zhipuChatBase, 'https://api.z.ai/api/paas/v4'];
@@ -177,4 +182,10 @@ export function newProfileProviderId(
     default:
       return 'custom';
   }
+}
+
+export function providerForRoute(baseUrl: string, protocol: Protocol): ProviderId {
+  return (
+    providerPresets.find(({ id }) => newProfileProviderId(id, baseUrl, protocol) === id)?.id ?? 'custom'
+  );
 }

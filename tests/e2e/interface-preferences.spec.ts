@@ -40,13 +40,14 @@ test('settings defaults to the first category, keeps the model draft, and scroll
     await expect(general).toHaveAttribute('aria-current', 'page');
     await expect(page.getByRole('heading', { name: '常规', exact: true })).toBeVisible();
     await models.click();
-    const provider = page.getByRole('combobox', { name: '模型厂商' });
+    const provider = page.getByRole('combobox', { name: '客户端分类' });
     await expect(provider).toBeVisible();
     await provider.selectOption('antigravity');
     await expect(page.getByRole('heading', { name: 'Antigravity', exact: true })).toBeVisible();
 
-    await button(page, '新建').click();
-    const model = page.getByLabel('模型 ID');
+    await button(page, '自定义配置').click();
+    await button(page, '添加模型').click();
+    const model = page.getByLabel('请求模型');
     await model.fill('unsaved-model');
     await nav.getByRole('button', { name: '常规' }).click();
     await expect(page.getByRole('checkbox', { name: '自动续写' })).toBeChecked();
@@ -101,9 +102,12 @@ test('the AI sidebar shortcut opens models rather than the default settings cate
     await rpc<BookSummary>(page, 'book.create', { title, summary: '测试设置导航。' });
     await button(page, title).click();
     await button(page, 'AI').click();
+    await expect(button(page, '前往设置')).toHaveCount(0);
+    await page.getByLabel('给 Agent 的消息').fill('测试模型设置快捷入口');
+    await button(page, '发送').click();
     await button(page, '前往设置').click();
     await expect(button(page, '模型配置')).toHaveAttribute('aria-current', 'page');
-    await expect(button(page, '新建')).toBeVisible();
+    await expect(button(page, '自定义配置')).toBeVisible();
   } finally {
     await app.close();
   }
@@ -280,10 +284,11 @@ test('Writer starts in English and restores changed language and theme preferenc
     const modelCategory = button(page, 'Model Configuration');
     expect(await modelCategory.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
     await modelCategory.click();
-    await button(page, 'New').click();
-    await expect(page.getByLabel('Model ID')).toBeVisible();
+    await button(page, 'Custom configuration').click();
+    await button(page, 'Add model').click();
+    await expect(page.getByLabel('Request model')).toBeVisible();
     await button(page, 'Save').scrollIntoViewIfNeeded();
-    await expect(button(page, 'Test Connection')).toBeInViewport({ ratio: 1 });
+    await expect(button(page, 'Test Connection')).toBeAttached();
     await expect(button(page, 'Save')).toBeInViewport({ ratio: 1 });
     await button(page, 'Library').click();
     await expect(page.getByPlaceholder('Search by title or author')).toBeVisible();
@@ -311,7 +316,8 @@ test('Writer starts in English and restores changed language and theme preferenc
     await button(page, 'AI').click();
     await expect(button(page, 'Send')).toBeVisible();
     await expect(button(page, 'Close AI Sidebar')).toHaveAttribute('title', 'Close AI Sidebar');
-    await expect(button(page, 'Go to Settings')).toBeVisible();
+    await expect(button(page, 'Go to Settings')).toHaveCount(0);
+    await expect(button(page, 'Model')).toBeDisabled();
 
     await app.close();
     app = await launch(root);

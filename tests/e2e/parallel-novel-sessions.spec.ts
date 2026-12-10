@@ -13,9 +13,9 @@ import type {
 import type { EditReviewDetail, EditReviewSnapshot } from '../../shared/edit-review.js';
 import { firstWindowInChinese } from './interface-language.js';
 import { readDiagnostics } from './diagnostic-files.js';
+import { modelFixtureRpc } from './model-fixtures.js';
 
-const rpc = <T>(page: Page, method: string, args?: unknown) =>
-  page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
+const rpc = <T>(page: Page, method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
 const chapterA = { type: 'chapter', id: 'east' } as const;
 const chapterB = { type: 'chapter', id: 'west' } as const;
 const subject = { type: 'subject', id: 'keeper' } as const;

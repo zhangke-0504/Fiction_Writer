@@ -1,3 +1,4 @@
+import { modelFixtureRpc } from './model-fixtures';
 import { test, expect, _electron as electron, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { access, mkdir, readFile, realpath, rename, rmdir, unlink, writeFile } from 'node:fs/promises';
@@ -9,8 +10,7 @@ import { WorkspaceService } from '../../electron/workspace';
 import { firstWindowInChinese } from './interface-language';
 import type { LibraryView, ModelProfile, RuntimeView, Session, Target } from '../../shared/contracts';
 
-const rpc = <T>(page: Page, method: string, args?: unknown) =>
-  page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
+const rpc = <T>(page: Page, method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
 
 test('relocated sessions resume in the current library and are removed with their novel', async ({}, info) => {
   const documents = info.outputPath('old-documents');

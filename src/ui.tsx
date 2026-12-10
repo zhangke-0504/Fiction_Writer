@@ -27,6 +27,7 @@ const icons = {
   folder: 'M3 7h7l2 2h9v11H3V7Z',
   attach: 'm9 15 6.6-6.6a2 2 0 0 1 2.8 2.8l-8.1 8.1a4 4 0 0 1-5.7-5.7l8.6-8.6',
   send: 'M4 12h15m-6-6 6 6-6 6',
+  unavailable: 'M20 12a8 8 0 1 1-16 0 8 8 0 0 1 16 0ZM6.4 17.6 17.6 6.4',
 };
 export function Icon({ name, size = 17 }: { name: keyof typeof icons; size?: number }) {
   return (

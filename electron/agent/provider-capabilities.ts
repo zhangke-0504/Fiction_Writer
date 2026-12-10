@@ -6,7 +6,7 @@ import type {
   ProviderId,
   ThinkingCapabilities,
 } from '../../shared/contracts.js';
-import { defaultModelLimits, zhipuChatBase, zhipuCodingChatBase } from '../../shared/model-providers.js';
+import { defaultModelLimits } from '../../shared/model-providers.js';
 import {
   canonicalDeepSeekModel,
   deepSeekThinkingDeclaration,
@@ -14,40 +14,23 @@ import {
   savedThinkingDeclaration,
 } from '../../shared/thinking-capabilities.js';
 
+import {
+  deepSeekFallback,
+  documentedZhipuCapabilities,
+  fallbackCapabilities,
+} from '../../shared/model-limits.js';
+
 export { isOfficialDeepSeek };
+export {
+  genericCapabilities,
+  fallbackCapabilities,
+  isOfficialZhipuChat,
+} from '../../shared/model-limits.js';
 
 const deepseekOrigin = 'https://api.deepseek.com';
-const documentedZhipuChatModels = new Set([
-  'glm-5.2',
-  'glm-5.3',
-  'glm-5.3-flash',
-  'glm-5.3-flashx',
-  'glm-5.3-flashx-legal',
-]);
-const documentedZhipuCodingChatModels = new Set(['glm-5.4', 'glm-5.3-flash']);
 const capabilityIssues = ['not_supported', 'unavailable', 'auth', 'timeout', 'invalid', 'model_missing'];
 const validTokenLimit = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
-
-export function isOfficialZhipuChat(profile: ModelProfile): boolean {
-  return (
-    profile.providerId === 'zhipu' && profile.protocol === 'chat' && profile.baseUrl === zhipuChatBase
-  );
-}
-
-function documentedZhipuCapabilities(
-  profile: ModelProfile,
-  issue: CapabilityIssue = 'not_supported',
-): ModelCapabilities | undefined {
-  if (profile.providerId !== 'zhipu' || profile.protocol !== 'chat') return;
-  if (
-    (profile.baseUrl === zhipuChatBase && documentedZhipuChatModels.has(profile.model)) ||
-    (profile.baseUrl === zhipuCodingChatBase && documentedZhipuCodingChatModels.has(profile.model))
-  ) {
-    // The published context is 1M. Use the conservative decimal value for planning.
-    return { contextWindow: 1_000_000, maxOutputTokens: 131_072, source: 'provider-fallback', issue };
-  }
-}
 
 type TokenLimits = Pick<ModelCapabilities, 'contextWindow' | 'maxOutputTokens' | 'maxInputTokens'>;
 type Discovered = { limits?: TokenLimits; thinking?: ThinkingCapabilities };
@@ -62,10 +45,7 @@ type Adapter = {
 const capabilityAdapters: Partial<Record<ProviderId, Adapter>> = {
   deepseek: {
     matches: isOfficialDeepSeek,
-    fallback: (profile) =>
-      ['deepseek-flash', 'deepseek-v4-pro'].includes(canonicalDeepSeekModel(profile))
-        ? { contextWindow: 1_048_576, maxOutputTokens: 393_216 }
-        : undefined,
+    fallback: deepSeekFallback,
     endpoint: `${deepseekOrigin}/models`,
     headers: (key) => ({ authorization: `Bearer ${key}`, accept: 'application/json' }),
     parse: parseDeepSeekLimits,
@@ -79,21 +59,6 @@ function adapterFor(profile: ModelProfile) {
 
 export const canDiscover = (profile: ModelProfile) => adapterFor(profile) !== undefined;
 
-export const genericCapabilities = {
-  ...defaultModelLimits,
-  source: 'generic-fallback',
-} as const satisfies ModelCapabilities;
-
-export function fallbackCapabilities(
-  profile: ModelProfile,
-  issue: CapabilityIssue = 'not_supported',
-): ModelCapabilities {
-  const documented = documentedZhipuCapabilities(profile, issue);
-  if (documented) return documented;
-  const known = adapterFor(profile)?.fallback(profile);
-  return known ? { ...known, source: 'provider-fallback', issue } : { ...genericCapabilities, issue };
-}
-
 function validLimits(contextWindow: unknown, maxOutputTokens: unknown, maxInputTokens?: unknown) {
   return (
     validTokenLimit(contextWindow) &&
@@ -106,6 +71,7 @@ function validLimits(contextWindow: unknown, maxOutputTokens: unknown, maxInputT
 
 export function parseManualLimits(
   value: unknown,
+  base: Pick<ModelCapabilities, 'contextWindow' | 'maxOutputTokens'> = defaultModelLimits,
 ): ManualModelLimits | undefined | 'format' | 'contextWindow' | 'maxOutputTokens' | 'order' {
   if (value === undefined) return;
   if (!value || typeof value !== 'object' || Array.isArray(value)) return 'format';
@@ -113,28 +79,29 @@ export function parseManualLimits(
   if (contextWindow !== undefined && !validTokenLimit(contextWindow)) return 'contextWindow';
   if (maxOutputTokens !== undefined && !validTokenLimit(maxOutputTokens)) return 'maxOutputTokens';
   if (contextWindow === undefined && maxOutputTokens === undefined) return;
-  if (
-    (maxOutputTokens ?? defaultModelLimits.maxOutputTokens) >
-    (contextWindow ?? defaultModelLimits.contextWindow)
-  )
-    return 'order';
+  if ((maxOutputTokens ?? base.maxOutputTokens) > (contextWindow ?? base.contextWindow)) return 'order';
   return {
     ...(contextWindow !== undefined && { contextWindow }),
     ...(maxOutputTokens !== undefined && { maxOutputTokens }),
   };
 }
 
-export function savedCapabilities(profile: ModelProfile): ModelCapabilities {
-  if (profile.providerId === 'custom') {
-    const manual = parseManualLimits(profile.manualLimits);
-    return manual && typeof manual !== 'string'
-      ? { ...genericCapabilities, ...manual, source: 'manual' }
-      : fallbackCapabilities(profile);
-  }
+export function baseCapabilities(profile: ModelProfile): ModelCapabilities {
   const thinking = savedThinkingDeclaration(profile);
   const documented = documentedZhipuCapabilities(profile);
-  if (documented) return documented;
   const c = profile.capabilities;
+  if (
+    c &&
+    (c.source === 'directory' ||
+      c.source === 'public-catalog' ||
+      Object.values(c.limitSources ?? {}).some(
+        (source) => source === 'directory' || source === 'public-catalog',
+      )) &&
+    validLimits(c.contextWindow, c.maxOutputTokens, c.maxInputTokens)
+  )
+    return { ...c, thinking };
+  if (profile.providerId === 'custom') return fallbackCapabilities(profile);
+  if (documented) return documented;
   if (
     c &&
     validLimits(c.contextWindow, c.maxOutputTokens, c.maxInputTokens) &&
@@ -151,6 +118,21 @@ export function savedCapabilities(profile: ModelProfile): ModelCapabilities {
     };
   }
   return { ...fallbackCapabilities(profile), ...(thinking && { thinking }) };
+}
+
+export function savedCapabilities(profile: ModelProfile): ModelCapabilities {
+  const base = baseCapabilities(profile);
+  const manual = parseManualLimits(profile.manualLimits, base);
+  if (!manual || typeof manual === 'string') return base;
+  const { issue: _, ...result } = base;
+  return {
+    ...result,
+    ...manual,
+    source: 'manual',
+    ...(base.maxInputTokens !== undefined && {
+      maxInputTokens: Math.min(base.maxInputTokens, manual.contextWindow ?? base.contextWindow),
+    }),
+  };
 }
 
 function parseDeepSeekLimits(
@@ -187,7 +169,11 @@ function parseDeepSeekLimits(
 }
 
 const maxResponseBytes = 256 * 1024;
-async function boundedJson(response: Response, signal: AbortSignal): Promise<unknown> {
+export async function boundedJson(
+  response: Response,
+  signal: AbortSignal,
+  cap = maxResponseBytes,
+): Promise<unknown> {
   if (!response.body) throw new Error();
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -199,7 +185,7 @@ async function boundedJson(response: Response, signal: AbortSignal): Promise<unk
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > maxResponseBytes) throw new Error();
+      if (size > cap) throw new Error();
       text += decoder.decode(value, { stream: true });
     }
     return JSON.parse(text + decoder.decode());
@@ -208,15 +194,7 @@ async function boundedJson(response: Response, signal: AbortSignal): Promise<unk
   }
 }
 
-export async function discoverCapabilities(
-  profile: ModelProfile,
-  key: string,
-  fetcher = globalThis.fetch,
-  timeoutMs = 3_000,
-): Promise<ModelCapabilities> {
-  const fallback = (issue: CapabilityIssue) => fallbackCapabilities(profile, issue);
-  const adapter = adapterFor(profile);
-  if (!adapter) return fallback('not_supported');
+async function loadCatalog(adapter: Adapter, key: string, fetcher: typeof fetch, timeoutMs: number) {
   const signal = AbortSignal.timeout(timeoutMs);
   let response: Response;
   try {
@@ -227,20 +205,56 @@ export async function discoverCapabilities(
       signal,
     });
   } catch {
-    return fallback(signal.aborted ? 'timeout' : 'unavailable');
+    return { issue: signal.aborted ? 'timeout' : 'unavailable' } as const;
   }
   if (!response.ok || response.redirected) {
     void response.body?.cancel().catch(() => {});
-    return fallback(response.status === 401 || response.status === 403 ? 'auth' : 'unavailable');
+    return {
+      issue: response.status === 401 || response.status === 403 ? 'auth' : 'unavailable',
+    } as const;
   }
   try {
-    const result = adapter.parse(profile, await boundedJson(response, signal));
-    if (typeof result === 'string') return fallback(result);
-    return {
-      ...(result.limits ? { ...result.limits, source: 'provider' as const } : fallback('invalid')),
-      ...(result.thinking && { thinking: result.thinking }),
-    };
+    return { payload: await boundedJson(response, signal) };
   } catch {
-    return fallback(signal.aborted ? 'timeout' : 'invalid');
+    return { issue: signal.aborted ? 'timeout' : 'invalid' } as const;
   }
+}
+
+export async function discoverCatalogCapabilities(
+  profiles: ModelProfile[],
+  key: string,
+  fetcher = globalThis.fetch,
+  timeoutMs = 3_000,
+): Promise<ModelCapabilities[]> {
+  // One bounded directory read per adapter, matching each requested model independently.
+  const catalogs = new Map<Adapter, ReturnType<typeof loadCatalog>>();
+  return Promise.all(
+    profiles.map(async (profile) => {
+      const fallback = (issue: CapabilityIssue) => fallbackCapabilities(profile, issue);
+      const adapter = adapterFor(profile);
+      if (!adapter) return fallback('not_supported');
+      let pending = catalogs.get(adapter);
+      if (!pending) {
+        pending = loadCatalog(adapter, key, fetcher, timeoutMs);
+        catalogs.set(adapter, pending);
+      }
+      const { issue, payload } = await pending;
+      if (issue) return fallback(issue);
+      const result = adapter.parse(profile, payload);
+      if (typeof result === 'string') return fallback(result);
+      return {
+        ...(result.limits ? { ...result.limits, source: 'provider' as const } : fallback('invalid')),
+        ...(result.thinking && { thinking: result.thinking }),
+      };
+    }),
+  );
+}
+
+export async function discoverCapabilities(
+  profile: ModelProfile,
+  key: string,
+  fetcher = globalThis.fetch,
+  timeoutMs = 3_000,
+): Promise<ModelCapabilities> {
+  return (await discoverCatalogCapabilities([profile], key, fetcher, timeoutMs))[0];
 }

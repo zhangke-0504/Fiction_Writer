@@ -3,8 +3,9 @@ import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
-import type { ChatLine, ModelProfile, RuntimeView } from '../../shared/contracts';
+import type { ChatLine, RuntimeView } from '../../shared/contracts';
 import { firstWindowInChinese } from './interface-language';
+import { catalogRpc, saveModelFixture } from './model-fixtures';
 
 test('Harness formats a streaming reply and saves the original Markdown once', async ({}, info) => {
   const title = '开篇核对';
@@ -43,20 +44,17 @@ test('Harness formats a streaming reply and saves the original Markdown once', a
       env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root },
     });
     const page = await firstWindowInChinese(app);
-    const { bookId, profileId } = await page.evaluate(async (port) => {
-      const book = await window.fw.request<{ id: string }>('book.create', {
-        title: '流式排版',
-        summary: '测试小说。',
-      });
-      const profile = await window.fw.request<ModelProfile>('profiles.save', {
-        name: '流式排版模型',
-        model: 'fixture',
-        baseUrl: `http://127.0.0.1:${port}/v1`,
-        protocol: 'messages',
-        apiKey: 'fixture-key',
-      });
-      return { bookId: book.id, profileId: profile.id };
-    }, port);
+    const { id: bookId } = await catalogRpc<{ id: string }>(page, 'book.create', {
+      title: '流式排版',
+      summary: '测试小说。',
+    });
+    await saveModelFixture(page, {
+      name: '流式排版模型',
+      model: 'fixture',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      protocol: 'messages',
+      apiKey: 'fixture-key',
+    });
     const active = () =>
       page.evaluate(async (bookId) => {
         const view = await window.fw.request<RuntimeView>('runtime.snapshot', { bookId });
@@ -66,7 +64,7 @@ test('Harness formats a streaming reply and saves the original Markdown once', a
     await page.getByRole('button', { name: '流式排版', exact: true }).click();
     await page.getByRole('button', { name: 'AI', exact: true }).click();
     const panel = page.getByRole('complementary', { name: 'AI 面板' });
-    await panel.getByLabel('模型').selectOption(profileId);
+    await expect(panel.getByLabel('模型').locator('option:checked')).toHaveText('fixture');
     await panel.getByLabel('给 Agent 的消息').fill('讨论开篇写法');
     await panel.getByRole('button', { name: '发送', exact: true }).click();
 

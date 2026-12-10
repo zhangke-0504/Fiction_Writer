@@ -509,7 +509,7 @@ const diag = new Map<string, Definition>(
       dispatchedThinkingOption: one(...thinkingOptionIds),
       thinkingDisabled: bool,
       thinkingMapping: one('mapped', 'default'),
-      thinkingMappingSource: one('provider', 'provider-fallback', 'generic-fallback'),
+      thinkingMappingSource: one('provider', 'provider-fallback', 'generic-fallback', 'manual'),
       requestForm: one('direct-prose', 'direct-tool-result'),
       dispatchCount: connectionCount,
       purpose: one(

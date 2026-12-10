@@ -30,6 +30,7 @@ export interface FeedbackDetail {
 }
 
 interface FeedbackParams {
+  profileModelLimitInvalid: { row: number; detail: FeedbackDetail };
   bookDeleteSessionsFailed: { deleted: number };
   bookDeleteDirectoryFailed: { deleted: number };
   bookDeleteArtifactsFailed: { deleted: number };
@@ -140,6 +141,8 @@ type TextFeedbackId =
   | 'profileFileUnreadable'
   | 'profileDeleteFailed'
   | 'profileSelectSaved'
+  | 'profileModelUnavailable'
+  | 'profileDuplicateModel'
   | 'profileRequired'
   | 'profileFieldsInvalid'
   | 'profileContextWindowInvalid'

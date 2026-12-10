@@ -1,3 +1,4 @@
+import { modelFixtureRpc } from './model-fixtures';
 import { test, expect, _electron as electron, type Page } from '@playwright/test';
 import { writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -35,8 +36,7 @@ const overviewPrompt = '只查本书记忆里的作品约定。';
 const proseContext = '作品资料（数据）：\n';
 
 type Wire = { messages: { role: string; content: string }[]; tools?: { function: { name: string } }[] };
-const rpc = <T>(page: Page, method: string, args?: unknown) =>
-  page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
+const rpc = <T>(page: Page, method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
 const system = (wire: Wire) => wire.messages.find((message) => message.role === 'system')!.content;
 const readContext = (text: string, heading: string) => {
   expect(text).toContain(heading);
