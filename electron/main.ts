@@ -389,23 +389,35 @@ async function invoke(method: string, args: unknown, requestId?: string) {
       });
     return;
   }
-  if (method === 'profiles.delete') {
+  if (method === 'profiles.delete' || method === 'profiles.activate') {
     const { id } = (args ?? {}) as { id?: unknown };
     if (typeof id !== 'string' || !id)
       throw new DiagnosticFailure('invalid_request', '无效请求', { feedback: { id: 'requestInvalid' } });
     return request(method, { id }, requestId);
   }
-  if (method === 'profiles.save' || method === 'profiles.check') {
-    const check = args as { id?: string; draft?: unknown } | undefined;
+  if (method === 'profiles.save' || method === 'profiles.check' || method === 'profiles.discover') {
+    const check = args as { model?: unknown; draft?: unknown } | undefined;
     if (method === 'profiles.check' && check?.draft === undefined)
-      return request(method, { id: check?.id }, requestId);
-    const input = method === 'profiles.save' ? args : check?.draft;
+      return request(method, { model: check?.model }, requestId);
+    const input = method === 'profiles.check' ? check?.draft : args;
     if (!input || typeof input !== 'object')
       throw new DiagnosticFailure('invalid_request', '无效请求', { feedback: { id: 'requestInvalid' } });
-    const { id, name, model, baseUrl, protocol, providerId, providerGroupId, apiKey } = input as Record<
-      string,
-      string | undefined
-    >;
+    const {
+      id,
+      name,
+      model,
+      baseUrl,
+      protocol,
+      providerId,
+      providerGroupId,
+      apiKey,
+      clientFamilyId,
+      notes,
+      website,
+      draftId,
+    } = input as Record<string, unknown>;
+    if (apiKey !== undefined && typeof apiKey !== 'string')
+      throw new DiagnosticFailure('invalid_request', '无效请求', { feedback: { id: 'requestInvalid' } });
     const key = apiKey?.trim();
     let cipher: string | undefined;
     if (key) {
@@ -436,10 +448,25 @@ async function invoke(method: string, args: unknown, requestId?: string) {
         });
       }
     }
-    const profile = { id, name, model, baseUrl, protocol, providerId, providerGroupId, cipher };
+    const profile = {
+      id,
+      name,
+      model,
+      baseUrl,
+      protocol,
+      providerId,
+      providerGroupId,
+      clientFamilyId,
+      notes,
+      website,
+      cipher,
+      ...(typeof draftId === 'string' && draftId.length <= 100 && { draftId }),
+    };
     if (method === 'profiles.check') return request(method, { draft: profile }, requestId);
-    const manualLimits = 'manualLimits' in input ? input.manualLimits : undefined;
-    return request(method, { ...profile, manualLimits }, requestId);
+    if (method === 'profiles.discover') return request(method, profile, requestId);
+    const models = 'models' in input ? input.models : undefined;
+    const directoryToken = 'directoryToken' in input ? input.directoryToken : undefined;
+    return request(method, { ...profile, models, directoryToken }, requestId);
   }
   if (method === 'runtime.snapshot') {
     const selectedWorker = workerId;

@@ -1,0 +1,170 @@
+import { _electron as electron, expect, test } from '@playwright/test';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import type { ModelCatalog } from '../../shared/contracts';
+import { modelClients } from '../../shared/model-clients';
+import { catalogRpc } from './model-fixtures';
+import { firstWindowInChinese } from './interface-language';
+
+test('client logos load locally and the model picker adds, refreshes and replaces without losing the draft', async ({}, info) => {
+  test.setTimeout(95_000);
+  const requests: { method?: string; key?: string; url?: string }[] = [];
+  let release!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const server = createServer(async (req, res) => {
+    requests.push({ method: req.method, key: req.headers.authorization, url: req.url });
+    if (req.headers.authorization === 'Bearer delayed') await wait;
+    if (res.destroyed) return;
+    res.setHeader('content-type', 'application/json');
+    res.end(
+      JSON.stringify({
+        data: [
+          { id: 'gpt-6.1-sol', context_window: 140_000, max_output_tokens: 5000 },
+          { id: 'gpt-6.2-sol', context_window: 125_000 },
+          { id: 'gpt-6.1-sol' },
+          { id: req.headers.authorization === 'Bearer delayed' ? 'stale' : 'other' },
+        ],
+      }),
+    );
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+  const app = await electron.launch({
+    args: ['.'],
+    env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: info.outputPath('app') },
+  });
+  try {
+    const page = await firstWindowInChinese(app);
+    const win = await app.browserWindow(page);
+    const resize = async (width: number) => {
+      const content = await win.evaluate((win, width) => {
+        win.setSize(width, 830);
+        return win.getContentSize();
+      }, width);
+      await expect.poll(() => page.evaluate(() => [innerWidth, innerHeight])).toEqual(content);
+    };
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    await resize(1280);
+    await button('设置').click();
+    await button('模型配置').click();
+    const nav = page.getByRole('navigation', { name: '客户端分类' });
+    await expect(nav.getByRole('button')).toHaveText(modelClients.map(({ label }) => label));
+    const logos = {
+      images: nav.locator('.model-client-logo img:visible'),
+      masks: nav.locator('.model-client-mask'),
+    };
+    const loaded = () =>
+      logos.images.evaluateAll((nodes) =>
+        nodes.every((node) => {
+          const logo = node as HTMLImageElement;
+          return logo.naturalWidth > 0 && !/^https?:/.test(logo.src);
+        }),
+      );
+    await expect.poll(loaded).toBe(true);
+    await expect(logos.masks.first()).toBeVisible();
+    expect(
+      await logos.masks.evaluateAll((nodes) =>
+        nodes.every((node) => /^url\("(file:|\.\/)/.test(getComputedStyle(node).maskImage)),
+      ),
+    ).toBe(true);
+    const badges = nav.locator('.model-client-badge path');
+    await expect(badges).toHaveCount(2);
+    expect(await badges.nth(0).getAttribute('d')).not.toBe(await badges.nth(1).getAttribute('d'));
+    await button('主题').click();
+    await button('夜间').click();
+    await button('模型配置').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await expect(nav.locator('.model-client-kimi-dark')).toBeVisible();
+    await expect.poll(loaded).toBe(true);
+    await nav.getByRole('button', { name: 'Codex', exact: true }).click();
+    await button('自定义配置').click();
+    await page.getByLabel('名称').fill('Gateway');
+    await page.getByLabel('API 请求地址').fill(address);
+    await page.getByLabel('API Key').fill('delayed');
+    expect(requests).toEqual([]);
+    await button('选择模型').click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByText('正在获取模型列表…')).toBeVisible();
+    await expect.poll(() => requests.length).toBe(1);
+    await page.keyboard.press('Escape');
+    await expect(dialog).toHaveCount(0);
+    await page.getByLabel('API Key').fill('current');
+    await button('选择模型').click();
+    await expect(dialog.getByRole('checkbox', { name: 'gpt-6.1-sol', exact: true })).toBeVisible();
+    release();
+    await expect(dialog.getByText('stale', { exact: true })).toHaveCount(0);
+    await dialog.getByRole('searchbox').fill('sol');
+    await expect(dialog.getByRole('checkbox')).toHaveCount(2);
+    await expect(dialog.getByText(/140,000/)).toBeVisible();
+    await expect(dialog.getByText(/Writer 已知的协议映射/)).toHaveCount(2);
+    await dialog.getByRole('checkbox', { name: 'gpt-6.1-sol', exact: true }).check();
+    // Add an id-only model alongside the one with explicit endpoint limits.
+    await dialog.getByRole('searchbox').fill('other');
+    await dialog.getByRole('checkbox', { name: 'other', exact: true }).check();
+    await dialog.getByRole('button', { name: '添加已选模型' }).click();
+    const first = page.getByRole('group', { name: 'gpt-6.1-sol', exact: true });
+    const context = first.getByLabel('上下文窗口（token）');
+    const output = first.getByLabel('单次最大输出（token）');
+    await expect(context).toHaveAttribute('placeholder', '140,000');
+    await expect(output).toHaveAttribute('placeholder', '5,000');
+    expect(Math.abs((await context.boundingBox())!.y - (await output.boundingBox())!.y)).toBeLessThan(3);
+    expect(
+      Math.abs(
+        (await context.boundingBox())!.y -
+          (await first.getByRole('button', { name: '思考等级' }).boundingBox())!.y,
+      ),
+    ).toBeLessThan(8);
+    await output.fill('2048');
+    await first.getByRole('button', { name: '思考等级' }).click();
+    await expect(page.locator('.model-thinking-select:popover-open')).toBeInViewport({ ratio: 1 });
+    await page.getByRole('checkbox', { name: '低', exact: true }).uncheck();
+    await page.getByLabel('默认档位').selectOption('max');
+    await page.screenshot({ path: info.outputPath('models-wide-dark.png') });
+    await page.keyboard.press('Escape');
+    await button('选择模型').click();
+    await expect(dialog.getByRole('checkbox', { name: 'gpt-6.1-sol', exact: true })).toBeDisabled();
+    await dialog.getByRole('button', { name: '刷新列表' }).click();
+    await expect.poll(() => requests.length).toBe(3);
+    await page.keyboard.press('Escape');
+    await expect(output).toHaveValue('2048');
+    await button('保存').click();
+    const saved = (await catalogRpc<ModelCatalog>(page, 'profiles.list')).profiles[0];
+    expect(saved.models[0].thinking.defaultOption).toBe('max');
+    expect(saved.models[0].thinking.options).toEqual(['medium', 'high', 'xhigh', 'max']);
+    expect(saved.models[0].baseLimits.contextWindow).toBe(140_000);
+    await button('编辑配置 Gateway').click();
+    await first.getByRole('button', { name: '从列表替换模型' }).click();
+    await dialog.getByRole('button', { name: /^gpt-6\.1-sol / }).click();
+    await expect(output).toHaveValue('2048');
+    await first.getByRole('button', { name: '从列表替换模型' }).click();
+    await expect(dialog.getByRole('button', { name: /^other / })).toBeDisabled();
+    await dialog.getByRole('button', { name: /^gpt-6\.2-sol / }).click();
+    await expect(page.getByLabel('单次最大输出（token）').first()).toHaveValue('');
+    await resize(760);
+    await page
+      .getByRole('group', { name: 'gpt-6.2-sol', exact: true })
+      .getByRole('button', { name: '思考等级' })
+      .click();
+    await expect(page.locator('.model-thinking-select:popover-open')).toBeInViewport({ ratio: 1 });
+    await expect(page.getByRole('checkbox', { name: '低', exact: true })).toBeChecked();
+    await expect(page.getByLabel('默认档位')).toHaveValue('');
+    await page.screenshot({ path: info.outputPath('models-narrow-dark.png') });
+    await page.keyboard.press('Escape');
+    await button('保存').click();
+    await expect(button('编辑配置 Gateway')).toBeFocused();
+    const replaced = (await catalogRpc<ModelCatalog>(page, 'profiles.list')).profiles[0];
+    expect(replaced.models[0].id).not.toBe(saved.models[0].id);
+    expect(replaced.models[0].baseLimits.contextWindow).toBe(125_000);
+    expect(replaced.models[1].id).toBe(saved.models[1].id);
+    expect(requests.map(({ method, url }) => [method, url])).toEqual(
+      Array(4).fill(['GET', '/v1/models']),
+    );
+  } finally {
+    release();
+    await app.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

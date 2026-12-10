@@ -1,3 +1,4 @@
+import { modelFixtureRpc } from './model-fixtures';
 import { _electron as electron, expect, test, type Page } from '@playwright/test';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -11,8 +12,7 @@ import type {
 } from '../../shared/contracts.js';
 import { readDiagnostics } from './diagnostic-files.js';
 
-const rpc = <T>(page: Page, method: string, args?: unknown) =>
-  page.evaluate(([method, args]) => window.fw.request<T>(method, args), [method, args] as const);
+const rpc = <T>(page: Page, method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
 
 test('preparation writes without registration, then a restarted session writes only missing prose', async ({}, info) => {
   const prepare = 'Prepare a very long book. Save catalog and materials, but no prose.';

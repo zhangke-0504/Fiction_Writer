@@ -15,6 +15,7 @@ import type { RunContext } from '../electron/agent/runs.js';
 import type { ToolReceipt } from '../electron/agent/tool-receipts.js';
 import {
   createProvider,
+  createHarnessProvider,
   checkProvider,
   ProviderConnectionRetryDeadline,
   ProviderDeadlineError,
@@ -81,6 +82,64 @@ const ctx = (): ModelRequest => ({
 
 const genai = (parts: object[], finishReason?: string) => ({
   candidates: [{ index: 0, content: { role: 'model', parts }, finishReason }],
+});
+
+test('Session defaults keep known reasoning on through Responses tool continuation and recovery', async (t) => {
+  const call = {
+    type: 'function_call',
+    id: 'item-1',
+    call_id: 'call-1',
+    name: 'read_file',
+    arguments: '{}',
+  };
+  const { profile, requests } = await fixture(t, 'responses', (body, res) => {
+    const continued = body.input.at(-1).type === 'function_call_output';
+    sse(
+      res,
+      continued
+        ? { type: 'response.output_text.delta', delta: 'done' }
+        : { type: 'response.output_item.done', output_index: 0, item: call },
+      { type: 'response.completed', response: { output: continued ? [] : [call] } },
+    );
+  });
+  const target: ModelProfile = {
+    ...profile,
+    model: 'gpt-6.1-sol',
+    providerId: 'custom',
+    providerGroupId: 'codex',
+  };
+  assert.throws(() => createHarnessProvider(target, key, 'off'));
+  const provider = createHarnessProvider(target, key, 'default');
+  const request = { ...ctx(), mainAgentTurn: true, outputTarget: 256 };
+  const first = await provider.turn(request);
+  const second = await provider.turn({
+    ...request,
+    compactRecovery: true,
+    history: [...request.history, first, { role: 'tool', id: 'call-1', result: { ok: true } }],
+  });
+  assert.equal(second.text, 'done');
+  assert.deepEqual(
+    requests.map(({ body }) => [body.model, body.reasoning]),
+    Array(2).fill(['gpt-6.1-sol', { effort: 'medium' }]),
+  );
+});
+
+test('Session keeps native enabled defaults and leaves unconfirmed mappings off the wire', async (t) => {
+  const { profile, requests } = await fixture(t, 'genai', (_body, res) =>
+    sse(res, genai([{ text: 'done' }], 'STOP')),
+  );
+  const target: ModelProfile = {
+    ...profile,
+    model: 'gemini-4-neon',
+    providerId: 'custom',
+    providerGroupId: 'antigravity',
+  };
+  await createHarnessProvider(target, key, 'default').turn(ctx());
+  await createHarnessProvider({ ...target, model: 'unknown' }, key, 'default').turn(ctx());
+  assert.deepEqual(
+    requests.map(({ body }) => body.generationConfig.thinkingConfig),
+    [{ thinkingLevel: 'HIGH' }, undefined],
+  );
 });
 
 test('GenAI streams visible text and replays exact signed parts with parallel tool results', async (t) => {

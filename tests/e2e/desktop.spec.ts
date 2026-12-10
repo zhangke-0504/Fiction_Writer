@@ -198,9 +198,10 @@ test('the AI sidebar opens a draft for an empty history and searches only the cu
     await toggle.click();
     await expect(composer).toBeVisible();
     await expect(panel.getByRole('heading', { name: /Harness|本地协作/ })).toHaveCount(0);
-    await expect(panel.getByRole('button', { name: '前往设置' })).toBeVisible();
+    await expect(panel.getByRole('button', { name: '前往设置' })).toHaveCount(0);
     await expect(panel.getByRole('button', { name: '发送' })).toBeDisabled();
-    await expect(panel.getByLabel('思考等级')).toHaveValue('high');
+    await expect(panel.getByRole('button', { name: '模型', exact: true })).toBeDisabled();
+    await expect(panel.getByRole('button', { name: '思考等级', exact: true })).toBeDisabled();
     await history.click();
     await expect(panel.getByText('这本小说还没有会话。')).toBeVisible();
     await close.click();

@@ -1,3 +1,4 @@
+import { modelFixtureRpc } from './model-fixtures';
 import { test, expect, _electron as electron } from '@playwright/test';
 import { join } from 'node:path';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -222,17 +223,13 @@ test('a rejected Harness submission localizes its alert and keeps the diagnostic
         (await window.fw.request<{ id: string }>('book.create', { title: '日志夹具', summary: '摘要' }))
           .id,
     );
-    await page.evaluate(
-      async (apiKey) =>
-        window.fw.request('profiles.save', {
-          name: 'fixture-private-label',
-          model: 'fixture',
-          baseUrl: 'http://127.0.0.1:9',
-          protocol: 'chat',
-          apiKey,
-        }),
-      fixture.credential,
-    );
+    await modelFixtureRpc(page, 'profiles.save', {
+      name: 'fixture-private-label',
+      model: 'fixture',
+      baseUrl: 'http://127.0.0.1:9',
+      protocol: 'chat',
+      apiKey: fixture.credential,
+    });
     await page.getByRole('button', { name: '设置', exact: true }).click();
     await page.getByRole('button', { name: '语言', exact: true }).click();
     await page.getByRole('button', { name: 'English', exact: true }).click();
@@ -413,8 +410,7 @@ test('local diaries reconstruct concurrent runs and actual tool decisions withou
   let runId: string, failedId: string;
   try {
     const page = await firstWindowInChinese(app);
-    const call = <T>(method: string, args?: unknown) =>
-      page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
+    const call = <T>(method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
     const port = (server.address() as import('node:net').AddressInfo).port;
     const profile = await call<ModelProfile>('profiles.save', {
       name: marker.profileLabel,

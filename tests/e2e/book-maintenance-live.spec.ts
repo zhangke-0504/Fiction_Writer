@@ -1,10 +1,10 @@
+import { modelFixtureRpc, readSingleModelProfiles } from './model-fixtures';
 import { _electron as electron, expect, test, type Page } from '@playwright/test';
 import { createHash, randomUUID } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { parseStoredProfiles } from '../../electron/agent/profile-records.js';
 import { parseDocument, renderDocument } from '../../electron/documents.js';
 import { WorkspaceService } from '../../electron/workspace.js';
 import type { LibraryView, ModelProfile, RuntimeView, Session } from '../../shared/contracts.js';
@@ -12,8 +12,7 @@ import type { MaintenancePlan, MaintenanceRow } from '../../electron/agent/book-
 import { completedHumanization, readReceipt } from '../../electron/agent/tool-receipts.js';
 import { readDiagnostics } from './diagnostic-files.js';
 
-const rpc = <T>(page: Page, method: string, args?: unknown) =>
-  page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
+const rpc = <T>(page: Page, method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
 
 async function fingerprints(directory: string, prefix = ''): Promise<[string, string][]> {
   const entries = await readdir(directory, { withFileTypes: true });
@@ -115,7 +114,7 @@ for (const [index, scenario] of cases.entries())
     const original = entries[0];
     const sourceRoot = source.bookRoot(original.id);
     const originalFiles = await fingerprints(sourceRoot);
-    const profiles = parseStoredProfiles(await readFile('data/state/profiles.json', 'utf8')).filter(
+    const profiles = readSingleModelProfiles(await readFile('data/state/profiles.json', 'utf8')).filter(
       ({ name }) => name === 'ds_for_test',
     );
     expect(profiles.map(({ name }) => name)).toEqual(['ds_for_test']);

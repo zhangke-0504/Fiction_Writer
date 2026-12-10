@@ -120,9 +120,11 @@ export interface ThinkingCapabilities {
   options: ThinkingOptionId[];
   defaultOption: ThinkingOptionId;
   mode: ThinkingCapabilityMode;
-  source: 'provider' | 'provider-fallback' | 'generic-fallback';
+  source: 'provider' | 'provider-fallback' | 'generic-fallback' | 'manual';
 }
-export type CapabilitySource = 'provider' | 'provider-fallback' | 'generic-fallback' | 'manual';
+export type CapabilitySource =
+  'provider' | 'provider-fallback' | 'generic-fallback' | 'directory' | 'public-catalog' | 'manual';
+export type ModelLimitName = 'contextWindow' | 'maxOutputTokens' | 'maxInputTokens';
 export type CapabilityIssue =
   'not_supported' | 'unavailable' | 'auth' | 'timeout' | 'invalid' | 'model_missing';
 export interface ModelCapabilities {
@@ -130,21 +132,83 @@ export interface ModelCapabilities {
   maxOutputTokens: number;
   maxInputTokens?: number;
   source: CapabilitySource;
+  limitSources?: Partial<Record<ModelLimitName, CapabilitySource>>;
   issue?: CapabilityIssue;
   thinking?: ThinkingCapabilities;
 }
 export type ManualModelLimits = Partial<Pick<ModelCapabilities, 'contextWindow' | 'maxOutputTokens'>>;
-export interface ModelProfile {
+export interface ModelConnection {
   id: string;
   name: string;
   baseUrl: string;
-  model: string;
   protocol: Protocol;
+  clientFamilyId?: import('./model-clients.js').ClientFamilyId;
+  notes?: string;
+  website?: string;
   providerId?: ProviderId;
-  /** Display and thinking family for a custom connection; not a preset or routing switch. */
+  /** Legacy compatibility identity for custom connections, not a navigation category. */
   providerGroupId?: ProviderGroupId;
+}
+export interface ModelReference {
+  profileId: string;
+  modelEntryId: string;
+}
+export interface ModelEntrySettings {
+  id?: string;
+  model: string;
+  manualLimits?: ManualModelLimits;
+  thinkingOptions?: ThinkingOptionId[];
+  defaultThinkingOption?: ThinkingOptionId;
+  manualThinking?: boolean;
+  /** Explicitly re-declared on a changed route; never stored as part of a model row. */
+  confirmManualThinking?: boolean;
+}
+export interface ModelEntry extends ModelEntrySettings {
+  id: string;
+  capabilities: ModelCapabilities;
+  baseLimits: ModelCapabilities;
+  thinking: ThinkingCapabilities;
+  availableThinking: ThinkingCapabilities;
+}
+export interface ModelConnectionSettings extends Omit<ModelConnection, 'id'> {
+  id?: string;
+  models: ModelEntrySettings[];
+  directoryToken?: string;
+  draftId?: string;
+}
+export interface ModelDirectoryRequest {
+  id?: string;
+  baseUrl: string;
+  protocol: Protocol;
+  clientFamilyId?: ModelConnection['clientFamilyId'];
+  apiKey?: string;
+  draftId?: string;
+}
+export interface ModelDirectoryEntry {
+  model: string;
+  limits: Partial<Record<ModelLimitName, number>>;
+  limitSources: Partial<Record<ModelLimitName, 'directory' | 'public-catalog'>>;
+  reference?: Partial<Record<ModelLimitName, number>>;
+  thinkingHint?: string[];
+}
+export interface ModelDirectoryResult {
+  token?: string;
+  models: ModelDirectoryEntry[];
+  issue?: 'auth' | 'timeout' | 'unavailable' | 'invalid' | 'not_supported';
+}
+export interface ModelCatalogConnection extends ModelConnection {
+  models: ModelEntry[];
+}
+export interface ModelCatalog {
+  activeProfileId: string | null;
+  profiles: ModelCatalogConnection[];
+}
+/** A single resolved model for the existing request adapters. */
+export interface ModelProfile extends ModelConnection {
+  model: string;
   manualLimits?: ManualModelLimits;
   capabilities?: ModelCapabilities;
+  manualThinking?: boolean;
 }
 export interface CheckResult {
   connection: boolean;
@@ -226,7 +290,7 @@ export interface RuntimeView {
 }
 export interface StartRun {
   id: string;
-  profileId?: string;
+  model: ModelReference;
   /** Deprecated input retained for old callers; new Runs send thinkingOption. */
   effort?: Effort;
   thinkingOption?: ThinkingOptionId;

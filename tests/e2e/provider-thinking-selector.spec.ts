@@ -1,3 +1,4 @@
+import { modelFixtureRpc } from './model-fixtures';
 import { _electron as electron, expect, test, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -7,8 +8,7 @@ import { join } from 'node:path';
 import type { BookSummary, ModelProfile, RuntimeView } from '../../shared/contracts.js';
 import { firstWindowInChinese } from './interface-language.js';
 
-const rpc = <T>(page: Page, method: string, args?: unknown) =>
-  page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
+const rpc = <T>(page: Page, method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
 
 test('model-specific thinking choices, fallbacks and active Run snapshot', async ({}, info) => {
   const root = info.outputPath('app');
@@ -79,8 +79,9 @@ test('model-specific thinking choices, fallbacks and active Run snapshot', async
       const panel = page.getByRole('complementary', { name: 'AI 面板' });
       const model = panel.getByLabel('模型', { exact: true });
       const thinking = panel.getByLabel('思考等级');
-      await expect(model).toHaveValue(deepSeek.id);
-      await expect(thinking.locator('option')).toHaveText(['关闭思考', '低', '高', '最高']);
+      await rpc(page, 'profiles.activate', { id: deepSeek.id });
+      await expect(model.locator('option:checked')).toHaveText(deepSeek.model);
+      await expect(thinking.locator('option')).toHaveText(['低', '高', '最高']);
       await expect(thinking).toHaveValue('high');
       await thinking.selectOption('max');
       const attachment = info.outputPath('reference.md');
@@ -89,14 +90,16 @@ test('model-specific thinking choices, fallbacks and active Run snapshot', async
         dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] });
       }, attachment);
       await panel.getByRole('button', { name: '添加参考文件' }).click();
-      await model.selectOption(local.id);
+      await rpc(page, 'profiles.activate', { id: local.id });
+      await expect(model.locator('option:checked')).toHaveText(local.model);
       await expect(thinking).toHaveValue('default');
       await expect(thinking.locator('option')).toHaveText(['使用模型默认值']);
       await expect(panel.getByText('reference.md', { exact: true })).toBeVisible();
       await panel.getByLabel('给 Agent 的消息').fill('仅讨论档位夹具，不要写入。');
       await panel.getByRole('button', { name: '发送', exact: true }).click();
       await expect(panel.getByText('夹具正在运行', { exact: true })).toBeVisible();
-      await model.selectOption(deepSeek.id);
+      await rpc(page, 'profiles.activate', { id: deepSeek.id });
+      await expect(model.locator('option:checked')).toHaveText(deepSeek.model);
       await expect(thinking).toHaveValue('high');
       await thinking.selectOption('low');
       const view = () =>

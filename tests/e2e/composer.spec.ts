@@ -1,3 +1,4 @@
+import { modelFixtureRpc } from './model-fixtures';
 import { test, expect, _electron as electron } from '@playwright/test';
 import { createServer } from 'node:http';
 import { unlink, writeFile } from 'node:fs/promises';
@@ -57,8 +58,7 @@ test('Harness keyboard and button share submission, protect IME and trace a Mess
   });
   try {
     const page = await firstWindowInChinese(app);
-    const rpc = <T>(method: string, args?: unknown) =>
-      page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
+    const rpc = <T>(method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
     const book = await rpc<{ id: string }>('book.create', {
       title: '快捷键夹具',
       summary: '受控验收。',
@@ -80,20 +80,21 @@ test('Harness keyboard and button share submission, protect IME and trace a Mess
       );
     await open();
     await field.fill('没有模型时保留输入');
-    await expect(button('发送')).toBeDisabled();
+    await expect(button('发送')).toBeEnabled();
     await field.press('Enter');
     await expect(field).toHaveValue('没有模型时保留输入');
+    await expect(panel.getByRole('alert')).toContainText('请先在设置中启用一个模型配置');
     expect((await rows()).sessions).toEqual([]);
-    const profile = await rpc<{ id: string }>('profiles.save', {
+    await rpc('profiles.save', {
       name: '合成 Messages',
       model: 'fixture',
       baseUrl: `http://127.0.0.1:${port}/v1`,
       protocol: 'messages',
+      manualThinking: true,
       apiKey: key,
     });
     await page.reload();
     await open();
-    await panel.getByLabel('模型').selectOption(profile.id);
     await panel.getByLabel('思考等级').selectOption('low');
     await field.fill('   ');
     await field.press('Enter');
@@ -141,6 +142,8 @@ test('Harness keyboard and button share submission, protect IME and trace a Mess
     await expect(panel.getByText(returned, { exact: true })).toBeVisible();
     await expect(panel.getByText(temporary, { exact: true })).toHaveCount(0);
     expect(bodies[1]).toEqual(bodies[0]);
+    expect(bodies[0].thinking).toEqual({ type: 'adaptive' });
+    expect(bodies[0].output_config).toEqual({ effort: 'low' });
     expect((await rows()).sessions).toHaveLength(1);
     expect((await active())!.messages.filter((m) => m.role === 'user').map((m) => m.text)).toEqual([
       typed,

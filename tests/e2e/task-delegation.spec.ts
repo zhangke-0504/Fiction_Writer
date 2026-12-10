@@ -1,3 +1,4 @@
+import { modelFixtureRpc } from './model-fixtures';
 import { _electron as electron, expect, test, type Page } from '@playwright/test';
 import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -7,8 +8,7 @@ import type { ModelProfile, Protocol, RuntimeView, Session } from '../../shared/
 import type { TaskWaitResult } from '../../electron/agent/task-result.js';
 import { diagnosticText, readDiagnostics } from './diagnostic-files.js';
 
-const rpc = <T>(page: Page, method: string, args?: unknown) =>
-  page.evaluate(([key, input]) => window.fw.request<T>(key, input), [method, args] as const);
+const rpc = <T>(page: Page, method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
 const call = (id: string, name: string, args: object) => ({ id, name, args });
 type Call = ReturnType<typeof call>;
 const sse = (res: ServerResponse, events: object[]) => {

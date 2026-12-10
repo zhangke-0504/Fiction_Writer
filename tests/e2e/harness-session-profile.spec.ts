@@ -1,7 +1,8 @@
 import { test, expect, _electron as electron, type ElectronApplication } from '@playwright/test';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import type { ModelProfile } from '../../shared/contracts';
+import type { ModelCatalog } from '../../shared/contracts';
+import { catalogRpc, saveModelFixture } from './model-fixtures';
 import { firstWindowInChinese } from './interface-language';
 
 test('Harness keeps each session model across library navigation and restart', async ({}, info) => {
@@ -43,25 +44,17 @@ test('Harness keeps each session model across library navigation and restart', a
     app = await launch();
     let page = await firstWindowInChinese(app);
     const title = '会话配置验收';
-    const [first, second] = await page.evaluate(
-      async ({ port, title }) => {
-        await window.fw.request('book.create', { title, summary: '临时小说。' });
-        const profiles: ModelProfile[] = [];
-        for (const model of ['fixture-one', 'fixture-two']) {
-          profiles.push(
-            await window.fw.request<ModelProfile>('profiles.save', {
-              name: model,
-              model,
-              baseUrl: `http://127.0.0.1:${port}/v1`,
-              protocol: 'chat',
-              apiKey: 'fixture-key',
-            }),
-          );
-        }
-        return profiles;
-      },
-      { port, title },
-    );
+    await catalogRpc(page, 'book.create', { title, summary: '临时小说。' });
+    const catalog = await catalogRpc<ModelCatalog>(page, 'profiles.save', {
+      name: 'multi-model fixture',
+      baseUrl: `http://127.0.0.1:${port}/v1`,
+      protocol: 'chat',
+      apiKey: 'fixture-key',
+      models: [{ model: 'fixture-one' }, { model: 'fixture-two' }],
+    });
+    const connection = catalog.profiles[0];
+    const [first, second] = connection.models;
+    await catalogRpc(page, 'profiles.activate', { id: connection.id });
     const enter = async () => {
       await page.getByRole('button', { name: title, exact: true }).click();
       await page.getByRole('button', { name: 'AI', exact: true }).click();
@@ -119,9 +112,10 @@ test('Harness keeps each session model across library navigation and restart', a
   }
 });
 
-test('deleting a model does not interrupt its active run or remove session history', async ({}, info) => {
+test('switching, editing and deleting the active connection do not change a tool continuation', async ({}, info) => {
+  test.setTimeout(75_000);
   const release = Promise.withResolvers<void>();
-  const models: string[] = [];
+  const requests: { model: string; output: number; key?: string; toolResult: boolean }[] = [];
   const server = createServer(async (request, response) => {
     if (request.method !== 'POST' || request.url !== '/v1/chat/completions') {
       response.writeHead(404).end();
@@ -129,11 +123,45 @@ test('deleting a model does not interrupt its active run or remove session histo
     }
     let body = '';
     for await (const chunk of request) body += chunk;
-    models.push((JSON.parse(body) as { model: string }).model);
-    await release.promise;
+    const wire = JSON.parse(body) as {
+      model: string;
+      max_tokens: number;
+      messages: { role: string; content: string }[];
+    };
     response.writeHead(200, { 'content-type': 'text/event-stream' });
-    const event = { choices: [{ index: 0, delta: { content: '模型运行完成' }, finish_reason: 'stop' }] };
-    response.end(`data: ${JSON.stringify(event)}\n\ndata: [DONE]\n\n`);
+    const finish = (delta: object, finish_reason: string) =>
+      response.end(
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\ndata: [DONE]\n\n`,
+      );
+    if (
+      wire.messages.some(
+        ({ role, content }) => role === 'system' && content.includes('你在整理同一本书'),
+      )
+    )
+      return finish({ content: 'null' }, 'stop');
+    requests.push({
+      model: wire.model,
+      output: wire.max_tokens,
+      key: request.headers.authorization,
+      toolResult: wire.messages.at(-1)?.role === 'tool',
+    });
+    if (requests.length === 1) {
+      await release.promise;
+      return finish(
+        {
+          tool_calls: [
+            {
+              index: 0,
+              id: 'read-fixture',
+              type: 'function',
+              function: { name: 'book_get_context', arguments: '{}' },
+            },
+          ],
+        },
+        'tool_calls',
+      );
+    }
+    return finish({ content: '模型运行完成' }, 'stop');
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
@@ -145,25 +173,23 @@ test('deleting a model does not interrupt its active run or remove session histo
     });
     const page = await firstWindowInChinese(app);
     const title = '删除配置回归';
-    const [first, second] = await page.evaluate(
-      async ({ title, baseUrl }) => {
-        await window.fw.request('book.create', { title, summary: '临时小说。' });
-        const profiles: ModelProfile[] = [];
-        for (const model of ['fixture-first', 'fixture-second']) {
-          profiles.push(
-            await window.fw.request<ModelProfile>('profiles.save', {
-              name: model,
-              model,
-              baseUrl,
-              protocol: 'chat',
-              apiKey: 'synthetic-delete-run-key',
-            }),
-          );
-        }
-        return profiles;
-      },
-      { title, baseUrl },
-    );
+    await catalogRpc(page, 'book.create', { title, summary: '临时小说。' });
+    const save = (model: string, maxOutputTokens: number) =>
+      saveModelFixture(
+        page,
+        {
+          name: model,
+          model,
+          baseUrl,
+          protocol: 'chat',
+          apiKey: model,
+          manualLimits: { maxOutputTokens },
+        },
+        false,
+      );
+    const first = await save('fixture-first', 4000);
+    const second = await save('fixture-second', 6000);
+    await catalogRpc(page, 'profiles.activate', { id: first.id });
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     const panel = page.getByRole('complementary', { name: 'AI 面板' });
     const profile = panel.getByLabel('模型', { exact: true });
@@ -173,9 +199,26 @@ test('deleting a model does not interrupt its active run or remove session histo
     };
     await button(title).click();
     await button('AI').click();
-    await expect(profile).toHaveValue(first.id);
+    await expect(profile.locator('option:checked')).toHaveText(first.models[0].model);
     await send('删除前的会话');
-    await expect.poll(() => models).toEqual([first.model]);
+    const original = { model: 'fixture-first', output: 4000, key: 'Bearer fixture-first' };
+    await expect.poll(() => requests).toEqual([{ ...original, toolResult: false }]);
+    await catalogRpc(page, 'profiles.activate', { id: second.id });
+    await catalogRpc(page, 'profiles.save', {
+      id: first.id,
+      name: first.name,
+      baseUrl,
+      protocol: 'chat',
+      apiKey: 'replacement-key',
+      models: [
+        {
+          id: first.models[0].id,
+          model: first.models[0].model,
+          manualLimits: { maxOutputTokens: 5000 },
+        },
+      ],
+    });
+    await catalogRpc(page, 'profiles.activate', { id: first.id });
     await button('设置').click();
     await button('模型配置').click();
     const remove = button(`删除配置 ${first.name}`);
@@ -189,10 +232,22 @@ test('deleting a model does not interrupt its active run or remove session histo
     release.resolve();
     await expect(panel.getByLabel('对话消息').getByText('模型运行完成', { exact: true })).toBeVisible();
     await expect(panel.getByRole('status')).toHaveText(/^已完成/);
-    await expect(profile).toHaveValue(second.id);
-    await expect(profile.locator('option')).toHaveCount(1);
+    expect(requests).toEqual([
+      { ...original, toolResult: false },
+      { ...original, toolResult: true },
+    ]);
+    await expect(panel.getByRole('button', { name: '模型', exact: true })).toBeDisabled();
+    await catalogRpc(page, 'profiles.activate', { id: second.id });
+    await expect(profile.locator('option:checked')).toHaveText(second.models[0].model);
     await send('删除后的会话');
-    await expect.poll(() => models).toEqual([first.model, second.model]);
+    await expect
+      .poll(() => requests.at(-1))
+      .toEqual({
+        model: 'fixture-second',
+        output: 6000,
+        key: 'Bearer fixture-second',
+        toolResult: false,
+      });
     await expect(panel.getByRole('status')).toHaveText(/^已完成/);
   } finally {
     release.resolve();

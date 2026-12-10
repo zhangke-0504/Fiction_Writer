@@ -13,6 +13,8 @@ import { isOfficialDeepSeek, isOfficialZhipuChat, savedCapabilities } from './pr
 import {
   legacyThinkingOptions,
   mapThinking,
+  mapHarnessThinking,
+  legacyEffortCompatible,
   usesLegacyThinking,
 } from '../../shared/thinking-capabilities.js';
 import { ModelStreamReadError, sse } from './sse.js';
@@ -1027,11 +1029,15 @@ export function createProvider(
   timeoutMs?: number,
   streamDeadlines?: StreamDeadlines,
 ): ModelProvider {
-  if (usesLegacyThinking(profile)) {
+  if (usesLegacyThinking(profile) && selection !== 'default') {
     const effort = legacyThinkingOptions.find((option) => option === selection) ?? 'high';
     return createUtilityProvider(profile, key, effort, timeoutMs, streamDeadlines);
   }
-  const thinking = mapThinking(profile, selection);
+  const thinking =
+    mapThinking(profile, selection) ??
+    (selection === 'default'
+      ? { option: selection, fields: {}, source: 'generic-fallback' as const }
+      : undefined);
   if (!thinking)
     throw new DiagnosticFailure('invalid_options', '所选模型不支持此思考选项', {
       feedback: { id: 'runOptionsInvalid' },
@@ -1045,6 +1051,39 @@ export function createProvider(
     { used: effort, fields: thinking.fields },
     timeoutMs,
     streamDeadlines,
+    thinking,
+  );
+}
+
+/** The novelist's Session freezes an enabled-only mapping; utilities keep their own policy. */
+export function createHarnessProvider(
+  profile: ModelProfile,
+  key: string | undefined,
+  selection: ThinkingOptionId,
+): ModelProvider {
+  const legacy =
+    usesLegacyThinking(profile) &&
+    legacyEffortCompatible(profile) &&
+    (selection === 'default' ? 'high' : legacyThinkingOptions.find((option) => option === selection));
+  const thinking = legacy
+    ? {
+        option: legacy,
+        fields: legacySettings(profile, legacy).fields,
+        source: 'provider-fallback' as const,
+      }
+    : mapHarnessThinking(profile, selection);
+  if (!thinking)
+    throw new DiagnosticFailure('invalid_options', '所选模型不支持此思考选项', {
+      feedback: { id: 'runOptionsInvalid' },
+    });
+  const budgetEffort = legacyThinkingOptions.find((option) => option === thinking.option) ?? 'high';
+  const effort = legacySettings(profile, budgetEffort).used;
+  return makeProvider(
+    profile,
+    key,
+    { used: effort, fields: thinking.fields },
+    undefined,
+    undefined,
     thinking,
   );
 }
@@ -1488,8 +1527,7 @@ export async function checkProvider(
 ): Promise<CheckResult> {
   const report = diagnosticScope(safeReporter(diagnostic), { lane: 'probe', profileRef: profile.id });
   // A custom probe verifies connectivity and tool support, not the configured token limits.
-  const probeProfile =
-    profile.providerId === 'custom' ? { ...profile, manualLimits: undefined } : profile;
+  const probeProfile = { ...profile, manualLimits: undefined };
   const provider = createUtilityProvider(probeProfile, key, 'high', 18_000);
   const system = 'You are a connectivity fixture. Follow the request using only fixture values.';
   const request: ModelRequest = {

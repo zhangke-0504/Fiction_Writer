@@ -99,6 +99,7 @@ function formatDetail(resource: FeedbackResource, { text, feedback }: FeedbackDe
 }
 
 export const feedbackZh: FeedbackResource = {
+  profileModelLimitInvalid: ({ row, detail }) => `第 ${row} 个模型：${formatDetail(feedbackZh, detail)}`,
   runNarrowGoalInactive: '本轮已登记整书范围，但目标尚未激活，无法判定具体卡在哪一章',
   runNarrowChecked: ({ kind, done, total, pending }) =>
     `${kind === 'plan' ? '确认方案' : '本轮任务'}已核对 ${done}/${total} 项；待做：${pending.map(({ reference, sync }) => (sync ? `同步 ${reference}` : reference)).join('、') || '无'}`,
@@ -183,8 +184,10 @@ export const feedbackZh: FeedbackResource = {
   profileFileUnreadable: '模型配置文件无法读取',
   profileDeleteFailed: '无法删除模型配置，请检查数据目录后重试。',
   profileSelectSaved: '请先选择一个已保存的模型配置',
+  profileModelUnavailable: '所选模型不可用，请重新选择。',
+  profileDuplicateModel: '同一配置中不能重复添加请求模型。',
   profileRequired: '请选择已保存的模型配置',
-  profileFieldsInvalid: '请填写有效的配置名称和模型 ID',
+  profileFieldsInvalid: '请填写有效的配置名称和请求模型。',
   profileContextWindowInvalid: '上下文窗口必须是正整数（token）',
   profileMaxOutputInvalid: '单次最大输出必须是正整数（token）',
   profileOutputExceedsContext: '单次最大输出不能超过上下文窗口（含默认额度）',
@@ -312,6 +315,7 @@ export const feedbackZh: FeedbackResource = {
 };
 
 export const feedbackEn: FeedbackResource = {
+  profileModelLimitInvalid: ({ row, detail }) => `Model ${row}: ${formatDetail(feedbackEn, detail)}`,
   runNarrowGoalInactive:
     'The whole-novel scope was registered, but the goal is inactive. No blocked chapter can be identified.',
   runNarrowChecked: ({ kind, done, total, pending }) =>
@@ -407,8 +411,10 @@ export const feedbackEn: FeedbackResource = {
   profileFileUnreadable: 'Could not read the model configuration file.',
   profileDeleteFailed: 'Could not delete the model configuration. Check the data folder and try again.',
   profileSelectSaved: 'Select a saved model configuration first.',
+  profileModelUnavailable: 'The selected model is unavailable. Choose a model again.',
+  profileDuplicateModel: 'A configuration cannot contain the same request model twice.',
   profileRequired: 'Select a saved model configuration.',
-  profileFieldsInvalid: 'Enter a valid configuration name and model ID.',
+  profileFieldsInvalid: 'Enter a valid configuration name and request model.',
   profileContextWindowInvalid: 'Enter a positive integer for the context window (tokens).',
   profileMaxOutputInvalid: 'Enter a positive integer for the maximum output (tokens).',
   profileOutputExceedsContext: 'Maximum output cannot exceed the context window, including defaults.',

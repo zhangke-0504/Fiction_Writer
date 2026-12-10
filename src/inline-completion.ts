@@ -32,7 +32,7 @@ class GhostText extends WidgetType {
   }
 }
 
-export function inlineCompletion(profileId: string) {
+export function inlineCompletion(model: InlineCompletionRequest['model']) {
   return Prec.high(
     ViewPlugin.fromClass(
       class {
@@ -111,7 +111,7 @@ export function inlineCompletion(profileId: string) {
             .replace(clippedSurrogate, '');
           if (!before.trim() && !after.trim()) return;
           const id = crypto.randomUUID();
-          const request: InlineCompletionRequest = { id, profileId, before, after };
+          const request: InlineCompletionRequest = { id, model, before, after };
           this.requestId = id;
           try {
             const text = await api.request<string | null>(inlineCompletionMethods.suggest, request);

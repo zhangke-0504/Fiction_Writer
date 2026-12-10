@@ -1,10 +1,10 @@
+import { modelFixtureRpc, readSingleModelProfiles } from './model-fixtures';
 import { _electron as electron, test, type ElectronApplication, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { access, appendFile, mkdir, mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { parseStoredProfiles } from '../../electron/agent/profile-records.js';
 import { readReceipt } from '../../electron/agent/tool-receipts.js';
 import { WorkspaceService } from '../../electron/workspace.js';
 import type { BookSummary, ModelProfile, RuntimeView } from '../../shared/contracts.js';
@@ -19,8 +19,7 @@ const profileName = 'ds_for_test';
 const journal = resolve('design/20261208/align_provider_run_test');
 const prompt = '基于此文件生成章节数为100章的一整本书。';
 const title = '百章思考档位验收';
-const rpc = <T>(page: Page, method: string, args?: unknown) =>
-  page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
+const rpc = <T>(page: Page, method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
 
 function runEvidence(page: Page, bookId: string) {
   return page.evaluate(async (id) => {
@@ -261,9 +260,9 @@ test('live DeepSeek maximum effort delivers 100 chapters through the Harness com
   try {
     const file = resolve('design/20261201/沈衡角色设定.md');
     await access(file);
-    const candidates = parseStoredProfiles(await readFile('data/state/profiles.json', 'utf8')).filter(
-      ({ name }) => name === profileName,
-    );
+    const candidates = readSingleModelProfiles(
+      await readFile('data/state/profiles.json', 'utf8'),
+    ).filter(({ name }) => name === profileName);
     const stored = candidates[0];
     if (
       candidates.length !== 1 ||

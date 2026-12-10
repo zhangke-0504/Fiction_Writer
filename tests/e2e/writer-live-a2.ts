@@ -1,3 +1,4 @@
+import { modelFixtureRpc } from './model-fixtures';
 import { chromium, type Page } from '@playwright/test';
 import { readFile, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -11,7 +12,7 @@ export const a2SampleSize = 300;
 export const bBookSize = 100;
 export type LiveBook = { title: string; bookId: string; sessionId: string };
 export const rpc = <T>(page: Page, method: string, args?: unknown) =>
-  page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
+  modelFixtureRpc<T>(page, method, args);
 
 export const bookRun = (page: Page, { bookId, sessionId }: LiveBook) =>
   page.evaluate(

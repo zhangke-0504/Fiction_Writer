@@ -1,4 +1,5 @@
 import type { ModelRequest } from './model.js';
+import { requestModelId } from '../../shared/model-providers.js';
 
 type JsonObject = Record<string, unknown>;
 type GenaiContent = { role: 'user' | 'model'; parts: JsonObject[] };
@@ -21,7 +22,7 @@ export function genaiParts(candidate: JsonObject | undefined): unknown[] {
 }
 
 export function genaiUrl(base: string, model: string) {
-  const id = encodeURIComponent(model.replace(/^models\//u, ''));
+  const id = encodeURIComponent(requestModelId(model, 'genai'));
   return `${base}/models/${id}:streamGenerateContent?alt=sse`;
 }
 

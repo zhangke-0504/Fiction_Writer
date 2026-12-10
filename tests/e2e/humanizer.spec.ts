@@ -1,3 +1,4 @@
+import { modelFixtureRpc } from './model-fixtures';
 import { _electron as electron, expect, test, type Page } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -13,8 +14,7 @@ import type { EditReviewDetail } from '../../shared/edit-review.js';
 import { SkillCatalog } from '../../electron/agent/skills.js';
 import { readDiagnostics } from './diagnostic-files.js';
 
-const rpc = <T>(page: Page, method: string, args?: unknown) =>
-  page.evaluate(([method, args]) => window.fw.request<T>(method, args), [method, args] as const);
+const rpc = <T>(page: Page, method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
 const humanizer = 'book_humanize_chapter';
 const ids = ['part-1', 'part-2', 'part-3', 'part-4', 'part-5'];
 const ref = (id: string) => ({ type: 'chapter', id }) as const;

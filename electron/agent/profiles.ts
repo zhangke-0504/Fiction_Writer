@@ -1,32 +1,62 @@
 import { DiagnosticFailure } from '../diagnostics/trace.js';
 import { FeedbackError } from '../feedback.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { parseStoredProfiles, profileFileName, type StoredProfile } from './profile-records.js';
-import { modelProtocols, type ModelProfile } from '../../shared/contracts.js';
+import {
+  parseStoredProfiles,
+  profileFileName,
+  type StoredCatalog,
+  type StoredModel,
+  type StoredProfile,
+} from './profile-records.js';
+import {
+  modelProtocols,
+  type ModelCatalog,
+  type ModelConnection,
+  type ModelConnectionSettings,
+  type ModelDirectoryEntry,
+  type ModelDirectoryRequest,
+  type ModelEntry,
+  type ModelProfile,
+  type ModelReference,
+} from '../../shared/contracts.js';
 import {
   isProviderGroupId,
   isProviderId,
   newProfileProviderId,
   parseProfileBase,
   profileProtocol,
+  requestModelId,
+  providerForRoute,
   requiresProviderKey,
 } from '../../shared/model-providers.js';
+import { clientCompatibility, clientFamily, isClientFamilyId } from '../../shared/model-clients.js';
+import { isModelReference } from '../../shared/model-reference.js';
+import { fetchModelDirectory } from './model-directory.js';
+import { mergeDirectoryLimits } from '../../shared/model-limits.js';
 import {
+  isThinkingOption,
+  effortOnly,
+  canDeclareThinking,
+  harnessThinkingOptions,
+  selectedHarnessThinking,
+} from '../../shared/thinking-capabilities.js';
+import {
+  baseCapabilities,
   canDiscover,
   discoverCapabilities,
+  discoverCatalogCapabilities,
   fallbackCapabilities,
   isOfficialDeepSeek,
   parseManualLimits,
   savedCapabilities,
 } from './provider-capabilities.js';
 
-type Settings = Omit<ModelProfile, 'id' | 'capabilities' | 'manualLimits'> & {
-  id?: string;
-  cipher?: string;
-};
-type SaveSettings = Settings & { manualLimits?: unknown };
+type ConnectionInput = Omit<ModelConnectionSettings, 'models'> & { cipher?: string };
+type ProbeInput = ConnectionInput & { model: string };
+type SaveSettings = ConnectionInput & { models: unknown; draftId?: string };
+type DirectoryInput = Omit<ModelDirectoryRequest, 'apiKey'> & { cipher?: string };
 
 const manualLimitErrors = {
   format: ['无效请求', 'requestInvalid'],
@@ -44,25 +74,60 @@ export function baseAddress(value: string) {
     id: 'profileAddressBase',
   });
 }
-function storedProviderId(stored: ModelProfile, protocol: ModelProfile['protocol']) {
-  return (
-    stored.providerId ??
-    (isOfficialDeepSeek({ baseUrl: stored.baseUrl, protocol }) ? 'deepseek' : 'custom')
-  );
+
+function connectionView(stored: ModelConnection): ModelConnection {
+  const { id, name, baseUrl, providerGroupId, notes, website } = stored;
+  const protocol = profileProtocol(baseUrl, stored.protocol);
+  const providerId =
+    stored.providerId ?? (isOfficialDeepSeek({ baseUrl, protocol }) ? 'deepseek' : 'custom');
+  const family = clientFamily(stored);
+  return {
+    id,
+    name,
+    baseUrl,
+    protocol,
+    providerId,
+    ...(family && { clientFamilyId: family }),
+    ...(notes && { notes }),
+    ...(website && { website }),
+    ...(providerId === 'custom' && providerGroupId && { providerGroupId }),
+  };
 }
 
-function view({ cipher: _, manualLimits, providerGroupId, ...stored }: StoredProfile): ModelProfile {
-  const protocol = profileProtocol(stored.baseUrl, stored.protocol);
-  const providerId = storedProviderId(stored, protocol);
-  const limits = providerId === 'custom' ? parseManualLimits(manualLimits) : undefined;
-  const profile = {
-    ...stored,
-    providerId,
-    protocol,
-    ...(providerId === 'custom' && providerGroupId && { providerGroupId }),
-    ...(limits && typeof limits !== 'string' && { manualLimits: limits }),
+function optionalField(value: unknown, max: number): string | undefined {
+  if (value === undefined) return;
+  if (typeof value !== 'string' || value.length > max)
+    throw new FeedbackError('无效配置字段', { id: 'profileFieldsInvalid' });
+  return value.trim() || undefined;
+}
+
+function modelProfile(connection: ModelConnection, row: StoredModel): ModelProfile {
+  const profile: ModelProfile = {
+    ...connection,
+    model: row.model,
+    capabilities: row.capabilities,
+    manualThinking: row.manualThinking,
   };
-  return { ...profile, capabilities: savedCapabilities(profile) };
+  const limits = parseManualLimits(row.manualLimits, baseCapabilities(profile));
+  if (limits && typeof limits !== 'string') profile.manualLimits = limits;
+  return profile;
+}
+
+function modelView(connection: ModelConnection, row: StoredModel): ModelEntry {
+  const profile = modelProfile(connection, row);
+  const availableThinking = harnessThinkingOptions(profile);
+  return {
+    id: row.id,
+    model: row.model,
+    manualLimits: profile.manualLimits,
+    thinkingOptions: row.thinkingOptions?.filter((id) => availableThinking.options.includes(id)),
+    defaultThinkingOption: row.defaultThinkingOption,
+    manualThinking: row.manualThinking,
+    capabilities: savedCapabilities(profile),
+    baseLimits: baseCapabilities(profile),
+    availableThinking,
+    thinking: selectedHarnessThinking(availableThinking, row.thinkingOptions, row.defaultThinkingOption),
+  };
 }
 
 function assertCredentialOrigin(savedBase: string, nextBase: string) {
@@ -72,14 +137,32 @@ function assertCredentialOrigin(savedBase: string, nextBase: string) {
     });
 }
 
+function missingTarget(): never {
+  throw new DiagnosticFailure('profile_missing', '所选模型不可用，请重新选择', {
+    feedback: { id: 'profileModelUnavailable' },
+  });
+}
+
+function requestModel(value: unknown): string {
+  const model = typeof value === 'string' ? value.trim() : '';
+  if (!model || model.length > 200)
+    throw new FeedbackError('请填写有效的请求模型', { id: 'profileFieldsInvalid' });
+  return model;
+}
+
 export class ProfileStore {
-  private stored: StoredProfile[] = [];
+  private stored: StoredCatalog = { version: 2, activeProfileId: null, profiles: [] };
   private chain = Promise.resolve();
   private path: string;
+  private directory = new Map<
+    string,
+    { scope: string; models: Map<string, ModelDirectoryEntry>; expires: number }
+  >();
   constructor(
     private folder: string,
     private decrypt: (cipher: string, requestId?: string) => Promise<string>,
-    private discover = discoverCapabilities,
+    private discover?: typeof discoverCapabilities,
+    private directoryOptions: Parameters<typeof fetchModelDirectory>[2] = {},
   ) {
     this.path = join(folder, profileFileName);
   }
@@ -92,69 +175,127 @@ export class ProfileStore {
         throw new FeedbackError('模型配置文件无法读取', { id: 'profileFileUnreadable' });
     }
   }
-  list() {
-    return this.stored.map(view);
+  snapshot(): ModelCatalog {
+    return {
+      activeProfileId: this.stored.activeProfileId,
+      profiles: this.stored.profiles.map((stored) => {
+        const connection = connectionView(stored);
+        return { ...connection, models: stored.models.map((row) => modelView(connection, row)) };
+      }),
+    };
   }
-  async resolve(id: string, requestId?: string) {
-    const record = this.stored.find((profile) => profile.id === id);
-    if (!record)
-      throw new DiagnosticFailure('profile_missing', '请先选择一个已保存的模型配置', {
-        feedback: { id: 'profileSelectSaved' },
-      });
+  private recordFor(target: ModelReference, activeOnly: boolean) {
+    if (!isModelReference(target) || (activeOnly && this.stored.activeProfileId !== target.profileId))
+      missingTarget();
+    const record = this.stored.profiles.find((profile) => profile.id === target.profileId);
+    const row = record?.models.find((model) => model.id === target.modelEntryId);
+    if (!record || !row) missingTarget();
+    return { record, row };
+  }
+  async resolve(target: ModelReference, requestId?: string, activeOnly = true) {
+    const { record, row } = this.recordFor(target, activeOnly);
+    const profile = modelProfile(connectionView(record), row);
     const key = record.cipher === undefined ? undefined : await this.decrypt(record.cipher, requestId);
-    return { profile: view(record), key };
+    if (activeOnly) this.assertCurrent(target, record);
+    const thinking = selectedHarnessThinking(
+      harnessThinkingOptions(profile),
+      row.thinkingOptions,
+      row.defaultThinkingOption,
+    );
+    return { profile, key, thinking, assertCurrent: () => this.assertCurrent(target, record) };
   }
-  private prepare(input: Settings) {
-    const prior = this.stored.find((profile) => profile.id === input.id),
-      name = input.name?.trim(),
-      model = input.model?.trim();
-    if (!name || name.length > 100 || !model || model.length > 200)
-      throw new FeedbackError('请填写有效的配置名称和模型 ID', { id: 'profileFieldsInvalid' });
+  private assertCurrent(target: ModelReference, original: StoredProfile) {
+    if (this.recordFor(target, true).record !== original) missingTarget();
+  }
+  private prepare(input: ConnectionInput) {
+    const prior = this.stored.profiles.find((profile) => profile.id === input.id);
+    const name = typeof input.name === 'string' ? input.name.trim() : '';
+    if (!name || name.length > 100)
+      throw new FeedbackError('请填写有效的配置名称', { id: 'profileFieldsInvalid' });
     if (!modelProtocols.includes(input.protocol))
       throw new FeedbackError('请选择 API 协议', { id: 'profileProtocolRequired' });
     if (input.id && !prior) throw new FeedbackError('模型配置已不存在', { id: 'profileMissing' });
     if (
       (input.providerId !== undefined && !isProviderId(input.providerId)) ||
+      (input.clientFamilyId !== undefined && !isClientFamilyId(input.clientFamilyId)) ||
       (input.providerGroupId !== undefined &&
         (!isProviderGroupId(input.providerGroupId) ||
           (input.providerId !== undefined && input.providerId !== 'custom')))
     )
       throw new FeedbackError('请选择有效的供应商', { id: 'profileProviderInvalid' });
-    const baseUrl = baseAddress(input.baseUrl);
+    const baseUrl = baseAddress(typeof input.baseUrl === 'string' ? input.baseUrl : '');
     const protocol = profileProtocol(baseUrl, input.protocol);
-    const providerGroupId = prior ? prior.providerGroupId : input.providerGroupId;
+    const clientFamilyId = input.clientFamilyId ?? (prior && clientFamily(prior));
+    const providerGroupId = prior
+      ? prior.providerGroupId
+      : (input.providerGroupId ?? clientCompatibility(clientFamilyId, protocol));
     const providerId =
+      (prior && connectionView(prior).providerId) ??
       input.providerId ??
-      (prior && storedProviderId(prior, profileProtocol(prior.baseUrl, prior.protocol))) ??
-      (providerGroupId ? newProfileProviderId(providerGroupId, baseUrl, protocol) : 'custom');
+      (input.providerGroupId
+        ? newProfileProviderId(input.providerGroupId, baseUrl, protocol)
+        : providerForRoute(baseUrl, protocol));
+    const notes = input.notes === undefined ? prior?.notes : optionalField(input.notes, 1000);
+    const website = input.website === undefined ? prior?.website : optionalField(input.website, 2048);
+    const websiteUrl = website ? URL.parse(website) : undefined;
+    if (website && (!websiteUrl || !['http:', 'https:'].includes(websiteUrl.protocol)))
+      throw new FeedbackError('无效网站地址', { id: 'profileFieldsInvalid' });
     const cipher = input.cipher || prior?.cipher || undefined;
     if (!cipher && requiresProviderKey(providerId))
       throw new FeedbackError('请输入 API Key', { id: 'profileKeyRequired' });
-    const profile: ModelProfile = {
+    const connection: ModelConnection = {
       id: prior?.id ?? randomUUID(),
       name,
-      model,
       baseUrl,
       protocol,
       providerId,
+      clientFamilyId,
+      notes,
+      website,
       ...(providerId === 'custom' && providerGroupId && { providerGroupId }),
     };
-    return { prior, profile, cipher };
+    return { prior, connection, cipher };
   }
-  async resolveDraft(input: Settings, requestId?: string) {
-    const { prior, profile, cipher } = this.prepare(input);
-    if (cipher && !input.cipher && prior) assertCredentialOrigin(prior.baseUrl, profile.baseUrl);
-    const saved = prior && view(prior);
+  async resolveDraft(input: ProbeInput, requestId?: string) {
+    const { prior, connection, cipher } = this.prepare(input);
+    const model = requestModel(input.model);
+    if (cipher && !input.cipher && prior) assertCredentialOrigin(prior.baseUrl, connection.baseUrl);
+    const saved = prior && connectionView(prior);
+    const row = prior?.models.find((row) => row.model === model);
+    const profile: ModelProfile = { ...connection, model };
     if (
-      saved &&
-      saved.baseUrl === profile.baseUrl &&
-      saved.protocol === profile.protocol &&
-      saved.providerId === profile.providerId &&
-      saved.model === profile.model
+      row &&
+      saved?.baseUrl === connection.baseUrl &&
+      saved.protocol === connection.protocol &&
+      saved.providerId === connection.providerId
     )
-      profile.capabilities = saved.capabilities;
+      profile.capabilities = row.capabilities;
     const key = cipher === undefined ? undefined : await this.decrypt(cipher, requestId);
     return { profile, key };
+  }
+  async discoverDraft(input: DirectoryInput, requestId?: string) {
+    const { prior, connection, cipher } = this.prepare({ ...input, name: 'Directory' });
+    if (cipher && !input.cipher && prior) assertCredentialOrigin(prior.baseUrl, connection.baseUrl);
+    const key = cipher === undefined ? undefined : await this.decrypt(cipher, requestId);
+    const result = await fetchModelDirectory(connection, key, this.directoryOptions);
+    if (!result.models.length) return result;
+    const token = randomUUID();
+    this.directory.set(token, {
+      scope: this.directoryScope(input, connection, key),
+      models: new Map(result.models.map((entry) => [entry.model, entry])),
+      expires: Date.now() + 30 * 60_000,
+    });
+    while (this.directory.size > 12) this.directory.delete(this.directory.keys().next().value!);
+    return { ...result, token };
+  }
+  private directoryScope(
+    input: { id?: string; draftId?: string },
+    connection: ModelConnection,
+    key?: string,
+  ) {
+    return createHash('sha256')
+      .update(JSON.stringify([input.id, input.draftId, connection.baseUrl, connection.protocol, key]))
+      .digest('hex');
   }
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {
     const next = this.chain.then(operation);
@@ -164,47 +305,154 @@ export class ProfileStore {
     );
     return next;
   }
-  private async persist(records: StoredProfile[]) {
+  private async persist(catalog: StoredCatalog) {
     const temp = this.path + '.' + randomUUID() + '.tmp';
     try {
-      await writeFile(temp, JSON.stringify(records, null, 2), { encoding: 'utf8', flag: 'wx' });
+      await writeFile(temp, JSON.stringify(catalog, null, 2), { encoding: 'utf8', flag: 'wx' });
       await rename(temp, this.path);
     } finally {
       await unlink(temp).catch(() => undefined);
     }
-    this.stored = records;
+    this.stored = catalog;
   }
-  save(input: SaveSettings, requestId?: string): Promise<ModelProfile> {
+  save(input: SaveSettings, requestId?: string): Promise<ModelCatalog> {
     return this.enqueue(async () => {
-      const { prior, profile, cipher } = this.prepare(input);
-      if (profile.protocol === 'genai' && cipher && !input.cipher && prior)
-        assertCredentialOrigin(prior.baseUrl, profile.baseUrl);
-      if (profile.providerId === 'custom') {
-        const manual = parseManualLimits(input.manualLimits);
+      const { prior, connection, cipher } = this.prepare(input);
+      if (!Array.isArray(input.models))
+        throw new FeedbackError('无效模型列表', { id: 'requestInvalid' });
+      const names = new Set<string>();
+      const drafts = input.models.map((raw: unknown) => {
+        if (!raw || typeof raw !== 'object')
+          throw new FeedbackError('无效模型列表', { id: 'requestInvalid' });
+        const row = raw as {
+          id?: unknown;
+          model?: unknown;
+          manualLimits?: unknown;
+          thinkingOptions?: unknown;
+          defaultThinkingOption?: unknown;
+          manualThinking?: unknown;
+          confirmManualThinking?: unknown;
+        };
+        const model = requestModel(row.model);
+        const id = requestModel(requestModelId(model, connection.protocol));
+        if (names.has(id))
+          throw new FeedbackError('同一配置中不能重复添加请求模型', { id: 'profileDuplicateModel' });
+        names.add(id);
+        const existing = prior?.models.find(
+          (candidate) =>
+            candidate.id === row.id && requestModelId(candidate.model, connection.protocol) === id,
+        );
+        if (
+          (row.thinkingOptions !== undefined &&
+            (!Array.isArray(row.thinkingOptions) || !row.thinkingOptions.every(isThinkingOption))) ||
+          (row.defaultThinkingOption !== undefined && !isThinkingOption(row.defaultThinkingOption)) ||
+          (row.manualThinking !== undefined && typeof row.manualThinking !== 'boolean')
+        )
+          throw new FeedbackError('无效思考等级', { id: 'runOptionsInvalid' });
+        return {
+          ...row,
+          model,
+          existing,
+          thinkingOptions: row.thinkingOptions as ModelEntry['thinkingOptions'],
+          defaultThinkingOption: row.defaultThinkingOption as ModelEntry['defaultThinkingOption'],
+          manualThinking: row.manualThinking as ModelEntry['manualThinking'],
+        };
+      });
+      const targets = drafts.map(({ model }): ModelProfile => ({ ...connection, model }));
+      const previous = prior && connectionView(prior);
+      const sameRoute =
+        previous?.baseUrl === connection.baseUrl && previous.protocol === connection.protocol;
+      const ticket =
+        typeof input.directoryToken === 'string' ? this.directory.get(input.directoryToken) : undefined;
+      if (prior && !input.cipher && cipher) assertCredentialOrigin(prior.baseUrl, connection.baseUrl);
+      const needsOfficial =
+        targets.some(canDiscover) &&
+        (!sameRoute || !!input.cipher || drafts.some((draft) => !draft.existing?.capabilities));
+      const key =
+        cipher && (needsOfficial || ticket) ? await this.decrypt(cipher, requestId) : undefined;
+      const fresh =
+        key !== undefined && needsOfficial ? await this.loadCapabilities(targets, key) : undefined;
+      const discovered =
+        ticket &&
+        ticket.expires > Date.now() &&
+        ticket.scope === this.directoryScope(input, connection, key)
+          ? ticket.models
+          : undefined;
+      const models = drafts.map((draft, index): StoredModel => {
+        const profile = targets[index];
+        const kept = sameRoute && !input.cipher ? draft.existing?.capabilities : undefined;
+        const capabilities =
+          (canDiscover(profile) ? fresh?.[index] : undefined) ?? kept ?? fallbackCapabilities(profile);
+        const requestId = requestModelId(profile.model, profile.protocol);
+        const target = {
+          ...profile,
+          capabilities: mergeDirectoryLimits(capabilities, discovered?.get(requestId)),
+        };
+        const manualThinking =
+          !!draft.manualThinking &&
+          canDeclareThinking(target) &&
+          (sameRoute || !draft.existing?.manualThinking || draft.confirmManualThinking === true);
+        const available = harnessThinkingOptions({ ...target, manualThinking });
+        const base = baseCapabilities(target);
+        const manual = parseManualLimits(draft.manualLimits, base);
         if (typeof manual === 'string') {
           const [message, id] = manualLimitErrors[manual];
-          throw new FeedbackError(message, { id });
+          throw new FeedbackError(message, {
+            id: 'profileModelLimitInvalid',
+            params: { row: index + 1, detail: { text: message, feedback: { id } } },
+          });
         }
-        if (manual) profile.manualLimits = manual;
-      } else if (cipher && canDiscover(profile)) {
-        if (!input.cipher && prior) assertCredentialOrigin(prior.baseUrl, profile.baseUrl);
-        const key = await this.decrypt(cipher, requestId);
-        profile.capabilities = await this.discover(profile, key);
-      } else {
-        profile.capabilities = fallbackCapabilities(profile);
-      }
-      const record = { ...profile, cipher };
-      await this.persist([...this.stored.filter((row) => row.id !== profile.id), record]);
-      return view(record);
+        const selected = draft.thinkingOptions ?? draft.existing?.thinkingOptions;
+        const thinkingOptions =
+          selected === undefined
+            ? undefined
+            : available.options.filter((id) => effortOnly(id) && selected.includes(id));
+        const preferred = draft.defaultThinkingOption;
+        return {
+          id: draft.existing?.id ?? randomUUID(),
+          model: draft.model,
+          manualLimits: manual,
+          capabilities: base,
+          thinkingOptions,
+          ...(preferred &&
+            effortOnly(preferred) &&
+            (thinkingOptions ?? available.options).includes(preferred) && {
+              defaultThinkingOption: preferred,
+            }),
+          ...(manualThinking && { manualThinking }),
+        };
+      });
+      const record = { ...connection, cipher, models };
+      const profiles = prior
+        ? this.stored.profiles.map((item) => (item === prior ? record : item))
+        : [...this.stored.profiles, record];
+      await this.persist({ ...this.stored, profiles });
+      return this.snapshot();
     });
   }
-  remove(id: string): Promise<void> {
+  private loadCapabilities(targets: ModelProfile[], key: string) {
+    const discover = this.discover;
+    return discover
+      ? Promise.all(targets.map((target) => discover(target, key)))
+      : discoverCatalogCapabilities(targets, key);
+  }
+  activate(id: string): Promise<ModelCatalog> {
     return this.enqueue(async () => {
-      const records = this.stored.filter((profile) => profile.id !== id);
-      if (records.length === this.stored.length)
+      if (!this.stored.profiles.some((profile) => profile.id === id))
         throw new FeedbackError('模型配置已不存在', { id: 'profileMissing' });
+      if (this.stored.activeProfileId !== id)
+        await this.persist({ ...this.stored, activeProfileId: id });
+      return this.snapshot();
+    });
+  }
+  remove(id: string): Promise<ModelCatalog> {
+    return this.enqueue(async () => {
+      const profiles = this.stored.profiles.filter((profile) => profile.id !== id);
+      if (profiles.length === this.stored.profiles.length)
+        throw new FeedbackError('模型配置已不存在', { id: 'profileMissing' });
+      const activeProfileId = this.stored.activeProfileId === id ? null : this.stored.activeProfileId;
       try {
-        await this.persist(records);
+        await this.persist({ version: 2, profiles, activeProfileId });
       } catch (cause) {
         throw new FeedbackError(
           '无法删除模型配置，请检查数据目录后重试。',
@@ -212,6 +460,7 @@ export class ProfileStore {
           { cause },
         );
       }
+      return this.snapshot();
     });
   }
 }

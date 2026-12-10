@@ -1,3 +1,5 @@
+import type { ModelReference } from './contracts.js';
+
 export const inlineCompletionMethods = {
   suggest: 'completion.suggest',
   cancel: 'completion.cancel',
@@ -8,7 +10,7 @@ export const inlineCompletionLimits = { before: 2_400, after: 768 } as const;
 
 export interface InlineCompletionRequest {
   id: string;
-  profileId: string;
+  model: ModelReference;
   before: string;
   after: string;
 }

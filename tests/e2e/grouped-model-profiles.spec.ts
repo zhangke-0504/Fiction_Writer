@@ -1,3 +1,4 @@
+import { modelFixtureRpc } from './model-fixtures';
 import { test, expect, _electron as electron, type Page } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -6,8 +7,7 @@ import { join } from 'node:path';
 import type { BookSummary, ModelProfile, RuntimeView } from '../../shared/contracts';
 import { firstWindowInChinese } from './interface-language';
 
-const rpc = <T>(page: Page, method: string, args?: unknown) =>
-  page.evaluate(([name, input]) => window.fw.request<T>(name, input), [method, args] as const);
+const rpc = <T>(page: Page, method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
 
 test('custom provider groups preserve a novel session and send its chosen effort', async ({}, info) => {
   test.setTimeout(90_000);
@@ -63,7 +63,7 @@ test('custom provider groups preserve a novel session and send its chosen effort
     const title = '配置分组验收';
     const book = await rpc<BookSummary>(page, 'book.create', { title, summary: '临时小说。' });
     const button = (name: string) => page.getByRole('button', { name, exact: true });
-    const groups = () => page.getByRole('navigation', { name: '模型厂商' });
+    const groups = () => page.getByRole('navigation', { name: '客户端分类' });
     const group = (name: string) => groups().getByRole('button', { name, exact: true });
     const openSettings = async () => {
       await button('设置').click();
@@ -78,14 +78,19 @@ test('custom provider groups preserve a novel session and send its chosen effort
     await group('Codex').click();
     await expect(group('Codex')).toHaveAttribute('aria-current', 'true');
     await expect(page.getByText('Neon custom', { exact: true })).toHaveCount(0);
-    await button('新建').click();
+    await button('自定义配置').click();
     await expect(page.getByLabel('API 请求地址')).toHaveValue('');
     await page.getByText('高级选项', { exact: true }).click();
     await expect(page.getByLabel('上游协议')).toHaveValue('responses');
     await page.getByLabel('名称').fill('Sol custom');
-    await page.getByLabel('模型 ID').fill('gpt-6.2-sol');
+    await button('添加模型').click();
+    await page.getByLabel('请求模型').fill('gpt-6.2-sol');
     await page.getByLabel('API 请求地址').fill(baseUrl);
     await page.getByLabel('API Key').fill('fixture-secret');
+    await button('思考等级').click();
+    for (const option of ['低', '高'])
+      await page.getByRole('checkbox', { name: option, exact: true }).uncheck();
+    await page.keyboard.press('Escape');
     await button('保存').click();
     await expect(page.getByText('配置已保存', { exact: true })).toBeVisible();
     const [, codex] = await rpc<ModelProfile[]>(page, 'profiles.list');
@@ -116,32 +121,35 @@ test('custom provider groups preserve a novel session and send its chosen effort
         })
         .toEqual([count, 'completed']);
     };
-    await expect(model()).toHaveValue(neon.id);
+    await expect(model().locator('option:checked')).toHaveText(neon.model);
     await expect(thinking()).toHaveValue('high');
-    await model().selectOption(codex.id);
+    await rpc(page, 'profiles.activate', { id: codex.id });
+    await expect(model().locator('option:checked')).toHaveText(codex.model);
     await expect(thinking()).toHaveValue('medium');
-    await expect(thinking().locator('option')).toHaveCount(6);
+    await expect(thinking().locator('option')).toHaveText(['中', '超高', '最高']);
     await thinking().selectOption('xhigh');
     await send('验证首轮选择的配置', 1);
     expect(wire).toEqual([{ protocol: 'responses', effort: 'xhigh' }]);
     const {
       session: { id: sessionId },
     } = await sessionView();
-    await model().selectOption(neon.id);
-    await expect(thinking()).toHaveValue('xhigh');
+    await rpc(page, 'profiles.activate', { id: neon.id });
+    await expect(model().locator('option:checked')).toHaveText(neon.model);
+    await expect(thinking()).toHaveValue('high');
     await openSettings();
     await group('Antigravity').click();
-    await expect(group('未分组')).toHaveCount(0);
+    await expect(group('已有配置')).toHaveCount(0);
     await expect(button('编辑配置 Sol custom')).toHaveCount(0);
-    const before = JSON.parse(await readFile(profileFile, 'utf8'));
+    const before = JSON.parse(await readFile(profileFile, 'utf8')).profiles;
     await button('编辑配置 Neon custom').click();
-    await expect(page.getByLabel('归类到供应商')).toHaveCount(0);
+    await expect(page.getByRole('combobox', { name: '客户端分类' })).toHaveValue('antigravity');
+    await page.getByRole('combobox', { name: '客户端分类' }).selectOption('gemini-cli');
     await page.getByLabel('名称').fill('Neon edited');
     await button('保存').click();
     await expect(button('编辑配置 Neon edited')).toBeFocused();
-    expect(JSON.parse(await readFile(profileFile, 'utf8'))).toEqual([
+    expect(JSON.parse(await readFile(profileFile, 'utf8')).profiles).toEqual([
+      { ...before[0], name: 'Neon edited', clientFamilyId: 'gemini-cli' },
       before[1],
-      { ...before[0], name: 'Neon edited' },
     ]);
     expect(wire).toHaveLength(1);
     await app.close();
@@ -150,13 +158,15 @@ test('custom provider groups preserve a novel session and send its chosen effort
     page = await firstWindowInChinese(app);
     panel = await openAi();
     await panel.getByRole('button', { name: /^验证首轮选择的配置/ }).click();
-    await expect(model()).toHaveValue(neon.id);
+    await expect(model().locator('option:checked')).toHaveText(neon.model);
     await expect(thinking()).toHaveValue('high');
-    await model().selectOption(codex.id);
+    await rpc(page, 'profiles.activate', { id: codex.id });
+    await expect(model().locator('option:checked')).toHaveText(codex.model);
     await thinking().selectOption('max');
-    await model().selectOption(neon.id);
+    await rpc(page, 'profiles.activate', { id: neon.id });
+    await expect(model().locator('option:checked')).toHaveText(neon.model);
     await expect(thinking()).toHaveValue('high');
-    await expect(thinking().locator('option')).toHaveCount(5);
+    await expect(thinking().locator('option')).toHaveCount(4);
     await thinking().selectOption('xhigh');
     await send('验证重新打开后的原生思考档位', 2);
     expect((await sessionView()).session.id).toBe(sessionId);

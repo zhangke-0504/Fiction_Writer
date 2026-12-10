@@ -3,7 +3,7 @@ import { mkdir, mkdtempDisposable, readFile, readdir, rename, rmdir, writeFile }
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { ProfileStore } from '../electron/agent/profiles.js';
+import { SingleModelStore as ProfileStore } from './single-model-store.js';
 import { fallbackCapabilities } from '../electron/agent/provider-capabilities.js';
 import { feedbackOf } from '../electron/feedback.js';
 
@@ -34,14 +34,14 @@ test('hard deletion removes only the requested profile and its ciphertext across
   const raw = await readFile(join(dir.path, 'profiles.json'), 'utf8');
   assert.ok(!raw.includes(target.id) && !raw.includes('cipher-target'));
   assert.deepEqual(
-    JSON.parse(raw).map(({ cipher }: { cipher: string }) => cipher),
+    JSON.parse(raw).profiles.map(({ cipher }: { cipher: string }) => cipher),
     ['cipher-first', 'cipher-last'],
   );
   assert.deepEqual(await readdir(dir.path), ['profiles.json']);
   const restarted = new ProfileStore(dir.path, async (cipher) => `decrypted-${cipher}`, noDiscover);
   await restarted.init();
   assert.deepEqual(restarted.list(), store.list());
-  await assert.rejects(restarted.resolve(target.id), /请先选择一个已保存的模型配置/);
+  await assert.rejects(restarted.resolve(target.id), /所选模型不可用/);
   assert.equal((await restarted.resolve(last.id)).key, 'decrypted-cipher-last');
   await assert.rejects(
     restarted.remove(target.id),
@@ -97,7 +97,11 @@ test('deletion shares the save queue and a failed write preserves the current se
   await rename(parked, path);
   await store.remove(keep.id);
   assert.deepEqual(store.list(), []);
-  assert.equal(await readFile(path, 'utf8'), '[]');
+  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), {
+    version: 2,
+    activeProfileId: null,
+    profiles: [],
+  });
 });
 
 test('saving a grouped custom connection retains the group and manual limits without discovery', async () => {
@@ -163,11 +167,15 @@ test('existing grouped and unassigned custom profiles retain their identity, key
     assert.ok(!('cipher' in saved));
   }
   const disk = JSON.parse(await readFile(path, 'utf8'));
+  assert.equal(disk.version, 2);
+  assert.equal(disk.activeProfileId, null);
   assert.deepEqual(
-    disk,
-    JSON.parse(
-      JSON.stringify([grouped, legacy].map((record) => ({ ...record, name: `Edited ${record.id}` }))),
-    ),
+    disk.profiles.map((record: { id: string; name: string; cipher: string }) => [
+      record.id,
+      record.name,
+      record.cipher,
+    ]),
+    [grouped, legacy].map((record) => [record.id, `Edited ${record.id}`, record.cipher]),
   );
   const restarted = new ProfileStore(dir.path, noDecrypt, noDiscover);
   await restarted.init();

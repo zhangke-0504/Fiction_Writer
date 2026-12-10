@@ -18,7 +18,7 @@ import {
 } from '../electron/agent/provider-capabilities.js';
 import { planModelBudget } from '../electron/agent/context-budget.js';
 import { createProvider } from '../electron/agent/provider.js';
-import { ProfileStore } from '../electron/agent/profiles.js';
+import { SingleModelStore as ProfileStore } from './single-model-store.js';
 import { feedbackOf } from '../electron/feedback.js';
 
 const profile: ModelProfile = {
@@ -363,7 +363,9 @@ test('already saved official Zhipu Chat limits are derived without rewriting the
   assert.equal(await readFile(path, 'utf8'), original);
   const saved = await store.save(zhipuChat);
   assert.deepEqual(saved, { ...zhipuChat, capabilities: glmFallback });
-  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), [{ ...saved, cipher }]);
+  const disk = JSON.parse(await readFile(path, 'utf8'));
+  assert.equal(disk.profiles[0].cipher, cipher);
+  assert.deepEqual(disk.profiles[0].models[0].capabilities, glmFallback);
   assert.equal(decrypts, 1);
 });
 
@@ -401,7 +403,9 @@ test('custom limits save independently, survive reload and feed the existing req
     return store;
   };
   const store = await open();
-  assert.deepEqual(store.list(), [{ ...input, capabilities: genericFallback }]);
+  assert.deepEqual(store.list(), [
+    { ...input, clientFamilyId: 'claude-code', capabilities: genericFallback },
+  ]);
   assert.equal(await readFile(path, 'utf8'), legacy);
 
   for (const [limits, window, output] of [
@@ -423,9 +427,9 @@ test('custom limits save independently, survive reload and feed the existing req
           }
         : genericFallback,
     );
-    const stored = JSON.parse(await readFile(path, 'utf8'))[0];
+    const stored = JSON.parse(await readFile(path, 'utf8')).profiles[0].models[0];
     assert.deepEqual(stored.manualLimits, limits);
-    assert.equal(stored.capabilities, undefined);
+    assert.deepEqual(stored.capabilities, genericFallback);
   }
 
   const restarted = await open();
@@ -440,12 +444,12 @@ test('custom limits save independently, survive reload and feed the existing req
   assert.equal(writing.maxTokens, 20_000);
   assert.equal(writing.inputTokens, 98_800);
   const cleared = await restarted.save(input);
-  assert.deepEqual(cleared, { ...input, capabilities: genericFallback });
+  assert.deepEqual(cleared, { ...input, clientFamilyId: 'claude-code', capabilities: genericFallback });
   assert.deepEqual((await open()).list(), [cleared]);
   assert.equal(planModelBudget(provider, 'long-writing').maxTokens, 20_000);
 });
 
-test('invalid manual limits leave the saved profile unchanged and presets ignore them', async () => {
+test('invalid manual limits leave the saved profile unchanged and presets support overrides', async () => {
   await using dir = await mkdtempDisposable(join(tmpdir(), 'fw-invalid-model-limits-'));
   const path = join(dir.path, 'profiles.json');
   const store = new ProfileStore(
@@ -469,10 +473,14 @@ test('invalid manual limits leave the saved profile unchanged and presets ignore
     [{ contextWindow: 8_192, maxOutputTokens: 8_193 }, 'profileOutputExceedsContext'],
     [[], 'requestInvalid'],
   ] as const) {
-    await assert.rejects(
-      store.save({ ...custom, id: saved.id, manualLimits }),
-      (error) => feedbackOf(error)?.id === message,
-    );
+    await assert.rejects(store.save({ ...custom, id: saved.id, manualLimits }), (error) => {
+      const feedback = feedbackOf(error);
+      return (
+        feedback?.id === 'profileModelLimitInvalid' &&
+        feedback.params.row === 1 &&
+        feedback.params.detail.feedback?.id === message
+      );
+    });
   }
   assert.deepEqual(store.list(), [saved]);
   assert.equal(await readFile(path, 'utf8'), before);
@@ -486,6 +494,10 @@ test('invalid manual limits leave the saved profile unchanged and presets ignore
     cipher,
     manualLimits: { contextWindow: 32_000, maxOutputTokens: 2_048 },
   });
-  assert.equal(preset.manualLimits, undefined);
-  assert.deepEqual(preset.capabilities, glmFallback);
+  assert.deepEqual(preset.manualLimits, { contextWindow: 32_000, maxOutputTokens: 2_048 });
+  assert.deepEqual(preset.capabilities, {
+    contextWindow: 32_000,
+    maxOutputTokens: 2_048,
+    source: 'manual',
+  });
 });

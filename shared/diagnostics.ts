@@ -30,6 +30,7 @@ export const diagnosticMethods = [
   'profiles.save',
   'profiles.delete',
   'profiles.check',
+  'profiles.discover',
   'completion.suggest',
   'picker.directory',
   'picker.files',

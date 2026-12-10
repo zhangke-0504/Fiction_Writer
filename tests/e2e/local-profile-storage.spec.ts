@@ -2,8 +2,9 @@ import { test, expect, _electron as electron, type Page } from '@playwright/test
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { ModelProfile } from '../../shared/contracts';
+import { modelFixtureRpc, saveModelFixture } from './model-fixtures';
 
-const list = (page: Page) => page.evaluate(() => window.fw.request<ModelProfile[]>('profiles.list'));
+const list = (page: Page) => modelFixtureRpc<ModelProfile[]>(page, 'profiles.list');
 
 test('normal startup ignores the old profile file and saves encrypted settings only under its data root', async ({}, info) => {
   const root = info.outputPath('first');
@@ -30,20 +31,24 @@ test('normal startup ignores the old profile file and saves encrypted settings o
   try {
     const page = await app.firstWindow();
     await expect.poll(() => list(page)).toEqual([]);
-    ({ id } = await page.evaluate(
-      (apiKey) =>
-        window.fw.request<ModelProfile>('profiles.save', {
-          name: 'Data-root fixture',
-          model: 'test-model',
-          baseUrl: 'http://127.0.0.1:1/v1',
-          protocol: 'chat',
-          apiKey,
-        }),
-      key,
+    ({ id } = await saveModelFixture(
+      page,
+      {
+        name: 'Data-root fixture',
+        model: 'test-model',
+        baseUrl: 'http://127.0.0.1:1/v1',
+        protocol: 'chat',
+        apiKey: key,
+      },
+      false,
     ));
     const saved = await readFile(dataFile, 'utf8');
     expect(saved).not.toContain(key);
-    expect(JSON.parse(saved)).toEqual([expect.objectContaining({ id, cipher: expect.any(String) })]);
+    expect(JSON.parse(saved)).toMatchObject({
+      version: 2,
+      activeProfileId: null,
+      profiles: [expect.objectContaining({ id, cipher: expect.any(String) })],
+    });
     expect(await readFile(userDataFile, 'utf8')).toBe(legacy);
   } finally {
     await app.close();

@@ -17,21 +17,19 @@ import type { HarnessMessages } from './i18n/harness';
 import {
   forgetSessionModelProfile,
   readModelPreferences,
-  rememberModelProfile,
+  rememberSessionModel,
   subscribeModelPreferences,
 } from './session-model-preferences';
 import { ErrorText, Icon, errorDetails, norm, type DisplayFeedback } from './ui';
 import type { EditReviewPanelController } from './use-edit-review';
-import {
-  isThinkingOption,
-  modelDefaultThinking,
-  resolveThinkingCapabilities,
-} from '../shared/thinking-capabilities';
+import { isThinkingOption, modelDefaultThinking } from '../shared/thinking-capabilities';
+import { sameModel } from '../shared/model-reference';
 import type { ActiveChapter } from './Workspace';
 import type { EditReviewScope } from '../shared/edit-review';
 import type {
   ChatLine,
-  ModelProfile,
+  ModelCatalogConnection,
+  ModelReference,
   ThinkingOptionId,
   RunInfo,
   RuntimeView,
@@ -253,7 +251,9 @@ export function Harness({
   ready,
   bookId,
   chapter,
-  profiles,
+  activeConnection,
+  catalogReady,
+  catalogError,
   settings,
   backendError,
   editReview,
@@ -267,12 +267,19 @@ export function Harness({
   ready: boolean;
   bookId: string;
   chapter?: ActiveChapter;
-  profiles: ModelProfile[];
+  activeConnection?: ModelCatalogConnection;
+  catalogReady: boolean;
+  catalogError?: DisplayFeedback;
   settings: () => void;
   backendError?: DisplayFeedback;
   editReview?: EditReviewPanelController;
   onReviewSession?: (scope: EditReviewScope | undefined) => void;
-  onCompletionSession?: (bookId: string, sessionId: string, profileId: string) => void;
+  onCompletionSession?: (
+    bookId: string,
+    sessionId: string,
+    model: ModelReference,
+    explicit: boolean,
+  ) => void;
 }) {
   const language = useLanguage();
   const { actions, harness } = language;
@@ -280,15 +287,19 @@ export function Harness({
     [historyOpen, setHistoryOpen] = useState(false),
     [query, setQuery] = useState('');
   const [prompt, setPrompt] = useState(''),
-    [thinkingOption, setThinkingOption] = useState<ThinkingOptionId>();
+    [thinkingChoice, setThinkingChoice] = useState<{
+      model: ModelReference;
+      option: ThinkingOptionId;
+    }>();
   const [attachments, setAttachments] = useState<string[]>([]),
     [error, setError] = useState<DisplayFeedback>(),
     [busy, setBusy] = useState(false);
+  const [warnNoModel, setWarnNoModel] = useState(false);
   const failure = error ?? backendError;
   const feed = useRef<HTMLDivElement>(null),
     sticky = useRef(true);
   const submitting = useRef(false);
-  const creatingSession = useRef<{ profileId: string } | null>(null);
+  const creatingSession = useRef<{ model: ModelReference; explicit: boolean } | null>(null);
   const composing = useRef(false);
   const composerHint = useId();
   const sessions = view.sessions.filter((s) => s.session.bookId === bookId);
@@ -311,27 +322,38 @@ export function Harness({
   const preferences = useSyncExternalStore(subscribeModelPreferences, () =>
     readModelPreferences(bookId),
   );
-  const sessionProfileId = session && preferences.sessions[session.id];
-  const profile =
-    profiles.find((p) => p.id === sessionProfileId) ??
-    profiles.find((p) => p.id === preferences.recent) ??
-    profiles[0];
-  const thinking = profile ? resolveThinkingCapabilities(profile) : modelDefaultThinking;
+  const profileId = activeConnection?.id;
+  const modelRows = activeConnection?.models ?? [];
+  const pick = session && profileId ? preferences.sessions[session.id]?.[profileId] : undefined;
+  const recent = profileId ? preferences.recent[profileId] : undefined;
+  const modelRow =
+    modelRows.find(({ id }) => id === pick?.model?.modelEntryId) ??
+    modelRows.find(({ id }) => id === recent?.modelEntryId) ??
+    modelRows[0];
+  const model = profileId && modelRow ? { profileId, modelEntryId: modelRow.id } : undefined;
+  const thinking = modelRow?.thinking ?? modelDefaultThinking;
   const selectedThinkingOption =
-    thinkingOption && thinking.options.includes(thinkingOption)
-      ? thinkingOption
+    thinkingChoice &&
+    sameModel(thinkingChoice.model, model) &&
+    thinking.options.includes(thinkingChoice.option)
+      ? thinkingChoice.option
       : thinking.defaultOption;
   useEffect(() => {
-    // Keep implicit defaults local to the current profile.
-    if (thinkingOption !== undefined && selectedThinkingOption !== thinkingOption)
-      setThinkingOption(undefined);
-  }, [thinkingOption, selectedThinkingOption]);
+    if (
+      thinkingChoice &&
+      (!sameModel(thinkingChoice.model, model) || selectedThinkingOption !== thinkingChoice.option)
+    )
+      setThinkingChoice(undefined);
+  }, [thinkingChoice, profileId, modelRow?.id, selectedThinkingOption]);
+  useEffect(() => {
+    if (modelRow || !catalogReady) setWarnNoModel(false);
+  }, [modelRow, catalogReady]);
   const completionSessionId = open && ready && !showList && !session?.missing ? session?.id : undefined;
-  const completionProfileId = profile?.id;
+  const confirmedModel = pick?.confirmed && sameModel(pick.model, model) ? pick.model : undefined;
   useLayoutEffect(() => {
-    if (completionSessionId && completionProfileId)
-      onCompletionSession?.(bookId, completionSessionId, completionProfileId);
-  }, [bookId, completionSessionId, completionProfileId, onCompletionSession]);
+    if (completionSessionId && confirmedModel)
+      onCompletionSession?.(bookId, completionSessionId, confirmedModel, false);
+  }, [bookId, completionSessionId, confirmedModel, onCompletionSession]);
   const run = current?.run,
     running = run?.status === 'running';
   const reviewSession =
@@ -342,10 +364,11 @@ export function Harness({
     return () => onReviewSession?.(undefined);
   }, [bookId, reviewSession, onReviewSession]);
   const hasChapter = !!chapter && chapter.bookId === bookId;
-  const canSend = !!(
+  const canAttempt = !!(
     ready &&
     !showList &&
-    profile &&
+    catalogReady &&
+    !catalogError &&
     !session?.missing &&
     !busy &&
     !running &&
@@ -380,21 +403,28 @@ export function Harness({
     setConversation(next);
     setHistoryOpen(false);
     setError(undefined);
+    setWarnNoModel(false);
     setAttachments([]);
     sticky.current = true;
   }
-  function selectProfile(profileId: string) {
-    if (creatingSession.current) creatingSession.current.profileId = profileId;
-    const next = profiles.find((candidate) => candidate.id === profileId);
-    if (next && thinkingOption && !resolveThinkingCapabilities(next).options.includes(thinkingOption))
-      setThinkingOption(undefined);
-    rememberModelProfile(bookId, profileId, { sessionId: session?.id, explicit: true });
+  function selectModel(modelEntryId: string) {
+    if (!profileId || !modelRows.some(({ id }) => id === modelEntryId)) return;
+    const next = { profileId, modelEntryId };
+    if (creatingSession.current?.model.profileId === profileId)
+      creatingSession.current = { model: next, explicit: true };
+    setThinkingChoice(undefined);
+    rememberSessionModel(bookId, next, { sessionId: session?.id, explicit: true });
+    if (session) onCompletionSession?.(bookId, session.id, next, true);
   }
   async function send(e: FormEvent) {
     e.preventDefault();
-    if (!canSend || !profile || submitting.current) return;
+    if (!canAttempt || submitting.current) return;
+    if (!model) {
+      setWarnNoModel(true);
+      return;
+    }
     const options: Omit<StartRun, 'id'> = {
-      profileId: profile.id,
+      model,
       prompt: prompt.trim(),
       thinkingOption: selectedThinkingOption,
       attachments: [...attachments],
@@ -404,16 +434,30 @@ export function Harness({
     try {
       await perform(async () => {
         let target = session;
+        let pickAtDispatch = pick;
+        let newerDraftChoice = false;
         if (!target) {
-          const draft = { profileId: profile.id };
+          const draft = { model, explicit: sameModel(recent, model) };
           creatingSession.current = draft;
           setConversation('new');
           target = await api.request<Session>('session.create', { bookId });
+          const next = creatingSession.current ?? draft;
           creatingSession.current = null;
-          rememberModelProfile(bookId, draft.profileId, { sessionId: target.id });
+          rememberSessionModel(bookId, next.model, { sessionId: target.id, confirmed: next.explicit });
+          pickAtDispatch = readModelPreferences(bookId).sessions[target.id]?.[model.profileId];
+          newerDraftChoice = next.explicit && !sameModel(next.model, model);
+          if (next.explicit) onCompletionSession?.(bookId, target.id, next.model, true);
           setConversation({ id: target.id, pending: target });
         }
         await api.request('session.start', { ...options, id: target.id });
+        const currentPick = readModelPreferences(bookId).sessions[target.id]?.[model.profileId];
+        if (
+          !newerDraftChoice &&
+          (currentPick === pickAtDispatch || sameModel(currentPick?.model, model))
+        ) {
+          rememberSessionModel(bookId, model, { sessionId: target.id, confirmed: true });
+          onCompletionSession?.(bookId, target.id, model, true);
+        }
         setPrompt('');
         setAttachments([]);
         sticky.current = true;
@@ -598,14 +642,7 @@ export function Harness({
                   (run?.status === 'failed' || run?.status === 'interrupted' ? run.id : undefined)
                 }
               />
-              {!profile && (
-                <p className="composer-note">
-                  {harness.noProfile}{' '}
-                  <button type="button" className="text-button" onClick={settings}>
-                    {actions.goToSettings}
-                  </button>
-                </p>
-              )}
+              <ErrorText text={catalogError} />
               {session?.missing && <p className="notice">{harness.unavailableWorkspaceHistory}</p>}
               {!!attachments.length && (
                 <div className="attachment-list">
@@ -624,6 +661,14 @@ export function Harness({
                 </div>
               )}
             </div>
+            {warnNoModel && !model && catalogReady && !catalogError && (
+              <p className="notice composer-model-warning" role="alert">
+                {activeConnection ? harness.addModelBeforeSending : harness.enableProfileBeforeSending}{' '}
+                <button type="button" className="text-button" onClick={settings}>
+                  {actions.goToSettings}
+                </button>
+              </p>
+            )}
             <textarea
               aria-label={harness.composer}
               aria-describedby={composerHint}
@@ -644,7 +689,8 @@ export function Harness({
                 if (composing.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229)
                   return;
                 e.preventDefault();
-                if (!e.repeat && canSend && !submitting.current) e.currentTarget.form?.requestSubmit();
+                if (!e.repeat && canAttempt && !submitting.current)
+                  e.currentTarget.form?.requestSubmit();
               }}
               placeholder={harness.composerPlaceholder}
             />
@@ -667,31 +713,56 @@ export function Harness({
               >
                 <Icon name="attach" />
               </button>
-              <select
-                aria-label={harness.model}
-                value={profile?.id ?? ''}
-                onChange={(e) => selectProfile(e.target.value)}
-              >
-                {!profiles.length && <option value="">{harness.noModel}</option>}
-                {profiles.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </select>
-              <select
-                aria-label={harness.thinkingLevel}
-                value={selectedThinkingOption}
-                onChange={(e) => {
-                  if (isThinkingOption(e.target.value)) setThinkingOption(e.target.value);
-                }}
-              >
-                {thinking.options.map((value) => (
-                  <option key={value} value={value}>
-                    {harness.thinkingOptions[value]}
-                  </option>
-                ))}
-              </select>
+              {model ? (
+                <>
+                  <select
+                    aria-label={harness.model}
+                    value={model.modelEntryId}
+                    onChange={(e) => selectModel(e.target.value)}
+                  >
+                    {modelRows.map((row) => (
+                      <option key={row.id} value={row.id}>
+                        {row.model}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label={harness.thinkingLevel}
+                    value={selectedThinkingOption}
+                    onChange={(e) => {
+                      if (isThinkingOption(e.target.value))
+                        setThinkingChoice({ model, option: e.target.value });
+                    }}
+                  >
+                    {thinking.options.map((value) => (
+                      <option key={value} value={value}>
+                        {harness.thinkingOptions[value]}
+                      </option>
+                    ))}
+                  </select>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    disabled
+                    aria-label={harness.model}
+                    title={harness.model}
+                  >
+                    <Icon name="unavailable" />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    disabled
+                    aria-label={harness.thinkingLevel}
+                    title={harness.thinkingLevel}
+                  >
+                    <Icon name="unavailable" />
+                  </button>
+                </>
+              )}
               {running && session ? (
                 <button
                   type="button"
@@ -710,7 +781,7 @@ export function Harness({
                   type="submit"
                   aria-label={actions.send}
                   title={actions.send}
-                  disabled={!canSend}
+                  disabled={!canAttempt}
                 >
                   <Icon name="send" size={16} />
                   {actions.send}
