@@ -12,6 +12,14 @@ import { contextOverflow, inputEstimate, planModelBudget } from './context-budge
 import { isOfficialDeepSeek, isOfficialZhipuChat, savedCapabilities } from './provider-capabilities.js';
 import { legacyThinkingOptions, mapBuiltInThinking } from '../../shared/thinking-capabilities.js';
 import { ModelStreamReadError, sse } from './sse.js';
+import {
+  genaiBody,
+  genaiCandidate,
+  genaiObject,
+  genaiParts,
+  genaiUrl,
+  type GenaiContinuation,
+} from './genai.js';
 
 const operation = { chat: '/chat/completions', responses: '/responses', messages: '/messages' } as const;
 export class ProviderError extends FeedbackError {
@@ -170,7 +178,8 @@ export class MalformedMessagesArguments extends ProviderError {
     });
   }
 }
-type OutputStop = 'chat_length' | 'messages_max_tokens' | 'responses_max_output_tokens';
+type OutputStop =
+  'chat_length' | 'messages_max_tokens' | 'responses_max_output_tokens' | 'genai_max_tokens';
 class ProviderTerminalError extends ProviderError {
   constructor(
     message: string,
@@ -491,7 +500,7 @@ function legacySettings(profile: ModelProfile, effort: Effort) {
   if (profile.protocol === 'messages' && /^claude-(opus-4-[678]|sonnet-4-6)(?:-|$)/.test(name))
     return { used: effort, fields: { thinking: { type: 'adaptive' }, output_config: { effort } } };
   if (
-    profile.protocol !== 'messages' &&
+    (profile.protocol === 'chat' || profile.protocol === 'responses') &&
     /^(gpt-5(?:$|[.\-])|o[134](?:$|-))/.test(name) &&
     !/chat-latest|pro|nano/.test(name)
   )
@@ -505,7 +514,7 @@ function legacySettings(profile: ModelProfile, effort: Effort) {
   return { used: 'default' as const, fields: {} };
 }
 
-function toolDefinitions(tools: ToolSpec[], protocol: ModelProfile['protocol']) {
+function toolDefinitions(tools: ToolSpec[], protocol: keyof typeof operation) {
   return tools.map(({ name, description, schema }) =>
     protocol === 'messages'
       ? { name, description, input_schema: schema }
@@ -619,6 +628,16 @@ function payloadProgress(
   protocol: ModelProfile['protocol'],
   { label, value }: Payload,
 ): PayloadProgress | undefined {
+  if (protocol === 'genai') {
+    const parts = genaiParts(genaiCandidate(value)).map(genaiObject);
+    return {
+      text: parts
+        .flatMap((part) => (part?.thought !== true && nonempty(part?.text) ? [part.text] : []))
+        .join(''),
+      reasoning: parts.some((part) => part?.thought === true && nonempty(part.text)),
+      args: parts.filter((part) => genaiObject(part?.functionCall)).length,
+    };
+  }
   if (protocol === 'chat') {
     const choices = Array.isArray(value.choices) ? value.choices : [];
     const delta = choices.find((choice: any) => choice && (choice.index ?? 0) === 0)?.delta;
@@ -691,6 +710,61 @@ async function* stream(
     observe?.(payload);
     yield payload;
   }
+}
+async function parseGenai(
+  events: AsyncIterable<Payload>,
+  onText: (text: string) => void,
+  request: ModelRequest,
+  report: ReportDiagnostic,
+): Promise<AssistantTurn> {
+  const native: GenaiContinuation = { kind: 'genai', parts: [] };
+  const calls: ToolCall[] = [];
+  let text = '';
+  let stopped = false;
+  const rejected = () =>
+    error('模型在流式响应中报告错误', { id: 'providerStreamError' }, 'provider_error');
+  for await (const { value } of events) {
+    const blocked = genaiObject(value.promptFeedback)?.blockReason;
+    if (nonempty(blocked) && blocked !== 'BLOCK_REASON_UNSPECIFIED') throw rejected();
+    const candidate = genaiCandidate(value);
+    const finish = candidate?.finishReason;
+    if (finish === 'MAX_TOKENS') throw new ProviderOutputLimit('genai_max_tokens');
+    if (finish === 'STOP') stopped = true;
+    else if (nonempty(finish) && finish !== 'FINISH_REASON_UNSPECIFIED') throw rejected();
+    for (const item of genaiParts(candidate)) {
+      const part = genaiObject(item);
+      if (!part)
+        throw error('模型返回无效流式事件', { id: 'providerStreamEventInvalid' }, 'malformed_stream');
+      // Keep the actual part boundary, including signature-only or thought parts.
+      native.parts.push(part);
+      if (part.thought !== true && nonempty(part.text)) {
+        text += part.text;
+        onText(part.text);
+      }
+      if (part.functionCall === undefined) continue;
+      const call = genaiObject(part.functionCall);
+      // Argument streaming is opt-in. Requests use whole JSON objects in functionCall parts.
+      const args = call?.args === undefined ? {} : genaiObject(call.args);
+      if (
+        !call ||
+        typeof call.name !== 'string' ||
+        !args ||
+        (call.id !== undefined && typeof call.id !== 'string') ||
+        call.willContinue === true ||
+        call.partialArgs !== undefined
+      )
+        throw error(
+          '模型返回了无效或不完整的工具调用',
+          { id: 'providerInvalidToolCall' },
+          'malformed_stream',
+        );
+      calls.push({ id: randomUUID(), name: call.name, args: JSON.stringify(args) });
+    }
+  }
+  if (!stopped)
+    throw error('模型响应未正常结束', { id: 'providerStreamInterrupted' }, 'incomplete_stream');
+  assertCalls(calls, request, report);
+  return reply(text, calls, native);
 }
 async function parseChat(
   events: AsyncIterable<Payload>,
@@ -1127,31 +1201,39 @@ function makeProvider(
             ? defaultControlDeadlines
             : undefined;
         const deadlines = defaults && (explicitDeadlines ?? defaults);
-        const url = endpoint + operation[profile.protocol];
+        const url =
+          profile.protocol === 'genai'
+            ? genaiUrl(endpoint, profile.model)
+            : endpoint + operation[profile.protocol];
         const hdr: Record<string, string> = {
           'content-type': 'application/json',
           accept: 'text/event-stream',
         };
         if (messages) hdr['anthropic-version'] = '2023-06-01';
         if (key) {
-          if (messages && !messagesBearer) hdr['x-api-key'] = key;
+          if (profile.protocol === 'genai') hdr['x-goog-api-key'] = key;
+          else if (messages && !messagesBearer) hdr['x-api-key'] = key;
           else hdr.authorization = `Bearer ${key}`;
         }
-        const params =
-          profile.protocol === 'chat'
-            ? chatBody(request, profile, maxTokens, chatReasoningField)
-            : profile.protocol === 'responses'
-              ? responsesBody(request, maxTokens)
-              : messagesBody(request, maxTokens);
-        const body = JSON.stringify({
-          ...params,
-          model: profile.model,
-          stream: true,
-          ...requestSettings.fields,
-          ...(officialOpenAIResponses && { include: ['reasoning.encrypted_content'] }),
-          ...(legacyDirect && { thinking: { type: 'disabled' } }),
-          ...(request.tools.length ? { tools: toolDefinitions(request.tools, profile.protocol) } : {}),
-        });
+        const body = JSON.stringify(
+          profile.protocol === 'genai'
+            ? genaiBody(request, maxTokens)
+            : {
+                ...(profile.protocol === 'chat'
+                  ? chatBody(request, profile, maxTokens, chatReasoningField)
+                  : profile.protocol === 'responses'
+                    ? responsesBody(request, maxTokens)
+                    : messagesBody(request, maxTokens)),
+                model: profile.model,
+                stream: true,
+                ...requestSettings.fields,
+                ...(officialOpenAIResponses && { include: ['reasoning.encrypted_content'] }),
+                ...(legacyDirect && { thinking: { type: 'disabled' } }),
+                ...(request.tools.length
+                  ? { tools: toolDefinitions(request.tools, profile.protocol) }
+                  : {}),
+              },
+        );
         if (budget && !budget.available)
           throw new DiagnosticFailure('iteration_limit', '模型请求已达到当前轮的派发上限', {
             feedback: { id: 'providerConnectionRetryExhausted' },
@@ -1345,7 +1427,9 @@ function makeProvider(
             ? parseChat(events, display, request, report, chatReasoningField)
             : profile.protocol === 'responses'
               ? parseResponses(events, display, request, report)
-              : parseMessages(events, display, request, report));
+              : profile.protocol === 'messages'
+                ? parseMessages(events, display, request, report)
+                : parseGenai(events, display, request, report));
           assertTime();
           display('', true);
           if (key && JSON.stringify(result).includes(key))
@@ -1449,7 +1533,11 @@ export async function checkProvider(
       Object.keys(JSON.parse(call.args)).length !== 0
     )
       throw error('模型未正确调用测试工具', { id: 'providerProbeToolInvalid' });
-    const result = await provider.turn({
+    // GenAI can spend longer before sending headers while resuming a signed tool turn.
+    // The caller's shared probe deadline still bounds all three requests together.
+    const continuation =
+      profile.protocol === 'genai' ? createUtilityProvider(probeProfile, key, 'high', 36_000) : provider;
+    const result = await continuation.turn({
       ...request,
       tools: [tool],
       history: [user, first, { role: 'tool', id: call.id, result: { ok: true, value: 'FW_TOOL_OK' } }],

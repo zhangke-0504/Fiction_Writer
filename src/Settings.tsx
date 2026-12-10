@@ -504,11 +504,13 @@ function ModelSettings({
                       name="protocol"
                       defaultValue={edited?.protocol ?? preset?.protocol ?? 'chat'}
                     >
-                      {Object.entries(protocols).map(([id, name]) => (
-                        <option key={id} value={id}>
-                          {name}
-                        </option>
-                      ))}
+                      {Object.entries({ ...protocols, genai: shell.geminiNativeProtocol }).map(
+                        ([id, name]) => (
+                          <option key={id} value={id}>
+                            {name}
+                          </option>
+                        ),
+                      )}
                     </select>
                   </label>
                   {custom && (
