@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseStoredProfiles, profileFileName, type StoredProfile } from './profile-records.js';
-import type { ModelProfile, Protocol } from '../../shared/contracts.js';
+import { modelProtocols, type ModelProfile } from '../../shared/contracts.js';
 import {
   isProviderId,
   officialMessagesRoute,
@@ -52,8 +52,11 @@ export function baseAddress(value: string) {
   url.pathname = url.pathname.replace(/\/+$/, '');
   return url.toString().replace(/\/$/, '');
 }
+function profileProtocol(baseUrl: string, protocol: ModelProfile['protocol']): ModelProfile['protocol'] {
+  return protocol !== 'genai' && officialMessagesRoute(baseUrl) ? 'messages' : protocol;
+}
 function view({ cipher: _, manualLimits, ...stored }: StoredProfile): ModelProfile {
-  const protocol = officialMessagesRoute(stored.baseUrl) ? 'messages' : stored.protocol;
+  const protocol = profileProtocol(stored.baseUrl, stored.protocol);
   const providerId =
     stored.providerId ??
     (isOfficialDeepSeek({ baseUrl: stored.baseUrl, protocol }) ? 'deepseek' : 'custom');
@@ -113,7 +116,7 @@ export class ProfileStore {
     if (!name || name.length > 100 || !model || model.length > 200)
       throw new FeedbackError('请填写有效的配置名称和模型 ID', { id: 'profileFieldsInvalid' });
     const protocol = input.protocol;
-    if (!(['chat', 'responses', 'messages'] satisfies Protocol[]).includes(protocol))
+    if (!modelProtocols.includes(protocol))
       throw new FeedbackError('请选择 API 协议', { id: 'profileProtocolRequired' });
     if (input.id && !prior) throw new FeedbackError('模型配置已不存在', { id: 'profileMissing' });
     const providerId = input.providerId ?? (prior && view(prior).providerId) ?? 'custom';
@@ -128,7 +131,7 @@ export class ProfileStore {
       name,
       model,
       baseUrl,
-      protocol: officialMessagesRoute(baseUrl) ? 'messages' : protocol,
+      protocol: profileProtocol(baseUrl, protocol),
       providerId,
     };
     return { prior, profile, cipher };
@@ -169,6 +172,8 @@ export class ProfileStore {
   save(input: SaveSettings, requestId?: string): Promise<ModelProfile> {
     return this.enqueue(async () => {
       const { prior, profile, cipher } = this.prepare(input);
+      if (profile.protocol === 'genai' && cipher && !input.cipher && prior)
+        assertCredentialOrigin(prior.baseUrl, profile.baseUrl);
       if (profile.providerId === 'custom') {
         const manual = parseManualLimits(input.manualLimits);
         if (typeof manual === 'string') {

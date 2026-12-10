@@ -10,7 +10,7 @@
 
 模型设置 SHALL 支持新增、编辑和保存多条具名配置。每条配置 SHALL 有名称、请求地址和手输的模型 ID，协议置于可展开区。Ollama 配置 SHALL 允许省略 API Key，其他新建配置 SHALL 要求 API Key。新建配置 SHALL 先展示供应商选择页。「模型厂商」 SHALL 提供 DeepSeek、OpenAI API、Claude API、智谱 GLM、Kimi、Qwen、火山引擎（方舟）、Gemini 和 Ollama。所有内置厂商 SHALL 在选择页和已保存配置列表使用随应用打包的官方品牌标识。用户 SHALL 可通过独立的「自定义配置」入口打开同一表单。已保存配置 SHALL 直接打开编辑。
 
-供应商标识与协议 SHALL 分开保存，协议可选择 OpenAI Chat Completions、OpenAI Responses 和 Anthropic Messages。应用 MUST NOT 代理拦截请求或提供账号登录、远程模型选择或用量展示。保存时仅允许已适配的供应商查询选定模型的能力。各协议 SHALL 支持流式文本、完整工具调用和结果回传，并提供不读取作品的连接测试。自定义配置的连接测试 MUST NOT 查询、验证或写回供应商额度，也不以手填额度为测试前提；仅用受限的探针请求分别验证普通文本和工具往返。配置密钥 SHALL 由应用侧单独保护，MUST NOT 出现在配置详情、工具环境、Session 历史、日志或仓库。
+供应商标识与协议 SHALL 分开保存，自定义配置和内置厂商配置 SHALL 均可选择 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 和 Gemini 原生（GenAI）。各内置厂商的默认地址和协议不变，应用 MUST NOT 自动把已有配置切换到 GenAI。应用 MUST NOT 代理拦截请求或提供账号登录、远程模型选择或用量展示。保存时仅允许已适配的供应商查询选定模型的能力。各协议 SHALL 支持流式文本、完整工具调用和结果回传，并提供不读取作品的连接测试。自定义配置的连接测试 MUST NOT 查询、验证或写回供应商额度，也不以手填额度为测试前提；仅用受限的探针请求分别验证普通文本和工具往返。配置密钥 SHALL 由应用侧单独保护，MUST NOT 出现在配置详情、工具环境、Session 历史、日志或仓库。
 
 #### Scenario: Configure and select distinct profiles
 
@@ -54,7 +54,7 @@
 
 #### Scenario: Use an official Anthropic base URL from Claude Code
 
-- **WHEN** 配置填写已适配的 Claude、DeepSeek、智谱、Kimi、Qwen 或火山方舟官方 Messages 基础地址
+- **WHEN** 配置填写已适配的 Claude、DeepSeek、智谱、Kimi、Qwen 或火山方舟官方 Messages 基础地址，且未显式选择 GenAI
 - **THEN** 读取或保存时使用 Anthropic Messages，连接检测和运行都只追加一次 `/v1/messages`。Claude 和 DeepSeek 发送 `x-api-key`，智谱、Kimi、Qwen 和火山方舟的兼容入口使用 Bearer
 
 #### Scenario: Preserve official OpenAI stateless reasoning in Responses
@@ -96,7 +96,7 @@
 
 打开空历史的侧栏和点击顶部 `+` SHALL 使用同一个新会话输入界面。提交首条消息时 SHALL 创建持久化 Session 并用其 ID 启动本轮。创建成功但启动被拒绝时 SHALL 保留输入、参考文件和已取得的会话 ID，允许向同一会话重试。小说 Session SHALL 固定绑定创建时的作品 ID，后台 SHALL 从当前书库解析该作品的实际工作目录。运行、工具和移入回收站时的运行清理 SHALL 使用同一个实际目录。普通目录 Session SHALL 固定绑定创建时的绝对目录。待删恢复和旧会话清理由会话生命周期规则处理。回收站中的小说 Session SHALL 保留历史，在发起运行时报告作品不可用；恢复小说后可按原 Session ID 重新打开会话，不自动发起运行。其余作品不可用的小说 Session SHALL 保留可读历史和既有缺失标记，并在发起运行时报告作品不可用。书库完成小说永久清理后 SHALL 移除该小说的会话。离开编辑页 SHALL 关闭侧栏，已开始的运行由后台继续持有。旧普通目录 Session SHALL 保留后端存储。标题 SHALL 源于该 Session 第一条已保存的非空作者消息，规整并限定显示长度，后续消息不改名。
 
-发送前 SHALL 支持选择已配置模型、该配置适用的思考选项及参考文件。内置配置 SHALL 按模型能力展示已确认可用的选项。首次选择该配置或切换后原选项不适用时，SHALL 选择已声明的默认档位。默认档位未知或能力不可调节时，SHALL 提供「使用模型默认值」。自定义配置 SHALL 沿用 `low`／`medium`／`high` 选择、默认 `high` 及无法映射时的现有提示。已接受的 Run SHALL 固定所选模型配置、思考选项、能力映射、目录及附件。Harness SHALL 以同一个自然语言发送入口处理讨论和任务。界面及发送请求 MUST NOT 要求对话、单章、整书或继续工作流的模式参数。选中章节如传入，只作为该绑定作品的当前上下文。
+发送前 SHALL 支持选择已配置模型、该配置适用的思考选项及参考文件。内置配置 SHALL 按模型能力展示已确认可用的选项。首次选择该配置或切换后原选项不适用时，SHALL 选择已声明的默认档位。默认档位未知或能力不可调节时，SHALL 提供「使用模型默认值」。非 GenAI 的自定义配置 SHALL 沿用 `low`／`medium`／`high` 选择、默认 `high` 及无法映射时的现有提示。所有 GenAI 配置（内置或自定义）SHALL 仅提供「使用模型默认值」，模型请求 SHALL 省略思考控制字段。已接受的 Run SHALL 固定所选模型配置、思考选项、能力映射、目录及附件。Harness SHALL 以同一个自然语言发送入口处理讨论和任务。界面及发送请求 MUST NOT 要求对话、单章、整书或继续工作流的模式参数。选中章节如传入，只作为该绑定作品的当前上下文。
 
 #### Scenario: Open the Harness only for the current editor
 
@@ -1123,3 +1123,34 @@ Writer SHALL 根据内置供应商标识、模型 ID、规范化 API 路由和�
 - **WHEN** DeepSeek Messages 最高档位 Run 已依次保存大纲、主体、伏笔或目录的一部分后正常结束，但尚未完成 50 章正文
 - **THEN** 这属于可继续的阶段性结束；作者可在同一 Session 明确发送“继续”，后续 Run 沿用同一 DeepSeek 配置与最高思考档，从已提交成果接着处理，不重发初始任务
 - **AND** 完整交付需要阶段提交顺序完整、目录为第 1–50 章且 50 章当前非空正文均匹配实际写入回执；作者明确批准提前结束在线流程验收时，单独记录已验证的流程和实际交付，不计为完整交付
+
+### Requirement: Gemini native streaming for model profiles
+
+模型配置显式选择 Gemini 原生（GenAI）时，设置页探针和 Harness SHALL 使用同一原生适配器，以配置地址及其原有路径前缀请求对应模型的 `streamGenerateContent` SSE 操作。应用 MUST NOT 替换配置地址的源或版本前缀、自动回退到其他协议或自动尝试其他鉴权方式。请求 SHALL 使用适用的原生鉴权头，Key MUST NOT 进入 URL，且 MUST NOT 随请求重定向转发。
+
+适配器 SHALL 流式输出用户可见文本，消费完整的原生工具调用，并以 `functionResponse` 回传结果。模型返回需要接续的 `thoughtSignature` 时，应用 SHALL 在同一 Run 的后续请求中按原顺序回传携带签名的原始片段，不得改写签名或跨片段合并。服务端提供的原生调用 ID SHALL 与对应工具结果配对；没有原生 ID 时，应用 SHALL 仍能将结果对应到原始调用顺序，且不伪造远端 ID。原生接续状态 MUST NOT 进入持久化 Session 历史或日志。
+
+#### Scenario: Save and reload a custom GenAI profile
+
+- **WHEN** 作者在自定义配置中选择 GenAI、手动填写模型 ID 和请求地址，保存后重新打开应用
+- **THEN** 表单和 Harness 都读取 GenAI 协议，保留原地址、模型 ID、供应商标识和手填额度，且不自动查询模型列表或额度，也不改动其他配置
+
+#### Scenario: Explicitly select GenAI for a built-in vendor
+
+- **WHEN** 作者从内置厂商入口打开配置表单，显式选择 GenAI 并填写支持原生操作的地址，保存后重新打开
+- **THEN** 应用保留厂商标识及显式协议，用用户填写的基础地址派发 GenAI 请求；不按厂商品牌或原协议重写路由，也不发起该厂商旧协议的能力查询。作者另建该厂商配置时仍获得原预设默认值
+
+#### Scenario: Use an existing profile with only the protocol changed
+
+- **WHEN** 作者打开已有自定义配置，仅把协议切换到 GenAI，保持地址、模型、Key 和额度不变，在保存前点击「测试连接」
+- **THEN** 探针使用该表单的新协议、原地址（包括 `/v1` 等配置前缀）、原模型和同源已存 Key，只发送受限的原生文本与工具探针，不读取作品、查询额度或保存配置；文本与工具往返的结果分别可见
+
+#### Scenario: Replay native signed parts and parallel tool responses
+
+- **WHEN** GenAI SSE 分块返回可见文本和多条工具调用，部分原始片段带有签名，且至少两个工具调用的名称相同
+- **THEN** 文本逐段显示，工具调用收齐后执行；后续原生请求保留签名所在片段及其顺序，并按原调用顺序回传对应的函数结果，模型可以继续输出文本
+
+#### Scenario: Distinguish GenAI tool failure from connectivity
+
+- **WHEN** 原生文本探针成功，但原生工具调用或结果回传失败
+- **THEN** 设置页报告文本连接成功、工具往返未通过，且不切换协议、地址或鉴权方式重试，也不把探针结果当作额度验证

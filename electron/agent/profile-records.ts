@@ -1,4 +1,4 @@
-import type { ModelProfile } from '../../shared/contracts.js';
+import { modelProtocols, type ModelProfile } from '../../shared/contracts.js';
 import { isProviderId, requiresProviderKey } from '../../shared/model-providers.js';
 
 export const profileFileName = 'profiles.json';
@@ -27,7 +27,7 @@ export function parseStoredProfiles(text: string): StoredProfile[] {
         (item.cipher === undefined
           ? requiresProviderKey(item.providerId ?? 'custom')
           : typeof item.cipher !== 'string') ||
-        !['chat', 'responses', 'messages'].includes(item.protocol),
+        !modelProtocols.includes(item.protocol),
     )
   )
     throw invalid();

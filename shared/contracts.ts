@@ -100,7 +100,8 @@ export interface WriteReport {
 export interface DesktopDocumentWriteReport extends WriteReport {
   committedRevision?: string;
 }
-export type Protocol = 'chat' | 'responses' | 'messages';
+export const modelProtocols = ['chat', 'responses', 'messages', 'genai'] as const;
+export type Protocol = (typeof modelProtocols)[number];
 export type Effort = 'low' | 'medium' | 'high';
 export const thinkingOptionIds = [
   'default',

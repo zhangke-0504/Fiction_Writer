@@ -79,6 +79,149 @@ const ctx = (): ModelRequest => ({
   onText: () => {},
 });
 
+const genai = (parts: object[], finishReason?: string) => ({
+  candidates: [{ index: 0, content: { role: 'model', parts }, finishReason }],
+});
+
+test('GenAI streams visible text and replays exact signed parts with parallel tool results', async (t) => {
+  const schema = {
+    type: 'object',
+    properties: { names: { type: 'array', items: { type: 'string' } } },
+    required: ['names'],
+    additionalProperties: false,
+  };
+  const signed = { thoughtSignature: 'signature-on-empty-text', text: '' };
+  const first = {
+    functionCall: { id: 'remote-call', name: 'read_file', args: { names: ['a'] } },
+    thoughtSignature: 'signature-on-call',
+  };
+  const second = { functionCall: { name: 'read_file', args: { names: ['b'] } } };
+  const parts = [{ text: '一' }, { thought: true, text: 'private reasoning' }, signed, first, second];
+  const { profile, requests } = await fixture(t, 'genai', (body, res) => {
+    if (body.contents.at(-1)?.parts.some((part: any) => part.functionResponse))
+      return sse(res, genai([{ text: '完成' }]), genai([], 'STOP'), { usageMetadata: {} });
+    sse(res, genai(parts.slice(0, 2)), genai([signed]), genai([first]), genai([second], 'STOP'));
+  });
+  const provider = createProvider(
+    { ...profile, model: 'models/gemini-fixture', providerId: 'gemini' },
+    key,
+  );
+  const visible: string[] = [];
+  const request = {
+    ...ctx(),
+    outputTarget: 256,
+    tools: [{ name: 'read_file', description: 'Read names', schema }],
+    onText: (text: string) => visible.push(text),
+  };
+  const assistant = await provider.turn(request);
+  assert.deepEqual(visible, ['一']);
+  assert.equal(assistant.text, '一');
+  assert.deepEqual(
+    assistant.calls.map(({ args }) => JSON.parse(args)),
+    [{ names: ['a'] }, { names: ['b'] }],
+  );
+  const [a, b] = assistant.calls;
+  assert.notEqual(a.id, b.id);
+  assert.notEqual(a.id, 'remote-call');
+  const next = await provider.turn({
+    ...request,
+    history: [
+      ...request.history,
+      assistant,
+      { role: 'tool', id: b.id, result: { ok: false, error: 'b missing' } },
+      { role: 'tool', id: a.id, result: { ok: true, value: ['found a'] } },
+    ],
+  });
+  assert.equal(next.text, '完成');
+  assert.deepEqual(visible, ['一', '完成']);
+  for (const wire of requests) {
+    assert.equal(wire.path, '/gate/v1/models/gemini-fixture:streamGenerateContent?alt=sse');
+    assert.equal(wire.headers['x-goog-api-key'], key);
+    assert.equal(wire.headers.authorization, undefined);
+    assert.equal(JSON.stringify(wire.body).includes(key), false);
+  }
+  assert.deepEqual(requests[0].body, {
+    systemInstruction: { parts: [{ text: request.system }] },
+    contents: [{ role: 'user', parts: [{ text: 'Call read_file.' }] }],
+    generationConfig: { maxOutputTokens: 256 },
+    tools: [
+      {
+        functionDeclarations: [
+          { name: 'read_file', description: 'Read names', parametersJsonSchema: schema },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(requests[1].body.contents.slice(1), [
+    { role: 'model', parts },
+    {
+      role: 'user',
+      parts: [
+        {
+          functionResponse: {
+            name: 'read_file',
+            id: 'remote-call',
+            response: { ok: true, value: ['found a'] },
+          },
+        },
+        { functionResponse: { name: 'read_file', response: { ok: false, error: 'b missing' } } },
+      ],
+    },
+  ]);
+});
+
+test('GenAI separates successful text from a broken tool return and refuses redirected credentials', async (t) => {
+  const { profile, requests } = await fixture(t, 'genai', (body, res, req) => {
+    if (req.url?.startsWith('/other')) return sse(res, genai([{ text: 'never' }], 'STOP'));
+    if (body.contents.at(-1)?.parts.some((part: any) => part.functionResponse))
+      return void res.writeHead(307, { location: '/other' }).end();
+    if (body.tools)
+      return sse(
+        res,
+        genai([{ functionCall: { name: 'fixture_value' }, thoughtSignature: 'signed' }], 'STOP'),
+      );
+    sse(res, genai([{ text: 'FW_OK' }], 'STOP'));
+  });
+  const trace = collectDiagnostics();
+  const result = await checkProvider(profile, key, AbortSignal.timeout(3000), trace.report);
+  assert.equal(result.connection, true);
+  assert.equal(result.tools, false);
+  assert.equal(result.issueFeedback?.id, 'providerRedirectRefused');
+  assert.deepEqual(trace.rejected, []);
+  assert.deepEqual(
+    trace.rows
+      .filter(({ event }) => event === 'model.budget_dispatched')
+      .map(({ fields }) => fields.totalTimeoutMs),
+    [18_000, 18_000, 36_000],
+  );
+  assert.deepEqual(
+    requests.map(({ path }) => path),
+    Array(3).fill('/gate/v1/models/synthetic:streamGenerateContent?alt=sse'),
+  );
+});
+
+test('GenAI distinguishes output limits, blocked and unfinished tool streams', async (t) => {
+  const events = [
+    genai([], 'MAX_TOKENS'),
+    genai([], 'SAFETY'),
+    genai([{ functionCall: { name: 'read_file', args: {} } }]),
+    genai([{ functionCall: { name: 'read_file', args: 'not an object' } }], 'STOP'),
+  ];
+  const { profile } = await fixture(t, 'genai', (_body, res) => sse(res, events.shift()));
+  const provider = createProvider(profile, key);
+  const { report, rows, rejected } = collectDiagnostics();
+  await assert.rejects(provider.turn({ ...ctx(), diagnostic: report }), ProviderOutputLimit);
+  assert.deepEqual(rejected, []);
+  assert.ok(
+    rows.some(
+      ({ event, fields }) => event === 'model.finished' && fields.stopSource === 'genai_max_tokens',
+    ),
+  );
+  await assert.rejects(provider.turn(ctx()), { detail: 'provider_error' });
+  await assert.rejects(provider.turn(ctx()), { detail: 'incomplete_stream' });
+  await assert.rejects(provider.turn(ctx()), { detail: 'malformed_stream' });
+});
+
 test('ordinary model requests dispatch a 20-minute budget without changing shorter deadlines', async (t) => {
   const { profile } = await fixture(t, 'responses', (_body, res, req) => {
     if (req.url?.endsWith('/messages')) return messagesText(res, 'OK');

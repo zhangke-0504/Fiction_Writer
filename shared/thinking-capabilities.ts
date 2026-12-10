@@ -25,6 +25,7 @@ export function isThinkingOption(value: unknown): value is ThinkingOptionId {
 }
 
 export function isOfficialDeepSeek({ baseUrl, protocol }: ProfileRoute): boolean {
+  if (protocol === 'genai') return false;
   const base = baseUrl.replace(/\/+$/u, '');
   return (protocol === 'messages' ? ['/anthropic', '/anthropic/v1'] : ['', '/v1']).some(
     (path) => base === 'https://api.deepseek.com' + path,
@@ -240,6 +241,7 @@ function geminiPolicy(model: string) {
 
 function thinkingPolicy(profile: ModelProfile): ThinkingPolicy | undefined {
   const { protocol, model, providerId } = profile;
+  if (protocol === 'genai') return;
   const base = profile.baseUrl.replace(/\/+$/u, '');
   switch (providerId) {
     case 'deepseek': {
@@ -329,6 +331,7 @@ function thinkingPolicy(profile: ModelProfile): ThinkingPolicy | undefined {
 }
 
 export function resolveThinkingCapabilities(profile: ModelProfile): ThinkingCapabilities {
+  if (profile.protocol === 'genai') return modelDefaultThinking;
   if (!profile.providerId || profile.providerId === 'custom')
     return {
       options: [...legacyThinkingOptions],
