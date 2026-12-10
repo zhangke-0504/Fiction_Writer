@@ -170,6 +170,164 @@ test('GenAI streams visible text and replays exact signed parts with parallel to
   ]);
 });
 
+const customThinkingCases = [
+  {
+    providerGroupId: 'codex',
+    protocol: 'responses',
+    model: 'gpt-6.2-sol',
+    options: ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
+    invalid: 'off',
+  },
+  {
+    providerGroupId: 'antigravity',
+    protocol: 'genai',
+    model: 'gemini-4-neon',
+    options: ['default', 'low', 'medium', 'high', 'xhigh'],
+    invalid: 'max',
+  },
+] as const;
+
+for (const { providerGroupId, protocol, model, options, invalid } of customThinkingCases) {
+  test(`grouped custom ${protocol} sends each distinct choice on initial and tool continuation requests`, async (t) => {
+    const responseCall = {
+      id: 'response-item',
+      call_id: 'response-call',
+      type: 'function_call',
+      name: 'read_file',
+      arguments: '{}',
+      status: 'completed',
+    };
+    const genaiCall = {
+      functionCall: { id: 'genai-call', name: 'read_file', args: {} },
+      thoughtSignature: 'opaque-signature',
+    };
+    const { profile, requests } = await fixture(t, protocol, (body, res) => {
+      if (protocol === 'genai')
+        return sse(
+          res,
+          body.contents.at(-1).parts[0].functionResponse
+            ? genai([{ text: 'done' }], 'STOP')
+            : genai([genaiCall], 'STOP'),
+        );
+      if (body.input.at(-1).type === 'function_call_output')
+        return sse(
+          res,
+          { type: 'response.output_text.delta', delta: 'done' },
+          { type: 'response.completed', response: { output: [] } },
+        );
+      return sse(
+        res,
+        { type: 'response.output_item.done', output_index: 0, item: responseCall },
+        { type: 'response.completed', response: { output: [responseCall] } },
+      );
+    });
+    const grouped = {
+      ...profile,
+      providerId: 'custom',
+      providerGroupId,
+      model,
+      manualLimits: { maxOutputTokens: 512 },
+    } as const;
+    assert.throws(
+      () => createProvider(grouped, key, invalid),
+      (error) => error instanceof DiagnosticFailure && error.diagnosticReason === 'invalid_options',
+    );
+    assert.equal(requests.length, 0);
+    for (const [index, option] of options.entries()) {
+      const provider = createProvider(grouped, key, option);
+      const request = { ...ctx(), outputTarget: 256 };
+      const first = await provider.turn(request);
+      const next = await provider.turn({
+        ...request,
+        history: [
+          ...request.history,
+          first,
+          { role: 'tool', id: first.calls[0].id, result: { ok: true } },
+        ],
+      });
+      assert.equal(next.text, 'done');
+      const [initial, continuation] = requests.slice(index * 2, index * 2 + 2);
+      for (const { body, path, headers } of [initial, continuation]) {
+        if (protocol === 'genai') {
+          assert.equal(path, '/gate/v1/models/gemini-4-neon:streamGenerateContent?alt=sse');
+          assert.equal(headers['x-goog-api-key'], key);
+          assert.equal(headers.authorization, undefined);
+          assert.deepEqual(
+            body.generationConfig,
+            option === 'default'
+              ? { maxOutputTokens: 256 }
+              : {
+                  maxOutputTokens: 256,
+                  thinkingConfig: { thinkingLevel: option.toUpperCase() },
+                },
+          );
+          assert.ok(!('reasoning_effort' in body) && !('reasoning' in body));
+        } else {
+          assert.equal(path, '/gate/v1/responses');
+          assert.equal(headers.authorization, `Bearer ${key}`);
+          assert.equal(body.model, model);
+          assert.equal(body.store, false);
+          assert.ok(!('include' in body));
+          if (option === 'default') assert.ok(!('reasoning' in body));
+          else assert.deepEqual(body.reasoning, { effort: option });
+        }
+      }
+      if (protocol === 'genai') {
+        assert.deepEqual(continuation.body.contents.at(-2).parts, [genaiCall]);
+        assert.deepEqual(continuation.body.contents.at(-1).parts, [
+          {
+            functionResponse: {
+              id: 'genai-call',
+              name: 'read_file',
+              response: { ok: true },
+            },
+          },
+        ]);
+      } else {
+        assert.deepEqual(continuation.body.input.at(-2), responseCall);
+        assert.equal(continuation.body.input.at(-1).call_id, 'response-call');
+      }
+    }
+    assert.equal(requests.length, options.length * 2);
+  });
+
+  test(`grouped custom ${protocol} repeats the same body for an eligible connection retry but not after effort rejection`, async (t) => {
+    let attempts = 0;
+    let rejectEffort = false;
+    const { profile, requests } = await fixture(t, protocol, (_body, res, req) => {
+      if (++attempts === 1) return void req.socket.destroy();
+      if (rejectEffort) return void res.writeHead(400, { 'content-type': 'application/json' }).end('{}');
+      if (protocol === 'genai') return sse(res, genai([{ text: 'done' }], 'STOP'));
+      sse(
+        res,
+        { type: 'response.output_text.delta', delta: 'done' },
+        { type: 'response.completed', response: { output: [] } },
+      );
+    });
+    const provider = createProvider(
+      { ...profile, providerId: 'custom', providerGroupId, model },
+      key,
+      'xhigh',
+    );
+    const request = () => ({
+      ...ctx(),
+      controlRecovery: true,
+      budgetPurpose: 'control-recovery' as const,
+      dispatchBudget: new ModelDispatchBudget(),
+    });
+    assert.equal((await provider.turn(request())).text, 'done');
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests[1].body, requests[0].body);
+    if (protocol === 'genai')
+      assert.equal(requests[0].body.generationConfig.thinkingConfig.thinkingLevel, 'XHIGH');
+    else assert.equal(requests[0].body.reasoning.effort, 'xhigh');
+    rejectEffort = true;
+    await assert.rejects(provider.turn(request()));
+    assert.equal(requests.length, 3);
+    assert.deepEqual(requests[2].body, requests[0].body);
+  });
+}
+
 test('GenAI separates successful text from a broken tool return and refuses redirected credentials', async (t) => {
   const { profile, requests } = await fixture(t, 'genai', (body, res, req) => {
     if (req.url?.startsWith('/other')) return sse(res, genai([{ text: 'never' }], 'STOP'));

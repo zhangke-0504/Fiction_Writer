@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import type { ModelProfile } from '../../shared/contracts';
 import { firstWindowInChinese } from './interface-language';
 
-test('custom and built-in settings can explicitly use GenAI without changing preset defaults', async ({}, info) => {
+test('a legacy profile and new vendor form can use GenAI at the submitted address', async ({}, info) => {
   test.setTimeout(90_000);
   const key = 'synthetic-GenAI-key';
   const wire: { path?: string; authenticated: boolean }[] = [];
@@ -64,7 +64,9 @@ test('custom and built-in settings can explicitly use GenAI without changing pre
     const protocol = () => page.getByLabel('上游协议');
     const passed = () => expect(page.getByRole('status')).toHaveText('已连接 · 流式工具往返通过');
     await openModels();
-    await button(/^Existing custom/).click();
+    await expect(button('未分组')).toHaveAttribute('aria-current', 'true');
+    await expect(button('新建')).toHaveCount(0);
+    await button('编辑配置 Existing custom').click();
     await advanced();
     await expect(protocol()).toHaveValue('responses');
     await protocol().selectOption('genai');
@@ -85,14 +87,17 @@ test('custom and built-in settings can explicitly use GenAI without changing pre
     expect(after).toEqual({ ...JSON.parse(before)[0], protocol: 'genai' });
     expect(after.id).toBe(saved.id);
 
-    await button('新建配置').click();
-    await button(/^Gemini/).click();
+    await page
+      .getByRole('navigation', { name: '模型厂商' })
+      .getByRole('button', { name: 'Gemini', exact: true })
+      .click();
+    await button('新建').click();
     await advanced();
     await expect(protocol()).toHaveValue('chat');
     await expect(page.getByLabel('API 请求地址')).toHaveValue(
       'https://generativelanguage.googleapis.com/v1beta/openai',
     );
-    await page.getByLabel('名称').fill('Built-in Gemini');
+    await page.getByLabel('名称').fill('Gemini gateway');
     await page.getByLabel('API 请求地址').fill(baseUrl);
     await page.getByLabel('模型 ID').fill('built-in-model');
     await page.getByLabel('API Key').fill(key);
@@ -116,7 +121,11 @@ test('custom and built-in settings can explicitly use GenAI without changing pre
     app = await launch();
     page = await firstWindowInChinese(app);
     await openModels();
-    await button(/^Built-in Gemini/).click();
+    await page
+      .getByRole('navigation', { name: '模型厂商' })
+      .getByRole('button', { name: 'Gemini', exact: true })
+      .click();
+    await button('编辑配置 Gemini gateway').click();
     await advanced();
     await expect(protocol()).toHaveValue('genai');
     expect(await page.evaluate(() => window.fw.request<ModelProfile[]>('profiles.list'))).toEqual([
@@ -127,8 +136,9 @@ test('custom and built-in settings can explicitly use GenAI without changing pre
         manualLimits: custom.manualLimits,
       }),
       expect.objectContaining({
-        name: 'Built-in Gemini',
-        providerId: 'gemini',
+        name: 'Gemini gateway',
+        providerId: 'custom',
+        providerGroupId: 'gemini',
         protocol: 'genai',
         baseUrl,
       }),

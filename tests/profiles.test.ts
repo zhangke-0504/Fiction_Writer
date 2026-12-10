@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtempDisposable, readFile, readdir, rename, rmdir } from 'node:fs/promises';
+import { mkdir, mkdtempDisposable, readFile, readdir, rename, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -98,4 +98,78 @@ test('deletion shares the save queue and a failed write preserves the current se
   await store.remove(keep.id);
   assert.deepEqual(store.list(), []);
   assert.equal(await readFile(path, 'utf8'), '[]');
+});
+
+test('saving a grouped custom connection retains the group and manual limits without discovery', async () => {
+  await using dir = await mkdtempDisposable(join(tmpdir(), 'fw-grouped-profile-'));
+  const store = new ProfileStore(dir.path, noDecrypt, noDiscover);
+  await store.init();
+  const settings = {
+    ...input,
+    providerId: 'custom',
+    providerGroupId: 'deepseek',
+    model: 'deepseek-flash',
+    protocol: 'messages',
+    baseUrl: 'https://api.deepseek.com/anthropic',
+    manualLimits: { contextWindow: 120_000 },
+  } as const;
+  const saved = await store.save({ ...settings, cipher: 'fixture-cipher' });
+  assert.equal(saved.providerId, 'custom');
+  assert.equal(saved.providerGroupId, 'deepseek');
+  assert.deepEqual(saved.capabilities, {
+    contextWindow: 120_000,
+    maxOutputTokens: 8192,
+    source: 'manual',
+  });
+  await store.save({ ...settings, id: saved.id, manualLimits: { maxOutputTokens: 2048 } });
+  const restarted = new ProfileStore(dir.path, noDecrypt, noDiscover);
+  await restarted.init();
+  const [read] = restarted.list();
+  assert.equal(read.id, saved.id);
+  assert.equal(read.providerGroupId, 'deepseek');
+  assert.deepEqual(read.manualLimits, { maxOutputTokens: 2048 });
+  assert.deepEqual(read.capabilities, {
+    contextWindow: 64_000,
+    maxOutputTokens: 2048,
+    source: 'manual',
+  });
+});
+
+test('existing grouped and unassigned custom profiles retain their identity, key and saved group on edit', async () => {
+  await using dir = await mkdtempDisposable(join(tmpdir(), 'fw-existing-profile-'));
+  const path = join(dir.path, 'profiles.json');
+  const grouped = {
+    ...input,
+    id: 'already-grouped',
+    providerId: 'custom',
+    providerGroupId: 'antigravity',
+    model: 'gemini-4-neon',
+    protocol: 'genai',
+    manualLimits: { contextWindow: 96_000, maxOutputTokens: 12_000 },
+    cipher: 'opaque-fixture',
+  } as const;
+  const legacy = { ...grouped, id: 'old-custom', providerGroupId: undefined };
+  const before = JSON.stringify([grouped, legacy]);
+  await writeFile(path, before);
+  const store = new ProfileStore(dir.path, noDecrypt, noDiscover);
+  await store.init();
+  assert.equal(await readFile(path, 'utf8'), before);
+  for (const record of [grouped, legacy]) {
+    const { cipher: _, ...fields } = record;
+    const saved = await store.save({ ...fields, name: `Edited ${record.id}` });
+    assert.equal(saved.id, record.id);
+    assert.equal(saved.providerGroupId, record.providerGroupId);
+    assert.deepEqual(saved.manualLimits, record.manualLimits);
+    assert.ok(!('cipher' in saved));
+  }
+  const disk = JSON.parse(await readFile(path, 'utf8'));
+  assert.deepEqual(
+    disk,
+    JSON.parse(
+      JSON.stringify([grouped, legacy].map((record) => ({ ...record, name: `Edited ${record.id}` }))),
+    ),
+  );
+  const restarted = new ProfileStore(dir.path, noDecrypt, noDiscover);
+  await restarted.init();
+  assert.deepEqual(restarted.list(), store.list());
 });

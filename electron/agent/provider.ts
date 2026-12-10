@@ -10,7 +10,11 @@ import { FeedbackError } from '../feedback.js';
 import type { AssistantTurn, ModelProvider, ModelRequest, ToolCall, ToolSpec } from './model.js';
 import { contextOverflow, inputEstimate, planModelBudget } from './context-budget.js';
 import { isOfficialDeepSeek, isOfficialZhipuChat, savedCapabilities } from './provider-capabilities.js';
-import { legacyThinkingOptions, mapBuiltInThinking } from '../../shared/thinking-capabilities.js';
+import {
+  legacyThinkingOptions,
+  mapThinking,
+  usesLegacyThinking,
+} from '../../shared/thinking-capabilities.js';
 import { ModelStreamReadError, sse } from './sse.js';
 import {
   genaiBody,
@@ -1023,11 +1027,11 @@ export function createProvider(
   timeoutMs?: number,
   streamDeadlines?: StreamDeadlines,
 ): ModelProvider {
-  if (!profile.providerId || profile.providerId === 'custom') {
+  if (usesLegacyThinking(profile)) {
     const effort = legacyThinkingOptions.find((option) => option === selection) ?? 'high';
     return createUtilityProvider(profile, key, effort, timeoutMs, streamDeadlines);
   }
-  const thinking = mapBuiltInThinking(profile, selection);
+  const thinking = mapThinking(profile, selection);
   if (!thinking)
     throw new DiagnosticFailure('invalid_options', '所选模型不支持此思考选项', {
       feedback: { id: 'runOptionsInvalid' },
@@ -1062,7 +1066,7 @@ function makeProvider(
   configuration: { used: Effort | 'default'; fields: Record<string, unknown> },
   timeoutMs: number | undefined,
   streamDeadlines: StreamDeadlines | undefined,
-  thinking?: NonNullable<ReturnType<typeof mapBuiltInThinking>>,
+  thinking?: NonNullable<ReturnType<typeof mapThinking>>,
 ): ModelProvider {
   const capabilities = savedCapabilities(profile);
   const officialZhipuChat = isOfficialZhipuChat(profile);
@@ -1217,7 +1221,7 @@ function makeProvider(
         }
         const body = JSON.stringify(
           profile.protocol === 'genai'
-            ? genaiBody(request, maxTokens)
+            ? genaiBody(request, maxTokens, requestSettings.fields)
             : {
                 ...(profile.protocol === 'chat'
                   ? chatBody(request, profile, maxTokens, chatReasoningField)

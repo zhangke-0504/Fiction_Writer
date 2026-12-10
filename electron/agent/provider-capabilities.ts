@@ -6,7 +6,7 @@ import type {
   ProviderId,
   ThinkingCapabilities,
 } from '../../shared/contracts.js';
-import { defaultModelLimits } from '../../shared/model-providers.js';
+import { defaultModelLimits, zhipuChatBase, zhipuCodingChatBase } from '../../shared/model-providers.js';
 import {
   canonicalDeepSeekModel,
   deepSeekThinkingDeclaration,
@@ -17,8 +17,6 @@ import {
 export { isOfficialDeepSeek };
 
 const deepseekOrigin = 'https://api.deepseek.com';
-const zhipuChatBase = 'https://open.bigmodel.cn/api/paas/v4';
-const zhipuCodingChatBase = 'https://open.bigmodel.cn/api/coding/paas/v4';
 const documentedZhipuChatModels = new Set([
   'glm-5.2',
   'glm-5.3',

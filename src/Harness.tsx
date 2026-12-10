@@ -322,9 +322,9 @@ export function Harness({
       ? thinkingOption
       : thinking.defaultOption;
   useEffect(() => {
-    // Discard unsupported selections rather than reviving them on a later switch.
+    // Keep implicit defaults local to the current profile.
     if (thinkingOption !== undefined && selectedThinkingOption !== thinkingOption)
-      setThinkingOption(selectedThinkingOption);
+      setThinkingOption(undefined);
   }, [thinkingOption, selectedThinkingOption]);
   const completionSessionId = open && ready && !showList && !session?.missing ? session?.id : undefined;
   const completionProfileId = profile?.id;
@@ -386,14 +386,8 @@ export function Harness({
   function selectProfile(profileId: string) {
     if (creatingSession.current) creatingSession.current.profileId = profileId;
     const next = profiles.find((candidate) => candidate.id === profileId);
-    if (next) {
-      const nextThinking = resolveThinkingCapabilities(next);
-      setThinkingOption(
-        nextThinking.options.includes(selectedThinkingOption)
-          ? selectedThinkingOption
-          : nextThinking.defaultOption,
-      );
-    }
+    if (next && thinkingOption && !resolveThinkingCapabilities(next).options.includes(thinkingOption))
+      setThinkingOption(undefined);
     rememberModelProfile(bookId, profileId, { sessionId: session?.id, explicit: true });
   }
   async function send(e: FormEvent) {

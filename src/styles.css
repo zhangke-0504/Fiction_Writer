@@ -449,8 +449,7 @@ textarea {
   padding: 6px 8px;
 }
 .nav-item.selected,
-.chapter-row.selected,
-.settings-profile-row.selected {
+.chapter-row.selected {
   background: var(--selected);
   color: var(--ink);
   font-weight: 650;
@@ -1253,43 +1252,6 @@ dialog::backdrop {
     margin-bottom: 18px;
   }
 }
-.settings-layout {
-  display: grid;
-  grid-template-columns: minmax(150px, 230px) minmax(0, 1fr);
-  overflow: hidden;
-}
-.settings-nav {
-  background: var(--paper);
-  padding: 15px 9px;
-  border-right: 1px solid var(--border);
-}
-.settings-nav > .eyebrow {
-  margin: 2px 7px 10px;
-}
-.settings-profile-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  margin-bottom: 5px;
-}
-.settings-profile-row.selected .nav-item {
-  color: inherit;
-  font-weight: inherit;
-}
-.settings-profile-row .icon-button {
-  margin-right: 4px;
-  color: var(--muted);
-  background: transparent;
-}
-.settings-nav .nav-item > span:last-child {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.settings-nav small {
-  display: block;
-  color: var(--muted);
-  margin-top: 3px;
-}
 .profile-icon {
   width: 27px;
   height: 27px;
@@ -1309,50 +1271,6 @@ dialog::backdrop {
   height: 18px;
   object-fit: contain;
 }
-.settings-body {
-  padding: 20px 23px 24px;
-  min-width: 0;
-}
-.settings-body h2 {
-  margin: 0 0 17px;
-  font-size: var(--text-xl);
-}
-.provider-choice {
-  display: grid;
-  grid-template-columns: auto 1fr auto;
-  align-items: center;
-  gap: 12px;
-  text-align: left;
-  width: min(100%, 360px);
-  padding: 12px;
-}
-.provider-choice small {
-  display: block;
-  color: var(--muted);
-  margin-top: 3px;
-}
-.provider-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
-  gap: 8px;
-  max-width: 730px;
-}
-.provider-list .provider-choice {
-  min-width: 0;
-  width: 100%;
-}
-.provider-list .provider-choice small {
-  overflow-wrap: anywhere;
-}
-.provider-heading {
-  margin: 18px 0 8px;
-}
-.provider-back {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin-bottom: 10px;
-}
 .profile-capabilities {
   display: flex;
   flex-wrap: wrap;
@@ -1362,12 +1280,6 @@ dialog::backdrop {
 }
 .profile-capabilities small {
   flex-basis: 100%;
-}
-.settings-body label small {
-  display: block;
-  margin-top: 6px;
-  color: var(--muted);
-  font-weight: 400;
 }
 .key-field {
   position: relative;
@@ -1401,18 +1313,6 @@ dialog::backdrop {
   color: var(--success);
   margin: 0;
   font-size: 13px;
-}
-@media (max-width: 1000px) {
-  .with-harness .settings-layout {
-    grid-template-columns: 1fr;
-  }
-  .with-harness .settings-nav {
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
-  }
-  .settings-body {
-    padding: 15px;
-  }
 }
 .diagnostic-id {
   display: flex;

@@ -25,7 +25,11 @@ export function genaiUrl(base: string, model: string) {
   return `${base}/models/${id}:streamGenerateContent?alt=sse`;
 }
 
-export function genaiBody({ system, history, tools }: ModelRequest, maxTokens: number) {
+export function genaiBody(
+  { system, history, tools }: ModelRequest,
+  maxTokens: number,
+  generationSettings: JsonObject,
+) {
   const contents: GenaiContent[] = [];
   for (let i = 0; i < history.length; i++) {
     const turn = history[i];
@@ -60,7 +64,7 @@ export function genaiBody({ system, history, tools }: ModelRequest, maxTokens: n
   return {
     ...(system && { systemInstruction: { parts: [{ text: system }] } }),
     contents,
-    generationConfig: { maxOutputTokens: maxTokens },
+    generationConfig: { ...generationSettings, maxOutputTokens: maxTokens },
     ...(tools.length && {
       tools: [
         {

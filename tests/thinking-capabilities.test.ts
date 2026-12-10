@@ -7,7 +7,7 @@ import { validateDiagnostic } from '../electron/diagnostics/contract.js';
 import type { ModelRequest } from '../electron/agent/model.js';
 import type { ModelProfile, ThinkingOptionId } from '../shared/contracts.js';
 import { providerPresets } from '../shared/model-providers.js';
-import { resolveThinkingCapabilities } from '../shared/thinking-capabilities.js';
+import { mapThinking, resolveThinkingCapabilities } from '../shared/thinking-capabilities.js';
 import { collectDiagnostics } from './diagnostic-fixture.js';
 
 const key = 'FIXTURE_KEY_NOT_REAL';
@@ -378,4 +378,85 @@ test('actual Run dispatch diagnostics distinguish mapped, off and default withou
       undefined,
     );
   }
+});
+
+test('explicit provider groups select known compatibility thinking mappings without requiring an official base', () => {
+  const codex: ModelProfile = {
+    ...deepSeek,
+    providerId: 'custom',
+    providerGroupId: 'codex',
+    protocol: 'responses',
+    model: 'gpt-6.2-sol',
+    baseUrl: 'https://gateway.example/v1',
+  };
+  const antigravity: ModelProfile = {
+    ...codex,
+    providerGroupId: 'antigravity',
+    protocol: 'genai',
+    model: 'models/gemini-4-neon',
+  };
+  for (const [profile, options, initial, wire] of [
+    [
+      codex,
+      ['low', 'medium', 'high', 'xhigh', 'max'],
+      'medium',
+      (choice: string) => ({ reasoning: { effort: choice } }),
+    ],
+    [
+      antigravity,
+      ['low', 'medium', 'high', 'xhigh'],
+      'high',
+      (choice: string) => ({ thinkingConfig: { thinkingLevel: choice.toUpperCase() } }),
+    ],
+  ] as const) {
+    assert.deepEqual(resolveThinkingCapabilities(profile).options, ['default', ...options]);
+    assert.equal(resolveThinkingCapabilities(profile).defaultOption, initial);
+    for (const option of options) assert.deepEqual(mapThinking(profile, option)?.fields, wire(option));
+    assert.deepEqual(mapThinking(profile, 'default')?.fields, {});
+  }
+  assert.equal(mapThinking(antigravity, 'max'), undefined);
+  for (const profile of [
+    { ...codex, providerGroupId: 'openai' },
+    { ...codex, protocol: 'chat' },
+    { ...codex, model: 'gpt-6.2-sol-unknown' },
+    { ...antigravity, model: 'gemini-4-hydrogen' },
+    { ...antigravity, providerGroupId: 'gemini' },
+    { ...antigravity, protocol: 'chat' },
+    { ...antigravity, providerGroupId: undefined },
+  ] satisfies ModelProfile[]) {
+    assert.deepEqual(resolveThinkingCapabilities(profile).options, ['default']);
+    assert.deepEqual(mapThinking(profile)?.fields, {});
+  }
+  assert.deepEqual(resolveThinkingCapabilities({ ...codex, providerGroupId: undefined }).options, [
+    'low',
+    'medium',
+    'high',
+  ]);
+});
+
+test('grouped custom connections can reuse an exact official-route mapping but not a saved declaration', () => {
+  const profile: ModelProfile = {
+    ...deepSeek,
+    providerId: 'custom',
+    providerGroupId: 'deepseek',
+    manualLimits: { maxOutputTokens: 1000 },
+    capabilities: {
+      contextWindow: 500_000,
+      maxOutputTokens: 50_000,
+      source: 'provider',
+      thinking: { options: ['low'], defaultOption: 'low', mode: 'effort', source: 'provider' },
+    },
+  };
+  assert.deepEqual(resolveThinkingCapabilities(profile).options, ['off', 'low', 'high', 'max']);
+  assert.equal(resolveThinkingCapabilities(profile).defaultOption, 'high');
+  assert.deepEqual(mapThinking(profile, 'max')?.fields, messagesThinking('max'));
+  assert.deepEqual(savedCapabilities(profile), {
+    contextWindow: 64_000,
+    maxOutputTokens: 1000,
+    source: 'manual',
+  });
+  assert.deepEqual(
+    resolveThinkingCapabilities({ ...profile, baseUrl: 'https://other.example/anthropic' }).options,
+    ['default'],
+  );
 });

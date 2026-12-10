@@ -40,9 +40,12 @@ test('settings defaults to the first category, keeps the model draft, and scroll
     await expect(general).toHaveAttribute('aria-current', 'page');
     await expect(page.getByRole('heading', { name: '常规', exact: true })).toBeVisible();
     await models.click();
-    await expect(page.getByRole('heading', { name: '选择供应商' })).toBeVisible();
+    const provider = page.getByRole('combobox', { name: '模型厂商' });
+    await expect(provider).toBeVisible();
+    await provider.selectOption('antigravity');
+    await expect(page.getByRole('heading', { name: 'Antigravity', exact: true })).toBeVisible();
 
-    await page.getByRole('button', { name: /自定义配置/ }).click();
+    await button(page, '新建').click();
     const model = page.getByLabel('模型 ID');
     await model.fill('unsaved-model');
     await nav.getByRole('button', { name: '常规' }).click();
@@ -60,10 +63,14 @@ test('settings defaults to the first category, keeps the model draft, and scroll
 
     await page.getByText('高级选项', { exact: true }).click();
     const save = button(page, '保存');
-    await save.scrollIntoViewIfNeeded();
+    const form = page.getByRole('region', { name: '配置表单' });
+    await form.getByLabel('单次最大输出（token）').scrollIntoViewIfNeeded();
     await expect(save).toBeInViewport({ ratio: 1 });
-    const details = page.getByRole('region', { name: '设置详情' });
-    expect(await details.evaluate((pane) => pane.scrollTop)).toBeGreaterThan(0);
+    await expect(button(page, '返回')).toBeInViewport({ ratio: 1 });
+    expect(await form.evaluate((pane) => pane.scrollTop)).toBeGreaterThan(0);
+    expect(await page.getByRole('region', { name: '设置详情' }).evaluate((pane) => pane.scrollTop)).toBe(
+      0,
+    );
     await expect(nav).toBeInViewport({ ratio: 1 });
     expect(
       await page.evaluate(() => {
@@ -96,7 +103,7 @@ test('the AI sidebar shortcut opens models rather than the default settings cate
     await button(page, 'AI').click();
     await button(page, '前往设置').click();
     await expect(button(page, '模型配置')).toHaveAttribute('aria-current', 'page');
-    await expect(page.getByRole('heading', { name: '选择供应商' })).toBeVisible();
+    await expect(button(page, '新建')).toBeVisible();
   } finally {
     await app.close();
   }
@@ -273,7 +280,7 @@ test('Writer starts in English and restores changed language and theme preferenc
     const modelCategory = button(page, 'Model Configuration');
     expect(await modelCategory.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
     await modelCategory.click();
-    await page.getByRole('button', { name: /Custom Profile/ }).click();
+    await button(page, 'New').click();
     await expect(page.getByLabel('Model ID')).toBeVisible();
     await button(page, 'Save').scrollIntoViewIfNeeded();
     await expect(button(page, 'Test Connection')).toBeInViewport({ ratio: 1 });

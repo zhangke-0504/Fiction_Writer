@@ -6,8 +6,11 @@ import { join } from 'node:path';
 import { parseStoredProfiles, profileFileName, type StoredProfile } from './profile-records.js';
 import { modelProtocols, type ModelProfile } from '../../shared/contracts.js';
 import {
+  isProviderGroupId,
   isProviderId,
-  officialMessagesRoute,
+  newProfileProviderId,
+  parseProfileBase,
+  profileProtocol,
   requiresProviderKey,
 } from '../../shared/model-providers.js';
 import {
@@ -33,38 +36,30 @@ const manualLimitErrors = {
 } as const;
 
 export function baseAddress(value: string) {
-  let url: URL;
-  try {
-    url = new URL(value.trim());
-  } catch {
+  const parsed = parseProfileBase(value);
+  if ('baseUrl' in parsed) return parsed.baseUrl;
+  if (parsed.issue === 'invalid')
     throw new FeedbackError('请输入有效的 API 请求地址', { id: 'profileAddressInvalid' });
-  }
-  if (
-    !['http:', 'https:'].includes(url.protocol) ||
-    url.username ||
-    url.password ||
-    url.search ||
-    url.hash
-  )
-    throw new FeedbackError('API 请求地址必须是无凭据、查询或片段的 HTTP(S) 基地址', {
-      id: 'profileAddressBase',
-    });
-  url.pathname = url.pathname.replace(/\/+$/, '');
-  return url.toString().replace(/\/$/, '');
+  throw new FeedbackError('API 请求地址必须是无凭据、查询或片段的 HTTP(S) 基地址', {
+    id: 'profileAddressBase',
+  });
 }
-function profileProtocol(baseUrl: string, protocol: ModelProfile['protocol']): ModelProfile['protocol'] {
-  return protocol !== 'genai' && officialMessagesRoute(baseUrl) ? 'messages' : protocol;
-}
-function view({ cipher: _, manualLimits, ...stored }: StoredProfile): ModelProfile {
-  const protocol = profileProtocol(stored.baseUrl, stored.protocol);
-  const providerId =
+function storedProviderId(stored: ModelProfile, protocol: ModelProfile['protocol']) {
+  return (
     stored.providerId ??
-    (isOfficialDeepSeek({ baseUrl: stored.baseUrl, protocol }) ? 'deepseek' : 'custom');
+    (isOfficialDeepSeek({ baseUrl: stored.baseUrl, protocol }) ? 'deepseek' : 'custom')
+  );
+}
+
+function view({ cipher: _, manualLimits, providerGroupId, ...stored }: StoredProfile): ModelProfile {
+  const protocol = profileProtocol(stored.baseUrl, stored.protocol);
+  const providerId = storedProviderId(stored, protocol);
   const limits = providerId === 'custom' ? parseManualLimits(manualLimits) : undefined;
   const profile = {
     ...stored,
     providerId,
     protocol,
+    ...(providerId === 'custom' && providerGroupId && { providerGroupId }),
     ...(limits && typeof limits !== 'string' && { manualLimits: limits }),
   };
   return { ...profile, capabilities: savedCapabilities(profile) };
@@ -115,24 +110,34 @@ export class ProfileStore {
       model = input.model?.trim();
     if (!name || name.length > 100 || !model || model.length > 200)
       throw new FeedbackError('请填写有效的配置名称和模型 ID', { id: 'profileFieldsInvalid' });
-    const protocol = input.protocol;
-    if (!modelProtocols.includes(protocol))
+    if (!modelProtocols.includes(input.protocol))
       throw new FeedbackError('请选择 API 协议', { id: 'profileProtocolRequired' });
     if (input.id && !prior) throw new FeedbackError('模型配置已不存在', { id: 'profileMissing' });
-    const providerId = input.providerId ?? (prior && view(prior).providerId) ?? 'custom';
-    if (!isProviderId(providerId))
+    if (
+      (input.providerId !== undefined && !isProviderId(input.providerId)) ||
+      (input.providerGroupId !== undefined &&
+        (!isProviderGroupId(input.providerGroupId) ||
+          (input.providerId !== undefined && input.providerId !== 'custom')))
+    )
       throw new FeedbackError('请选择有效的供应商', { id: 'profileProviderInvalid' });
+    const baseUrl = baseAddress(input.baseUrl);
+    const protocol = profileProtocol(baseUrl, input.protocol);
+    const providerGroupId = prior ? prior.providerGroupId : input.providerGroupId;
+    const providerId =
+      input.providerId ??
+      (prior && storedProviderId(prior, profileProtocol(prior.baseUrl, prior.protocol))) ??
+      (providerGroupId ? newProfileProviderId(providerGroupId, baseUrl, protocol) : 'custom');
     const cipher = input.cipher || prior?.cipher || undefined;
     if (!cipher && requiresProviderKey(providerId))
       throw new FeedbackError('请输入 API Key', { id: 'profileKeyRequired' });
-    const baseUrl = baseAddress(input.baseUrl);
     const profile: ModelProfile = {
       id: prior?.id ?? randomUUID(),
       name,
       model,
       baseUrl,
-      protocol: profileProtocol(baseUrl, protocol),
+      protocol,
       providerId,
+      ...(providerId === 'custom' && providerGroupId && { providerGroupId }),
     };
     return { prior, profile, cipher };
   }
