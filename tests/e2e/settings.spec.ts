@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { mkdir, readFile, rename, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { CheckResult, ModelProfile, RuntimeView, Session } from '../../shared/contracts';
+import { expectComposerSelection } from './composer-controls';
 import { firstWindowInChinese } from './interface-language';
 
 test('encrypted profiles, routing selection, effort fallback and attachment snapshot', async ({}, testInfo) => {
@@ -183,7 +184,7 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     const sessionsFor = async (bookId: string) =>
       (await request<RuntimeView>('runtime.snapshot', { bookId })).sessions;
     const panel = await enter('配置信息 A');
-    await expect(panel.getByLabel('模型')).toBeVisible();
+    await expect(panel.locator('.composer-model-trigger')).toBeVisible();
     expect(await sessionsFor(first.id)).toEqual([]);
     await app.evaluate(({ dialog }, file) => {
       dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] });
@@ -192,8 +193,7 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     const attachment = panel.getByText('info.md', { exact: true });
     await expect(attachment).toBeVisible();
     await request('profiles.activate', { id: a.id });
-    await expect(panel.getByLabel('模型').locator('option:checked')).toHaveText(a.model);
-    await expect(panel.getByLabel('思考等级')).toHaveValue('default');
+    await expectComposerSelection(panel, a.model, '使用模型默认值');
     const composer = panel.getByLabel('给 Agent 的消息');
     const send = panel.getByRole('button', { name: '发送' });
     await composer.fill('使用我的参考文件');
@@ -214,9 +214,7 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     await expect(panel.getByText('第一段', { exact: true })).toBeVisible();
     expect((await sessionsFor(first.id)).map(({ session }) => session.id)).toEqual([id]);
     await request('profiles.activate', { id: b.id });
-    await expect(panel.getByLabel('模型').locator('option:checked')).toHaveText(b.model);
-    await expect(panel.getByLabel('思考等级')).toHaveValue('default');
-    await expect(panel.getByLabel('思考等级').locator('option')).toHaveText(['使用模型默认值']);
+    await expectComposerSelection(panel, b.model, '使用模型默认值');
     await writeFile(text, '已变更', 'utf8');
     release();
     await expect(panel.getByText('第一段已完成', { exact: true })).toBeVisible();
@@ -259,7 +257,7 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     await expect(secondPanel.getByText('使用我的参考文件', { exact: true })).toHaveCount(0);
     await expect(secondPanel.getByText(unrelated.label, { exact: true })).toHaveCount(0);
     await request('profiles.activate', { id: a.id });
-    await expect(secondPanel.getByLabel('模型').locator('option:checked')).toHaveText(a.model);
+    await expectComposerSelection(secondPanel, a.model);
     await secondPanel.getByLabel('给 Agent 的消息').fill('用同一配置处理另一本书');
     await secondPanel.getByRole('button', { name: '发送' }).click();
     await expectComplete(second.id, 1);
@@ -273,7 +271,7 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     const reopened = await enter('配置信息 A');
     await reopened.getByRole('button', { name: /^使用我的参考文件/ }).click();
     await expect(reopened.getByRole('button', { name: '删除会话 使用我的参考文件' })).toBeVisible();
-    await expect(reopened.getByLabel('模型').locator('option:checked')).toHaveText(a.model);
+    await expectComposerSelection(reopened, a.model);
     await reopened.getByLabel('给 Agent 的消息').fill('重启后仍使用同一个密钥');
     await reopened.getByRole('button', { name: '发送' }).click();
     await expectComplete(first.id, 3);
@@ -300,6 +298,62 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     await app.close();
     server.closeAllConnections();
     await new Promise<void>((r) => server.close(() => r()));
+  }
+});
+
+test('model settings opens at the active vendor and preserves explicit vendor navigation', async ({}, info) => {
+  const root = info.outputPath('app');
+  const app = await electron.launch({
+    args: ['.'],
+    env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root, FW_E2E_SHOW_WINDOW: '0' },
+  });
+  try {
+    const page = await firstWindowInChinese(app);
+    const rpc = <T>(method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
+    const deepSeek = await rpc<ModelProfile>('profiles.save', {
+      name: 'DeepSeek vendor selection',
+      model: 'deepseek-selection-fixture',
+      baseUrl: 'http://127.0.0.1:9/deepseek/v1',
+      protocol: 'chat',
+      providerId: 'deepseek',
+      vendorId: 'deepseek',
+      apiKey: 'synthetic-key',
+    });
+    const openAi = await rpc<ModelProfile>('profiles.save', {
+      name: 'OpenAI vendor selection',
+      model: 'openai-selection-fixture',
+      baseUrl: 'http://127.0.0.1:9/openai/v1',
+      protocol: 'chat',
+      providerId: 'custom',
+      vendorId: 'openai',
+      apiKey: 'synthetic-key',
+    });
+    await rpc('profiles.activate', { id: openAi.id });
+    const button = (name: string) => page.getByRole('button', { name, exact: true });
+    const groups = () => page.getByRole('navigation', { name: '模型厂商' });
+    const selectedVendor = () => groups().locator('[aria-current="true"]');
+
+    await button('设置').click();
+    await button('模型配置').click();
+    await expect(selectedVendor()).toHaveText(/OpenAI API/);
+    await groups().getByRole('button', { name: 'DeepSeek', exact: true }).click();
+    await button('常规').click();
+    await button('模型配置').click();
+    await expect(selectedVendor()).toHaveText(/DeepSeek/);
+
+    await button('书库').click();
+    await button('设置').click();
+    await button('模型配置').click();
+    await expect(selectedVendor()).toHaveText(/OpenAI API/);
+
+    await rpc('profiles.activate', { id: deepSeek.id });
+    await rpc('profiles.delete', { id: deepSeek.id });
+    await button('书库').click();
+    await button('设置').click();
+    await button('模型配置').click();
+    await expect(selectedVendor()).toHaveText(/OpenAI API/);
+  } finally {
+    await app.close();
   }
 });
 
@@ -356,7 +410,10 @@ test('model settings report deletion and save failures in their respective views
       await expect(page.getByRole('alert')).toBeVisible();
       await expect(model).toHaveValue('unsaved-model');
       await button('返回').click();
-      await expect(page.getByText('fixture-0', { exact: true })).toBeVisible();
+      await expect(page.getByText('fixture-0', { exact: true })).toHaveCount(0);
+      await button('编辑配置 配置甲').click();
+      await expect(page.getByLabel('请求模型')).toHaveValue('fixture-0');
+      await button('返回').click();
     } finally {
       await rmdir(profileFile);
       await rename(backup, profileFile);

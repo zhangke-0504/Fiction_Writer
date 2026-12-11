@@ -1171,37 +1171,139 @@ dialog::backdrop {
 .composer-details {
   max-height: min(115px, 20vh);
 }
-.composer-note {
-  font-size: 12px;
-  margin: 0 0 6px;
-  color: var(--muted);
-}
-.composer-note .text-button {
-  color: var(--accent);
-  min-height: 20px;
-}
 .composer-options {
   display: flex;
   gap: 5px;
   align-items: center;
-  flex-wrap: wrap;
-  margin-top: 5px;
+  min-inline-size: 0;
+  padding: 4px 6px 6px;
 }
-.composer-options select {
-  width: auto;
-  min-width: 0;
-  max-width: 104px;
-  font-size: 12px;
-  min-height: 31px;
-  padding: 4px;
+.composer-field {
+  anchor-name: --composer-field;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--raise);
+}
+.composer-field:focus-within {
+  border-color: var(--focus);
+  box-shadow: 0 0 0 1px var(--focus);
+}
+.composer-field textarea {
+  min-height: 74px;
+  border: 0;
+  padding: 9px 10px 3px;
+  background: transparent;
+}
+.composer-field textarea:focus {
+  outline: none;
 }
 .composer-options button {
   min-height: 31px;
-  font-size: 12px;
-  padding: 4px 7px;
+  font-size: var(--text-xs);
 }
-.composer-options .send {
-  margin-left: auto;
+.composer-field .composer-attachments {
+  max-height: min(70px, 12vh);
+  margin: 6px 8px 0;
+}
+.composer-options .icon-button {
+  flex: none;
+  inline-size: 31px;
+  padding: 0;
+}
+.composer-attach {
+  background: transparent;
+  border-color: transparent;
+}
+.composer-model-trigger {
+  min-inline-size: 0;
+  margin-inline-start: auto;
+  padding: 4px 7px;
+  border-color: transparent;
+  background: transparent;
+  text-align: start;
+}
+.composer-model-trigger:not(:disabled):hover,
+.composer-model-trigger:not(:disabled):focus-visible {
+  border-color: var(--border);
+  background: var(--soft);
+}
+.composer-model-id {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.composer-model-effort {
+  flex: none;
+  color: var(--muted);
+}
+.composer-model-trigger > svg {
+  flex: none;
+}
+.composer-model-popover {
+  position: fixed;
+  inset: auto;
+  position-anchor: --composer-field;
+  position-area: top center;
+  position-try-fallbacks: flip-block;
+  justify-self: end;
+  width: min(290px, 100%);
+  max-height: min(340px, 65vh, calc(100% - 8px));
+  margin: 4px 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 10px;
+  color: var(--ink);
+  background: var(--raise);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-overlay);
+  box-shadow: var(--menu-shadow);
+}
+.composer-model-popover:popover-open {
+  display: grid;
+  gap: 10px;
+}
+.composer-picker-group {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.composer-picker-group legend {
+  margin-bottom: 3px;
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+.composer-picker-choice {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 5px 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  overflow-wrap: anywhere;
+}
+.composer-picker-choice:has(input:checked) {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+.composer-picker-choice:not(:has(input:checked)):hover {
+  background: var(--soft);
+}
+.composer-picker-choice input[type='radio'] {
+  width: auto;
+  min-height: auto;
+  margin: 3px 0 0;
+  accent-color: var(--accent);
+  flex: none;
+}
+.composer-picker-choice span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .attachment-list {
   display: flex;

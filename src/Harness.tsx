@@ -9,20 +9,20 @@ import {
   type ReactNode,
 } from 'react';
 import { api, revealAttachment } from './bridge';
+import { ComposerModelPicker } from './ComposerModelPicker';
 import { EditReviewPanel } from './EditReviewPanel';
 import { HarnessMarkdown } from './HarnessMarkdown';
 import { useLanguage } from './i18n';
 import { formatMessages } from './i18n/format';
 import type { HarnessMessages } from './i18n/harness';
 import {
-  forgetSessionModelProfile,
   readModelPreferences,
-  rememberSessionModel,
+  rememberBookModelChoice,
+  resolveBookModelChoice,
   subscribeModelPreferences,
 } from './session-model-preferences';
 import { ErrorText, Icon, errorDetails, norm, type DisplayFeedback } from './ui';
 import type { EditReviewPanelController } from './use-edit-review';
-import { isThinkingOption, modelDefaultThinking } from '../shared/thinking-capabilities';
 import { sameModel } from '../shared/model-reference';
 import type { ActiveChapter } from './Workspace';
 import type { EditReviewScope } from '../shared/edit-review';
@@ -258,7 +258,7 @@ export function Harness({
   backendError,
   editReview,
   onReviewSession,
-  onCompletionSession,
+  onConfirmBookModel,
 }: {
   open: boolean;
   width: number;
@@ -274,23 +274,14 @@ export function Harness({
   backendError?: DisplayFeedback;
   editReview?: EditReviewPanelController;
   onReviewSession?: (scope: EditReviewScope | undefined) => void;
-  onCompletionSession?: (
-    bookId: string,
-    sessionId: string,
-    model: ModelReference,
-    explicit: boolean,
-  ) => void;
+  onConfirmBookModel?: (bookId: string, model: ModelReference) => void;
 }) {
   const language = useLanguage();
   const { actions, harness } = language;
   const [conversation, setConversation] = useState<Conversation>(),
     [historyOpen, setHistoryOpen] = useState(false),
     [query, setQuery] = useState('');
-  const [prompt, setPrompt] = useState(''),
-    [thinkingChoice, setThinkingChoice] = useState<{
-      model: ModelReference;
-      option: ThinkingOptionId;
-    }>();
+  const [prompt, setPrompt] = useState('');
   const [attachments, setAttachments] = useState<string[]>([]),
     [error, setError] = useState<DisplayFeedback>(),
     [busy, setBusy] = useState(false);
@@ -299,7 +290,6 @@ export function Harness({
   const feed = useRef<HTMLDivElement>(null),
     sticky = useRef(true);
   const submitting = useRef(false);
-  const creatingSession = useRef<{ model: ModelReference; explicit: boolean } | null>(null);
   const composing = useRef(false);
   const composerHint = useId();
   const sessions = view.sessions.filter((s) => s.session.bookId === bookId);
@@ -324,36 +314,10 @@ export function Harness({
   );
   const profileId = activeConnection?.id;
   const modelRows = activeConnection?.models ?? [];
-  const pick = session && profileId ? preferences.sessions[session.id]?.[profileId] : undefined;
-  const recent = profileId ? preferences.recent[profileId] : undefined;
-  const modelRow =
-    modelRows.find(({ id }) => id === pick?.model?.modelEntryId) ??
-    modelRows.find(({ id }) => id === recent?.modelEntryId) ??
-    modelRows[0];
-  const model = profileId && modelRow ? { profileId, modelEntryId: modelRow.id } : undefined;
-  const thinking = modelRow?.thinking ?? modelDefaultThinking;
-  const selectedThinkingOption =
-    thinkingChoice &&
-    sameModel(thinkingChoice.model, model) &&
-    thinking.options.includes(thinkingChoice.option)
-      ? thinkingChoice.option
-      : thinking.defaultOption;
+  const resolvedModel = resolveBookModelChoice(preferences.choice, activeConnection);
   useEffect(() => {
-    if (
-      thinkingChoice &&
-      (!sameModel(thinkingChoice.model, model) || selectedThinkingOption !== thinkingChoice.option)
-    )
-      setThinkingChoice(undefined);
-  }, [thinkingChoice, profileId, modelRow?.id, selectedThinkingOption]);
-  useEffect(() => {
-    if (modelRow || !catalogReady) setWarnNoModel(false);
-  }, [modelRow, catalogReady]);
-  const completionSessionId = open && ready && !showList && !session?.missing ? session?.id : undefined;
-  const confirmedModel = pick?.confirmed && sameModel(pick.model, model) ? pick.model : undefined;
-  useLayoutEffect(() => {
-    if (completionSessionId && confirmedModel)
-      onCompletionSession?.(bookId, completionSessionId, confirmedModel, false);
-  }, [bookId, completionSessionId, confirmedModel, onCompletionSession]);
+    if (resolvedModel?.row || !catalogReady) setWarnNoModel(false);
+  }, [resolvedModel?.row, catalogReady]);
   const run = current?.run,
     running = run?.status === 'running';
   const reviewSession =
@@ -410,23 +374,26 @@ export function Harness({
   function selectModel(modelEntryId: string) {
     if (!profileId || !modelRows.some(({ id }) => id === modelEntryId)) return;
     const next = { profileId, modelEntryId };
-    if (creatingSession.current?.model.profileId === profileId)
-      creatingSession.current = { model: next, explicit: true };
-    setThinkingChoice(undefined);
-    rememberSessionModel(bookId, next, { sessionId: session?.id, explicit: true });
-    if (session) onCompletionSession?.(bookId, session.id, next, true);
+    rememberBookModelChoice(bookId, { model: next });
+    if (session) onConfirmBookModel?.(bookId, next);
+  }
+  function selectThinking(option: ThinkingOptionId) {
+    if (!resolvedModel?.row.thinking.options.includes(option)) return;
+    rememberBookModelChoice(bookId, { model: resolvedModel.model, thinkingOption: option });
   }
   async function send(e: FormEvent) {
     e.preventDefault();
     if (!canAttempt || submitting.current) return;
-    if (!model) {
+    if (!resolvedModel) {
       setWarnNoModel(true);
       return;
     }
+    const { model, thinkingOption } = resolvedModel;
+    const choiceAtSubmit = preferences.choice;
     const options: Omit<StartRun, 'id'> = {
       model,
       prompt: prompt.trim(),
-      thinkingOption: selectedThinkingOption,
+      thinkingOption,
       attachments: [...attachments],
       chapterId: hasChapter ? chapter.chapterId : undefined,
     };
@@ -434,43 +401,28 @@ export function Harness({
     try {
       await perform(async () => {
         let target = session;
-        let pickAtDispatch = pick;
-        let newerDraftChoice = false;
         if (!target) {
-          const draft = { model, explicit: sameModel(recent, model) };
-          creatingSession.current = draft;
           setConversation('new');
           target = await api.request<Session>('session.create', { bookId });
-          const next = creatingSession.current ?? draft;
-          creatingSession.current = null;
-          rememberSessionModel(bookId, next.model, { sessionId: target.id, confirmed: next.explicit });
-          pickAtDispatch = readModelPreferences(bookId).sessions[target.id]?.[model.profileId];
-          newerDraftChoice = next.explicit && !sameModel(next.model, model);
-          if (next.explicit) onCompletionSession?.(bookId, target.id, next.model, true);
           setConversation({ id: target.id, pending: target });
         }
         await api.request('session.start', { ...options, id: target.id });
-        const currentPick = readModelPreferences(bookId).sessions[target.id]?.[model.profileId];
-        if (
-          !newerDraftChoice &&
-          (currentPick === pickAtDispatch || sameModel(currentPick?.model, model))
-        ) {
-          rememberSessionModel(bookId, model, { sessionId: target.id, confirmed: true });
-          onCompletionSession?.(bookId, target.id, model, true);
-        }
+        const latest = readModelPreferences(bookId).choice;
+        // Keep a newer choice for the next message, even if this was the first send.
+        if (latest === choiceAtSubmit) rememberBookModelChoice(bookId, { model, thinkingOption });
+        if (latest === choiceAtSubmit || sameModel(latest?.model, model))
+          onConfirmBookModel?.(bookId, model);
         setPrompt('');
         setAttachments([]);
         sticky.current = true;
       });
     } finally {
-      creatingSession.current = null;
       submitting.current = false;
     }
   }
   const remove = (id: string) =>
     perform(async () => {
       await api.request('session.delete', { id });
-      forgetSessionModelProfile(bookId, id);
       if (selection?.id === id) {
         setConversation(undefined);
         setHistoryOpen(true);
@@ -644,8 +596,18 @@ export function Harness({
               />
               <ErrorText text={catalogError} />
               {session?.missing && <p className="notice">{harness.unavailableWorkspaceHistory}</p>}
+            </div>
+            {warnNoModel && !resolvedModel && catalogReady && !catalogError && (
+              <p className="notice composer-model-warning" role="alert">
+                {activeConnection ? harness.addModelBeforeSending : harness.enableProfileBeforeSending}{' '}
+                <button type="button" className="text-button" onClick={settings}>
+                  {actions.goToSettings}
+                </button>
+              </p>
+            )}
+            <div className="composer-field">
               {!!attachments.length && (
-                <div className="attachment-list">
+                <div className="attachment-list composer-attachments scroll-region">
                   {attachments.map((path) => (
                     <button
                       type="button"
@@ -660,133 +622,85 @@ export function Harness({
                   ))}
                 </div>
               )}
-            </div>
-            {warnNoModel && !model && catalogReady && !catalogError && (
-              <p className="notice composer-model-warning" role="alert">
-                {activeConnection ? harness.addModelBeforeSending : harness.enableProfileBeforeSending}{' '}
-                <button type="button" className="text-button" onClick={settings}>
-                  {actions.goToSettings}
-                </button>
-              </p>
-            )}
-            <textarea
-              aria-label={harness.composer}
-              aria-describedby={composerHint}
-              rows={3}
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              onCompositionStart={() => {
-                composing.current = true;
-              }}
-              onCompositionEnd={() => {
-                composing.current = false;
-              }}
-              onBlur={() => {
-                composing.current = false;
-              }}
-              onKeyDown={(e) => {
-                if (e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return;
-                if (composing.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229)
-                  return;
-                e.preventDefault();
-                if (!e.repeat && canAttempt && !submitting.current)
-                  e.currentTarget.form?.requestSubmit();
-              }}
-              placeholder={harness.composerPlaceholder}
-            />
-            <small id={composerHint} className="muted">
-              {harness.composerHint}
-            </small>
-            <div className="composer-options">
-              <button
-                type="button"
-                className="icon-button"
-                aria-label={actions.addReferenceFile}
-                title={actions.addReferenceFile}
-                disabled={busy}
-                onClick={() =>
-                  void perform(async () => {
-                    const paths = await api.request<string[]>('picker.files');
-                    setAttachments((a) => [...new Set([...a, ...paths])]);
-                  })
-                }
-              >
-                <Icon name="attach" />
-              </button>
-              {model ? (
-                <>
-                  <select
-                    aria-label={harness.model}
-                    value={model.modelEntryId}
-                    onChange={(e) => selectModel(e.target.value)}
-                  >
-                    {modelRows.map((row) => (
-                      <option key={row.id} value={row.id}>
-                        {row.model}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    aria-label={harness.thinkingLevel}
-                    value={selectedThinkingOption}
-                    onChange={(e) => {
-                      if (isThinkingOption(e.target.value))
-                        setThinkingChoice({ model, option: e.target.value });
-                    }}
-                  >
-                    {thinking.options.map((value) => (
-                      <option key={value} value={value}>
-                        {harness.thinkingOptions[value]}
-                      </option>
-                    ))}
-                  </select>
-                </>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    className="icon-button"
-                    disabled
-                    aria-label={harness.model}
-                    title={harness.model}
-                  >
-                    <Icon name="unavailable" />
-                  </button>
-                  <button
-                    type="button"
-                    className="icon-button"
-                    disabled
-                    aria-label={harness.thinkingLevel}
-                    title={harness.thinkingLevel}
-                  >
-                    <Icon name="unavailable" />
-                  </button>
-                </>
-              )}
-              {running && session ? (
+              <textarea
+                aria-label={harness.composer}
+                aria-describedby={composerHint}
+                rows={3}
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                onCompositionStart={() => {
+                  composing.current = true;
+                }}
+                onCompositionEnd={() => {
+                  composing.current = false;
+                }}
+                onBlur={() => {
+                  composing.current = false;
+                }}
+                onKeyDown={(e) => {
+                  if (e.key !== 'Enter' || e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return;
+                  if (composing.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229)
+                    return;
+                  e.preventDefault();
+                  if (!e.repeat && canAttempt && !submitting.current)
+                    e.currentTarget.form?.requestSubmit();
+                }}
+                placeholder={harness.composerPlaceholder}
+              />
+              <span id={composerHint} hidden>
+                {harness.composerHint}
+              </span>
+              <div className="composer-options">
                 <button
                   type="button"
+                  className="icon-button composer-attach"
+                  aria-label={actions.addReferenceFile}
+                  title={actions.addReferenceFile}
+                  disabled={busy}
                   onClick={() =>
                     void perform(async () => {
-                      await api.request('session.stop', { id: session.id });
+                      const paths = await api.request<string[]>('picker.files');
+                      setAttachments((a) => [...new Set([...a, ...paths])]);
                     })
                   }
-                  disabled={busy}
                 >
-                  {actions.stop}
+                  <Icon name="attach" />
                 </button>
-              ) : (
-                <button
-                  className="primary send"
-                  type="submit"
-                  aria-label={actions.send}
-                  title={actions.send}
-                  disabled={!canAttempt}
-                >
-                  <Icon name="send" size={16} />
-                  {actions.send}
-                </button>
-              )}
+                <ComposerModelPicker
+                  open={open}
+                  modelRow={resolvedModel?.row}
+                  modelRows={modelRows}
+                  selectedThinkingOption={resolvedModel?.thinkingOption ?? 'default'}
+                  onModel={selectModel}
+                  onThinking={selectThinking}
+                />
+                {running && session ? (
+                  <button
+                    type="button"
+                    className="icon-button composer-stop"
+                    aria-label={actions.stop}
+                    title={actions.stop}
+                    onClick={() =>
+                      void perform(async () => {
+                        await api.request('session.stop', { id: session.id });
+                      })
+                    }
+                    disabled={busy}
+                  >
+                    <Icon name="stop" size={15} />
+                  </button>
+                ) : (
+                  <button
+                    className="primary icon-button send"
+                    type="submit"
+                    aria-label={actions.send}
+                    title={actions.send}
+                    disabled={!canAttempt}
+                  >
+                    <Icon name="send" size={16} />
+                  </button>
+                )}
+              </div>
             </div>
           </form>
         </>

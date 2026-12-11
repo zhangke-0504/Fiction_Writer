@@ -9,6 +9,8 @@ import { readReceipt } from '../../electron/agent/tool-receipts.js';
 import { WorkspaceService } from '../../electron/workspace.js';
 import type { BookSummary, ModelProfile, RuntimeView } from '../../shared/contracts.js';
 import { isOfficialDeepSeek, resolveThinkingCapabilities } from '../../shared/thinking-capabilities.js';
+import { harnessZh } from '../../src/i18n/harness';
+import { composerThinkingGroup, selectComposerThinking } from './composer-controls';
 import { readDiagnostics, type Log } from './diagnostic-files.js';
 import { firstWindowInChinese } from './interface-language.js';
 
@@ -304,16 +306,19 @@ test('live DeepSeek maximum effort delivers 100 chapters through the Harness com
     await page.getByRole('button', { name: title, exact: true }).click();
     await page.getByRole('button', { name: 'AI', exact: true }).click();
     const panel = page.getByRole('complementary', { name: 'AI 面板' });
-    const selector = panel.getByLabel('思考等级');
-    const choices = await selector
-      .locator('option')
-      .evaluateAll((options) => options.map((item) => (item as HTMLOptionElement).value));
+    const group = await composerThinkingGroup(panel);
+    const selector = group.getByRole('radio');
+    const checked = group.getByRole('radio', { checked: true });
+    const choices = await selector.evaluateAll((options) =>
+      options.map((item) => (item as HTMLInputElement).value),
+    );
     if (
       choices.join(',') !== capability.options.join(',') ||
-      (await selector.inputValue()) !== capability.defaultOption
+      (await checked.count()) !== 1 ||
+      (await checked.inputValue()) !== capability.defaultOption
     )
       throw new Error('The selection does not match the resolved capabilities.');
-    await selector.selectOption(selected);
+    await selectComposerThinking(panel, harnessZh.thinkingOptions[selected]);
     await panel.getByRole('button', { name: '添加参考文件' }).click();
     await panel.getByText('沈衡角色设定.md', { exact: true }).waitFor();
     await panel.getByLabel('给 Agent 的消息').fill(prompt);

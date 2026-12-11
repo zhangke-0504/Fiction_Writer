@@ -8,6 +8,7 @@ import { catalogRpc } from './model-fixtures';
 import { firstWindowInChinese } from './interface-language';
 
 test('a saved profile tests just its first model without enabling it or changing its settings', async ({}, info) => {
+  test.setTimeout(75_000);
   const key = 'fixture-saved-check';
   const calls: { method?: string; path?: string; model?: string; key?: string }[] = [];
   let outcome: 'pass' | 'text-fails' | 'tool-fails' | 'late' = 'pass';
@@ -115,12 +116,17 @@ test('a saved profile tests just its first model without enabling it or changing
       ...candidate,
       models: [{ model: 'replacement' }, candidate.models[1]],
     });
-    await expect(row.getByText('replacement, a-second', { exact: true })).toBeVisible();
     await expect(status).toHaveCount(0);
+    await expect(row.locator('.settings-profile-summary')).toHaveText('Candidate');
     release();
     await expect.poll(() => lateReply).toBe(true);
     await expect(button).toBeEnabled();
     await expect(status).toHaveCount(0);
+    await row.getByRole('button', { name: '编辑配置 Candidate', exact: true }).click();
+    const modelIds = page.getByRole('textbox', { name: '请求模型', exact: true });
+    await expect(modelIds.nth(0)).toHaveValue('replacement');
+    await expect(modelIds.nth(1)).toHaveValue('a-second');
+    await page.getByRole('button', { name: '返回', exact: true }).click();
 
     const empty = (
       await call<ModelCatalog>('profiles.save', { ...input, name: 'Empty', models: [] })

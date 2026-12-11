@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ModelCatalog, RuntimeView } from '../../shared/contracts';
+import { composerModelTrigger, expectComposerSelection, selectComposerModel } from './composer-controls';
 import { firstWindowInChinese } from './interface-language';
 import { catalogRpc, modelRef } from './model-fixtures';
 
@@ -44,8 +45,7 @@ test('composer warns on submit, keeps the draft through settings, and sends the 
     const panel = page.getByRole('complementary', { name: 'AI 面板' });
     const draft = panel.getByLabel('给 Agent 的消息');
     const alert = panel.getByRole('alert');
-    await expect(panel.getByRole('button', { name: '模型', exact: true })).toBeDisabled();
-    await expect(panel.getByRole('button', { name: '思考等级' })).toBeDisabled();
+    await expect(panel.locator('.composer-model-trigger')).toBeDisabled();
     await expect(alert).toHaveCount(0);
     await draft.fill('继续保留这个草稿');
     await draft.press('Enter');
@@ -85,11 +85,7 @@ test('composer warns on submit, keeps the draft through settings, and sends the 
     await button('保存').click();
     await expect(button('编辑配置 Codex')).toBeVisible();
     await button('返回小说').click();
-    const picker = panel.getByRole('combobox', { name: '模型', exact: true });
-    await expect(picker.locator('option:checked')).toHaveText('gpt-6.2-sol');
-    await expect(panel.getByRole('combobox', { name: '思考等级' }).locator('option')).toHaveText([
-      '最高',
-    ]);
+    await expectComposerSelection(panel, 'gpt-6.2-sol', '最高');
     await app.evaluate(({ ipcMain }) => {
       type Handler = (
         event: Electron.IpcMainInvokeEvent,
@@ -117,7 +113,7 @@ test('composer warns on submit, keeps the draft through settings, and sends the 
     await expect
       .poll(() => app.evaluate(() => (globalThis as CreationGate).modelTestCreation.returned))
       .toBe(true);
-    await picker.selectOption({ label: 'another-model' });
+    await selectComposerModel(panel, 'another-model');
     await app.evaluate(() => (globalThis as CreationGate).modelTestCreation.release());
     await expect(panel.getByText('合成回复')).toBeVisible();
     expect(requests[0]).toMatchObject({
@@ -126,12 +122,12 @@ test('composer warns on submit, keeps the draft through settings, and sends the 
       max_output_tokens: 2048,
     });
 
-    await expect(picker.locator('option:checked')).toHaveText('another-model');
+    await expectComposerSelection(panel, 'another-model');
     await button('书库').click();
     await button('模型目录夹具').click();
     await button('AI').click();
     await panel.getByRole('button', { name: /^继续保留这个草稿/ }).click();
-    await expect(picker.locator('option:checked')).toHaveText('another-model');
+    await expectComposerSelection(panel, 'another-model');
 
     const catalog = await call<ModelCatalog>('profiles.list');
     const original = catalog.profiles[0];
@@ -154,12 +150,12 @@ test('composer warns on submit, keeps the draft through settings, and sends the 
     });
     const other = added.profiles.at(-1)!;
     await call('profiles.activate', { id: other.id });
-    await expect(picker.locator('option:checked')).toHaveText('gpt-6.2-sol');
+    await expectComposerSelection(panel, 'gpt-6.2-sol');
     await expect(
       call('session.start', { id: session.id, model: modelRef(original), prompt: '不允许切换' }),
     ).rejects.toThrow(/模型不可用/);
     await call('profiles.activate', { id: original.id });
-    await expect(picker.locator('option:checked')).toHaveText('another-model');
+    await expectComposerSelection(panel, 'another-model');
     expect(requests).toHaveLength(1);
   } finally {
     await app.close();
@@ -203,18 +199,15 @@ test('multiple legacy profiles do not prompt on open or activate a provider in E
     const panel = page.getByRole('complementary', { name: 'AI Panel' });
     await expect(panel.getByRole('alert')).toHaveCount(0);
     await expect(page.getByRole('dialog')).toHaveCount(0);
-    await expect(panel.getByRole('button', { name: 'Model', exact: true })).toBeDisabled();
-    await expect(panel.getByRole('button', { name: 'Reasoning level', exact: true })).toBeDisabled();
+    await expect(panel.locator('.composer-model-trigger')).toBeDisabled();
     await panel.getByLabel('Message to Agent').fill('Keep this draft.');
     await panel.getByRole('button', { name: 'Send', exact: true }).click();
     await expect(panel.getByRole('alert')).toContainText(
       'Enable a model configuration in Settings before sending.',
     );
     await catalogRpc(page, 'profiles.activate', { id: 'first' });
-    await expect(panel.getByRole('combobox', { name: 'Model', exact: true })).toHaveValue(
-      'legacy:first',
-    );
-    await expect(panel.getByRole('combobox', { name: 'Reasoning level' })).toBeVisible();
+    await expectComposerSelection(panel, 'same-model', 'Use model default');
+    await expect(composerModelTrigger(panel)).toBeEnabled();
     await expect(panel.getByRole('alert')).toHaveCount(0);
     await expect(panel.getByLabel('Message to Agent')).toHaveValue('Keep this draft.');
   } finally {

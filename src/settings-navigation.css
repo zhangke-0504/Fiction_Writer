@@ -193,10 +193,6 @@
   min-inline-size: 0;
   overflow-wrap: anywhere;
 }
-.settings-profile-summary small {
-  display: block;
-  color: var(--muted);
-}
 .settings-profile-row .icon-button {
   background: transparent;
 }
@@ -333,14 +329,9 @@
   overflow-wrap: anywhere;
 }
 .model-directory-list button {
-  flex-direction: column;
-  align-items: start;
+  justify-content: flex-start;
   text-align: start;
   white-space: normal;
-}
-.model-directory-list small {
-  display: block;
-  color: var(--muted);
 }
 @container profile-pane (max-width: 610px) {
   .model-row-grid {

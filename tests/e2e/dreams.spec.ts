@@ -12,6 +12,7 @@ import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { BookSummary, ModelProfile, RuntimeView, Session } from '../../shared/contracts';
+import { expectComposerSelection } from './composer-controls';
 import { firstWindowInChinese } from './interface-language';
 
 type Wire = {
@@ -125,9 +126,7 @@ test('Dreams catches up at startup and updates an open app on the next interval'
     await page.getByRole('button', { name: 'AI', exact: true }).click();
     const panel = page.getByRole('complementary', { name: 'AI 面板' });
     await rpc(page, 'profiles.activate', { id: selected.id });
-    await expect(panel.getByLabel('模型', { exact: true }).locator('option:checked')).toHaveText(
-      selected.model,
-    );
+    await expectComposerSelection(panel, selected.model);
     await panel.getByRole('textbox', { name: '给 Agent 的消息' }).fill(oldHabit);
     await panel.getByRole('button', { name: '发送', exact: true }).click();
     await settled(page, a);

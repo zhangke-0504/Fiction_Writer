@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import type { ChatLine, RuntimeView } from '../../shared/contracts';
+import { expectComposerSelection } from './composer-controls';
 import { firstWindowInChinese } from './interface-language';
 import { catalogRpc, saveModelFixture } from './model-fixtures';
 
@@ -64,7 +65,7 @@ test('Harness formats a streaming reply and saves the original Markdown once', a
     await page.getByRole('button', { name: '流式排版', exact: true }).click();
     await page.getByRole('button', { name: 'AI', exact: true }).click();
     const panel = page.getByRole('complementary', { name: 'AI 面板' });
-    await expect(panel.getByLabel('模型').locator('option:checked')).toHaveText('fixture');
+    await expectComposerSelection(panel, 'fixture');
     await panel.getByLabel('给 Agent 的消息').fill('讨论开篇写法');
     await panel.getByRole('button', { name: '发送', exact: true }).click();
 

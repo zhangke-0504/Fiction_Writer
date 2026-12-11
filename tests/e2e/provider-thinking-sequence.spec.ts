@@ -14,6 +14,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { WorkspaceService } from '../../electron/workspace.js';
 import type { BookSummary, ModelProfile, RuntimeView } from '../../shared/contracts.js';
 import { isOfficialDeepSeek, resolveThinkingCapabilities } from '../../shared/thinking-capabilities.js';
+import { selectComposerThinking } from './composer-controls';
 import { readDiagnostics } from './diagnostic-files.js';
 import { firstWindowInChinese } from './interface-language.js';
 import { evaluateSequenceDelivery, sequenceChapterCount } from './sequence-delivery.js';
@@ -79,7 +80,7 @@ async function currentRun(page: Page, bookId: string, sessionId?: string) {
 type Run = NonNullable<Awaited<ReturnType<typeof currentRun>>>;
 
 async function send(page: Page, panel: Locator, bookId: string, text: string, previous?: Run) {
-  await panel.getByLabel('思考等级').selectOption('max');
+  await selectComposerThinking(panel, '最高');
   await panel.getByLabel('给 Agent 的消息').fill(text);
   await panel.getByRole('button', { name: '发送', exact: true }).click();
   for (let i = 0; i < 40; i++) {

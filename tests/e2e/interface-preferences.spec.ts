@@ -317,7 +317,7 @@ test('Writer starts in English and restores changed language and theme preferenc
     await expect(button(page, 'Send')).toBeVisible();
     await expect(button(page, 'Close AI Sidebar')).toHaveAttribute('title', 'Close AI Sidebar');
     await expect(button(page, 'Go to Settings')).toHaveCount(0);
-    await expect(button(page, 'Model')).toBeDisabled();
+    await expect(button(page, 'Model: No model')).toBeDisabled();
 
     await app.close();
     app = await launch(root);

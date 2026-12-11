@@ -201,7 +201,10 @@ test('Harness localizes restored interface messages while preserving conversatio
       'Completed · Using the model’s default reasoning level',
     );
     await expect(englishPanel.getByPlaceholder('Discuss this novel with Agent…')).toBeVisible();
-    await expect(englishPanel.getByText('Enter to send · Shift+Enter for a new line')).toBeVisible();
+    await expect(
+      englishPanel.getByRole('textbox', { name: 'Message to Agent' }),
+    ).toHaveAccessibleDescription('Enter to send · Shift+Enter for a new line');
+    await expect(englishPanel.getByText('Enter to send · Shift+Enter for a new line')).toBeHidden();
 
     await englishPanel.getByRole('button', { name: 'Session History', exact: true }).click();
     await search.fill('');

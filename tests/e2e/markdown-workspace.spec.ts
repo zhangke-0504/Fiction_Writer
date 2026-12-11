@@ -17,6 +17,7 @@ import type {
   WriteReport,
 } from '../../shared/contracts';
 import { readDiagnostics } from './diagnostic-files';
+import { composerModelTrigger, expectComposerSelection, selectComposerModel } from './composer-controls';
 import { firstWindowInChinese } from './interface-language';
 
 const bookTitle = 'Markdown 稿件';
@@ -174,7 +175,8 @@ async function saveCompletionProfile(page: Page, baseUrl: string, ...names: stri
 }
 
 const completionToggle = (page: Page) => page.getByRole('checkbox', { name: '自动续写' });
-const harnessModel = (page: Page) => page.getByRole('combobox', { name: '模型', exact: true });
+const harnessModel = (page: Page) =>
+  composerModelTrigger(page.getByRole('complementary', { name: 'AI 面板' }));
 const ghost = (page: Page) => source(page).locator('.cm-inline-writing-suggestion');
 
 async function checkCompletionDefault(page: Page) {
@@ -203,10 +205,10 @@ async function openCompletionSession(page: Page, bookId: string, sessionId: stri
 async function initializeCompletion(page: Page, bookId: string, model: ModelEntry) {
   const session = await rpc<Session>(page, 'session.create', { bookId });
   await openCompletionSession(page, bookId, session.id);
-  if ((await harnessModel(page).inputValue()) !== model.id) {
-    await harnessModel(page).selectOption(model.id);
+  const panel = page.getByRole('complementary', { name: 'AI 面板' });
+  if (!(await harnessModel(page).getByText(model.model, { exact: true }).count())) {
+    await selectComposerModel(panel, model.model);
   } else {
-    const panel = page.getByRole('complementary', { name: 'AI 面板' });
     await panel.getByLabel('给 Agent 的消息').fill('确认测试模型');
     await panel.getByRole('button', { name: '发送', exact: true }).click();
     await expect(panel.getByRole('status')).toHaveText(/^已完成/);
@@ -326,8 +328,8 @@ test('inline writing cancels stale requests and yields to composition and focus 
   }
 });
 
-test('inline writing restores each novel’s last actual session model on reentry and restart', async ({}, info) => {
-  test.setTimeout(150_000);
+test('inline writing restores each book’s confirmed model independently of its open session or draft', async ({}, info) => {
+  test.setTimeout(240_000);
   const root = info.outputPath('app');
   let { app, page } = await launchWide(root);
   const fixture = await completionFixture();
@@ -379,22 +381,14 @@ test('inline writing restores each novel’s last actual session model on reentr
     const bookId = await seedBook(page);
     await checkUnavailable('第一次尚无会话。');
     const sessionA = await initializeCompletion(page, bookId, a);
+    await checkSuggestion(a.model, '首次确认甲后可续写。');
     const sessionB = await initializeCompletion(page, bookId, b);
     await checkSuggestion(a.model, '第一次仍用原模型。');
 
-    // Opening an older session without editing its selection or sending a prompt must count.
+    // Opening an older session must not replace the shared or the confirmed book choice.
     await openCompletionSession(page, bookId, sessionA.id);
-    await expect(harnessModel(page)).toHaveValue(a.id);
+    await expectComposerSelection(page.getByRole('complementary', { name: 'AI 面板' }), b.model);
     await button(page, '关闭 AI 侧栏').click();
-    await button(page, '设置').click();
-    await button(page, '书库').click();
-    await button(page, bookTitle).click();
-    await checkSuggestion(a.model, '重新进入后仍用甲。');
-
-    await openCompletionSession(page, bookId, sessionB.id);
-    await expect(harnessModel(page)).toHaveValue(b.id);
-    await button(page, '关闭 AI 侧栏').click();
-    await checkSuggestion(a.model, '当前访问的模型保持。');
     await button(page, '书库').click();
     await button(page, bookTitle).click();
     await checkSuggestion(b.model, '下一次访问改用乙。');
@@ -402,10 +396,10 @@ test('inline writing restores each novel’s last actual session model on reentr
 
     const otherId = await seedBook(page, '# 第二部原稿', otherTitle);
     await checkUnavailable('新书不继承其他书。');
-    const otherSession = await initializeCompletion(page, otherId, a);
-    await openCompletionSession(page, otherId, otherSession.id);
+    await initializeCompletion(page, otherId, a);
+    await button(page, 'AI').click();
     await button(page, '新建会话').click();
-    await harnessModel(page).selectOption(b.id);
+    await selectComposerModel(page.getByRole('complementary', { name: 'AI 面板' }), b.model);
     await app.close();
 
     ({ app, page } = await launchWide(root));
@@ -417,7 +411,7 @@ test('inline writing restores each novel’s last actual session model on reentr
 
     await saveCompletionProfile(page, fixture.url, b.model);
     await openCompletionSession(page, bookId, sessionB.id);
-    await expect(harnessModel(page).locator('option:checked')).toHaveText(b.model);
+    await expectComposerSelection(page.getByRole('complementary', { name: 'AI 面板' }), b.model);
     await button(page, '关闭 AI 侧栏').click();
     await checkUnavailable('另一个接入的同名模型不能续写。');
     await catalogRpc(page, 'profiles.activate', { id: connection.id });
@@ -438,7 +432,7 @@ test('inline writing restores each novel’s last actual session model on reentr
     await button(page, bookTitle).click();
     await checkUnavailable('乙已删除，不能擅自换用甲。');
     await openCompletionSession(page, bookId, sessionB.id);
-    await expect(harnessModel(page)).toHaveValue(a.id);
+    await expectComposerSelection(page.getByRole('complementary', { name: 'AI 面板' }), a.model);
     await button(page, '关闭 AI 侧栏').click();
     await checkUnavailable('仅打开已失效的会话也不擅自换模型。');
     await initializeCompletion(page, bookId, a);
