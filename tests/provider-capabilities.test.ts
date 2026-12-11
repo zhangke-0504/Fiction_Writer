@@ -353,16 +353,16 @@ test('already saved official Zhipu Chat limits are derived without rewriting the
     async () => assert.fail('saving documented limits must not do remote discovery'),
   );
   await store.init();
-  assert.deepEqual(store.list(), [{ ...zhipuChat, capabilities: glmFallback }]);
+  assert.deepEqual(store.list(), [{ ...zhipuChat, vendorId: 'zhipu', capabilities: glmFallback }]);
   assert.equal(decrypts, 0);
   assert.equal(await readFile(path, 'utf8'), original);
   const resolved = await store.resolve(zhipuChat.id);
-  assert.deepEqual(resolved.profile, { ...zhipuChat, capabilities: glmFallback });
+  assert.deepEqual(resolved.profile, { ...zhipuChat, vendorId: 'zhipu', capabilities: glmFallback });
   assert.equal(resolved.key, key);
   assert.equal(decrypts, 1);
   assert.equal(await readFile(path, 'utf8'), original);
   const saved = await store.save(zhipuChat);
-  assert.deepEqual(saved, { ...zhipuChat, capabilities: glmFallback });
+  assert.deepEqual(saved, { ...zhipuChat, vendorId: 'zhipu', capabilities: glmFallback });
   const disk = JSON.parse(await readFile(path, 'utf8'));
   assert.equal(disk.profiles[0].cipher, cipher);
   assert.deepEqual(disk.profiles[0].models[0].capabilities, glmFallback);
@@ -403,9 +403,7 @@ test('custom limits save independently, survive reload and feed the existing req
     return store;
   };
   const store = await open();
-  assert.deepEqual(store.list(), [
-    { ...input, clientFamilyId: 'claude-code', capabilities: genericFallback },
-  ]);
+  assert.deepEqual(store.list(), [{ ...input, vendorId: 'deepseek', capabilities: genericFallback }]);
   assert.equal(await readFile(path, 'utf8'), legacy);
 
   for (const [limits, window, output] of [
@@ -444,7 +442,7 @@ test('custom limits save independently, survive reload and feed the existing req
   assert.equal(writing.maxTokens, 20_000);
   assert.equal(writing.inputTokens, 98_800);
   const cleared = await restarted.save(input);
-  assert.deepEqual(cleared, { ...input, clientFamilyId: 'claude-code', capabilities: genericFallback });
+  assert.deepEqual(cleared, { ...input, vendorId: 'deepseek', capabilities: genericFallback });
   assert.deepEqual((await open()).list(), [cleared]);
   assert.equal(planModelBudget(provider, 'long-writing').maxTokens, 20_000);
 });

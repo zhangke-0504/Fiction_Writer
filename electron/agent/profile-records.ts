@@ -6,24 +6,32 @@ import type {
   ModelProfile,
 } from '../../shared/contracts.js';
 import { legacyModelReference } from '../../shared/model-reference.js';
-import { isClientFamilyId } from '../../shared/model-clients.js';
+import { isClientFamilyId, type ClientFamilyId } from '../../shared/model-clients.js';
 import { isProviderGroupId, isProviderId, requiresProviderKey } from '../../shared/model-providers.js';
 
 export const profileFileName = 'profiles.json';
 export type StoredModel = ModelEntrySettings & { id: string; capabilities?: ModelCapabilities };
-export type StoredProfile = ModelConnection & { models: StoredModel[]; cipher?: string };
+type StoredFields = {
+  cipher?: string;
+  clientFamilyId?: ClientFamilyId;
+  notes?: string;
+  website?: string;
+};
+export type StoredProfile = ModelConnection & StoredFields & { models: StoredModel[] };
 export type StoredCatalog = { version: 2; activeProfileId: string | null; profiles: StoredProfile[] };
-type LegacyProfile = ModelProfile & { cipher?: string };
+type LegacyProfile = ModelProfile & StoredFields;
 
-function validConnection(value: unknown): value is ModelConnection & { cipher?: string } {
+function validConnection(value: unknown): value is ModelConnection & StoredFields {
   if (!value || typeof value !== 'object') return false;
-  const item = value as ModelConnection & { cipher?: string };
+  const item = value as ModelConnection & StoredFields;
   return (
     typeof item.id === 'string' &&
     !!item.id &&
     typeof item.name === 'string' &&
     typeof item.baseUrl === 'string' &&
     (item.clientFamilyId === undefined || isClientFamilyId(item.clientFamilyId)) &&
+    (item.vendorId === undefined || typeof item.vendorId === 'string') &&
+    (item.presetRouting === undefined || item.presetRouting === true) &&
     (item.notes === undefined || typeof item.notes === 'string') &&
     (item.website === undefined || typeof item.website === 'string') &&
     (item.providerId === undefined || isProviderId(item.providerId)) &&

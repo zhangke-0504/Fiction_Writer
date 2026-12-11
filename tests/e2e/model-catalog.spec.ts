@@ -56,8 +56,8 @@ test('composer warns on submit, keeps the draft through settings, and sends the 
     expect((await call<RuntimeView>('runtime.snapshot', { bookId: book.id })).sessions).toEqual([]);
 
     await alert.getByRole('button').click();
-    await button('Codex').click();
-    await button('自定义配置').click();
+    await button('OpenAI API').click();
+    await button('新建').click();
     await page.getByLabel('名称').fill('Codex');
     await page.getByLabel('API 请求地址').fill(address);
     await page.getByLabel('API Key').fill('fixture-key');
@@ -76,7 +76,8 @@ test('composer warns on submit, keeps the draft through settings, and sends the 
     await page.getByLabel('请求模型').fill('gpt-6.2-sol');
     await page.getByLabel('单次最大输出（token）').fill('2048');
     await button('思考等级').click();
-    for (const name of ['低', '中', '高', '超高'])
+    await page.getByRole('checkbox', { name: /我确认此路由支持/ }).check();
+    for (const name of ['极低', '低', '中', '高', '超高'])
       await page.getByRole('checkbox', { name, exact: true }).uncheck();
     await page.keyboard.press('Escape');
     await button('添加模型').click();

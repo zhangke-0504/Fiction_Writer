@@ -96,19 +96,19 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     const request = <T>(method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
     await page.getByRole('button', { name: '设置', exact: true }).click();
     await page.getByRole('button', { name: '模型配置', exact: true }).click();
-    const groups = page.getByRole('navigation', { name: '客户端分类' });
-    const deepSeek = groups.getByRole('button', { name: 'Claude Code', exact: true });
+    const groups = page.getByRole('navigation', { name: '模型厂商' });
+    const deepSeek = groups.getByRole('button', { name: 'DeepSeek', exact: true });
     await expect(deepSeek).toHaveAttribute('aria-current', 'true');
     const deepSeekLogo = deepSeek.locator('img');
     await expect(deepSeekLogo).toBeVisible();
     await expect
       .poll(() => deepSeekLogo.evaluate((image: HTMLImageElement) => image.naturalWidth))
       .toBeGreaterThan(0);
-    await page.getByRole('button', { name: '自定义配置', exact: true }).click();
-    await expect(page.getByLabel('API 请求地址')).toHaveValue('');
+    await page.getByRole('button', { name: '新建', exact: true }).click();
+    await expect(page.getByLabel('API 请求地址')).toHaveValue('https://api.deepseek.com/anthropic');
     await expect(page.getByLabel('请求模型')).toHaveCount(0);
-    await groups.getByRole('button', { name: 'OpenCode', exact: true }).click();
-    await page.getByRole('button', { name: '自定义配置', exact: true }).click();
+    await groups.getByRole('button', { name: '自定义厂商', exact: true }).click();
+    await page.getByRole('button', { name: '新建', exact: true }).click();
     await page.getByLabel('名称').fill('测试供应商 A');
     await page.getByRole('button', { name: '添加模型' }).click();
     await page.getByLabel('请求模型').fill('test-a');
@@ -121,7 +121,7 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     await expect(page.getByRole('button', { name: '编辑配置 测试供应商 A', exact: true })).toHaveCount(
       0,
     );
-    await page.getByRole('button', { name: '自定义配置', exact: true }).click();
+    await page.getByRole('button', { name: '新建', exact: true }).click();
     await page.getByLabel('名称').fill('测试供应商 B');
     await page.getByRole('button', { name: '添加模型' }).click();
     await page.getByLabel('请求模型').fill('test-b');
@@ -133,7 +133,7 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     await expect(page.getByText('配置已保存', { exact: true })).toBeVisible();
     const editB = page.getByRole('button', { name: '编辑配置 测试供应商 B', exact: true });
     await expect(editB).toBeFocused();
-    await expect(editB.locator('..').locator('.model-client-badge')).toBeVisible();
+    await expect(editB.locator('..').locator('.model-vendor-logo img')).toBeVisible();
     await expect(page.getByLabel('API 请求地址')).toHaveCount(0);
     await editB.click();
     await expect(page.getByLabel('API Key')).toHaveValue('');
@@ -141,8 +141,8 @@ test('encrypted profiles, routing selection, effort fallback and attachment snap
     const a = profiles.find((p) => p.model === 'test-a')!,
       b = profiles.find((p) => p.model === 'test-b')!;
     await expect(page.getByLabel('上下文窗口（token）')).toHaveAttribute('placeholder', '64,000');
-    expect(a).toMatchObject({ providerId: 'custom', clientFamilyId: 'opencode' });
-    expect(b).toMatchObject({ providerId: 'custom', clientFamilyId: 'claude-code' });
+    expect(a).toMatchObject({ providerId: 'custom', vendorId: 'custom' });
+    expect(b).toMatchObject({ providerId: 'custom', vendorId: 'deepseek' });
     expect(b.capabilities).toMatchObject({
       contextWindow: 64_000,
       maxOutputTokens: 8_192,
@@ -324,7 +324,7 @@ test('model settings report deletion and save failures in their respective views
           baseUrl: 'http://127.0.0.1:9/v1',
           protocol: 'chat',
           providerId: 'deepseek',
-          clientFamilyId: 'claude-code',
+          vendorId: 'deepseek',
           apiKey: `synthetic-delete-key-${ids.length}`,
         });
         ids.push(id);
@@ -367,8 +367,8 @@ test('model settings report deletion and save failures in their respective views
     await expect(model).toHaveCount(0);
     await expect(page.getByRole('alert')).toHaveCount(0);
     await button('删除配置 配置丙').click();
-    await expect(page.getByRole('heading', { name: 'Claude Code', exact: true })).toBeVisible();
-    await expect(button('自定义配置')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'DeepSeek', exact: true })).toBeVisible();
+    await expect(button('新建')).toBeVisible();
     await expect(page.getByRole('button', { name: /^删除配置 / })).toHaveCount(0);
     expect(JSON.parse(await readFile(profileFile, 'utf8'))).toEqual({
       version: 2,
@@ -435,11 +435,12 @@ test('custom model limits round-trip and never gate or trigger discovery during 
     const connectionPassed = () =>
       expect(page.getByText('已连接 · 流式工具往返通过', { exact: true })).toBeVisible();
     await openModels();
-    await button('自定义配置').click();
+    await button('自定义厂商').click();
+    await button('新建').click();
     await advanced();
     await expect(context()).toHaveCount(0);
     await expect(output()).toHaveCount(0);
-    await expect(page.getByLabel('上游协议')).toHaveValue('messages');
+    await expect(page.getByLabel('上游协议')).toHaveValue('chat');
     await page.getByLabel('上游协议').selectOption('chat');
     await page.getByLabel('名称').fill('自定义额度测试');
     await button('添加模型').click();
@@ -471,7 +472,7 @@ test('custom model limits round-trip and never gate or trigger discovery during 
     const [saved] = await request<ModelProfile[]>('profiles.list');
     expect(saved).toMatchObject({
       providerId: 'custom',
-      clientFamilyId: 'claude-code',
+      vendorId: 'custom',
       manualLimits: { contextWindow: 1_000, maxOutputTokens: 200 },
     });
     const beforeProbe = await readFile(profileFile, 'utf8');
@@ -544,18 +545,18 @@ test('vendor and profile panes scroll independently and Back restores the list p
     const button = (name: string) => page.getByRole('button', { name, exact: true });
     await button('设置').click();
     await button('模型配置').click();
-    const vendors = page.getByRole('navigation', { name: '客户端分类' });
+    const vendors = page.getByRole('navigation', { name: '模型厂商' });
     const list = page.getByRole('region', { name: '供应商配置' });
     const top = (region: typeof list) => region.evaluate((node) => node.scrollTop);
     const atBottom = (region: typeof list) =>
       region.evaluate((node) => node.scrollHeight - node.clientHeight - node.scrollTop);
-    const heading = page.getByRole('heading', { name: 'Claude Code', exact: true });
+    const heading = page.getByRole('heading', { name: 'DeepSeek', exact: true });
     await expect(heading).toBeVisible();
     const headingBox = await heading.boundingBox();
     const categories = page.getByRole('navigation', { name: '设置分类' });
     const categoryBox = await categories.boundingBox();
     await expect(list.getByRole('listitem')).toHaveCount(24);
-    await expect(button('自定义配置')).toHaveCount(1);
+    await expect(button('新建')).toHaveCount(1);
     await expect(page.getByLabel('API 请求地址')).toHaveCount(0);
 
     await vendors.hover();
@@ -580,7 +581,7 @@ test('vendor and profile panes scroll independently and Back restores the list p
     await edit.press('Enter');
     await expect(button('返回')).toBeFocused();
     await expect(list).toHaveCount(0);
-    await expect(button('自定义配置')).toHaveCount(0);
+    await expect(button('新建')).toHaveCount(0);
     const form = page.getByRole('region', { name: '配置表单' });
     await expect(form.getByLabel('请求模型')).toHaveValue('model-23');
     await form.getByLabel('请求模型').fill('discarded-draft');

@@ -461,8 +461,8 @@ test('Harness keeps its scroll regions and composer accessible in a short window
 
     await button(page, '设置').click();
     await button(page, '模型配置').click();
-    await page.getByRole('combobox', { name: '客户端分类' }).selectOption('codex');
-    await button(page, '自定义配置').click();
+    await page.getByRole('combobox', { name: '模型厂商' }).selectOption('openai');
+    await button(page, '新建').click();
     await page.getByText('高级选项', { exact: true }).click();
     await button(page, '保存').scrollIntoViewIfNeeded();
     await expect(button(page, '保存')).toBeInViewport({ ratio: 1 });

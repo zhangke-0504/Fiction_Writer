@@ -31,7 +31,9 @@ import {
   providerForRoute,
   requiresProviderKey,
 } from '../../shared/model-providers.js';
-import { clientCompatibility, clientFamily, isClientFamilyId } from '../../shared/model-clients.js';
+import { isVendorId } from '../../shared/model-vendors.js';
+import { presetModelRoute } from '../../shared/model-routes.js';
+import { vendorForProfile } from './profile-vendor.js';
 import { isModelReference } from '../../shared/model-reference.js';
 import { fetchModelDirectory } from './model-directory.js';
 import { mergeDirectoryLimits } from '../../shared/model-limits.js';
@@ -76,29 +78,20 @@ export function baseAddress(value: string) {
 }
 
 function connectionView(stored: ModelConnection): ModelConnection {
-  const { id, name, baseUrl, providerGroupId, notes, website } = stored;
+  const { id, name, baseUrl, providerGroupId, vendorId, presetRouting } = stored;
   const protocol = profileProtocol(baseUrl, stored.protocol);
   const providerId =
     stored.providerId ?? (isOfficialDeepSeek({ baseUrl, protocol }) ? 'deepseek' : 'custom');
-  const family = clientFamily(stored);
   return {
     id,
     name,
     baseUrl,
     protocol,
     providerId,
-    ...(family && { clientFamilyId: family }),
-    ...(notes && { notes }),
-    ...(website && { website }),
+    vendorId,
+    ...(presetRouting && { presetRouting }),
     ...(providerId === 'custom' && providerGroupId && { providerGroupId }),
   };
-}
-
-function optionalField(value: unknown, max: number): string | undefined {
-  if (value === undefined) return;
-  if (typeof value !== 'string' || value.length > max)
-    throw new FeedbackError('无效配置字段', { id: 'profileFieldsInvalid' });
-  return value.trim() || undefined;
 }
 
 function modelProfile(connection: ModelConnection, row: StoredModel): ModelProfile {
@@ -169,7 +162,14 @@ export class ProfileStore {
   async init() {
     await mkdir(this.folder, { recursive: true });
     try {
-      this.stored = parseStoredProfiles(await readFile(this.path, 'utf8'));
+      const catalog = parseStoredProfiles(await readFile(this.path, 'utf8'));
+      this.stored = {
+        ...catalog,
+        profiles: catalog.profiles.map((profile) => ({
+          ...profile,
+          vendorId: vendorForProfile(profile),
+        })),
+      };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
         throw new FeedbackError('模型配置文件无法读取', { id: 'profileFileUnreadable' });
@@ -191,6 +191,13 @@ export class ProfileStore {
     const row = record?.models.find((model) => model.id === target.modelEntryId);
     if (!record || !row) missingTarget();
     return { record, row };
+  }
+  async resolveFirstModel(profileId: string, requestId?: string) {
+    const record = this.stored.profiles.find(({ id }) => id === profileId);
+    if (!record) throw new FeedbackError('模型配置已不存在', { id: 'profileMissing' });
+    const row = record.models[0];
+    if (!row) throw new FeedbackError('请先添加模型', { id: 'profileCheckNeedsModel' });
+    return this.resolve({ profileId, modelEntryId: row.id }, requestId, false);
   }
   async resolve(target: ModelReference, requestId?: string, activeOnly = true) {
     const { record, row } = this.recordFor(target, activeOnly);
@@ -217,29 +224,29 @@ export class ProfileStore {
     if (input.id && !prior) throw new FeedbackError('模型配置已不存在', { id: 'profileMissing' });
     if (
       (input.providerId !== undefined && !isProviderId(input.providerId)) ||
-      (input.clientFamilyId !== undefined && !isClientFamilyId(input.clientFamilyId)) ||
+      (input.vendorId !== undefined && !isVendorId(input.vendorId)) ||
       (input.providerGroupId !== undefined &&
         (!isProviderGroupId(input.providerGroupId) ||
           (input.providerId !== undefined && input.providerId !== 'custom')))
     )
       throw new FeedbackError('请选择有效的供应商', { id: 'profileProviderInvalid' });
-    const baseUrl = baseAddress(typeof input.baseUrl === 'string' ? input.baseUrl : '');
+    const normalized = baseAddress(typeof input.baseUrl === 'string' ? input.baseUrl : '');
+    const baseUrl = prior?.baseUrl === input.baseUrl ? prior.baseUrl : normalized;
     const protocol = profileProtocol(baseUrl, input.protocol);
-    const clientFamilyId = input.clientFamilyId ?? (prior && clientFamily(prior));
-    const providerGroupId = prior
-      ? prior.providerGroupId
-      : (input.providerGroupId ?? clientCompatibility(clientFamilyId, protocol));
+    const previous = prior && connectionView(prior);
+    const sameRoute = previous?.baseUrl === baseUrl && previous.protocol === protocol;
+    const presetRouting = sameRoute
+      ? prior?.presetRouting
+      : presetModelRoute(baseUrl, protocol)
+        ? true
+        : undefined;
+    const providerGroupId = prior ? prior.providerGroupId : input.providerGroupId;
     const providerId =
-      (prior && connectionView(prior).providerId) ??
+      previous?.providerId ??
       input.providerId ??
       (input.providerGroupId
         ? newProfileProviderId(input.providerGroupId, baseUrl, protocol)
         : providerForRoute(baseUrl, protocol));
-    const notes = input.notes === undefined ? prior?.notes : optionalField(input.notes, 1000);
-    const website = input.website === undefined ? prior?.website : optionalField(input.website, 2048);
-    const websiteUrl = website ? URL.parse(website) : undefined;
-    if (website && (!websiteUrl || !['http:', 'https:'].includes(websiteUrl.protocol)))
-      throw new FeedbackError('无效网站地址', { id: 'profileFieldsInvalid' });
     const cipher = input.cipher || prior?.cipher || undefined;
     if (!cipher && requiresProviderKey(providerId))
       throw new FeedbackError('请输入 API Key', { id: 'profileKeyRequired' });
@@ -249,10 +256,9 @@ export class ProfileStore {
       baseUrl,
       protocol,
       providerId,
-      clientFamilyId,
-      notes,
-      website,
-      ...(providerId === 'custom' && providerGroupId && { providerGroupId }),
+      vendorId: prior?.vendorId ?? input.vendorId,
+      presetRouting,
+      providerGroupId: providerId === 'custom' ? providerGroupId : undefined,
     };
     return { prior, connection, cipher };
   }
@@ -294,7 +300,16 @@ export class ProfileStore {
     key?: string,
   ) {
     return createHash('sha256')
-      .update(JSON.stringify([input.id, input.draftId, connection.baseUrl, connection.protocol, key]))
+      .update(
+        JSON.stringify([
+          input.id,
+          input.draftId,
+          connection.baseUrl,
+          connection.protocol,
+          connection.presetRouting,
+          key,
+        ]),
+      )
       .digest('hex');
   }
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {
@@ -422,7 +437,14 @@ export class ProfileStore {
           ...(manualThinking && { manualThinking }),
         };
       });
-      const record = { ...connection, cipher, models };
+      const record: StoredProfile = { ...prior, ...connection, cipher, models };
+      // An unchanged route keeps the raw legacy fields as well as their effective values.
+      if (prior && sameRoute) {
+        record.protocol = prior.protocol;
+        record.providerId = prior.providerId;
+        record.providerGroupId = prior.providerGroupId;
+      }
+      record.vendorId = vendorForProfile(record);
       const profiles = prior
         ? this.stored.profiles.map((item) => (item === prior ? record : item))
         : [...this.stored.profiles, record];

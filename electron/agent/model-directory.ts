@@ -4,11 +4,8 @@ import type {
   ModelDirectoryResult,
   ModelLimitName,
 } from '../../shared/contracts.js';
-import {
-  localOllamaMessagesBase,
-  officialMessagesRoute,
-  requestModelId,
-} from '../../shared/model-providers.js';
+import { requestModelId } from '../../shared/model-providers.js';
+import { resolveModelRoute, versionedModelBase } from '../../shared/model-routes.js';
 import { boundedJson, isOfficialDeepSeek } from './provider-capabilities.js';
 
 const maxModels = 2_000;
@@ -19,7 +16,7 @@ const nonChat = new Set(['image-generation', 'openai-video', 'embeddings', 'jina
 const compatPath =
   /\/(?:api\/claudecode|api\/anthropic|apps\/anthropic|api\/coding|claudecode|anthropic|coding|claude)$/;
 type Limits = ModelDirectoryEntry['limits'];
-type Connection = Pick<ModelConnection, 'baseUrl' | 'protocol'>;
+type Connection = Pick<ModelConnection, 'baseUrl' | 'protocol' | 'presetRouting'>;
 
 function object(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -92,25 +89,23 @@ function candidates(connection: Connection) {
   const { baseUrl, protocol } = connection;
   const messages = protocol === 'messages';
   const genai = protocol === 'genai';
-  const official = messages ? officialMessagesRoute(baseUrl) : undefined;
-  const local = messages ? localOllamaMessagesBase(baseUrl) : undefined;
-  const base = official?.baseUrl ?? local ?? baseUrl;
-  const versioned = /\/v\d+(?:[a-z]+\d*)?$/.test(base);
-  const normal = messages && !official?.bearer && !local ? 'x-api-key' : 'authorization';
-  const list = genai
-    ? [
-        { url: base + '/models?pageSize=1000', auth: 'x-goog-api-key' },
-        ...(!versioned ? [{ url: base + '/v1beta/models?pageSize=1000', auth: 'x-goog-api-key' }] : []),
-      ]
-    : [
-        { url: base + '/models', auth: normal },
-        ...(!versioned ? [{ url: base + '/v1/models', auth: normal }] : []),
-      ];
+  const { baseUrl: base, auth, exactMessages, modelsUrl } = resolveModelRoute(connection);
+  const versioned = versionedModelBase.test(base);
+  const list = modelsUrl
+    ? [{ url: modelsUrl, auth }]
+    : genai
+      ? [
+          { url: base + '/models?pageSize=1000', auth: 'x-goog-api-key' },
+          ...(!versioned
+            ? [{ url: base + '/v1beta/models?pageSize=1000', auth: 'x-goog-api-key' }]
+            : []),
+        ]
+      : [{ url: base + '/models', auth }, ...(!versioned ? [{ url: base + '/v1/models', auth }] : [])];
   if (messages && isOfficialDeepSeek(connection)) {
     list.push({ url: 'https://api.deepseek.com/models', auth: 'authorization' });
-  } else if (!genai && !official && !local && compatPath.test(base.replace(/\/v1$/, ''))) {
+  } else if (!genai && !exactMessages && compatPath.test(base.replace(/\/v1$/, ''))) {
     const root = base.replace(/\/v1$/, '').replace(compatPath, '');
-    list.push({ url: root + '/v1/models', auth: normal });
+    list.push({ url: root + '/v1/models', auth });
   }
   const origin = new URL(baseUrl).origin;
   return list.filter(({ url }) => new URL(url).origin === origin);
@@ -174,11 +169,7 @@ export function enrichModels(
   data: Record<string, unknown> | undefined,
 ) {
   if (!data) return models;
-  const exactEndpoint = endpointKey(
-    connection.protocol === 'messages'
-      ? (officialMessagesRoute(connection.baseUrl)?.baseUrl ?? connection.baseUrl)
-      : connection.baseUrl,
-  );
+  const exactEndpoint = endpointKey(resolveModelRoute(connection).baseUrl);
   // A matching catalog endpoint and a compatible adapter are both required for effective limits.
   const providers = Object.entries(data)
     .map(([id, value]) => [id, object(value)] as const)

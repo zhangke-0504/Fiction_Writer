@@ -86,7 +86,7 @@
 
 ### Requirement: Store model profiles under the current data root
 
-接入配置集合（含客户端分类、可选备注与网站）、当前启用状态、模型列表、已保存的模型行能力和思考档及其接入层加密 API Key SHALL 存放在当前数据根的 `state/profiles.json`。未保存的目录结果和草稿不写入该文件。普通源码版的路径为 `<项目根>/data/state/profiles.json`，Windows 安装版为 `<所选根>/data/state/profiles.json`，E2E 为 `<FW_TEST_ROOT>/state/profiles.json`。常规启动及配置读写 MUST NOT 从旧 Electron `userData/profiles.json` 读取或写回，也不得自动读取其他安装根的配置。没有本根配置时显示空配置列表，仍可离线写作；读取失败或保存失败不另建替代文件。凭据继续使用现有加密机制，MUST NOT 以明文持久化。`profiles.json` 及其临时文件属于私有数据，继续受现有内部文件访问边界保护，不进入 Git 或打包产物。
+接入配置集合（含厂商归属；旧备注与网站可作为兼容数据保留，不在表单呈现）、当前启用状态、模型列表、已保存的模型行能力和思考档及其接入层加密 API Key SHALL 存放在当前数据根的 `state/profiles.json`。未保存的目录结果和草稿不写入该文件。普通源码版的路径为 `<项目根>/data/state/profiles.json`，Windows 安装版为 `<所选根>/data/state/profiles.json`，E2E 为 `<FW_TEST_ROOT>/state/profiles.json`。常规启动及配置读写 MUST NOT 从旧 Electron `userData/profiles.json` 读取或写回，也不得自动读取其他安装根的配置。没有本根配置时显示空配置列表，仍可离线写作；读取失败或保存失败不另建替代文件。凭据继续使用现有加密机制，MUST NOT 以明文持久化。`profiles.json` 及其临时文件属于私有数据，继续受现有内部文件访问边界保护，不进入 Git 或打包产物。
 
 #### Scenario: Save and reopen in a selected data root
 
@@ -118,7 +118,7 @@ Writer SHALL 兼容旧版单模型记录数组和已经升级的模型目录。�
 
 旧版单模型数组恰有一条配置时 SHALL 自动启用；多条、空数组或没有配置文件时 SHALL 不启用任何接入，不弹窗要求选择。版本化配置集合携带明确的启用状态；其中的空指针 MUST NOT 被旧数组的单条规则覆盖。普通读取不要求改写旧文件；后续保存新版集合时 SHALL 原子迁移并保留有效启用状态和其余接入。
 
-客户端分类 SHALL 独立于原接入身份持久化。归类使用已知旧分类或明确的兼容记录，不以配置名称作为键；不能安全归类时 SHALL 仍可通过「已有配置」访问。重新归类 SHALL 保留双 ID、地址、协议、启用指针和凭据字节，不按上游品牌合并记录。正常读取不因分类推断重写文件。
+厂商归属 SHALL 独立于原接入身份持久化。升级优先保留已存的有效厂商归属，其次使用明确的旧接入身份、兼容身份或能唯一识别厂商的实际路由；不得单以旧客户端标签、请求模型名或配置名称归类。不能安全归类时 SHALL 在「自定义厂商」访问。升级 SHALL 保留双 ID、原地址、协议、启用指针、模型顺序、已有额度、有效思考设置及凭据字节，不按上游品牌或同名模型合并记录。旧客户端分类仅作兼容读取，不再作为新的用户设置。旧备注和网站不得因表单不提交这些字段而被清空。正常读取不因推断厂商归属重写文件。
 
 #### Scenario: Upgrade one legacy connection and restore its model
 
@@ -135,7 +135,7 @@ Writer SHALL 兼容旧版单模型记录数组和已经升级的模型目录。�
 - **WHEN** 新版集合只有一条接入而没有启用指针，或用户删除了当前启用接入只剩另一条配置，然后重启
 - **THEN** 不触发旧版单条自动启用，直到作者在设置中启用一条接入
 
-#### Scenario: Preserve a versioned catalog while updating client classification
+#### Scenario: Persist derived vendors without altering a versioned catalog's request configuration
 
-- **WHEN** 读入已保存多模型、已有启用指针和书级选择的旧版本目录，随后作者仅调整一条配置的客户端归类
-- **THEN** 读入无需重写文件，保存时原子更新分类；双 ID、启用配置、模型顺序、协议与加密 Key 保持不变，原会话仍能恢复同一行
+- **WHEN** 读入已保存多模型、已有启用指针和书级选择的旧版本目录，随后作者执行常规保存
+- **THEN** 载入不重写文件、不请求供应商；保存时原子保存厂商归属。双 ID、启用配置、原地址、模型顺序、协议、能力、有效思考设置、未编辑的兼容数据与加密 Key 均保留，原会话仍能恢复同一行

@@ -40,12 +40,12 @@ test('settings defaults to the first category, keeps the model draft, and scroll
     await expect(general).toHaveAttribute('aria-current', 'page');
     await expect(page.getByRole('heading', { name: '常规', exact: true })).toBeVisible();
     await models.click();
-    const provider = page.getByRole('combobox', { name: '客户端分类' });
+    const provider = page.getByRole('combobox', { name: '模型厂商' });
     await expect(provider).toBeVisible();
-    await provider.selectOption('antigravity');
-    await expect(page.getByRole('heading', { name: 'Antigravity', exact: true })).toBeVisible();
+    await provider.selectOption('gemini');
+    await expect(page.getByRole('heading', { name: 'Gemini', exact: true })).toBeVisible();
 
-    await button(page, '自定义配置').click();
+    await button(page, '新建').click();
     await button(page, '添加模型').click();
     const model = page.getByLabel('请求模型');
     await model.fill('unsaved-model');
@@ -107,7 +107,7 @@ test('the AI sidebar shortcut opens models rather than the default settings cate
     await button(page, '发送').click();
     await button(page, '前往设置').click();
     await expect(button(page, '模型配置')).toHaveAttribute('aria-current', 'page');
-    await expect(button(page, '自定义配置')).toBeVisible();
+    await expect(button(page, '新建')).toBeVisible();
   } finally {
     await app.close();
   }
@@ -284,7 +284,7 @@ test('Writer starts in English and restores changed language and theme preferenc
     const modelCategory = button(page, 'Model Configuration');
     expect(await modelCategory.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
     await modelCategory.click();
-    await button(page, 'Custom configuration').click();
+    await button(page, 'New').click();
     await button(page, 'Add model').click();
     await expect(page.getByLabel('Request model')).toBeVisible();
     await button(page, 'Save').scrollIntoViewIfNeeded();
