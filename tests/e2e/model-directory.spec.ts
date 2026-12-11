@@ -39,11 +39,14 @@ test('vendor logos and presets load locally and the model picker adds, refreshes
   try {
     const page = await firstWindowInChinese(app);
     const win = await app.browserWindow(page);
-    const resize = async (width: number) => {
-      const content = await win.evaluate((win, width) => {
-        win.setSize(width, 830);
-        return win.getContentSize();
-      }, width);
+    const resize = async (width: number, height = 830) => {
+      const content = await win.evaluate(
+        (win, [width, height]) => {
+          win.setSize(width, height);
+          return win.getContentSize();
+        },
+        [width, height] as const,
+      );
       await expect.poll(() => page.evaluate(() => [innerWidth, innerHeight])).toEqual(content);
     };
     const button = (name: string) => page.getByRole('button', { name, exact: true });
@@ -112,8 +115,9 @@ test('vendor logos and presets load locally and the model picker adds, refreshes
     await expect(dialog.getByText('stale', { exact: true })).toHaveCount(0);
     await dialog.getByRole('searchbox').fill('sol');
     await expect(dialog.getByRole('checkbox')).toHaveCount(2);
-    await expect(dialog.getByText(/140,000/)).toBeVisible();
+    await expect(dialog.getByText(/140,000|5,000|思考等级/)).toHaveCount(0);
     await expect(dialog.getByText(/Writer 已知的协议映射/)).toHaveCount(0);
+    await dialog.screenshot({ path: info.outputPath('directory-wide-dark.png') });
     await dialog.getByRole('checkbox', { name: 'gpt-6.1-sol', exact: true }).check();
     // Add an id-only model alongside the one with explicit endpoint limits.
     await dialog.getByRole('searchbox').fill('other');
@@ -150,13 +154,16 @@ test('vendor logos and presets load locally and the model picker adds, refreshes
     expect(saved.models[0].thinking.defaultOption).toBe('max');
     expect(saved.models[0].thinking.options).toEqual(['medium', 'high', 'xhigh', 'max']);
     expect(saved.models[0].baseLimits.contextWindow).toBe(140_000);
+    const summary = page.getByRole('listitem').filter({ hasText: 'Gateway' });
+    await expect(summary.locator('.settings-profile-summary')).toHaveText('Gateway');
+    await summary.screenshot({ path: info.outputPath('profile-wide-dark.png') });
     await button('编辑配置 Gateway').click();
     await first.getByRole('button', { name: '从列表替换模型' }).click();
-    await dialog.getByRole('button', { name: /^gpt-6\.1-sol / }).click();
+    await dialog.getByRole('button', { name: 'gpt-6.1-sol', exact: true }).click();
     await expect(output).toHaveValue('2048');
     await first.getByRole('button', { name: '从列表替换模型' }).click();
-    await expect(dialog.getByRole('button', { name: /^other / })).toBeDisabled();
-    await dialog.getByRole('button', { name: /^gpt-6\.2-sol / }).click();
+    await expect(dialog.getByRole('button', { name: 'other', exact: true })).toBeDisabled();
+    await dialog.getByRole('button', { name: 'gpt-6.2-sol', exact: true }).click();
     await expect(page.getByLabel('单次最大输出（token）').first()).toHaveValue('');
     await resize(760);
     await page
@@ -179,6 +186,17 @@ test('vendor logos and presets load locally and the model picker adds, refreshes
     expect(requests.map(({ method, url }) => [method, url])).toEqual(
       Array(4).fill(['GET', '/v1/models']),
     );
+    await resize(760, 540);
+    await button('主题').click();
+    await button('日间').click();
+    await button('模型配置').click();
+    await expect(summary).toBeInViewport({ ratio: 1 });
+    await summary.screenshot({ path: info.outputPath('profile-minimum-light.png') });
+    await button('编辑配置 Gateway').click();
+    await button('选择模型').click();
+    await expect(dialog.getByRole('checkbox', { name: 'gpt-6.1-sol', exact: true })).toBeVisible();
+    await expect(dialog).toBeInViewport({ ratio: 1 });
+    await dialog.screenshot({ path: info.outputPath('directory-minimum-light.png') });
   } finally {
     release();
     await app.close();

@@ -5,6 +5,7 @@ import { unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { RuntimeView } from '../../shared/contracts';
 import { diagnosticText, readDiagnostics } from './diagnostic-files';
+import { composerModelPicker, composerModelTrigger, selectComposerThinking } from './composer-controls';
 import { firstWindowInChinese } from './interface-language';
 
 test('Harness keyboard and button share submission, protect IME and trace a Messages retry without leaking content', async ({}, info) => {
@@ -95,7 +96,16 @@ test('Harness keyboard and button share submission, protect IME and trace a Mess
     });
     await page.reload();
     await open();
-    await panel.getByLabel('思考等级').selectOption('low');
+    await expect(field).toHaveAccessibleDescription('Enter 发送 · Shift+Enter 换行');
+    await expect(panel.getByText('Enter 发送 · Shift+Enter 换行', { exact: true })).toBeHidden();
+    const trigger = composerModelTrigger(panel);
+    await trigger.press('Enter');
+    const picker = composerModelPicker(panel);
+    await expect(picker.getByRole('radio', { name: 'fixture', exact: true })).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(picker).toBeHidden();
+    await expect(trigger).toBeFocused();
+    await selectComposerThinking(panel, '低');
     await field.fill('   ');
     await field.press('Enter');
     expect(await active()).toBeUndefined();

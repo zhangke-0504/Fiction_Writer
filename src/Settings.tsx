@@ -171,8 +171,6 @@ export const protocols = {
   messages: 'Anthropic Messages',
 };
 
-const firstGroup = modelVendors[0].id;
-
 function groupOf(profile: ModelCatalogConnection): VendorId {
   return profile.vendorId ?? 'custom';
 }
@@ -201,7 +199,8 @@ function ModelSettings({
   const editButtons = useRef(new Map<string, HTMLButtonElement>());
   const listPositions = useRef(new Map<VendorId, number>());
   const returnFocus = useRef<{ id?: string; reveal?: boolean } | undefined>(undefined);
-  const group = selectedGroup ?? (profiles[0] ? groupOf(profiles[0]) : firstGroup);
+  const defaultProfile = profiles.find(({ id }) => id === activeProfileId) ?? profiles[0];
+  const group = selectedGroup ?? (defaultProfile ? groupOf(defaultProfile) : 'deepseek');
   const groupName = (id: VendorId) => {
     const { label, labelEn } = modelVendor(id);
     return code === 'en' ? (labelEn ?? label) : label;
@@ -376,12 +375,7 @@ function ModelSettings({
                   <li className="settings-profile-row" key={profile.id}>
                     <div className="settings-profile-summary">
                       <VendorLogo id={group} />
-                      <span>
-                        <strong>{profile.name}</strong>
-                        <small title={profile.models.map(({ model }) => model).join(', ')}>
-                          {profile.models.map(({ model }) => model).join(', ') || shell.emptyModelList}
-                        </small>
-                      </span>
+                      <strong>{profile.name}</strong>
                     </div>
                     {profile.id === activeProfileId ? (
                       <span className="saved profile-active">
@@ -1179,16 +1173,6 @@ function ModelProfileForm({
           configured={
             new Set(models.filter(({ key }) => key !== picker.row).map(({ model }) => requestId(model)))
           }
-          thinking={(entry) =>
-            availableOptions(
-              models.find((row) => requestId(row.model) === entry.model) ??
-                newModel(entry.model, entry.model),
-            )
-          }
-          baseLimits={(entry) => {
-            const row = models.find(({ model }) => requestId(model) === entry.model);
-            return baseLimits(entry.model, row && savedModel(row)?.baseLimits);
-          }}
           refresh={() => void discover()}
           close={() => setPicker(undefined)}
           apply={chooseDirectory}

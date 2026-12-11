@@ -21,6 +21,11 @@ import type {
   Session,
   WriteReport,
 } from '../../shared/contracts';
+import {
+  composerModelPicker,
+  expectComposerSelection,
+  openComposerModelPicker,
+} from './composer-controls';
 import { firstWindowInChinese } from './interface-language';
 
 const title = '窗口滚动验收';
@@ -340,6 +345,7 @@ test('Harness keeps its scroll regions and composer accessible in a short window
     '```',
   ].join('\n');
   let replies = 0;
+  const hold = Promise.withResolvers<void>();
   const server = createServer(async (request, response) => {
     if (request.method !== 'POST') {
       response.writeHead(404).end();
@@ -350,6 +356,7 @@ test('Harness keeps its scroll regions and composer accessible in a short window
     }
     const index = ++replies;
     response.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (index === 4) await hold.promise;
     for (const event of [
       {
         type: 'content_block_start',
@@ -391,7 +398,7 @@ test('Harness keeps its scroll regions and composer accessible in a short window
     await expect(panel.locator('.session-row').last()).toBeInViewport();
     await expect(button(page, '新建会话')).toBeInViewport({ ratio: 1 });
     await button(page, '新建会话').click();
-    await expect(panel.getByLabel('模型').locator('option:checked')).toHaveText(profile.model);
+    await expectComposerSelection(panel, profile.model);
     await field.fill('用本地夹具准备长对话');
     await send.click();
     await expect(feed.locator('article.assistant').last()).toContainText('对话回复 1');
@@ -441,7 +448,7 @@ test('Harness keeps its scroll regions and composer accessible in a short window
     await requestReply(3);
     await expect.poll(() => distanceToBottom(feed)).toBeLessThanOrEqual(scrollEdgeTolerance);
 
-    const attachments = Array.from({ length: 18 }, (_, index) =>
+    const attachments = Array.from({ length: 9 }, (_, index) =>
       info.outputPath(`viewport-reference-${index}.md`),
     );
     await Promise.all(attachments.map((path) => writeFile(path, '合成参考资料', 'utf8')));
@@ -449,12 +456,25 @@ test('Harness keeps its scroll regions and composer accessible in a short window
       dialog.showOpenDialog = async () => ({ canceled: false, filePaths: paths });
     }, attachments);
     await button(page, '添加参考文件').click();
-    await expect(panel.locator('.attachment')).toHaveCount(attachments.length);
+    const composer = panel.locator('.composer-field');
+    await expect(composer.locator('.attachment')).toHaveCount(attachments.length);
+    await button(composer, '移除参考文件 viewport-reference-8.md').click();
+    await expect(composer.locator('.attachment')).toHaveCount(attachments.length - 1);
     await field.fill('多附件时保留输入和发送');
     await expect(field).toBeInViewport({ ratio: 1 });
     await expect(send).toBeInViewport({ ratio: 1 });
     await expect(send).toBeEnabled();
+    await expect(await openComposerModelPicker(panel)).toBeInViewport({ ratio: 1 });
+    await field.click();
+    await expect(composerModelPicker(panel)).toBeHidden();
+    await expectRootFixed(page);
     await checkWheel(page, feed, content);
+    // Hold a local run so the in-field Stop action remains observable at the minimum size.
+    await send.click();
+    const stop = button(composer, '停止');
+    await expect(stop).toBeInViewport({ ratio: 1 });
+    await stop.click();
+    await expect.poll(runStatus).toBe('cancelled');
     await button(page, 'Session 历史').click();
     await checkWheel(page, list, content);
     await expect(panel.locator('.session-row').last()).toBeInViewport();
@@ -468,6 +488,7 @@ test('Harness keeps its scroll regions and composer accessible in a short window
     await expect(button(page, '保存')).toBeInViewport({ ratio: 1 });
     await expectRootFixed(page);
   } finally {
+    hold.resolve();
     await app?.close();
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));

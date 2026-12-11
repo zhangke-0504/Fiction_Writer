@@ -29,16 +29,11 @@ import { Workspace, type ActiveChapter, type ActiveDocument } from './Workspace'
 import { Harness } from './Harness';
 import { PaneSeparator } from './PaneSeparator';
 import { Icon, errorDetails, type DisplayFeedback } from './ui';
-import { sameModel } from '../shared/model-reference';
 import darkBrand from './assets/brand/fiction-writer-brand-dark.svg?no-inline';
 import lightBrand from './assets/brand/fiction-writer-brand-light.svg?no-inline';
 import { useEditReview } from './use-edit-review';
 import { Drafts } from './workspace-drafts';
-import {
-  confirmedBookModels,
-  readModelPreferences,
-  rememberLastSessionModel,
-} from './session-model-preferences';
+import { confirmBookModel, readModelPreferences } from './session-model-preferences';
 import {
   readWorkspacePreferences,
   saveWorkspacePreferences,
@@ -64,8 +59,8 @@ function usable(active: ModelCatalogConnection | undefined, model: ModelReferenc
 function startBookDreams(library: LibraryView) {
   const choices: BookDreamProfileChoices = {};
   for (const { id } of [...library.books, ...library.trash]) {
-    const saved = confirmedBookModels(id);
-    if (saved.length) choices[id] = saved;
+    const { confirmedModel } = readModelPreferences(id);
+    if (confirmedModel) choices[id] = [confirmedModel];
   }
   void api.request<void>(bookDreamsStartMethod, choices).catch(() => {});
 }
@@ -102,20 +97,14 @@ function App({
     usable(activeConnection, completionVisit?.model)
       ? completionVisit?.model
       : undefined;
-  const onCompletionSession = useCallback(
-    (bookId: string, sessionId: string, model: ModelReference, explicit: boolean) => {
+  const onConfirmBookModel = useCallback(
+    (bookId: string, model: ModelReference) => {
       if (catalogError || !usable(activeConnection, model)) return;
-      const previous = readModelPreferences(bookId).lastSession;
-      if (previous?.sessionId !== sessionId || !sameModel(previous.model, model)) {
-        rememberLastSessionModel(bookId, { sessionId, model });
-        void api
-          .request(bookDreamsStartMethod, { [bookId]: confirmedBookModels(bookId) })
-          .catch(() => {});
-      }
+      if (confirmBookModel(bookId, model))
+        void api.request(bookDreamsStartMethod, { [bookId]: [model] }).catch(() => {});
       setCompletionVisit((visit) => {
         if (visit?.bookId !== bookId || visit.initialized) return visit;
         if (usable(activeConnection, visit.model)) return { ...visit, initialized: true };
-        if (visit.model && !explicit) return visit;
         return { bookId, model, initialized: true };
       });
     },
@@ -358,7 +347,7 @@ function App({
               setPosition={setLibraryPosition}
               onLoaded={onLibraryLoaded}
               open={({ id, title }) => {
-                const remembered = readModelPreferences(id).lastSession?.model;
+                const remembered = readModelPreferences(id).confirmedModel;
                 setCompletionVisit({
                   bookId: id,
                   model: remembered,
@@ -398,7 +387,7 @@ function App({
             backendError={error}
             editReview={panelReview}
             onReviewSession={setReviewSession}
-            onCompletionSession={onCompletionSession}
+            onConfirmBookModel={onConfirmBookModel}
           />
         )}
       </div>

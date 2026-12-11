@@ -5,6 +5,11 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import type { BookSummary, ModelProfile, RuntimeView } from '../../shared/contracts';
+import {
+  composerThinkingOptions,
+  expectComposerSelection,
+  selectComposerThinking,
+} from './composer-controls';
 import { firstWindowInChinese } from './interface-language';
 
 const rpc = <T>(page: Page, method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
@@ -103,8 +108,6 @@ test('custom provider groups preserve a novel session and send its chosen effort
     });
     await button('书库').click();
     let panel = await openAi();
-    const model = () => panel.getByLabel('模型', { exact: true });
-    const thinking = () => panel.getByLabel('思考等级');
     const sessionView = () =>
       rpc<RuntimeView>(page, 'runtime.snapshot', { bookId: book.id }).then(
         ({ sessions }) => sessions[0],
@@ -122,21 +125,18 @@ test('custom provider groups preserve a novel session and send its chosen effort
         })
         .toEqual([count, 'completed']);
     };
-    await expect(model().locator('option:checked')).toHaveText(neon.model);
-    await expect(thinking()).toHaveValue('high');
+    await expectComposerSelection(panel, neon.model, '高');
     await rpc(page, 'profiles.activate', { id: codex.id });
-    await expect(model().locator('option:checked')).toHaveText(codex.model);
-    await expect(thinking()).toHaveValue('medium');
-    await expect(thinking().locator('option')).toHaveText(['中', '超高', '最高']);
-    await thinking().selectOption('xhigh');
+    await expectComposerSelection(panel, codex.model, '中');
+    await expect(await composerThinkingOptions(panel)).toHaveCount(3);
+    await selectComposerThinking(panel, '超高');
     await send('验证首轮选择的配置', 1);
     expect(wire).toEqual([{ protocol: 'responses', effort: 'xhigh' }]);
     const {
       session: { id: sessionId },
     } = await sessionView();
     await rpc(page, 'profiles.activate', { id: neon.id });
-    await expect(model().locator('option:checked')).toHaveText(neon.model);
-    await expect(thinking()).toHaveValue('high');
+    await expectComposerSelection(panel, neon.model, '高');
     await openSettings();
     await group('Gemini').click();
     await expect(group('自定义厂商')).toHaveCount(1);
@@ -158,16 +158,14 @@ test('custom provider groups preserve a novel session and send its chosen effort
     page = await firstWindowInChinese(app);
     panel = await openAi();
     await panel.getByRole('button', { name: /^验证首轮选择的配置/ }).click();
-    await expect(model().locator('option:checked')).toHaveText(neon.model);
-    await expect(thinking()).toHaveValue('high');
+    await expectComposerSelection(panel, neon.model, '高');
     await rpc(page, 'profiles.activate', { id: codex.id });
-    await expect(model().locator('option:checked')).toHaveText(codex.model);
-    await thinking().selectOption('max');
+    await expectComposerSelection(panel, codex.model, '超高');
+    await selectComposerThinking(panel, '最高');
     await rpc(page, 'profiles.activate', { id: neon.id });
-    await expect(model().locator('option:checked')).toHaveText(neon.model);
-    await expect(thinking()).toHaveValue('high');
-    await expect(thinking().locator('option')).toHaveCount(4);
-    await thinking().selectOption('xhigh');
+    await expectComposerSelection(panel, neon.model, '高');
+    await expect(await composerThinkingOptions(panel)).toHaveCount(4);
+    await selectComposerThinking(panel, '超高');
     await send('验证重新打开后的原生思考档位', 2);
     expect((await sessionView()).session.id).toBe(sessionId);
     expect(wire).toEqual([

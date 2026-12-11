@@ -15,6 +15,7 @@ import type {
   RuntimeView,
 } from '../../shared/contracts';
 import { parseStoredProfiles } from '../../electron/agent/profile-records';
+import { selectComposerModel } from './composer-controls';
 import { readDiagnostics } from './diagnostic-files';
 import { firstWindowInChinese } from './interface-language';
 import { catalogRpc } from './model-fixtures';
@@ -194,9 +195,7 @@ test.describe('real model vendor acceptance', () => {
       await expect(row.getByText('使用中', { exact: true })).toBeVisible();
       await button('返回小说').click();
       await panel.getByRole('button', { name: '新建会话', exact: true }).click();
-      const selector = panel.getByRole('combobox', { name: '模型', exact: true });
-      await selector.selectOption(connections[index].models[0].id);
-      await expect(selector).toHaveValue(connections[index].models[0].id);
+      await selectComposerModel(panel, connections[index].models[0].model);
       const known = new Set((await sessions()).map(({ session }) => session.id));
       await panel.getByLabel('给 Agent 的消息').fill('你好');
       await panel.getByRole('button', { name: '发送', exact: true }).click();

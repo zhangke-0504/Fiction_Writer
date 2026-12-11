@@ -27,6 +27,8 @@ export const harnessZh = {
   model: '模型',
   noModel: '无模型',
   thinkingLevel: '思考等级',
+  modelAndThinking: '模型与思考等级',
+  defaultThinkingSummary: '默认',
   thinkingOptions: {
     default: '使用模型默认值',
     off: '关闭思考',
@@ -102,6 +104,8 @@ export const harnessEn: HarnessMessages = {
   model: 'Model',
   noModel: 'No model',
   thinkingLevel: 'Reasoning level',
+  modelAndThinking: 'Model and reasoning level',
+  defaultThinkingSummary: 'Default',
   thinkingOptions: {
     default: 'Use model default',
     off: 'Off',

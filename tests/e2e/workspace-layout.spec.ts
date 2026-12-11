@@ -11,6 +11,7 @@ import { writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import type { BookSummary, Manuscript, ModelProfile, WriteReport } from '../../shared/contracts';
+import { expectComposerSelection, openComposerModelPicker } from './composer-controls';
 import { firstWindowInChinese } from './interface-language';
 
 const title = '小说布局验收';
@@ -210,7 +211,7 @@ test('resizing and reopening AI retains an unsent draft, attachments and reading
     await seedNovel(page);
     const profile = await rpc<ModelProfile>(page, 'profiles.save', {
       name: '布局验收模型',
-      model: 'fixture',
+      model: `fixture-${'long-model-name-'.repeat(7)}row`,
       baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
       protocol: 'messages',
       apiKey: 'fixture-key',
@@ -218,8 +219,10 @@ test('resizing and reopening AI retains an unsent draft, attachments and reading
     await button(page, 'AI').click();
     const panel = page.getByRole('complementary', { name: 'AI 面板' });
     const field = panel.getByLabel('给 Agent 的消息');
+    const composerField = panel.locator('.composer-field');
     const feed = panel.getByRole('region', { name: '对话消息' });
-    await expect(panel.getByLabel('模型').locator('option:checked')).toHaveText(profile.model);
+    await expectComposerSelection(panel, profile.model);
+    await composerField.screenshot({ path: info.outputPath('composer-wide-light.png') });
     await field.fill('生成用于验收缩放的长回复');
     await button(panel, '发送').click();
     const bottomGap = () =>
@@ -250,6 +253,9 @@ test('resizing and reopening AI retains an unsent draft, attachments and reading
     await expect(marker).toBeInViewport();
     const context = await panel.locator('.session-context strong').textContent();
     await resize(app, page, 760, 540);
+    await expect(composerField).toBeInViewport({ ratio: 1 });
+    await expect(composerField.locator('.composer-model-trigger')).toContainText(profile.model);
+    await expect(composerField.locator('.composer-attachments .attachment')).toHaveCount(1);
     await button(panel, '关闭 AI 侧栏').click();
     await button(page, 'AI').click();
     await expect(panel.locator('.session-context strong')).toHaveText(context!);
@@ -258,6 +264,22 @@ test('resizing and reopening AI retains an unsent draft, attachments and reading
     await expect(button(panel, '发送')).toBeInViewport({ ratio: 1 });
     await expect(button(panel, '发送')).toBeEnabled();
     await expectFixedRoot(page);
+    await button(page, '设置').click();
+    await button(page, '主题').click();
+    await button(page, '夜间').click();
+    await button(page, '返回小说').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await expect(button(panel, '发送')).toBeInViewport({ ratio: 1 });
+    const picker = await openComposerModelPicker(panel);
+    await expect(picker).toBeInViewport({ ratio: 1 });
+    const pickerBounds = (await picker.boundingBox())!;
+    const fieldBounds = (await composerField.boundingBox())!;
+    expect(pickerBounds.x).toBeGreaterThanOrEqual(fieldBounds.x - 1);
+    expect(pickerBounds.x + pickerBounds.width).toBeLessThanOrEqual(
+      fieldBounds.x + fieldBounds.width + 1,
+    );
+    expect(pickerBounds.y + pickerBounds.height).toBeLessThanOrEqual(fieldBounds.y + 1);
+    await panel.screenshot({ path: info.outputPath('composer-minimum-dark.png') });
   } finally {
     await app?.close();
     await new Promise<void>((resolve, reject) =>

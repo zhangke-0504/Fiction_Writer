@@ -1,12 +1,6 @@
 import { useState } from 'react';
 import { createPortal } from 'react-dom';
-import type {
-  ModelCapabilities,
-  ModelDirectoryEntry,
-  ModelDirectoryResult,
-  ThinkingCapabilities,
-} from '../shared/contracts';
-import { effortOnly } from '../shared/thinking-capabilities';
+import type { ModelDirectoryResult } from '../shared/contracts';
 import { useLanguage } from './i18n';
 import { Dialog, ErrorText, type DisplayFeedback } from './ui';
 
@@ -16,8 +10,6 @@ export function ModelDirectoryPicker({
   error,
   single,
   configured,
-  thinking,
-  baseLimits,
   refresh,
   close,
   apply,
@@ -27,13 +19,11 @@ export function ModelDirectoryPicker({
   error?: DisplayFeedback;
   single: boolean;
   configured: Set<string>;
-  thinking: (entry: ModelDirectoryEntry) => ThinkingCapabilities;
-  baseLimits: (entry: ModelDirectoryEntry) => ModelCapabilities;
   refresh: () => void;
   close: () => void;
   apply: (ids: string[]) => void;
 }) {
-  const { shell, harness, actions } = useLanguage();
+  const { shell, actions } = useLanguage();
   const [query, setQuery] = useState('');
   const [checked, setChecked] = useState<string[]>([]);
   const listed =
@@ -67,42 +57,11 @@ export function ModelDirectoryPicker({
           <ul className="model-directory-list scroll-region">
             {listed.map((entry) => {
               const added = configured.has(entry.model);
-              const known = thinking(entry);
-              const levels = known.options
-                .filter(effortOnly)
-                .map((option) => harness.thinkingOptions[option]);
-              const limits = baseLimits(entry);
-              const details = (['contextWindow', 'maxOutputTokens'] as const).map((name) => {
-                const value = limits[name];
-                const source = limits.limitSources?.[name] ?? limits.source;
-                const reference = entry.reference?.[name];
-                const label = name === 'contextWindow' ? shell.contextWindow : shell.maxOutput;
-                const effective = `${label} ${shell.number(value)} · ${shell.limitSources[source]}`;
-                return reference !== undefined &&
-                  reference !== value &&
-                  source !== 'directory' &&
-                  source !== 'public-catalog'
-                  ? `${effective} (${shell.number(reference)} · ${shell.directoryReference})`
-                  : effective;
-              });
-              details.push(
-                levels.length
-                  ? `${harness.thinkingLevel}: ${levels.join(', ')} · ${known.source === 'manual' ? shell.manualThinkingSource : shell.knownThinkingSource}`
-                  : entry.thinkingHint?.length
-                    ? `${harness.thinkingLevel}: ${entry.thinkingHint.join(', ')} · ${shell.directoryReference}`
-                    : harness.thinkingOptions.default,
-              );
-              const info = (
-                <>
-                  <strong>{entry.model}</strong>
-                  <small>{details.join(' / ')}</small>
-                </>
-              );
               return (
                 <li key={entry.model}>
                   {single ? (
                     <button type="button" disabled={busy || added} onClick={() => apply([entry.model])}>
-                      {info}
+                      <strong>{entry.model}</strong>
                     </button>
                   ) : (
                     <label>
@@ -117,7 +76,7 @@ export function ModelDirectoryPicker({
                           );
                         }}
                       />
-                      <span>{info}</span>
+                      <strong>{entry.model}</strong>
                     </label>
                   )}
                 </li>

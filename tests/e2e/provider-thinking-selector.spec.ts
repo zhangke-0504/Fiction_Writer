@@ -6,11 +6,17 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import type { BookSummary, ModelProfile, RuntimeView } from '../../shared/contracts.js';
+import {
+  composerThinkingOptions,
+  expectComposerSelection,
+  selectComposerThinking,
+} from './composer-controls';
 import { firstWindowInChinese } from './interface-language.js';
 
 const rpc = <T>(page: Page, method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
 
-test('model-specific thinking choices, fallbacks and active Run snapshot', async ({}, info) => {
+test('switching the enabled provider in Settings changes the composer but not the active Run', async ({}, info) => {
+  test.setTimeout(90_000);
   const root = info.outputPath('app');
   const folder = join(root, 'state');
   await mkdir(folder, { recursive: true });
@@ -68,6 +74,7 @@ test('model-specific thinking choices, fallbacks and active Run snapshot', async
     });
     try {
       const page = await firstWindowInChinese(app);
+      const button = (name: string) => page.getByRole('button', { name, exact: true });
       const profileList = await rpc<ModelProfile[]>(page, 'profiles.list');
       expect(profileList.map(({ id }) => id)).toEqual([deepSeek.id, local.id]);
       const { id: bookId } = await rpc<BookSummary>(page, 'book.create', {
@@ -77,13 +84,10 @@ test('model-specific thinking choices, fallbacks and active Run snapshot', async
       await page.getByRole('button', { name: '档位选择夹具', exact: true }).click();
       await page.getByRole('button', { name: 'AI', exact: true }).click();
       const panel = page.getByRole('complementary', { name: 'AI 面板' });
-      const model = panel.getByLabel('模型', { exact: true });
-      const thinking = panel.getByLabel('思考等级');
       await rpc(page, 'profiles.activate', { id: deepSeek.id });
-      await expect(model.locator('option:checked')).toHaveText(deepSeek.model);
-      await expect(thinking.locator('option')).toHaveText(['低', '高', '最高']);
-      await expect(thinking).toHaveValue('high');
-      await thinking.selectOption('max');
+      await expectComposerSelection(panel, deepSeek.model, '高');
+      await expect(await composerThinkingOptions(panel)).toHaveCount(3);
+      await selectComposerThinking(panel, '最高');
       const attachment = info.outputPath('reference.md');
       await writeFile(attachment, 'Synthetic attachment.', 'utf8');
       await app.evaluate(({ dialog }, path) => {
@@ -91,17 +95,27 @@ test('model-specific thinking choices, fallbacks and active Run snapshot', async
       }, attachment);
       await panel.getByRole('button', { name: '添加参考文件' }).click();
       await rpc(page, 'profiles.activate', { id: local.id });
-      await expect(model.locator('option:checked')).toHaveText(local.model);
-      await expect(thinking).toHaveValue('default');
-      await expect(thinking.locator('option')).toHaveText(['使用模型默认值']);
+      await expectComposerSelection(panel, local.model, '使用模型默认值');
+      await expect(await composerThinkingOptions(panel)).toHaveCount(1);
       await expect(panel.getByText('reference.md', { exact: true })).toBeVisible();
       await panel.getByLabel('给 Agent 的消息').fill('仅讨论档位夹具，不要写入。');
       await panel.getByRole('button', { name: '发送', exact: true }).click();
       await expect(panel.getByText('夹具正在运行', { exact: true })).toBeVisible();
-      await rpc(page, 'profiles.activate', { id: deepSeek.id });
-      await expect(model.locator('option:checked')).toHaveText(deepSeek.model);
-      await expect(thinking).toHaveValue('high');
-      await thinking.selectOption('low');
+      await button('设置').click();
+      await button('模型配置').click();
+      await page
+        .getByRole('navigation', { name: '模型厂商' })
+        .getByRole('button', { name: 'DeepSeek', exact: true })
+        .click();
+      const row = page.getByRole('listitem').filter({ hasText: deepSeek.name });
+      await row.getByRole('button', { name: '启用', exact: true }).click();
+      await expect(row.getByText('使用中', { exact: true })).toBeVisible();
+      await button('返回小说').click();
+      await button('Session 历史').click();
+      await panel.getByRole('button', { name: /^仅讨论档位夹具/ }).click();
+      await expectComposerSelection(panel, deepSeek.model, '高');
+      await expect(panel.getByRole('button', { name: '停止', exact: true })).toBeEnabled();
+      await selectComposerThinking(panel, '低');
       const view = () =>
         rpc<RuntimeView>(page, 'runtime.snapshot', { bookId }).then(({ sessions }) => sessions[0]);
       const active = await view();
@@ -111,6 +125,17 @@ test('model-specific thinking choices, fallbacks and active Run snapshot', async
       await expect.poll(async () => (await view()).run?.status).toBe('completed');
       expect((await view()).run).toMatchObject({ id: active.run?.id, thinkingOption: 'default' });
       expect(started).toBe(1);
+
+      await selectComposerThinking(panel, '最高');
+      await expectComposerSelection(panel, deepSeek.model, '最高');
+      await page.getByRole('button', { name: '返回书库', exact: true }).click();
+      await page.getByRole('button', { name: '档位选择夹具', exact: true }).click();
+      await page.getByRole('button', { name: 'AI', exact: true }).click();
+      const reopened = page.getByRole('complementary', { name: 'AI 面板' });
+      await reopened.getByRole('button', { name: /^仅讨论档位夹具/ }).click();
+      await expectComposerSelection(reopened, deepSeek.model, '最高');
+      await reopened.getByRole('button', { name: '新建会话', exact: true }).click();
+      await expectComposerSelection(reopened, deepSeek.model, '最高');
     } finally {
       release();
       await app.close();
