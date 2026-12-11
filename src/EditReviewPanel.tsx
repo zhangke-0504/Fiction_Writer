@@ -73,11 +73,6 @@ export function EditReviewPanel({ review }: { review: EditReviewPanelController 
           </select>
         )}
       </div>
-      {review.running && (
-        <small className="edit-review-live" role="status">
-          {messages.running}
-        </small>
-      )}
       {!!detail?.documents.length && (
         <ul className="edit-review-files scroll-region">
           {detail.documents.map((document) => {

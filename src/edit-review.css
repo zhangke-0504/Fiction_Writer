@@ -20,7 +20,6 @@
 }
 
 .edit-review-panel-heading small,
-.edit-review-live,
 .edit-review-result,
 .edit-review-navigation output {
   color: var(--muted);
