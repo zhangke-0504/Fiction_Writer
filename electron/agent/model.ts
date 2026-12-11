@@ -72,6 +72,8 @@ export interface ModelRequest {
   spanId?: string;
   /** Enables connection retries within the caller's shared dispatch allowance. */
   dispatchBudget?: ModelDispatchBudget;
+  /** The original transport deadline (monotonic milliseconds) for an empty-stream replay. */
+  replayDeadline?: number;
   /** Runs after backoff and before each connection replay. */
   beforeConnectionRetry?: () => void | Promise<void>;
   /** Runs at each fetch handoff with its actual span, without a remote acknowledgement. */

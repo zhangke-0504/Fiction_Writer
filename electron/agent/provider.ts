@@ -22,6 +22,7 @@ import {
   genaiBody,
   genaiCandidate,
   genaiObject,
+  genaiOutputProgress,
   genaiParts,
   genaiUrl,
   type GenaiContinuation,
@@ -44,6 +45,12 @@ export class ProviderError extends FeedbackError {
     feedback?: FeedbackMessage,
   ) {
     super(message, feedback);
+  }
+}
+
+export class EmptyGenaiStreamError extends ProviderError {
+  constructor(readonly absoluteDeadline: number) {
+    super('模型响应未正常结束', 'protocol', 'incomplete_stream', { id: 'providerStreamInterrupted' });
   }
 }
 
@@ -147,6 +154,7 @@ async function fetchModel(
               dispatch({ ...options, headersTimeout: totalMs, bodyTimeout: totalMs }, handler),
           )
         : undefined;
+    assertTime();
     pending = fetch(url, {
       method: 'POST',
       headers,
@@ -262,6 +270,23 @@ export class ProviderConnectionRetryDeadline extends ProviderDeadlineError {
   constructor(reachedHeaders: boolean) {
     super('total', reachedHeaders);
   }
+}
+
+export async function waitForEmptyStreamReplay(absoluteDeadline: number, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const remaining = absoluteDeadline - performance.now();
+  if (remaining <= 0) throw new ProviderDeadlineError('total', true);
+  const deadline = AbortSignal.timeout(Math.ceil(remaining));
+  const delay = connectionBackoffs[0] * (0.75 + Math.random() * 0.5);
+  try {
+    await wait(delay, undefined, { signal: AbortSignal.any([signal, deadline]) });
+  } catch (error) {
+    signal.throwIfAborted();
+    if (!deadline.aborted) throw error;
+    throw new ProviderDeadlineError('total', true);
+  }
+  signal.throwIfAborted();
+  if (performance.now() >= absoluteDeadline) throw new ProviderDeadlineError('total', true);
 }
 
 type PayloadProgress = { text?: string; reasoning: boolean; args: number };
@@ -629,6 +654,11 @@ function messagesBody(request: ModelRequest, maxTokens: number) {
   return { messages, system: request.system, max_tokens: maxTokens };
 }
 type Payload = { label: string; value: any };
+type GenaiStreamObservation = {
+  streamEnd?: 'eof' | 'done' | 'read_error';
+  genaiTerminal: 'missing' | 'stop' | 'output_limit' | 'rejected';
+  genaiOutput: ReturnType<typeof genaiOutputProgress>;
+};
 const nonempty = (value: unknown): value is string => typeof value === 'string' && value.length > 0;
 function payloadProgress(
   protocol: ModelProfile['protocol'],
@@ -691,27 +721,40 @@ async function* stream(
   signal: AbortSignal,
   first: () => void,
   observe?: (payload: Payload) => void,
+  genai?: GenaiStreamObservation,
 ): AsyncGenerator<Payload> {
   let observed = false;
-  for await (const frame of sse(body, signal)) {
+  for await (const frame of sse(body, signal, (end) => {
+    if (genai) genai.streamEnd = end;
+  })) {
     if (!observed) {
       observed = true;
       first();
     }
-    if (frame.data.trim() === '[DONE]') break;
+    if (genai?.genaiOutput === 'none' && frame.type && frame.type !== 'message')
+      genai.genaiOutput = 'unknown';
+    if (frame.data.trim() === '[DONE]' && !(genai && frame.type === 'error')) {
+      if (genai) genai.streamEnd = 'done';
+      break;
+    }
     let value: any;
     try {
       value = JSON.parse(frame.data);
     } catch {
+      if (genai?.genaiOutput === 'none') genai.genaiOutput = 'unknown';
       throw error('模型返回无法解析的流式数据', { id: 'providerStreamUnparseable' }, 'malformed_stream');
     }
-    if (value?.error || value?.type === 'error' || frame.type === 'error')
+    if (value?.error || value?.type === 'error' || frame.type === 'error') {
+      if (genai) genai.genaiTerminal = 'rejected';
       throw (
         providerContextLimit(value?.error ?? value) ??
         error('模型在流式响应中报告错误', { id: 'providerStreamError' }, 'provider_error')
       );
-    if (!value || typeof value !== 'object')
+    }
+    if (!value || typeof value !== 'object') {
+      if (genai?.genaiOutput === 'none') genai.genaiOutput = 'unknown';
       throw error('模型返回无效流式事件', { id: 'providerStreamEventInvalid' }, 'malformed_stream');
+    }
     const payload = { label: value.type ?? frame.type, value };
     observe?.(payload);
     yield payload;
@@ -722,20 +765,29 @@ async function parseGenai(
   onText: (text: string) => void,
   request: ModelRequest,
   report: ReportDiagnostic,
+  observation: GenaiStreamObservation,
+  absoluteDeadline: number,
 ): Promise<AssistantTurn> {
   const native: GenaiContinuation = { kind: 'genai', parts: [] };
   const calls: ToolCall[] = [];
   let text = '';
-  let stopped = false;
-  const rejected = () =>
-    error('模型在流式响应中报告错误', { id: 'providerStreamError' }, 'provider_error');
+  const rejected = () => {
+    observation.genaiTerminal = 'rejected';
+    return error('模型在流式响应中报告错误', { id: 'providerStreamError' }, 'provider_error');
+  };
   for await (const { value } of events) {
+    const candidate = genaiCandidate(value);
+    const output = genaiOutputProgress(value, candidate);
+    if (output === 'started' || (output === 'unknown' && observation.genaiOutput === 'none'))
+      observation.genaiOutput = output;
     const blocked = genaiObject(value.promptFeedback)?.blockReason;
     if (nonempty(blocked) && blocked !== 'BLOCK_REASON_UNSPECIFIED') throw rejected();
-    const candidate = genaiCandidate(value);
     const finish = candidate?.finishReason;
-    if (finish === 'MAX_TOKENS') throw new ProviderOutputLimit('genai_max_tokens');
-    if (finish === 'STOP') stopped = true;
+    if (finish === 'MAX_TOKENS') {
+      observation.genaiTerminal = 'output_limit';
+      throw new ProviderOutputLimit('genai_max_tokens');
+    }
+    if (finish === 'STOP') observation.genaiTerminal = 'stop';
     else if (nonempty(finish) && finish !== 'FINISH_REASON_UNSPECIFIED') throw rejected();
     for (const item of genaiParts(candidate)) {
       const part = genaiObject(item);
@@ -767,8 +819,15 @@ async function parseGenai(
       calls.push({ id: randomUUID(), name: call.name, args: JSON.stringify(args) });
     }
   }
-  if (!stopped)
+  if (observation.genaiTerminal !== 'stop') {
+    if (
+      observation.genaiTerminal === 'missing' &&
+      observation.genaiOutput === 'none' &&
+      (observation.streamEnd === 'eof' || observation.streamEnd === 'done')
+    )
+      throw new EmptyGenaiStreamError(absoluteDeadline);
     throw error('模型响应未正常结束', { id: 'providerStreamInterrupted' }, 'incomplete_stream');
+  }
   assertCalls(calls, request, report);
   return reply(text, calls, native);
 }
@@ -1171,6 +1230,7 @@ function makeProvider(
       report('model.started', { ...startedFields, ...connectionFields() });
       let httpStatus: number | undefined;
       let successfulSse = false;
+      let genaiStream: GenaiStreamObservation | undefined;
       let progress: StreamProgress | undefined;
       let failureStage: 'before_dispatch' | 'before_headers' | 'http' | 'before_payload' | 'stream' =
         'before_dispatch';
@@ -1218,6 +1278,7 @@ function makeProvider(
           httpStatus,
           ...(request.mainAgentTurn && { successfulSse }),
           ...metrics,
+          ...genaiStream,
         });
         failureReported = true;
       };
@@ -1300,8 +1361,12 @@ function makeProvider(
         };
         const transportStarted = performance.now();
         const totalMs = deadlines?.totalMs ?? turnTimeout;
-        const absoluteDeadline = transportStarted + totalMs;
-        const totalSignal = AbortSignal.timeout(totalMs);
+        const absoluteDeadline = request.replayDeadline ?? transportStarted + totalMs;
+        const totalSignal = AbortSignal.timeout(
+          request.replayDeadline === undefined
+            ? totalMs
+            : Math.max(0, Math.ceil(absoluteDeadline - transportStarted)),
+        );
         const chainSignal = AbortSignal.any([request.signal, totalSignal]);
         let lastConnectionFailure: ConnectionFailure | undefined;
         const reportRetry = (recovery: string, reason: string, attempt = connectionAttempt) =>
@@ -1340,14 +1405,18 @@ function makeProvider(
           signal = deadlines && progress ? AbortSignal.any([chainSignal, progress.signal]) : chainSignal;
           try {
             assertTime();
-            response = await fetchModel(url, hdr, body, signal, totalMs, assertTime, () => {
+            const attemptTimeoutMs =
+              request.replayDeadline === undefined
+                ? totalMs
+                : Math.max(0, Math.ceil(absoluteDeadline - performance.now()));
+            response = await fetchModel(url, hdr, body, signal, attemptTimeoutMs, assertTime, () => {
               failureStage = 'before_headers';
               budget?.recordDispatch();
               report('model.budget_dispatched', {
                 ...budgetFields,
                 ...connectionFields(),
                 dispatchCount: budget?.count,
-                totalTimeoutMs: totalMs,
+                totalTimeoutMs: attemptTimeoutMs,
               });
               if (connectionAttempt > 1) reportRetry('dispatched', 'network');
               request.onDispatch?.(spanId);
@@ -1425,6 +1494,8 @@ function makeProvider(
         }
         successfulSse = true;
         failureStage = 'before_payload';
+        if (profile.protocol === 'genai')
+          genaiStream = { genaiTerminal: 'missing', genaiOutput: 'none' };
         let pending = '';
         const display = (delta: string, final = false) => {
           if (!key) {
@@ -1458,14 +1529,15 @@ function makeProvider(
                 failureStage = 'stream';
               progress?.observe(advancement);
             },
+            genaiStream,
           );
-          const result = await (profile.protocol === 'chat'
-            ? parseChat(events, display, request, report, chatReasoningField)
-            : profile.protocol === 'responses'
-              ? parseResponses(events, display, request, report)
-              : profile.protocol === 'messages'
-                ? parseMessages(events, display, request, report)
-                : parseGenai(events, display, request, report));
+          const result = await (genaiStream
+            ? parseGenai(events, display, request, report, genaiStream, absoluteDeadline)
+            : profile.protocol === 'chat'
+              ? parseChat(events, display, request, report, chatReasoningField)
+              : profile.protocol === 'responses'
+                ? parseResponses(events, display, request, report)
+                : parseMessages(events, display, request, report));
           assertTime();
           display('', true);
           if (key && JSON.stringify(result).includes(key))
@@ -1483,6 +1555,7 @@ function makeProvider(
             toolCount: result.calls.length,
             ...(request.mainAgentTurn && { successfulSse }),
             ...progress?.metrics,
+            ...genaiStream,
           });
           return result;
         } catch (cause) {

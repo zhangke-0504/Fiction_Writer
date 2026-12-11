@@ -3,6 +3,7 @@ export class ModelStreamReadError extends Error {}
 export async function* sse(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,
+  onEnd?: (end: 'eof' | 'read_error') => void,
 ): AsyncGenerator<{ type: string; data: string }> {
   const reader = body.getReader(),
     decoder = new TextDecoder('utf-8', { fatal: true });
@@ -38,6 +39,7 @@ export async function* sse(
         chunk = await reader.read();
       } catch (cause) {
         signal.throwIfAborted();
+        onEnd?.('read_error');
         throw new ModelStreamReadError('模型流读取失败', { cause });
       }
       const { value, done } = chunk;
@@ -54,6 +56,7 @@ export async function* sse(
         if (event) yield event;
       }
       if (done) {
+        onEnd?.('eof');
         if (buffer) parseLine(buffer);
         const last = parseLine('');
         if (last) yield last;
