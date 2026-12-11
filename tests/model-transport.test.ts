@@ -3,8 +3,10 @@ import assert from 'node:assert/strict';
 import { ModelDispatchBudget, type ModelRequest } from '../electron/agent/model.js';
 import {
   createProvider,
+  EmptyGenaiStreamError,
   ProviderConnectionError,
   ProviderConnectionRetryDeadline,
+  ProviderError,
 } from '../electron/agent/provider.js';
 import { feedbackOf } from '../electron/feedback.js';
 import { feedbackEn } from '../src/i18n/feedback.js';
@@ -211,4 +213,211 @@ test('HTTP failures and an incomplete response stream keep their own terminal re
     assert.equal(trace.rows.at(-1)?.fields.failureStage, stage);
     assert.ok(!JSON.stringify(trace.rows).includes(secret));
   }
+});
+
+const genaiProfile = { ...profile, protocol: 'genai' } as const;
+const genaiSse = (body: BodyInit, status = 200) =>
+  new Response(body, { status, headers: { 'content-type': 'text/event-stream' } });
+const frame = (value: object) => `data: ${JSON.stringify(value)}\n\n`;
+const metadata = frame({ usageMetadata: { promptTokenCount: 10 } });
+const done = 'data: [DONE]\n\n';
+const candidate = (parts: object[], finishReason?: string) =>
+  frame({ candidates: [{ index: 0, content: { role: 'model', parts }, finishReason }] });
+
+test('GenAI empty stream errors preserve the end method and request deadline', async (t) => {
+  for (const [label, body, streamEnd, hadFrame] of [
+    ['without frames', '', 'eof', false],
+    ['metadata then EOF', metadata, 'eof', true],
+    ['only DONE', done, 'done', true],
+    ['metadata then DONE', metadata + done, 'done', true],
+  ] as const)
+    await t.test(label, async (t) => {
+      t.mock.method(globalThis, 'fetch', async () => genaiSse(body));
+      const trace = collectDiagnostics();
+      const started = performance.now();
+      await assert.rejects(
+        createProvider(genaiProfile, secret).turn({
+          ...request(),
+          mainAgentTurn: true,
+          diagnostic: trace.report,
+        }),
+        (error) => {
+          assert.ok(error instanceof EmptyGenaiStreamError);
+          assert.ok(error.absoluteDeadline >= started + 1_200_000);
+          assert.equal(feedbackOf(error)?.id, 'providerStreamInterrupted');
+          return true;
+        },
+      );
+      assert.equal(
+        trace.rows.some(({ event }) => event === 'model.first_event'),
+        hadFrame,
+      );
+      assert.deepEqual(trace.rejected, []);
+      const finished = trace.rows.at(-1)?.fields;
+      assert.deepEqual(
+        [finished?.streamEnd, finished?.genaiTerminal, finished?.genaiOutput, finished?.reason],
+        [streamEnd, 'missing', 'none', 'incomplete_stream'],
+      );
+    });
+});
+
+test('GenAI records normal STOP independently of SSE DONE', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () =>
+    genaiSse(candidate([{ text: 'complete' }], 'STOP') + done),
+  );
+  const trace = collectDiagnostics();
+  const reply = await createProvider(genaiProfile, secret).turn({
+    ...request(),
+    diagnostic: trace.report,
+  });
+  assert.equal(reply.text, 'complete');
+  assert.deepEqual(trace.rejected, []);
+  const finished = trace.rows.at(-1)?.fields;
+  assert.deepEqual(
+    [finished?.streamEnd, finished?.genaiTerminal, finished?.genaiOutput, finished?.outcome],
+    ['done', 'stop', 'started', 'ok'],
+  );
+});
+
+test('GenAI partial output and other failures never qualify as empty EOF or DONE', async (t) => {
+  const readFailure = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.error(new Error(secret));
+    },
+  });
+  for (const [label, body, status, reason, streamEnd, terminal, output] of [
+    ['text', candidate([{ text: secret }]), 200, 'incomplete_stream', 'eof', 'missing', 'started'],
+    [
+      'thought',
+      candidate([{ text: secret, thought: true }]) + done,
+      200,
+      'incomplete_stream',
+      'done',
+      'missing',
+      'started',
+    ],
+    [
+      'call',
+      candidate([{ functionCall: { name: 'read_file' } }]),
+      200,
+      'incomplete_stream',
+      'eof',
+      'missing',
+      'started',
+    ],
+    [
+      'signature',
+      candidate([{ thoughtSignature: secret }]) + done,
+      200,
+      'incomplete_stream',
+      'done',
+      'missing',
+      'started',
+    ],
+    [
+      'unknown envelope',
+      frame({ unexpected: secret }),
+      200,
+      'incomplete_stream',
+      'eof',
+      'missing',
+      'unknown',
+    ],
+    [
+      'unknown SSE event',
+      `event: output.delta\n${metadata}`,
+      200,
+      'incomplete_stream',
+      'eof',
+      'missing',
+      'unknown',
+    ],
+    [
+      'unknown SSE event with DONE',
+      `event: output.delta\n${done}`,
+      200,
+      'incomplete_stream',
+      'done',
+      'missing',
+      'unknown',
+    ],
+    [
+      'unknown content',
+      frame({ candidates: [{ index: 0, content: { parts: secret } }] }) + done,
+      200,
+      'incomplete_stream',
+      'done',
+      'missing',
+      'unknown',
+    ],
+    [
+      'unknown terminal',
+      frame({ candidates: [{ index: 0, finishReason: 1 }] }),
+      200,
+      'incomplete_stream',
+      'eof',
+      'missing',
+      'unknown',
+    ],
+    ['read failure', readFailure, 200, 'incomplete_stream', 'read_error', 'missing', 'none'],
+    ['invalid JSON', 'data: invalid\n\n', 200, 'malformed_stream', undefined, 'missing', 'unknown'],
+    [
+      'output limit',
+      candidate([], 'MAX_TOKENS'),
+      200,
+      'output_limit',
+      undefined,
+      'output_limit',
+      'none',
+    ],
+    [
+      'candidate rejected',
+      candidate([], 'SAFETY'),
+      200,
+      'provider_error',
+      undefined,
+      'rejected',
+      'none',
+    ],
+    [
+      'prompt rejected',
+      frame({ promptFeedback: { blockReason: 'SAFETY' } }),
+      200,
+      'provider_error',
+      undefined,
+      'rejected',
+      'none',
+    ],
+    [
+      'error frame',
+      frame({ error: { message: secret } }),
+      200,
+      'provider_error',
+      undefined,
+      'rejected',
+      'none',
+    ],
+    ['unauthorized', secret, 401, 'auth', undefined, undefined, undefined],
+    ['HTTP failure', secret, 503, 'http_error', undefined, undefined, undefined],
+  ] as const)
+    await t.test(label, async (t) => {
+      t.mock.method(globalThis, 'fetch', async () => genaiSse(body, status));
+      const trace = collectDiagnostics();
+      await assert.rejects(
+        createProvider(genaiProfile, secret).turn({ ...request(), diagnostic: trace.report }),
+        (error) => {
+          assert.ok(error instanceof ProviderError);
+          assert.ok(!(error instanceof EmptyGenaiStreamError));
+          if (label === 'read failure') assert.equal(feedbackOf(error)?.id, 'providerStreamReadFailed');
+          return true;
+        },
+      );
+      assert.deepEqual(trace.rejected, []);
+      const finished = trace.rows.at(-1)?.fields;
+      assert.deepEqual(
+        [finished?.reason, finished?.streamEnd, finished?.genaiTerminal, finished?.genaiOutput],
+        [reason, streamEnd, terminal, output],
+      );
+      assert.ok(!JSON.stringify(trace.rows).includes(secret));
+    });
 });

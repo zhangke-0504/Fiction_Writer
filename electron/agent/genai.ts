@@ -21,6 +21,71 @@ export function genaiParts(candidate: JsonObject | undefined): unknown[] {
   return Array.isArray(content?.parts) ? content.parts : [];
 }
 
+const responseMetadata = new Set([
+  'candidates',
+  'promptFeedback',
+  'usageMetadata',
+  'modelVersion',
+  'responseId',
+  'createTime',
+  'modelStatus',
+]);
+const candidateMetadata = new Set([
+  'index',
+  'content',
+  'finishReason',
+  'finishMessage',
+  'safetyRatings',
+  'citationMetadata',
+  'tokenCount',
+  'avgLogprobs',
+  'logprobsResult',
+  'groundingMetadata',
+  'urlContextMetadata',
+]);
+
+export function genaiOutputProgress(
+  value: unknown,
+  candidate: JsonObject | undefined,
+): 'none' | 'started' | 'unknown' {
+  if (genaiParts(candidate).length) return 'started';
+  const response = genaiObject(value);
+  if (!response) return 'unknown';
+  const keys = Object.keys(response);
+  if (!keys.length || keys.some((key) => !responseMetadata.has(key))) return 'unknown';
+  if ('candidates' in response) {
+    if (!Array.isArray(response.candidates)) return 'unknown';
+    if (
+      response.candidates.length &&
+      (response.candidates.length !== 1 ||
+        !candidate ||
+        candidate.index === null ||
+        !Object.keys(candidate).length ||
+        Object.keys(candidate).some((key) => !candidateMetadata.has(key)) ||
+        ('finishReason' in candidate &&
+          (typeof candidate.finishReason !== 'string' || !candidate.finishReason)))
+    )
+      return 'unknown';
+  }
+  if (candidate && 'content' in candidate) {
+    const content = genaiObject(candidate.content);
+    if (
+      !content ||
+      Object.keys(content).some((key) => key !== 'parts' && key !== 'role') ||
+      ('role' in content && content.role !== 'model') ||
+      ('parts' in content && !Array.isArray(content.parts))
+    )
+      return 'unknown';
+  }
+  if ('promptFeedback' in response) {
+    const feedback = genaiObject(response.promptFeedback);
+    if (!feedback || ('blockReason' in feedback && typeof feedback.blockReason !== 'string'))
+      return 'unknown';
+  }
+  if ('usageMetadata' in response && !genaiObject(response.usageMetadata)) return 'unknown';
+  return 'none';
+}
+
 export function genaiUrl(base: string, model: string) {
   const id = encodeURIComponent(requestModelId(model, 'genai'));
   return `${base}/models/${id}:streamGenerateContent?alt=sse`;

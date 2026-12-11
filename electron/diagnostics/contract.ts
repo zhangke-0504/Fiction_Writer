@@ -589,6 +589,11 @@ const diag = new Map<string, Definition>(
       reason,
       maxTokens: sequence,
     }),
+    'model.empty_stream_recovery': worker({
+      recovery: one('evaluated', 'dispatched', 'blocked', 'failed', 'completed'),
+      reason,
+      dispatchCount: connectionCount,
+    }),
     'book.context.source_dispatched': worker({ rangeStart: count, rangeEnd: count, revision }),
     'model.whole_book_timeout_recovery': worker({
       recovery: one(
@@ -724,6 +729,9 @@ const diag = new Map<string, Definition>(
       toolCount: count,
       providerStop: one('output_limit'),
       successfulSse: bool,
+      streamEnd: one('eof', 'done', 'read_error'),
+      genaiTerminal: one('missing', 'stop', 'output_limit', 'rejected'),
+      genaiOutput: one('none', 'started', 'unknown'),
       timeoutPhase,
       headersMs: duration,
       firstEventMs: duration,
