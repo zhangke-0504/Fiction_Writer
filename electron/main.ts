@@ -396,7 +396,19 @@ async function invoke(method: string, args: unknown, requestId?: string) {
     return request(method, { id }, requestId);
   }
   if (method === 'profiles.save' || method === 'profiles.check' || method === 'profiles.discover') {
-    const check = args as { model?: unknown; draft?: unknown } | undefined;
+    const check = args as { model?: unknown; draft?: unknown; profileId?: unknown } | undefined;
+    if (method === 'profiles.check' && check?.profileId !== undefined) {
+      if (
+        typeof check.profileId !== 'string' ||
+        !check.profileId ||
+        check.draft !== undefined ||
+        check.model !== undefined
+      )
+        throw new DiagnosticFailure('invalid_request', '无效请求', {
+          feedback: { id: 'requestInvalid' },
+        });
+      return request(method, { profileId: check.profileId }, requestId);
+    }
     if (method === 'profiles.check' && check?.draft === undefined)
       return request(method, { model: check?.model }, requestId);
     const input = method === 'profiles.check' ? check?.draft : args;
@@ -411,9 +423,7 @@ async function invoke(method: string, args: unknown, requestId?: string) {
       providerId,
       providerGroupId,
       apiKey,
-      clientFamilyId,
-      notes,
-      website,
+      vendorId,
       draftId,
     } = input as Record<string, unknown>;
     if (apiKey !== undefined && typeof apiKey !== 'string')
@@ -456,9 +466,7 @@ async function invoke(method: string, args: unknown, requestId?: string) {
       protocol,
       providerId,
       providerGroupId,
-      clientFamilyId,
-      notes,
-      website,
+      vendorId,
       cipher,
       ...(typeof draftId === 'string' && draftId.length <= 100 && { draftId }),
     };

@@ -150,6 +150,7 @@ type TextFeedbackId =
   | 'profileOutputExceedsContext'
   | 'profileProtocolRequired'
   | 'profileMissing'
+  | 'profileCheckNeedsModel'
   | 'profileKeyRequired'
   | 'profileProviderInvalid'
   | 'profileOriginChanged'

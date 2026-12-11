@@ -35,9 +35,9 @@ Writer 默认使用英文。打开 **Settings** → **Language**，选择「简�
 
 在「书库」点击「新建小说」，填写「小说名」和「简介」，再点击「创建小说」。打开小说卡片的「…」菜单，选择「编辑」。在「章节」区域点击「+」（新建章节），填写「章节名」后点击「创建」。写作时按 `Ctrl+S` 保存。
 
-**想试用 AI 助手？** 打开「设置」→「模型配置」，在客户端分类下点击「自定义配置」。填写名称、API Key 和请求基地址，在「高级选项」中确认协议。模型可手填实际请求名，也可点击「选择模型」从当前接入获取目录。每行可分别覆盖上下文窗口、单次最大输出，并在思考下拉里选定会话可用档位及默认档。额度留空时使用显示的默认值；读取目录不会发送生成请求。
+**想试用 AI 助手？** 打开「设置」→「模型配置」，选一个模型厂商或「自定义厂商」，点击「新建」。填写名称、API Key，核对或填写请求基地址，在「高级选项」中确认协议。可手动添加模型，也可点击「选择模型」从当前接入获取目录。每行可分别设置上下文窗口、单次最大输出和会话思考档。额度留空时使用显示的默认值；读取目录不会发送生成请求。
 
-保存后，在配置列表点击「启用」。全局最多启用一个配置。进入小说工作区，按 `Ctrl+Alt+I` 打开 AI 侧栏，即可从启用配置的模型列表中选择，例如发送「根据大纲写第一章」。未配置模型也可以照常编辑小说。
+保存后，可在配置列表点击「检测连接」验证首模型的文本与工具往返，再点击「启用」。全局最多启用一个配置。进入小说工作区，按 `Ctrl+Alt+I` 打开 AI 侧栏，从已启用配置的模型列表中选择，例如发送「根据大纲写第一章」。未配置模型也可以照常编辑小说。
 
 想了解编辑器和 Harness 怎样工作，或者试着写自己的 Tool 和 Skill？看[技术导览](docs/architecture.md)。
 
@@ -52,7 +52,7 @@ Writer 默认使用英文。打开 **Settings** → **Language**，选择「简�
 - [Hermes Agent](https://github.com/NousResearch/hermes-agent)：书级记忆参考了它为记忆设定容量上限、用原子写入保存记忆的做法。
 - [OpenClaw](https://github.com/openclaw/openclaw)：书级记忆参考了它把候选证据与已确认的长期记忆分开处理的做法；输出触限恢复也参考了它对有限续接和原样重发的区分。
 - [OpenAI Codex](https://github.com/openai/codex)：Harness 参考了它区分未完成的模型响应与传输失败重试、为工具结果单独分配上下文预算，以及按需等待子任务的做法。
-- [CC Switch](https://github.com/farion1231/cc-switch)：模型配置界面参考了它的客户端分类、启用状态和模型目录交互；复用的客户端图标随应用打包，见 [图标归属与许可](public/cc-switch-client-logos-license.txt)。
+- [CC Switch](https://github.com/farion1231/cc-switch)：模型配置界面参考了它的厂商预设、启用状态和模型目录交互；复用的厂商图标随应用打包，见 [图标归属与许可](public/cc-switch-vendor-logos-license.txt)。
 - [VS Code](https://github.com/microsoft/vscode)：Writer 参考了它的 Markdown 并排预览、按源码行同步源码与预览滚动的做法，以及拖动分隔条调整侧栏宽度的交互。AI 改动审阅也参考了它的聊天编辑器：逐处跳转，以及在助手继续生成时保留或撤回已经写入的改动。
 - [GitHub Copilot](https://code.visualstudio.com/docs/editing/ai-powered-suggestions)：Writer 的行内续写参考了 Copilot 将光标前后的文本纳入补全请求的做法。
 - [chinese-novelist-skill](https://github.com/PenglongHuang/chinese-novelist-skill)：Writer 随附该项目的五份中文写作指南，作为章节开篇与结构、对话、内容扩展、悬念设置和人物塑造的参考。采用 [MIT 许可](skills/write-chapter/LICENSE)。

@@ -142,9 +142,10 @@ export interface ModelConnection {
   name: string;
   baseUrl: string;
   protocol: Protocol;
-  clientFamilyId?: import('./model-clients.js').ClientFamilyId;
-  notes?: string;
-  website?: string;
+
+  vendorId?: import('./model-vendors.js').VendorId;
+  /** Opts an exact route into extra preset-specific path and authentication rules. */
+  presetRouting?: true;
   providerId?: ProviderId;
   /** Legacy compatibility identity for custom connections, not a navigation category. */
   providerGroupId?: ProviderGroupId;
@@ -170,7 +171,7 @@ export interface ModelEntry extends ModelEntrySettings {
   thinking: ThinkingCapabilities;
   availableThinking: ThinkingCapabilities;
 }
-export interface ModelConnectionSettings extends Omit<ModelConnection, 'id'> {
+export interface ModelConnectionSettings extends Omit<ModelConnection, 'id' | 'presetRouting'> {
   id?: string;
   models: ModelEntrySettings[];
   directoryToken?: string;
@@ -180,7 +181,7 @@ export interface ModelDirectoryRequest {
   id?: string;
   baseUrl: string;
   protocol: Protocol;
-  clientFamilyId?: ModelConnection['clientFamilyId'];
+  vendorId?: ModelConnection['vendorId'];
   apiKey?: string;
   draftId?: string;
 }
@@ -216,6 +217,9 @@ export interface CheckResult {
   issue?: string;
   issueFeedback?: FeedbackMessage;
   kind?: 'auth' | 'network' | 'protocol' | 'timeout';
+}
+export interface SavedProfileCheckResult extends CheckResult {
+  model: string;
 }
 export interface Target {
   cwd: string;

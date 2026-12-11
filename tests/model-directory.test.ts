@@ -253,7 +253,7 @@ test('directory results are tied to address, protocol, configuration and current
   assert.equal(calls, 2);
 });
 
-test('legacy client migration and reclassification preserve credentials, row IDs and the actual protocol', async () => {
+test('legacy vendor inference preserves credentials, row IDs and the actual protocol', async () => {
   await using temp = await mkdtempDisposable(join(tmpdir(), 'fw-client-'));
   const path = join(temp.path, 'profiles.json');
   const base = { baseUrl: 'https://example.invalid/v1', cipher: 'opaque-fixture', providerId: 'custom' };
@@ -297,15 +297,15 @@ test('legacy client migration and reclassification preserve credentials, row IDs
   const catalog = store.snapshot();
   assert.equal(catalog.activeProfileId, null);
   assert.deepEqual(
-    catalog.profiles.map(({ clientFamilyId }) => clientFamilyId),
-    ['codex', 'claude-code', 'antigravity', undefined],
+    catalog.profiles.map(({ vendorId }) => vendorId),
+    ['openai', 'deepseek', 'gemini', 'custom'],
   );
   assert.equal(await readFile(path, 'utf8'), raw);
   const first = catalog.profiles[0];
   await store.activate(first.id);
-  await store.save({ ...first, clientFamilyId: 'opencode' });
+  await store.save({ ...first, vendorId: 'custom' });
   const reopened = (await open()).snapshot();
   assert.equal(reopened.activeProfileId, first.id);
-  assert.deepEqual(reopened.profiles[0], { ...first, clientFamilyId: 'opencode' });
+  assert.deepEqual(reopened.profiles[0], first);
   assert.equal(JSON.parse(await readFile(path, 'utf8')).profiles[0].cipher, 'opaque-fixture');
 });

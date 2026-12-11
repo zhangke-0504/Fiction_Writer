@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import type {
   CheckResult,
+  SavedProfileCheckResult,
   ModelCatalog,
   ModelCatalogConnection,
   ModelEntrySettings,
@@ -25,13 +26,8 @@ import {
   requestModelId,
   requiresProviderKey,
 } from '../shared/model-providers';
-import {
-  clientCompatibility,
-  isClientFamilyId,
-  modelClients,
-  type ClientFamilyId,
-} from '../shared/model-clients';
-import { ClientLogo } from './ClientLogo';
+import { isVendorId, modelVendor, modelVendors, type VendorId } from '../shared/model-vendors';
+import { VendorLogo } from './VendorLogo';
 import { ModelDirectoryPicker } from './ModelDirectoryPicker';
 import { languageRegistry, useLanguage } from './i18n';
 import { api } from './bridge';
@@ -175,15 +171,13 @@ export const protocols = {
   messages: 'Anthropic Messages',
 };
 
-type SettingsGroup = ClientFamilyId | 'unassigned';
-const firstGroup = modelClients[0].id;
+const firstGroup = modelVendors[0].id;
 
-function groupOf(profile: ModelCatalogConnection): SettingsGroup {
-  return profile.clientFamilyId ?? 'unassigned';
+function groupOf(profile: ModelCatalogConnection): VendorId {
+  return profile.vendorId ?? 'custom';
 }
 
-type ProfileEditor =
-  { kind: 'new'; group: ClientFamilyId } | { kind: 'edit'; group: SettingsGroup; id: string };
+type ProfileEditor = { kind: 'new'; group: VendorId } | { kind: 'edit'; group: VendorId; id: string };
 
 function ModelSettings({
   profiles,
@@ -194,8 +188,8 @@ function ModelSettings({
   activeProfileId: string | null;
   onCatalogChanged: (catalog: ModelCatalog) => void;
 }) {
-  const { actions, shell } = useLanguage();
-  const [selectedGroup, setSelectedGroup] = useState<SettingsGroup>();
+  const { actions, shell, code } = useLanguage();
+  const [selectedGroup, setSelectedGroup] = useState<VendorId>();
   const [editor, setEditor] = useState<ProfileEditor>();
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -205,19 +199,13 @@ function ModelSettings({
   const newButton = useRef<HTMLButtonElement>(null);
   const backButton = useRef<HTMLButtonElement>(null);
   const editButtons = useRef(new Map<string, HTMLButtonElement>());
-  const listPositions = useRef(new Map<SettingsGroup, number>());
+  const listPositions = useRef(new Map<VendorId, number>());
   const returnFocus = useRef<{ id?: string; reveal?: boolean } | undefined>(undefined);
-  const hasUnassigned = profiles.some((profile) => groupOf(profile) === 'unassigned');
-  const group =
-    selectedGroup === 'unassigned' && !hasUnassigned
-      ? firstGroup
-      : (selectedGroup ?? (profiles[0] ? groupOf(profiles[0]) : firstGroup));
-  const groupName = (id: SettingsGroup) =>
-    id === 'unassigned'
-      ? shell.unassignedProfiles
-      : modelClients.find((client) => client.id === id)!.label;
-  const groups: SettingsGroup[] = modelClients.map(({ id }) => id);
-  if (hasUnassigned) groups.push('unassigned');
+  const group = selectedGroup ?? (profiles[0] ? groupOf(profiles[0]) : firstGroup);
+  const groupName = (id: VendorId) => {
+    const { label, labelEn } = modelVendor(id);
+    return code === 'en' ? (labelEn ?? label) : label;
+  };
   const listed = profiles.filter((profile) => groupOf(profile) === group);
   const edited = editor?.kind === 'edit' ? listed.find(({ id }) => id === editor.id) : undefined;
   const editing = editor?.group === group && (editor.kind === 'new' || !!edited);
@@ -243,7 +231,7 @@ function ModelSettings({
     if (list.current) listPositions.current.set(group, list.current.scrollTop);
   }
 
-  function chooseGroup(next: SettingsGroup) {
+  function chooseGroup(next: VendorId) {
     if (busy || next === group) return;
     rememberListPosition();
     setSelectedGroup(next);
@@ -285,8 +273,6 @@ function ModelSettings({
     try {
       const catalog = await api.request<ModelCatalog>(method, { id });
       onCatalogChanged(catalog);
-      if (group === 'unassigned' && !catalog.profiles.some((p) => groupOf(p) === group))
-        setSelectedGroup(firstGroup);
     } catch (error) {
       setListError(errorDetails(error));
     } finally {
@@ -302,7 +288,7 @@ function ModelSettings({
         tabIndex={0}
       >
         <p className="eyebrow">{shell.modelProviders}</p>
-        {groups.map((id) => (
+        {modelVendors.map(({ id }) => (
           <button
             key={id}
             type="button"
@@ -311,7 +297,7 @@ function ModelSettings({
             disabled={busy}
             onClick={() => chooseGroup(id)}
           >
-            <ClientLogo id={id === 'unassigned' ? undefined : id} name={groupName(id)} />
+            <VendorLogo id={id} />
             {groupName(id)}
           </button>
         ))}
@@ -322,10 +308,10 @@ function ModelSettings({
           value={group}
           disabled={busy}
           onChange={({ currentTarget: { value } }) => {
-            if (value === 'unassigned' || isClientFamilyId(value)) chooseGroup(value);
+            if (isVendorId(value)) chooseGroup(value);
           }}
         >
-          {groups.map((id) => (
+          {modelVendors.map(({ id }) => (
             <option key={id} value={id}>
               {groupName(id)}
             </option>
@@ -346,20 +332,18 @@ function ModelSettings({
           ) : (
             <>
               <h1>
-                <ClientLogo id={group === 'unassigned' ? undefined : group} name={groupName(group)} />
+                <VendorLogo id={group} />
                 {groupName(group)}
               </h1>
-              {group !== 'unassigned' && (
-                <button
-                  ref={newButton}
-                  type="button"
-                  className="primary settings-new-profile"
-                  disabled={busy}
-                  onClick={() => openEditor({ kind: 'new', group })}
-                >
-                  <Icon name="plus" /> {shell.customProfile}
-                </button>
-              )}
+              <button
+                ref={newButton}
+                type="button"
+                className="primary settings-new-profile"
+                disabled={busy}
+                onClick={() => openEditor({ kind: 'new', group })}
+              >
+                <Icon name="plus" /> {shell.newProfile}
+              </button>
             </>
           )}
         </header>
@@ -391,7 +375,7 @@ function ModelSettings({
                 {listed.map((profile) => (
                   <li className="settings-profile-row" key={profile.id}>
                     <div className="settings-profile-summary">
-                      <ClientLogo id={profile.clientFamilyId} name={profile.name} />
+                      <VendorLogo id={group} />
                       <span>
                         <strong>{profile.name}</strong>
                         <small title={profile.models.map(({ model }) => model).join(', ')}>
@@ -436,6 +420,7 @@ function ModelSettings({
                     >
                       <Icon name="trash" size={15} />
                     </button>
+                    <SavedProfileCheck profile={profile} disabled={busy} />
                   </li>
                 ))}
               </ul>
@@ -446,6 +431,86 @@ function ModelSettings({
         )}
       </div>
     </div>
+  );
+}
+
+function SavedProfileCheck({
+  profile,
+  disabled,
+}: {
+  profile: ModelCatalogConnection;
+  disabled: boolean;
+}) {
+  const { shell, feedback } = useLanguage();
+  const hint = useId();
+  const firstModel = profile.models[0]?.model;
+  type Probe = { profile: ModelCatalogConnection } & (
+    { checking: true } | { result: SavedProfileCheckResult } | { error: DisplayFeedback }
+  );
+  const [probe, setProbe] = useState<Probe>();
+  // Refreshes replace the public snapshot, including after a credential-only edit. Evidence
+  // from that previous snapshot must not be presented as a check of the new connection.
+  const state = probe?.profile === profile ? probe : undefined;
+  const checking = state && 'checking' in state;
+  const result = state && 'result' in state ? state.result : undefined;
+  const failure = state && 'error' in state ? state.error : undefined;
+  const passed = result?.connection && result.tools;
+  const issue = feedback(result?.issueFeedback, result?.issue);
+  const needsModel = feedback({ id: 'profileCheckNeedsModel' });
+  const label = shell.checkSavedProfile(profile.name);
+
+  async function check() {
+    if (!firstModel || checking || disabled) return;
+    const pending = { profile, checking: true } as const;
+    setProbe(pending);
+    try {
+      const result = await api.request<SavedProfileCheckResult>('profiles.check', {
+        profileId: profile.id,
+      });
+      setProbe((current) => (current === pending ? { profile, result } : current));
+    } catch (error) {
+      setProbe((current) => (current === pending ? { profile, error: errorDetails(error) } : current));
+    }
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        className="icon-button"
+        disabled={disabled || checking || !firstModel}
+        aria-label={label}
+        title={firstModel ? label : needsModel}
+        aria-describedby={!firstModel ? hint : undefined}
+        onClick={() => void check()}
+      >
+        <Icon name="check" size={15} />
+      </button>
+      {!firstModel && (
+        <small id={hint} className="profile-check-result muted">
+          {needsModel}
+        </small>
+      )}
+      {checking && firstModel && (
+        <p className="profile-check-result muted" role="status">
+          {shell.checkingFirstModel(firstModel)}
+        </p>
+      )}
+      {result && (
+        <p className={`profile-check-result ${passed ? 'saved' : 'notice'}`} role="status">
+          {shell.firstModelCheck(result.model)} ·{' '}
+          {passed ? shell.profileCheckPassed : shell.profileCheckFailed} ·{' '}
+          {result.connection ? shell.connected : shell.connectionFailed} ·{' '}
+          {result.tools ? shell.toolsPassed : shell.toolsFailed}
+          {issue ? ` · ${issue}` : ''}
+        </p>
+      )}
+      {failure && (
+        <div className="profile-check-result">
+          <ErrorText text={failure} />
+        </div>
+      )}
+    </>
   );
 }
 
@@ -474,7 +539,7 @@ function ModelProfileForm({
   setSaving,
   onSaved,
 }: {
-  group: SettingsGroup;
+  group: VendorId;
   edited?: ModelCatalogConnection;
   saving: boolean;
   setSaving: (value: boolean) => void;
@@ -483,11 +548,10 @@ function ModelProfileForm({
   const { actions, shell, harness, feedback } = useLanguage();
   const catalogId = useId();
   const [draftId] = useState(() => crypto.randomUUID());
-  const defaults = modelClients.find(({ id }) => id === group);
-  const [clientFamilyId, setClientFamilyId] = useState(edited?.clientFamilyId ?? defaults?.id);
-  const [address, setAddress] = useState(edited?.baseUrl ?? '');
+  const defaults = modelVendor(group);
+  const [address, setAddress] = useState(edited ? edited.baseUrl : (defaults.baseUrl ?? ''));
   const [replacingKey, setReplacingKey] = useState(false);
-  const [protocol, setProtocol] = useState<Protocol>(edited?.protocol ?? defaults?.protocol ?? 'chat');
+  const [protocol, setProtocol] = useState<Protocol>(edited?.protocol ?? defaults.protocol);
   const [models, setModels] = useState<ModelDraft[]>(() =>
     (edited?.models ?? []).map((model) => ({
       key: model.id,
@@ -521,9 +585,7 @@ function ModelProfileForm({
   const baseUrl = 'baseUrl' in details ? details.baseUrl : '';
   const actualProtocol = profileProtocol(baseUrl, protocol);
   const providerId = edited?.providerId ?? providerForRoute(baseUrl, actualProtocol);
-  const providerGroupId = edited
-    ? edited.providerGroupId
-    : clientCompatibility(clientFamilyId, actualProtocol);
+  const providerGroupId = edited?.providerGroupId;
   const keyRequired = !edited && requiresProviderKey(providerId);
   const busy = saving || !!checking;
   const limitLabels = { contextWindow: shell.contextWindow, maxOutputTokens: shell.maxOutput };
@@ -593,7 +655,7 @@ function ModelProfileForm({
     const draft: ModelDirectoryRequest = {
       id: edited?.id,
       baseUrl: address,
-      clientFamilyId,
+      vendorId: group,
       protocol,
       draftId,
       apiKey: String(new FormData(form).get('apiKey') ?? ''),
@@ -655,7 +717,6 @@ function ModelProfileForm({
         model: shell.modelId,
         apiKey: shell.apiKey,
         baseUrl: shell.apiUrl,
-        website: shell.profileWebsite,
       };
       setError(
         invalid.name === 'contextWindow'
@@ -676,9 +737,7 @@ function ModelProfileForm({
       baseUrl: address,
       protocol,
       id: edited?.id,
-      clientFamilyId,
-      notes: data.get('notes'),
-      website: data.get('website'),
+      vendorId: group,
     };
   }
 
@@ -812,32 +871,6 @@ function ModelProfileForm({
               placeholder={shell.profileNamePlaceholder}
             />
           </label>
-          <label>
-            {shell.profileNotes}
-            <input name="notes" maxLength={1000} defaultValue={edited?.notes} />
-          </label>
-          <label>
-            {shell.profileWebsite}
-            <input name="website" type="url" maxLength={2048} defaultValue={edited?.website} />
-          </label>
-          {edited && (
-            <label className="wide">
-              {shell.modelProviders}
-              <select
-                value={clientFamilyId ?? ''}
-                onChange={({ currentTarget: { value } }) => {
-                  if (isClientFamilyId(value)) setClientFamilyId(value);
-                }}
-              >
-                {!clientFamilyId && <option value="">{shell.unassignedProfiles}</option>}
-                {modelClients.map(({ id, label }) => (
-                  <option key={id} value={id}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
           <div className="wide">
             <label>
               {shell.apiKey} {keyRequired && <span className="required">*</span>}

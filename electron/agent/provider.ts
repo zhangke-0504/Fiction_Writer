@@ -5,7 +5,7 @@ import { diagnosticScope, noDiagnostic, type ReportDiagnostic } from '../../shar
 import { classified, DiagnosticFailure, elapsed, safeReporter } from '../diagnostics/trace.js';
 import type { CheckResult, Effort, ModelProfile, ThinkingOptionId } from '../../shared/contracts.js';
 import type { FeedbackMessage } from '../../shared/feedback.js';
-import { localOllamaMessagesBase, officialMessagesRoute } from '../../shared/model-providers.js';
+import { resolveModelRoute } from '../../shared/model-routes.js';
 import { FeedbackError } from '../feedback.js';
 import type { AssistantTurn, ModelProvider, ModelRequest, ToolCall, ToolSpec } from './model.js';
 import { contextOverflow, inputEstimate, planModelBudget } from './context-budget.js';
@@ -1117,10 +1117,7 @@ function makeProvider(
       ? { headersMs: timeoutMs, firstPayloadMs: timeoutMs, idleMs: timeoutMs, totalMs: timeoutMs }
       : undefined);
   const messages = profile.protocol === 'messages';
-  const officialMessages = messages ? officialMessagesRoute(profile.baseUrl) : undefined;
-  const ollamaMessagesBase = messages ? localOllamaMessagesBase(profile.baseUrl) : undefined;
-  const endpoint = officialMessages?.baseUrl ?? ollamaMessagesBase ?? profile.baseUrl;
-  const messagesBearer = officialMessages?.bearer || !!ollamaMessagesBase;
+  const { baseUrl: endpoint, auth } = resolveModelRoute(profile);
   const officialOpenAIResponses =
     profile.protocol === 'responses' && profile.baseUrl === 'https://api.openai.com/v1';
   const chatReasoningField = profile.providerId === 'ollama' ? 'reasoning' : 'reasoning_content';
@@ -1253,11 +1250,7 @@ function makeProvider(
           accept: 'text/event-stream',
         };
         if (messages) hdr['anthropic-version'] = '2023-06-01';
-        if (key) {
-          if (profile.protocol === 'genai') hdr['x-goog-api-key'] = key;
-          else if (messages && !messagesBearer) hdr['x-api-key'] = key;
-          else hdr.authorization = `Bearer ${key}`;
-        }
+        if (key) hdr[auth] = auth === 'authorization' ? `Bearer ${key}` : key;
         const body = JSON.stringify(
           profile.protocol === 'genai'
             ? genaiBody(request, maxTokens, requestSettings.fields)

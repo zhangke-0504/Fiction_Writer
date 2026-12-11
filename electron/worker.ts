@@ -686,6 +686,11 @@ async function handle(
       return profiles.snapshot();
     case 'profiles.check': {
       await ensureProfiles();
+      if (args.profileId !== undefined) {
+        const { profile, key } = await profiles.resolveFirstModel(args.profileId, requestId);
+        const result = await checkProvider(profile, key, AbortSignal.timeout(58_000), report);
+        return { ...result, model: profile.model };
+      }
       const { profile, key } = await (args.draft
         ? profiles.resolveDraft(args.draft, requestId)
         : profiles.resolve(args.model, requestId, false));

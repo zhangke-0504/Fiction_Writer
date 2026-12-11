@@ -35,7 +35,9 @@ Writer defaults to English. Choose your interface language in **Settings** → *
 
 In **Library**, click **New Novel**, fill in **Novel title** and **Summary**, then click **Create Novel**. Open the novel’s **…** menu and select **Edit**. In **Chapters**, click **+** (**New Chapter**), fill in **Chapter title**, and click **Create**. Press `Ctrl+S` to save your writing.
 
-**Want to try the AI assistant?** Go to **Settings** → **Model Configuration** → **New Profile**. Choose a provider preset or **Custom Profile**, then fill in **Name**, **Model ID**, **API Key**, and **API base URL** as needed. Writer appends the endpoint path, such as `/chat/completions`, to the base URL. Click **Save Profile**, open a novel’s workspace, and press `Ctrl+Alt+I` to open Harness. Try asking, “Draft chapter one from the outline.”
+**Want to try the AI assistant?** Go to **Settings** → **Model Configuration**, choose a vendor or **Custom Vendor**, and click **New**. Enter the name and API key, confirm or enter the API base URL, then check the protocol in **Advanced Options**. Add model IDs manually or use **Choose models** to fetch the connection's catalog without sending a generation request. Limits and thinking options are configured per model.
+
+After saving, use **Test Connection** on the profile to check text and tool round trips for its first model, then click **Enable**. Only one profile can be enabled at a time. Open a novel and press `Ctrl+Alt+I` to select one of the enabled profile's models in Harness. Try asking, “Draft chapter one from the outline.”
 
 To see how the editor and Harness work, or to add your own tools and skills, read the [technical guide (Simplified Chinese)](docs/architecture.md).
 
@@ -50,7 +52,7 @@ Thanks to the maintainers and contributors of the projects Fiction Writer uses o
 - [Hermes Agent](https://github.com/NousResearch/hermes-agent): Its use of memory size limits and atomic writes informed how we store book-scoped memory.
 - [OpenClaw](https://github.com/openclaw/openclaw): Its separation of candidate evidence from established long-term memory informed book-scoped memory. Its distinction between bounded continuation and resending the same request also informed output-limit recovery.
 - [OpenAI Codex](https://github.com/openai/codex): Harness took cues from how Codex distinguishes incomplete model responses from transport retries, budgets tool results separately, and waits for delegated tasks when needed.
-- [CC Switch](https://github.com/farion1231/cc-switch): Its provider grouping and two-step flow informed how we add model profiles: choose a preset or the custom option, then fill in the settings.
+- [CC Switch](https://github.com/farion1231/cc-switch): Its vendor presets, activation, and model catalog informed our model settings. The reused vendor icons are bundled with Writer; see the [credits and license](public/cc-switch-vendor-logos-license.txt).
 - [VS Code](https://github.com/microsoft/vscode): Writer took cues from its side-by-side Markdown preview, source-line mapping for synchronized scrolling, and draggable dividers for resizing sidebars. Its chat editor also inspired how Writer lets authors jump between AI edits and keep or undo finished changes while the assistant is still working.
 - [GitHub Copilot](https://code.visualstudio.com/docs/editing/ai-powered-suggestions): Writer's inline writing suggestions took cues from how Copilot includes the text before and after the cursor in completion requests.
 - [chinese-novelist-skill](https://github.com/PenglongHuang/chinese-novelist-skill): Writer includes five Chinese-language guides on chapter openings and structure, dialogue, scene development, suspense, and characterization. See the [MIT license](skills/write-chapter/LICENSE).

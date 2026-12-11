@@ -8,11 +8,39 @@
 
 ### Requirement: Multiple model profiles and protocol adapters
 
-模型设置 SHALL 支持新增、编辑和保存多条具名配置。客户端内的新增入口 SHALL 提供「自定义配置」，共用名称、可选备注和网站、请求地址、API Key、高级区协议及有序的模型列表；不设配置级模型 ID。已适配的 Ollama 本机接入 SHALL 允许省略 API Key，其他新建配置 SHALL 要求 Key。新建归入打开表单的客户端，已有配置可直接编辑。
+模型设置 SHALL 支持新增、编辑和保存多条具名配置。每个厂商 SHALL 提供「新建」，共用名称、API Key、API 请求地址、高级区协议及有序的模型列表；不设配置级模型 ID。新建 SHALL 归入打开表单的厂商，已有配置以保存的值编辑，不重新应用模板。已适配的 Ollama 本机接入 SHALL 允许省略 API Key；其他新建配置 SHALL 要求 Key。
 
-左栏 SHALL 按参考 CC Switch 客户端目录的默认顺序提供 Claude Code、Claude Desktop、Codex、Gemini CLI、Grok Build、OpenCode、OpenClaw、Hermes、Pi、MiniMax Code、Kimi Code、DeepSeek Harness、Antigravity、Oh My Pi、Copilot CLI、WorkBuddy、CodeBuddy、ZCode、Qoder CLI。各类别 SHALL 复用 CC Switch 左栏对应的客户端 Logo 并随 Writer 本地打包；Claude Code 与 Claude Desktop SHALL 保留可见区分。图标 SHALL 在两种主题下可辨识，不依赖网络或参考检出目录，且分类名称对辅助技术可用。旧上游供应商不再作为常驻导航项。
+左栏 SHALL 提供下表的厂商与「自定义厂商」，不再列出外部客户端或无地址预设的其他候选厂商。每个厂商只有一个入口；表中的来源版本不拆成独立厂商或引入地区/套餐选择器，Gemini 和「自定义厂商」是明确保留的空地址模板。品牌图标 SHALL 复用 CC Switch 对应的厂商图标并随 Writer 本地打包，「自定义厂商」使用通用标记。图标 SHALL 在两种主题下可辨识，不依赖网络或参考检出目录，厂商名称 SHALL 对辅助技术可用。
 
-自定义表单 SHALL 从空地址、Key 和模型列表开始，可按客户端预选协议，例如 Codex 的 Responses、Claude Code 的 Messages、Antigravity 的 GenAI；作者始终可选 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 和 Gemini 原生（GenAI）。客户端分类 SHALL 独立于接入标识、请求地址与协议保存。新建时按规范化地址和生效协议选择匹配的现有适配器及本机／官方特殊规则；已有记录不因分类变化更改接入身份、地址、协议或鉴权。应用 MUST NOT 代理拦截请求或提供外部客户端安装、账号登录、聚合或用量展示。除显式发现入口外，仅适用现有官方路由规则的内置接入允许在保存时查询已有模型的能力。各协议 SHALL 支持流式文本、完整工具调用和结果回传，并提供不读取作品的连接测试。自定义接入的测试不查询或写回额度、不以手填额度为前提；仅用受限探针分别确认文本与工具往返。配置密钥 SHALL 由应用侧单独保护，不作为可读取的配置详情、工具环境、会话历史、日志或仓库内容。
+| 厂商           | 参考版本            | 新建 API 请求地址                                                                                 | 默认协议    |
+| -------------- | ------------------- | ------------------------------------------------------------------------------------------------- | ----------- |
+| DeepSeek       | Claude Code         | `https://api.deepseek.com/anthropic`                                                              | `messages`  |
+| Zhipu GLM      | 国内                | `https://open.bigmodel.cn/api/anthropic`                                                          | `messages`  |
+| Kimi           | 国内按量            | `https://api.moonshot.cn/anthropic`                                                               | `messages`  |
+| 千问 AI 平台   | 按量                | `https://maas.qianwenaiapi.com/apps/anthropic`                                                    | `messages`  |
+| 火山引擎       | Agent Plan          | `https://ark.cn-beijing.volces.com/api/plan`                                                      | `messages`  |
+| OpenAI API     | Codex API Key 预设  | `https://api.openai.com/v1`                                                                       | `responses` |
+| ClaudeAPI      | Claude Code         | `https://gw.apito.ai`                                                                             | `messages`  |
+| Gemini         | Writer 通用模板     | 留空                                                                                              | `chat`      |
+| Astron         | MaaS 按量           | `https://maas-api.cn-huabei-1.xf-yun.com/anthropic`                                               | `messages`  |
+| Baidu Qianfan  | Coding Plan         | `https://qianfan.baidubce.com/anthropic/coding`                                                   | `messages`  |
+| BaiLing        | Claude Code         | `https://api.ant-ling.com/anthropic`                                                              | `messages`  |
+| BytePlus       | Claude Code         | `https://ark.ap-southeast.bytepluses.com/api/coding`                                              | `messages`  |
+| Longcat        | Claude Code         | `https://api.longcat.chat/anthropic`                                                              | `messages`  |
+| Meta Model API | Claude Code         | `https://api.meta.ai`                                                                             | `messages`  |
+| MiniMax        | 国内                | `https://api.minimax.cn/anthropic`                                                                | `messages`  |
+| Mistral AI     | Claude Code         | `https://api.mistral.ai`                                                                          | `chat`      |
+| QwenCloud      | 按量                | `https://ap-southeast-1.maas.qwencloudapi.com/apps/anthropic`                                     | `messages`  |
+| StepFun        | 国内                | `https://api.stepfun.com/step_plan`                                                               | `messages`  |
+| StreamLake     | 国内                | `https://wanqing.streamlakeapi.com/api/gateway/v1/endpoints/kat-coder-pro-v2.5/claude-code-proxy` | `messages`  |
+| 腾讯云         | 国内个人 Token Plan | `https://api.lkeap.cloud.tencent.com/plan/anthropic`                                              | `messages`  |
+| Xiaomi MiMo    | 按量                | `https://api.xiaomimimo.com/anthropic`                                                            | `messages`  |
+| XingChenAGI    | Claude Code         | `https://api-maas.teleai.com.cn`                                                                  | `messages`  |
+| 自定义厂商     | Writer 通用模板     | 留空                                                                                              | `chat`      |
+
+作者始终可编辑地址并选择 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 或 Gemini 原生（GenAI）。厂商归属 SHALL 独立于接入标识、请求地址和协议保存。新建 SHALL 按规范化地址和生效协议选择实际适配器及适用的本机／官方特殊规则。若预设需要额外的路径或鉴权映射，映射 MUST 绑定具体基地址、协议及已确认的接入方式；发现、探针与运行 SHALL 使用各自适用的操作路径和鉴权，不漏加或重复追加版本路径。仅改变导航归属 MUST NOT 改变已有接入的请求地址、鉴权、协议、能力或接入身份。
+
+应用 MUST NOT 代理拦截请求或提供外部客户端安装、账号登录、聚合或用量展示。除显式发现入口外，仅适用现有官方路由规则的内置接入允许在保存时查询已有模型的能力。各协议 SHALL 支持流式文本、完整工具调用和结果回传，并提供不读取作品的连接测试。自定义接入的测试不查询或写回额度、不以手填额度为前提；仅用受限探针分别确认文本与工具往返。配置密钥 SHALL 由应用侧单独保护，不作为可读取的配置详情、工具环境、会话历史、日志或仓库内容。
 
 #### Scenario: Configure and select distinct profiles
 
@@ -49,17 +77,27 @@
 - **WHEN** 作者保存并启用一次有效配置，在两本新建的小说用该配置下的模型发起请求，重启应用后再次发送
 - **THEN** 所有请求复用该应用级配置及所选模型行保存的能力，不需按小说重新填写密钥或识别额度；小说目录不写入供应商凭据
 
-#### Scenario: Open the custom form for the selected client
+#### Scenario: Open the vendor presets offline
 
-- **WHEN** 作者在离线时浏览客户端左栏并在其中一类点击「新增 → 自定义配置」
-- **THEN** 图标和名称可正常显示；表单归属所选客户端，地址、Key 和模型列表为空，协议初值可改。打开、预填和返回不发网络请求
+- **WHEN** 作者在离线时逐一查看厂商并点击「新建」
+- **THEN** 每个厂商只出现一次，图标和名称可正常显示，地址和协议初值与表中对应项一致，可直接编辑。Key 和模型列表为空，打开、预填及返回均不发网络请求
 
-#### Scenario: Save a custom connection without routing by client name
+#### Scenario: Use the common template for Gemini and Custom Vendor
 
-- **WHEN** 作者在 Claude Code 类中选择自定义配置，明确填入兼容 Chat 的网关、协议、Key 和模型后保存
-- **THEN** 分类为 Claude Code，后续仍向输入地址发 Chat 请求，不切到 Messages、Anthropic 官方地址或其他凭据
+- **WHEN** 作者在 Gemini 或「自定义厂商」点击「新建」
+- **THEN** 地址没有预填值，默认 Chat Completions；仍可改选全部四种协议、填写地址及 Key、使用模型发现或手动添加模型。不需要外部账号登录
 
-#### Scenario: Use an official Anthropic base URL from Claude Code
+#### Scenario: Save a custom connection without routing by vendor name
+
+- **WHEN** 作者在预填 Messages 的厂商内新建配置，把地址改为支持 Chat 的自定义网关，显式选择 Chat 并保存
+- **THEN** 配置归属仍是开始新建时的厂商，保存和运行使用作者输入的实际地址、Chat 协议和对应凭据，而不是预设路由，也不继承该厂商未经确认的能力
+
+#### Scenario: Compose preset operation paths and choose the corresponding credential headers
+
+- **WHEN** 作者使用匹配的 Mistral AI Chat 或 Meta Model API Messages 预设，或从腾讯云国内 Token Plan 预设显式发现模型
+- **THEN** Mistral 的生成请求走同源 `/v1/chat/completions`，Meta 的生成请求走同源 `/v1/messages` 并使用 Bearer，腾讯云的模型发现可走该模板的同源 `/plan/v3/models`。这些请求不修改存储中的基地址，也不扩大其他协议、地址或已有记录的鉴权规则
+
+#### Scenario: Use an already supported official Messages base URL
 
 - **WHEN** 配置填写已适配的 Claude、DeepSeek、智谱、Kimi、Qwen 或火山方舟官方 Messages 基础地址，且未显式选择 GenAI
 - **THEN** 读取或保存时使用 Anthropic Messages，连接检测和运行都只追加一次 `/v1/messages`。Claude 和 DeepSeek 发送 `x-api-key`，智谱、Kimi、Qwen 和火山方舟的兼容入口使用 Bearer
@@ -71,7 +109,7 @@
 
 #### Scenario: Use a local Ollama profile without a credential
 
-- **WHEN** 用户从任一客户端类新建自定义配置，填写已适配的 Ollama 本机地址和已安装模型，留空 Key 保存并启用后重新打开应用并发起请求
+- **WHEN** 用户在「自定义厂商」新建配置，填写已适配的 Ollama 本机地址和已安装模型，留空 Key 保存并启用后重新打开应用并发起请求
 - **THEN** 配置可以加载和使用，按 Chat Completions 发送无鉴权请求，并在同一运行中回传收到的 `reasoning` 和工具结果。显式选择 Messages 时，本机入口使用 `/v1/messages`
 
 #### Scenario: Return the Gemini tool call signature
@@ -81,7 +119,7 @@
 
 ### Requirement: Activate a single connection for model requests
 
-模型设置 SHALL 在已保存的接入配置上提供「启用」操作，并明确标出当前「使用中」的配置。整个应用同一时刻至多一条配置启用，不按客户端分类分别启用。启用状态 SHALL 保存；切换成功后所有书的会话只提供该配置保存的模型行，不用重启。启用不修改配置内容、不查询供应商；新增或编辑配置本身不切换启用状态。
+模型设置 SHALL 在已保存的接入配置上提供「启用」操作，并明确标出当前「使用中」的配置。整个应用同一时刻至多一条配置启用，不按厂商分别启用。启用状态 SHALL 保存；切换成功后所有书的会话只提供该配置保存的模型行，不用重启。启用不修改配置内容、不查询供应商；新增或编辑配置本身不切换启用状态。
 
 后台 SHALL 以启用配置与指定模型行的双 ID 解析新的小说会话 Run。若提交目标已停用、删除或不属于当前启用配置，或提交的思考项不在该行可用选项中，SHALL 拒绝启动且不派发模型请求；MUST NOT 自动换成另一条接入、同名模型或模型首项。在途 Run 不受启用或模型列表修改影响。设置页连接测试不受启用限制。
 
@@ -95,9 +133,28 @@
 - **WHEN** 一条消息的提交仍引用 A 的模型，而 worker 接受 Run 前已启用 B，即使 B 中有相同请求名
 - **THEN** 不使用 A 或 B 派发此请求；侧栏报告启动失败、保留内容和附件，已启动的其他 Run 不切换模型
 
+### Requirement: Test the first model of a saved connection
+
+模型设置 SHALL 在每条已保存接入的列表行上提供「检测连接」。检测以该配置保存顺序的第一条模型和已保存的实际路由、协议、适用凭据为准，不要求配置已启用，也不要求打开编辑页。探针在本次检测中 SHALL 只针对该模型；首模型失败不回退到其他模型，不因检测触发目录、额度查询、稿件读取、启用、配置写入或实际小说 Session。文本和合成工具往返 SHALL 分开报告，两项均通过才显示本次首模型检测通过；结果 MUST NOT 声称其他模型可用。空模型列表 SHALL 提示先添加模型，且不得发送请求。
+
+#### Scenario: Test only the first saved model on an inactive profile
+
+- **WHEN** 作者在列表对一个未启用的多模型配置点击「检测连接」，首模型返回文本并完成合成工具往返
+- **THEN** 显示被测模型和检测通过，只向该配置的首模型派发探针；启用项、配置文件、稿件和 Session 不变
+
+#### Scenario: Do not substitute another model when the first check fails
+
+- **WHEN** 首模型的文本失败，或文本成功但工具往返失败，且列表中还有可用的其他模型
+- **THEN** 界面展示这次首模型的实际各项结果，不标为整体通过，不请求其余模型
+
+#### Scenario: Do not make a request for a saved profile with no models
+
+- **WHEN** 作者查看已保存但模型列表为空的接入
+- **THEN** 检测不可用且给出添加模型的提示；即使旧界面操作抵达后端，实际无模型可检测时也不发探针
+
 ### Requirement: Edit a manual model catalog for every connection
 
-各客户端和既有未归类配置的新建及编辑页 SHALL 共用紧凑模型表。常规窗口宽度每模型 SHALL 占一行，窄窗口可折行；包含非空「请求模型」、可选「上下文窗口」「单次最大输出」、思考等级多选下拉和行操作。作者 SHALL 能手填、编辑、测试和移除模型行。列表顺序 SHALL 保存并用于会话默认项；同配置内请求名不得重复，跨配置可同名，列表可为空。会话和实际请求 SHALL 使用该行的请求模型与所属接入。修改额度或档位不改变行 ID；替换为不同请求模型时 SHALL 保留行位置并赋予新行 ID，不继承旧模型的额度覆盖、能力、档位或后台偏好。
+各厂商（包括自定义厂商）的新建及编辑页 SHALL 共用紧凑模型表。常规窗口宽度每模型 SHALL 占一行，窄窗口可折行；包含非空「请求模型」、可选「上下文窗口」「单次最大输出」、思考等级多选下拉和行操作。作者 SHALL 能手填、编辑、测试和移除模型行。列表顺序 SHALL 保存并用于会话默认项；同配置内请求名不得重复，跨配置可同名，列表可为空。会话和实际请求 SHALL 使用该行的请求模型与所属接入。修改额度或档位不改变行 ID；替换为不同请求模型时 SHALL 保留行位置并赋予新行 ID，不继承旧模型的额度覆盖、能力、档位或后台偏好。
 
 新行首次匹配到已知非关闭档位时 SHALL 预选这些档位，不覆盖作者后来设置的集合。作者 SHALL 可勾选档位并设置集合内的首选档或「自动」；若取消勾选首选档则回到自动。会话 SHALL 只提供该行已勾选且仍有效的显式档；自动优先选择集合内的非关闭推荐档，其次是集合首档。无有效勾选档时不增加显式选择，显示适用的自动／模型默认状态；后端仍按已知开启规则派发，而不是把「自动」当成关闭。设置和会话 MUST NOT 暴露思考开关、关闭档或其等效选项。修改不影响其他行。未知组合不得发送未确认的字段和值。
 
@@ -746,7 +803,7 @@ Harness SHALL 为实际模型请求估算输入预算，对旧文本和完整的
 
 #### Scenario: Save provider-declared limits without a second action
 
-- **WHEN** 作者在某客户端的新建表单输入已适配的官方 DeepSeek 地址、Messages 协议和 Key，添加多行模型后保存，待一次官方查询返回匹配条目及有效额度
+- **WHEN** 作者从模型厂商列表打开新建表单，填入已适配的官方 DeepSeek 地址、Messages 协议和 Key，添加多行模型后保存，待一次官方查询返回匹配条目及有效额度
 - **THEN** 配置为各行保存对应模型的上下文窗口、最大输出及供应商来源并在设置页显示，不使用列表第一项替代、不生成正文、不额外要求测试连接
 
 #### Scenario: Resolve documented limits locally for official Zhipu Chat profiles
@@ -1230,13 +1287,13 @@ Writer SHALL 根据接入标识、模型 ID、规范化 API 路由和生效协�
 
 #### Scenario: Save and reload a custom GenAI profile
 
-- **WHEN** 作者在客户端分类内新建并选择 GenAI、添加请求模型并填写自定义请求地址，保存并启用后重新打开应用
-- **THEN** 表单和 Harness 都读取 GenAI 协议，保留原地址、模型 ID、客户端分类和手填额度，且不自动查询模型列表或额度，也不改动其他配置
+- **WHEN** 作者从厂商列表打开新建表单并选择 GenAI、添加请求模型并填写自定义请求地址，保存并启用后重新打开应用
+- **THEN** 表单和 Harness 都读取 GenAI 协议，保留原地址、模型 ID、厂商归属和手填额度，且不自动查询模型列表或额度，也不改动其他配置
 
 #### Scenario: Explicitly select GenAI for a built-in vendor
 
-- **WHEN** 作者在默认协议不是 GenAI 的客户端类新建，显式选择 GenAI 并填写支持原生操作的地址，保存后重新打开
-- **THEN** 应用保留客户端归属和 GenAI 协议，以表单的基础地址派发原生请求。下次新建的初值不依赖上一条配置
+- **WHEN** 作者从 Gemini 或其他默认协议不是 GenAI 的厂商新建，显式选择 GenAI 并填写支持原生操作的地址，保存后重新打开
+- **THEN** 应用保留厂商归属和 GenAI 协议，以表单的基础地址派发原生请求。下次新建的初值不依赖上一条配置
 
 #### Scenario: Use an existing profile with only the protocol changed
 
@@ -1255,37 +1312,37 @@ Writer SHALL 根据接入标识、模型 ID、规范化 API 路由和生效协�
 
 ### Requirement: Preserve existing profile identity and provider grouping
 
-Writer SHALL 保留旧记录的配置 ID、模型行 ID、实际接入身份、请求地址、协议和适用凭据。已有明确对应关系的归入匹配客户端；无法安全确认归属的 SHALL 在「已有配置」仍可访问、编辑、启用、删除或重新归类。分类变化 MUST NOT 改变路由、鉴权、行身份或启用状态，不按名称或同名模型合并记录。普通浏览不联网。旧单模型记录逐配置映射为确定性模型行；Session 与书级偏好仍按双 ID 恢复当前启用接入内的模型。活动 Run 保持启动快照。
+Writer SHALL 保留旧记录的配置 ID、模型行 ID、实际接入身份、请求地址、协议和适用凭据。已有明确对应关系的配置 SHALL 归入匹配厂商。无法可靠识别归属的配置 SHALL 在「自定义厂商」仍可访问、编辑、启用、检测及删除。新建以打开表单时的厂商为准，编辑不提供改归属的控件。分类迁移 MUST NOT 改变路由、鉴权、行身份或启用状态，不按名称或同名模型合并记录。普通浏览不联网。旧单模型记录逐配置映射为确定性模型行；Session 与书级偏好仍按双 ID 恢复当前启用接入内的模型。活动 Run 保持启动快照。
 
-#### Scenario: Restore an existing grouped profile after restart
+#### Scenario: Restore existing connections under the matching vendors
 
-- **WHEN** 用受控记录模拟原 Codex、已识别的 DeepSeek Messages、原 Antigravity 三条配置，升级后重启并打开先前选中了启用接入的小说 Session
-- **THEN** 三条记录分别出现在 Codex、Claude Code、Antigravity；Session 仍选中原模型行，设置保留原地址、协议、额度和加密凭据，不用配置名称作为迁移键
+- **WHEN** 用受控记录模拟具备已知 Codex Responses、DeepSeek Messages、Antigravity GenAI 接入或兼容身份的三条配置，升级后重启并打开先前选中了启用接入的小说 Session
+- **THEN** 三条记录分别在 OpenAI API、DeepSeek、Gemini；Session 仍选中原模型行。设置保留原地址、协议、额度、思考档及加密凭据，不用配置名称作为迁移键
 
-#### Scenario: Keep a legacy ungrouped connection available
+#### Scenario: Keep an ambiguous legacy connection usable
 
-- **WHEN** Writer 加载无法确定客户端归属的旧配置，作者从「已有配置」把它重新归类后保存
-- **THEN** 原记录不被隐藏或删除；改分类后仍可用原 ID 恢复同一模型，并使用相同协议、能力和 Key 规则，不发生隐式启用或请求
+- **WHEN** Writer 加载仅有旧客户端标签、无法确认厂商归属的自定义接入，作者从「自定义厂商」编辑并保存该接入
+- **THEN** 保留原 ID、适用凭据及接入能力，并继续在「自定义厂商」显示；旧客户端标签不单独用于猜测厂商，也不要求作者重新建配置
 
 ### Requirement: Dispatch mapped thinking options for provider-scoped custom profiles
 
-自定义配置的设置、Harness 和 Run SHALL 共享同一候选与派发规则，考虑已识别的兼容方式、实际地址、模型 ID 和生效协议。完全匹配原官方思考规则的自定义接入 SHALL 可使用静态映射，不因此获得官方保存查询权限或官方额度。以下受支持组合无需联网发现；客户端标签或目录同名不得把映射推广到其他协议。公开元数据或路由声明只能补全已有兼容方式中的字段及档位，不能定义新映射。作者 SHALL 可为未收录模型明确声明 Writer 已实现的协议兼容方式和相应白名单内的非关闭档位；声明应有明显的手动来源标记，不宣称模型或网关已验证。声明与该模型和路由绑定；地址、协议、模型变化时不得沿用失效声明。无匹配或声明时使用上游默认，不发送未经确认的字段。
+自定义配置的设置、Harness 和 Run SHALL 共享同一候选与派发规则，考虑已识别的兼容方式、实际地址、模型 ID 和生效协议。完全匹配原官方思考规则的自定义接入 SHALL 可使用静态映射，不因此获得官方保存查询权限或官方额度。以下受支持组合无需联网发现；厂商归属、旧客户端标签或目录同名不能单独确立兼容，亦不得把映射推广到其他协议。公开元数据或路由声明只能补全已有兼容方式中的字段及档位，不能定义新映射。作者 SHALL 可为未收录模型明确声明 Writer 已实现的协议兼容方式和相应白名单内的非关闭档位；声明应有明显的手动来源标记，不宣称模型或网关已验证。声明与该模型和路由绑定；地址、协议、模型变化时不得沿用失效声明。无匹配或声明时使用上游默认，不发送未经确认的字段。
 
-| 示例配置所在客户端 | 模型 ID                      | 生效协议  | 显式选项                                | 已知默认档 | 请求字段与值                                                                      |
-| ------------------ | ---------------------------- | --------- | --------------------------------------- | ---------- | --------------------------------------------------------------------------------- |
-| Codex              | `gpt-6.1-sol`、`gpt-6.2-sol` | Responses | `low`、`medium`、`high`、`xhigh`、`max` | `medium`   | `reasoning.effort`，小写档位                                                      |
-| Antigravity        | `gemini-4-neon`              | GenAI     | `low`、`medium`、`high`、`xhigh`        | `high`     | `generationConfig.thinkingConfig.thinkingLevel`，`LOW`、`MEDIUM`、`HIGH`、`XHIGH` |
+| 已知接入兼容方式 | 模型 ID                      | 生效协议  | 显式选项                                | 已知默认档 | 请求字段与值                                                                      |
+| ---------------- | ---------------------------- | --------- | --------------------------------------- | ---------- | --------------------------------------------------------------------------------- |
+| Codex            | `gpt-6.1-sol`、`gpt-6.2-sol` | Responses | `low`、`medium`、`high`、`xhigh`、`max` | `medium`   | `reasoning.effort`，小写档位                                                      |
+| Antigravity      | `gemini-4-neon`              | GenAI     | `low`、`medium`、`high`、`xhigh`        | `high`     | `generationConfig.thinkingConfig.thinkingLevel`，`LOW`、`MEDIUM`、`HIGH`、`XHIGH` |
 
 Run SHALL 固定接受时的思考选项及映射，并将其用于主请求、正文直写、工具结果续接、读回、范围核验及符合既有资格的恢复和补派。发送端 SHALL 保持原生工具结果和思考接续片段的配对，MUST NOT 按用途或失败状态自动降档、关闭思考、重写路由或试探其他协议。请求预算、重试资格和恢复规则不变。Writer MUST NOT 把已知协议映射或连接探针报告为真实网关已采用该档位的证据。
 
 #### Scenario: Send the chosen Codex effort through a custom Responses endpoint
 
-- **WHEN** 作者在 Codex Responses 配置手填 `gpt-6.1-sol` 或 `gpt-6.2-sol`，不拉取目录，配置 `medium`、`xhigh`、`max` 后启用，在小说 Session 分别使用自动默认档或手选档发送
+- **WHEN** 作者在具有 Codex 兼容身份的 Responses 配置手填 `gpt-6.1-sol` 或 `gpt-6.2-sol`，不拉取目录，配置 `medium`、`xhigh`、`max` 后启用，在小说 Session 分别使用自动默认档或手选档发送
 - **THEN** 无需发现即可勾选这三档；首请求和工具续接实际发送对应的小写 `reasoning.effort`，自动选已勾选的推荐 `medium`，并继续使用原配置地址和 Responses 协议
 
 #### Scenario: Send the chosen Antigravity level in native GenAI requests
 
-- **WHEN** 作者在 Antigravity 的 `gemini-4-neon` GenAI 模型行勾选四个档位并逐一选择发送，收到需要工具回传的原生流式响应
+- **WHEN** 作者在具有 Antigravity 兼容身份的 `gemini-4-neon` GenAI 模型行勾选四个档位并逐一选择发送，收到需要工具回传的原生流式响应
 - **THEN** 首请求和工具续接的 `generationConfig.thinkingConfig.thinkingLevel` 分别是 `LOW`、`MEDIUM`、`HIGH`、`XHIGH`，保留原生签名、调用身份、路径前缀及输出额度，不附加 `thinkingBudget`
 
 #### Scenario: Do not send unconfirmed effort to a different model or protocol
@@ -1295,7 +1352,7 @@ Run SHALL 固定接受时的思考选项及映射，并将其用于主请求、�
 
 #### Scenario: Reject an out-of-range explicit effort before dispatch
 
-- **WHEN** 运行请求为 Antigravity 的 `gemini-4-neon` GenAI 配置明确提交 `max` 等不可用的档位
+- **WHEN** 运行请求为具有 Antigravity 兼容身份的 `gemini-4-neon` GenAI 配置明确提交 `max` 等不可用的档位
 - **THEN** 运行报告无效选择，不派发模型请求
 
 #### Scenario: Reuse an exact official-route thinking mapping without changing custom limits

@@ -65,8 +65,8 @@ test('a legacy profile and new vendor form can use GenAI at the submitted addres
     const protocol = () => page.getByLabel('上游协议');
     const passed = () => expect(page.getByRole('status')).toHaveText('已连接 · 流式工具往返通过');
     await openModels();
-    await expect(button('已有配置')).toHaveAttribute('aria-current', 'true');
-    await expect(button('自定义配置')).toHaveCount(0);
+    await expect(button('自定义厂商')).toHaveAttribute('aria-current', 'true');
+    await expect(button('新建')).toHaveCount(1);
     await button('编辑配置 Existing custom').click();
     await advanced();
     await expect(protocol()).toHaveValue('responses');
@@ -93,12 +93,12 @@ test('a legacy profile and new vendor form can use GenAI at the submitted addres
     expect(after.id).toBe(saved.id);
 
     await page
-      .getByRole('navigation', { name: '客户端分类' })
-      .getByRole('button', { name: 'Gemini CLI', exact: true })
+      .getByRole('navigation', { name: '模型厂商' })
+      .getByRole('button', { name: 'Gemini', exact: true })
       .click();
-    await button('自定义配置').click();
+    await button('新建').click();
     await advanced();
-    await expect(protocol()).toHaveValue('genai');
+    await expect(protocol()).toHaveValue('chat');
     await expect(page.getByLabel('API 请求地址')).toHaveValue('');
     await page.getByLabel('名称').fill('Gemini gateway');
     await page.getByLabel('API 请求地址').fill(baseUrl);
@@ -126,8 +126,8 @@ test('a legacy profile and new vendor form can use GenAI at the submitted addres
     page = await firstWindowInChinese(app);
     await openModels();
     await page
-      .getByRole('navigation', { name: '客户端分类' })
-      .getByRole('button', { name: 'Gemini CLI', exact: true })
+      .getByRole('navigation', { name: '模型厂商' })
+      .getByRole('button', { name: 'Gemini', exact: true })
       .click();
     await button('编辑配置 Gemini gateway').click();
     await advanced();
@@ -142,7 +142,7 @@ test('a legacy profile and new vendor form can use GenAI at the submitted addres
       expect.objectContaining({
         name: 'Gemini gateway',
         providerId: 'custom',
-        clientFamilyId: 'gemini-cli',
+        vendorId: 'gemini',
         protocol: 'genai',
         baseUrl,
       }),
