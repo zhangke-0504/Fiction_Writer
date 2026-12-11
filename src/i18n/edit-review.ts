@@ -16,7 +16,6 @@ export type EditReviewMessages = {
   saved: string;
   viewSaved: string;
   viewChanges: string;
-  running: string;
   changedSinceReview: string;
   lineCounts: (added: number, removed: number) => string;
   unavailable: string;
@@ -47,7 +46,6 @@ export const editReviewEn: EditReviewMessages = {
   saved: 'Reviewing the saved manuscript. Your draft and live preview are preserved.',
   viewSaved: 'Review saved manuscript',
   viewChanges: 'Show AI changes',
-  running: 'Writing in progress. You can review published changes as they arrive.',
   changedSinceReview: 'The pending changes changed. Your decision was not applied.',
   lineCounts: (added, removed) =>
     `${added} ${added === 1 ? 'line' : 'lines'} added, ${removed} ${removed === 1 ? 'line' : 'lines'} deleted`,
@@ -95,7 +93,6 @@ export const editReviewZh: EditReviewMessages = {
   saved: '正在审阅已保存的正文。草稿和实时预览已保留。',
   viewSaved: '审阅已保存的正文',
   viewChanges: '查看 AI 改动',
-  running: '写作进行中，可以审阅已发布的改动',
   changedSinceReview: '待审改动已更新，未执行本次操作。',
   lineCounts: (added, removed) => `新增 ${added} 行，删除 ${removed} 行`,
   unavailable: '部分 AI 改动无法加载。',

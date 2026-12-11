@@ -59,14 +59,14 @@ async function seed(page: Page) {
   return bookId;
 }
 
-async function openSession(page: Page) {
+async function openSession(page: Page, historyLabel?: string) {
   await button(page, title).click();
   await button(page, 'AI').click();
-  await selectSession(page);
+  await selectSession(page, historyLabel);
 }
 
-async function selectSession(page: Page) {
-  const history = button(page, 'Session 历史');
+async function selectSession(page: Page, historyLabel = 'Session 历史') {
+  const history = button(page, historyLabel);
   await expect(history).toBeEnabled();
   if ((await history.getAttribute('aria-pressed')) !== 'true') await history.click();
   await page.locator('.session-link').filter({ hasText: '测试章节续写' }).click();
@@ -491,8 +491,40 @@ test('review a running novel with the conversation closed and show pending line 
       await expect(page.locator('.edit-review-current').first()).toBeVisible();
     }
 
+    async function expectPendingWithoutHint(name: string, runningText: string, hint: string) {
+      await expect.poll(pending).toMatchObject({ ...active, pending: 4, running: true });
+      const status = page.locator('.chat-feed').getByRole('status');
+      await expect(status).toBeVisible();
+      await expect(status).toContainText(runningText);
+      const review = page.getByRole('region', { name, exact: true });
+      await expect(review).not.toContainText(hint);
+      await expect(review.locator('.edit-review-panel-heading + .edit-review-files')).toBeVisible();
+      return review;
+    }
+
     await expectReviewTheme('rgb(17, 17, 17)');
+    await expectPendingWithoutHint('已写入 · 待审', '运行中', '写作进行中，可以审阅已发布的改动');
+
     await button(page, '设置').click();
+    await button(page, '语言').click();
+    await button(page, 'English').click();
+    await button(page, 'Library').click();
+    await openSession(page, 'Session History');
+    const englishReview = await expectPendingWithoutHint(
+      'Written · Pending review',
+      'Running',
+      'Writing in progress. You can review published changes as they arrive.',
+    );
+    const englishOutline = englishReview.locator('[data-review-document="outline/outline"]');
+    await englishOutline.click();
+    await expect(englishOutline).toHaveAttribute('aria-current', 'true');
+    await expect(page.getByLabel('Markdown editor', { exact: true })).toContainText('灯塔重新点亮');
+    await expect(englishReview.getByRole('button', { name: 'Keep all', exact: true })).toBeEnabled();
+    await expect(englishReview.getByRole('button', { name: 'Undo all', exact: true })).toBeEnabled();
+
+    await button(page, 'Settings').click();
+    await button(page, 'Language').click();
+    await button(page, '简体中文').click();
     await page
       .getByRole('navigation', { name: '设置分类' })
       .getByRole('button', { name: '主题' })

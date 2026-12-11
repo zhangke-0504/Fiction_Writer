@@ -124,7 +124,6 @@ export function useEditReview({
     return {
       detail,
       fresh,
-      running: !!run && running.has(run.runId),
       decisionDisabled: busy || !fresh || !detail?.reviewVersion || !detail.pending,
       unavailable: snapshot?.unavailable || detail?.unavailable,
       result: sameRun(run, result) ? result : undefined,

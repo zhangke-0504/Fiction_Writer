@@ -136,6 +136,15 @@ Harness SHALL 在输入框上方显示其所选 Session 的当前待审 Run 和�
 - **WHEN** 同书两个 Session 分别发布章节甲和乙的待审改动，作者在两个章节之间切换，而侧栏保持在其中一个 Session
 - **THEN** 未显式选定其他审阅 Run 时，编辑区各自显示当前章的实际待审改动，侧栏仍只显示其所选 Session 的待审记录；一个 Run 结束或审阅完成不误清另一个 Run 的待审项
 
+### Requirement: Omit the generic running hint from pending reviews
+
+Harness 待审栏在有待审文件可显示时，SHALL 让现有标题区直接接文件清单。待审栏 MUST NOT 因审阅 Run 正在运行而显示或播报「写作进行中，可以审阅已发布的改动」或对应英文提示，亦不得为该说明保留空行。消息区原有的 Run 状态与审阅栏的操作结果、冲突和错误反馈 SHALL 保持不变。已发布的待审改动仍 SHALL 可在 Run 运行时查看、定位、保留或撤回。
+
+#### Scenario: Show pending files without a second running notice
+
+- **WHEN** 所查看的会话 Run 仍在运行，且已发布待审文件，作者在简体中文或英文界面打开该会话
+- **THEN** 消息区仍显示该 Run 正在运行，待审标题下直接显示待审文件清单，不显示或播报额外的运行说明；作者仍可定位及处理已发布的改动
+
 ### Requirement: Keep or undo only the selected pending AI changes
 
 保留和撤回 SHALL 绑定作者操作时所见的已发布审阅版本，以及其中选中的单处审阅单元或该版本的全部待审单元。关联成员 SHALL 与所见版本一并核对。若目标或成员已经变化，系统 SHALL 提示改动已更新或显示冲突，并刷新审阅详情。后台 SHALL 持久化受理决定对应的提交边界、目标和处理结果。未包含在所见版本中的后续提交 SHALL 留在该决定范围外，继续作为待审改动处理。
