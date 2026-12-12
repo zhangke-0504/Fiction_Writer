@@ -72,7 +72,9 @@ test('the novel Skill presents an optional direct outline entry before detailed 
   assert.match(opening, /可以用一个直接的保存动作/u);
   assert.match(instructions, /book_work_note.*chapters=N.*delivery=prose/u);
   assert.match(instructions, /chapters\.withProse.*小于 N.*继续/u);
-  assert.match(instructions, /后续情节需要作者作决定时，先保存可交付的正文.*再提出具体问题/u);
+  assert.match(instructions, /后续情节确需作者作决定时，先保存可交付的正文，再在会话里.*提出具体问题/u);
+  assert.match(instructions, /`direction` 只交代本章.*不把整书任务交给本章正文模型/u);
+  assert.match(instructions, /不要在章稿里询问是否继续/u);
   assert.match(instructions, /作者在同一会话补充并明确继续后.*从已提交正文接着写/u);
   assert.match(instructions, /\u76ee\u5f55\u6279\u6b21.*\u4e0d\u662f\u4ea4\u4ed8\u5b8c\u6210/u);
   assert.match(opening, /book_apply_changes.*append/u);
