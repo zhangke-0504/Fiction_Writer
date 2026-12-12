@@ -1,7 +1,7 @@
 import { collectDiagnostics } from './diagnostic-fixture.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile, mkdir, rm, rmdir } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, writeFile, mkdir, rm, rmdir } from 'node:fs/promises';
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -501,6 +501,133 @@ test('desktop batch receipts include replacements but have no revision for delet
     { doc: chapter, revision: digest(await readFile(file)) },
   ]);
   await assert.rejects(service.readDocument(id, subject), { code: 'ENOENT' });
+});
+
+for (const change of ['metadata edit', 'deletion', 'creation'] as const) {
+  test(`managed write preserves an external ${change} before replacement`, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'fw-replace-conflict-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const chapter = { type: 'chapter', id: 'one' } as const;
+    const initial = { ...chapter, revision: '', fields: { title: 'One', order: 1 }, body: 'Original' };
+    const external = renderDocument(chapter, { ...initial.fields, title: 'External' }, initial.body);
+    const events: string[][] = [];
+    let target: string | undefined;
+    const service = new WorkspaceService({
+      libraryRoot: root,
+      onChange: (_id, refs) => events.push(refs.map((ref) => ref.id)),
+      async beforeReplace(path) {
+        if (path !== target) return;
+        assert.equal((await readdir(chapters)).filter((name) => name.endsWith('.tmp')).length, 1);
+        if (change === 'deletion') await rm(path);
+        else await writeFile(path, external, { flag: change === 'creation' ? 'wx' : 'w' });
+      },
+    });
+    await service.init();
+    const { id } = await service.createBook({ title: 'A', summary: 'S' });
+    const chapters = join(service.bookRoot(id), 'chapters');
+    const file = join(chapters, 'one.md');
+    let original = initial;
+    if (change !== 'creation') {
+      const created = await service.writeDesktopDocument(id, initial);
+      assert.ok(created.committedRevision);
+      assert.equal(created.committedRevision, digest(await readFile(file)));
+      original = { ...initial, revision: created.committedRevision };
+    }
+
+    events.length = 0;
+    target = file;
+    const trace = collectDiagnostics();
+    const report = await service.writeDesktopDocument(
+      id,
+      { ...original, body: 'Writer draft' },
+      trace.report,
+    );
+
+    assert.equal(report.reason, 'conflict');
+    assert.deepEqual(report.errorFeedback, {
+      id: 'documentFileChanged',
+      params: { document: 'chapter/one' },
+    });
+    assert.deepEqual(report.committed, []);
+    assert.deepEqual(report.pending, [chapter]);
+    assert.equal(Object.hasOwn(report, 'committedRevision'), false);
+    assert.deepEqual(trace.rejected, []);
+    assert.deepEqual(
+      trace.rows.filter(({ event }) => event === 'workspace.conflict').map(({ fields }) => fields.step),
+      ['replace'],
+    );
+    assert.equal(
+      trace.rows.some(({ event }) => event === 'workspace.document.committed'),
+      false,
+    );
+    assert.deepEqual(events, []);
+    assert.deepEqual(await readdir(chapters), change === 'deletion' ? [] : ['one.md']);
+    if (change === 'deletion') await assert.rejects(readFile(file), { code: 'ENOENT' });
+    else assert.equal(await readFile(file, 'utf8'), external);
+  });
+}
+
+test('managed batch stops at a conflict before replacement and reports only completed writes', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'fw-batch-conflict-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const refs = ['a', 'b', 'c'].map((id) => ({ type: 'chapter' as const, id }));
+  const [first, second, third] = refs;
+  const events: string[][] = [];
+  const attempts: string[] = [];
+  let externalEdit: { path: string; bytes: string } | undefined;
+  const service = new WorkspaceService({
+    libraryRoot: root,
+    onChange: (_id, docs) => events.push(docs.map((doc) => doc.id)),
+    async beforeReplace(path) {
+      if (!externalEdit) return;
+      attempts.push(path);
+      if (path === externalEdit.path) await writeFile(path, externalEdit.bytes);
+    },
+  });
+  await service.init();
+  const { id } = await service.createBook({ title: 'A', summary: 'S' });
+  const chapters = join(service.bookRoot(id), 'chapters');
+  const file = (ref: (typeof refs)[number]) => join(chapters, `${ref.id}.md`);
+  const created = await service.writeDesktopChanges(
+    id,
+    refs.map((ref, index) => ({
+      ...ref,
+      expect: null,
+      fields: { title: ref.id, order: index + 1 },
+      body: 'Old',
+    })),
+  );
+  assert.deepEqual(created.committed, refs);
+  assert.deepEqual(created.pending, []);
+  const originals = await Promise.all(refs.map((ref) => service.readDocument(id, ref)));
+  const normal = await service.writeDesktopDocument(id, { ...originals[0], body: 'Normal update' });
+  assert.equal(normal.committedRevision, digest(await readFile(file(first))));
+  originals[0] = await service.readDocument(id, first);
+  assert.equal(originals[0].body, 'Normal update');
+  const thirdBefore = await readFile(file(third), 'utf8');
+  externalEdit = { path: file(second), bytes: renderDocument(second, originals[1].fields, 'External') };
+  events.length = 0;
+  const trace = collectDiagnostics();
+  const report = await service.writeDesktopChanges(
+    id,
+    originals.map((doc) => ({ ...doc, expect: doc.revision, body: 'Writer draft' })),
+    trace.report,
+  );
+
+  assert.equal(report.reason, 'conflict');
+  assert.deepEqual(report.committed, [first]);
+  assert.deepEqual(report.pending, [second, third]);
+  assert.deepEqual(report.committedRevisions, [
+    { doc: first, revision: digest(await readFile(file(first))) },
+  ]);
+  assert.deepEqual(attempts, [file(first), file(second)]);
+  assert.deepEqual(events, [['a']]);
+  assert.deepEqual(trace.rejected, []);
+  assert.equal(trace.rows.filter(({ event }) => event === 'workspace.document.committed').length, 1);
+  assert.equal((await service.readDocument(id, first)).body, 'Writer draft');
+  assert.equal(await readFile(file(second), 'utf8'), externalEdit.bytes);
+  assert.equal(await readFile(file(third), 'utf8'), thirdBefore);
+  assert.deepEqual((await readdir(chapters)).sort(), ['a.md', 'b.md', 'c.md']);
 });
 
 test('mid-batch failure preserves the old bytes of uncommitted files and reports exact outcomes', async (t) => {
