@@ -1184,7 +1184,7 @@ export class WorkspaceService {
               params: { document: docKey(item.ref) },
             });
         };
-        const checkReviewReplacement = options?.reviewUndo
+        const checkReplacement = options?.reviewUndo
           ? async () => {
               await checkRevision();
               if (item.ref.type !== 'outline' || !removedBeats.size) return;
@@ -1203,12 +1203,12 @@ export class WorkspaceService {
               }
               await checkRevision();
             }
-          : undefined;
-        await checkRevision();
+          : checkRevision;
+        if (item.text === undefined || options?.reviewUndo) await checkRevision();
         if (item.text === undefined) await fs.unlink(path);
         else {
           await this.checkFileParent(root, path, true);
-          await this.replace(path, item.text, signal, checkReviewReplacement);
+          await this.replace(path, item.text, signal, checkReplacement);
         }
         committed.push(item.ref);
         const revision = item.text === undefined ? undefined : projected.get(docKey(item.ref))?.revision;
