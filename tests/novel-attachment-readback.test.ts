@@ -177,6 +177,10 @@ test('chapter dispatch carries only selected source material and never requires 
       if (scenario === 'changed') await writeFile(attachment.path, source.replace('铜雀', '铜兽'));
       if (scenario === 'unavailable') await unlink(attachment.path);
       const used = scenario === 'dispatched';
+      const authorPrompt = used
+        ? '用附件资料写完二十章整书并准备大纲。本章采用守门人的第一人称。'
+        : '写第二章。';
+      const chapterDirection = scenario === 'no_refs' ? undefined : direction;
       const body = used ? `守门人走近潮门。${adopted}` : '守门人从锁链外绕过了潮口。';
       const model = captureWritingRequests(
         [() => text(body)],
@@ -188,18 +192,24 @@ test('chapter dispatch carries only selected source material and never requires 
         bookId,
         model.provider,
         skills,
-        '写第二章。',
+        authorPrompt,
         (...args) => {
           lookups++;
           return lookup(...args);
         },
       ).find(({ name }) => name === writer)!;
       const attachmentRefs = scenario === 'no_refs' ? undefined : [selection!.reference];
-      runs.start(session.id, '写第二章。', (ctx) =>
+      runs.start(session.id, authorPrompt, (ctx) =>
         runAgent(
           ctx,
           new ScriptedProvider([
-            () => call(writer, { chapterId: 'c2', mode: 'draft', direction, attachmentRefs }),
+            () =>
+              call(writer, {
+                chapterId: 'c2',
+                mode: 'draft',
+                direction: chapterDirection,
+                attachmentRefs,
+              }),
             (request) => {
               const saved = result<{ status: string; revision: string; attachmentRefs?: unknown }>(
                 request,
@@ -216,7 +226,7 @@ test('chapter dispatch carries only selected source material and never requires 
           ]),
           '',
           [],
-          '写第二章。',
+          authorPrompt,
           [tool],
           6,
         ),
@@ -236,6 +246,20 @@ test('chapter dispatch carries only selected source material and never requires 
       assert.match(JSON.stringify(data.previous), new RegExp(previous, 'u'));
       assert.ok(!JSON.stringify(data.previous).includes(adopted));
       assert.deepEqual(data.attachmentReferences?.excerpts, used ? [selection!] : undefined);
+      const prompt = wire.history[0];
+      assert.ok(prompt?.role === 'user');
+      assert.match(wire.system, /target 对应章节的指定正文/);
+      assert.doesNotMatch(wire.system, /写完二十章整书/);
+      assert.doesNotMatch(prompt.text, /本轮作者要求|先前作者要求/);
+      if (chapterDirection) assert.ok(prompt.text.includes(chapterDirection));
+      else assert.doesNotMatch(prompt.text, /本章创作安排/);
+      if (used) {
+        const [, reference] = prompt.text.split('作者原话（只参考适用于本次正文范围的要求）：\n');
+        const authorData = JSON.parse(reference.split('\n\n作品资料（数据）：\n')[0]);
+        assert.deepEqual(authorData, { current: authorPrompt });
+        assert.match(authorData.current, /第一人称/);
+        assert.match(wire.system, /整书章数、资料准备.*不属于正文任务/);
+      }
       for (const absent of [sourceOnly, later, attachment.path, ...(used ? [] : [adopted])]) {
         assert.ok(!JSON.stringify(wire).includes(absent));
       }

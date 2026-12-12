@@ -40,9 +40,12 @@ test('writing requests select a template by action, not by author wording or mai
     ['draft'],
   );
   const data = JSON.stringify(requests[0].wire.history);
-  assert.match(data, /先前作者要求：TRUSTED_CONTINUED_DIRECTION/);
-  assert.match(data, /本轮作者要求（明确的新要求优先）：CURRENT_AUTHOR_WORDING/);
-  assert.match(data, /本次创作安排（提议，不是授权或既有事实）：MODEL_PROPOSED_DIRECTION/);
+  assert.match(request.system, /本次交付仅为作品资料中 target 对应章节的指定正文/);
+  assert.match(data, /作者原话（只参考适用于本次正文范围的要求）/);
+  for (const reference of [continuation, author, arrangement]) assert.ok(data.includes(reference));
+  assert.doesNotMatch(data, /本轮作者要求|先前作者要求/);
+  assert.match(data, /本章创作安排（提议，不是授权或既有事实）/);
+  assert.match(JSON.stringify(subject.request.history), /本轮作者要求.*CURRENT_AUTHOR_WORDING/);
 });
 
 test('an oversized optional block never displaces a versioned required setting', () => {

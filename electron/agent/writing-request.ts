@@ -50,7 +50,7 @@ const templates = {
     '生成主体说明，不写章节。按人物、物品、场景类型选取能指导剧情的身份、动机、关系、功能或限制。将长期信息简明写在「## 稳定设定」，每项通常一小段，整批保持简洁；有原文支持的随章变化放在「## 已发生变化」，用独立的 <!-- chapter:章节ID --> 标识来源章并附一行「原文：」及精确短摘；未定安排另列「## 计划」。不可把计划或外部原作知识当成已发生事件。保留不受本次要求影响的原有设定。指定 relatedSubjectIds 时，描写每个已有主体与新角色在剧情中的实际关系，不只罗列名字。',
   clue: '生成伏笔说明，不写章节。使用「## 可见线索」「## 回收真相」两个 Markdown 小节。前者写读者能看到的表象、本章埋设／推进动作与回收前的披露边界；后者写含义与怎样回收。两节都要有具体说明，各用一两句。「揭示事实：」只标注真正要延后揭露的完整命题，不标记人名、物件名或公开前提；在其他来源明确引用该未来事实时用 <!-- reveal:伏笔ID --> 单独标记该段。使用工具提供的主体和章节 ID，不编造关系；排期不等于实际发生。',
   chapter:
-    '把本章任务写成连贯的场景，不只讲梗概。保持作者要求的叙事视角、语言、人物处境与承接状态；分清事实、计划和角色所知。不提前揭露或推进之后的事件。只输出中文 Markdown 正文（作者另有指定则从之），不加重复标题、代码块或说明。',
+    '把本次指定的叙事范围写成连贯的场景，不只讲梗概。保持作者要求的叙事视角、语言、人物处境与承接状态；分清事实、计划和角色所知。不提前揭露或推进之后的事件。只输出中文 Markdown 正文（作者另有指定则从之），不加重复标题、代码块或说明。',
 };
 const chapterActions: Record<ChapterAction, string> = {
   draft: '写完整的新章。',
@@ -92,12 +92,37 @@ export const assetResultTool = {
   },
 } satisfies ToolSpec;
 
-export function writingDirection({ author, continued, confirmed, arrangement }: WritingIntent) {
+export function writingDirection({
+  author,
+  currentAuthor,
+  continued,
+  confirmed,
+  arrangement,
+}: WritingIntent) {
+  const current = currentAuthor ?? author;
   return [
     ...(continued ?? []).map((text) => `先前作者要求：${text}`),
-    author && `本轮作者要求（明确的新要求优先）：${author}`,
+    current && `本轮作者要求（明确的新要求优先）：${current}`,
     confirmed && `作者已确认的本次局部安排：${confirmed}`,
     arrangement && `本次创作安排（提议，不是授权或既有事实）：${arrangement}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+function chapterDirection(
+  { author, currentAuthor, continued, confirmed, arrangement }: WritingIntent,
+  fragment: boolean,
+) {
+  const current = currentAuthor ?? author;
+  const planLabel = fragment
+    ? '整章创作安排（情节走向参考，不是本段的交付范围或篇幅）'
+    : '本章创作安排（提议，不是授权或既有事实）';
+  return [
+    arrangement && `${planLabel}：${JSON.stringify(arrangement)}`,
+    confirmed && `作者已确认的本章安排（保留适用于本次正文范围的约束）：${JSON.stringify(confirmed)}`,
+    (current || continued?.length) &&
+      `作者原话（只参考适用于本次正文范围的要求）：\n${JSON.stringify({ prior: continued, current }, null, 2)}`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -176,7 +201,7 @@ export function buildWritingRequest(
     budgetPurpose?: ModelRequest['budgetPurpose'];
     outputTarget?: number;
     project?: (blocks: readonly WritingBlock[]) => unknown;
-    correction?: string;
+    chapterFragmentTask?: string;
   } = {},
 ) {
   const template =
@@ -185,16 +210,18 @@ export function buildWritingRequest(
       : scope.kind === 'subject'
         ? 'write-subject'
         : 'write-clue';
+  const fragmentTask = scope.kind === 'chapter' ? options.chapterFragmentTask : undefined;
   const systemFor = (chapterSkill?: string) =>
     [
       sharedRules,
       templates[scope.kind],
       chapterSkill,
-      scope.kind === 'chapter' ? chapterActions[scope.action] : assetActions[scope.action],
-      scope.kind === 'chapter' && scope.whole ? wholeLength : undefined,
-      options.correction,
       scope.kind === 'chapter'
-        ? 'earlierStory 是已保存的前文，plans 是尚未发生的安排，后接条件不是已发生事实。'
+        ? (fragmentTask ?? chapterActions[scope.action])
+        : assetActions[scope.action],
+      scope.kind === 'chapter' && scope.whole && !fragmentTask ? wholeLength : undefined,
+      scope.kind === 'chapter'
+        ? '本次交付仅为作品资料中 target 对应章节的指定正文。作者原话只用于保留适用的叙事、语言、文风、篇幅和资料要求，明确的新要求优先。整书章数、资料准备、规划、进度解释和向作者确认不属于正文任务。earlierStory 是已保存的前文，plans 是尚未发生的安排，后接条件不是已发生事实。'
         : '按 targetId 为各目标分别使用对应资料；仅 book 是共用的。未提供可用说明时不把猜测写成已有事实。只用 submit_story_descriptions 返回候选，不输出分析、整章正文或其他调用。',
     ]
       .filter(Boolean)
@@ -202,7 +229,10 @@ export function buildWritingRequest(
   let chapterSkill = scope.kind === 'chapter' ? scope.chapterSkill : undefined;
   let system = systemFor(chapterSkill);
   const tools: ToolSpec[] = scope.kind === 'chapter' ? [] : [assetResultTool];
-  const direction = writingDirection(intent);
+  const direction =
+    scope.kind === 'chapter'
+      ? chapterDirection(intent, fragmentTask !== undefined)
+      : writingDirection(intent);
   const project = options.project ?? groupedWritingData;
   const historyFor = (items: readonly WritingBlock[]): Turn[] => [
     {

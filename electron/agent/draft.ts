@@ -39,7 +39,7 @@ import {
   firstChapterUnit,
   joinProse,
   maxDraftCharacters,
-  proseUnitNote,
+  proseUnitTask,
 } from './chapter-units.js';
 import { planModelBudget } from './context-budget.js';
 import {
@@ -271,12 +271,13 @@ async function generateChapter(
       throw new WritingContextFailure('conflict', '已核对的章节顺序或状态变化，请重新读取。', [
         { type: 'chapter', id: chapterId },
       ]);
+    const author = intent.currentAuthor ?? intent.author;
     const context = chapterContext(view.documents, doc, undefined, {
       plan: options.plan,
       agentDirected: options.agentDirected,
       mode,
-      author: intent.currentAuthor ?? intent.author,
-      direction: [intent.author, intent.confirmed, intent.arrangement].filter(Boolean).join('\n'),
+      author,
+      direction: [author, intent.confirmed, intent.arrangement].filter(Boolean).join('\n'),
       insertion:
         offset === undefined
           ? undefined
@@ -308,12 +309,12 @@ async function generateChapter(
       value,
     }));
     const blocks = [...structural, ...context.memory(memory), ...evidence];
-    const compile = (supplement: WritingBlock[], correction?: string, unitLength?: number) =>
+    const compile = (supplement: WritingBlock[], chapterFragmentTask?: string, unitLength?: number) =>
       buildWritingRequest(model, scope, scopedIntent, [...references, ...supplement, ...blocks], {
         budgetPurpose,
         outputTarget: outputTarget(unitLength),
         project: projectChapter,
-        correction,
+        chapterFragmentTask,
       });
     const initial = compile([]);
     const { readbacks, guards } = options.agentDirected
@@ -623,7 +624,7 @@ async function generateChapter(
         ctx.signal.throwIfAborted();
         const unit = state.pending[0];
         const request = unit.path
-          ? compile(supplement, proseUnitNote(unit, acceptedText), unit.length)
+          ? compile(supplement, proseUnitTask(unit, acceptedText), unit.length)
           : compiled;
         const allowance = planModelBudget(model, budgetPurpose, request.request.outputTarget).maxTokens;
         if (

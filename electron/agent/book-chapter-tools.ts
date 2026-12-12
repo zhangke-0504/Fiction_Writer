@@ -129,7 +129,7 @@ export function bookChapterTools(
     {
       name: 'book_generate_chapter',
       description:
-        '按作者当前要求流式写一个实际存在的章节。只准备目录或资料时不要用。draft 只写空章，append 保留旧稿，replace 仅用于明确重写；insert 用当前修订和唯一原文插入，不修改两侧。direction 给这一次要写的情节、篇幅和必要关联，可按章推进。resume 只在明确继续此私有断点时传 true。可选 attachmentRefs 仅提供本章相关的附件选段。',
+        '按作者要求流式写一个实际存在的章节，只交付指定范围内的叙事正文。只准备目录或资料时不用。draft 只写空章，append 保留旧稿，replace 仅用于明确重写；insert 用当前修订和唯一原文插入，不修改两侧。direction 只传当前章的任务和适用的作者约束；全书规划写入大纲，工作说明和提问留在会话。resume 只在明确继续此私有断点时传 true。可选 attachmentRefs 仅提供本章相关的附件选段。',
       discovery: {
         purpose: '流式起草、续写、重写指定章节或插入新增段落',
         aliases: ['生成章节正文', '续写下章', '插入过渡'],
@@ -139,7 +139,7 @@ export function bookChapterTools(
           chapterId: id,
           mode: { type: 'string', enum: ['draft', 'append', 'replace', 'insert'] },
           direction: str(
-            '给当前章的情节变化、人物选择、视角、衔接及作者指定的篇幅；不要粘贴整本大纲。',
+            '只给本章要写的情节变化、人物选择、视角、适用的作者约束、起点与停点及本章篇幅；不要转发整书任务或粘贴整本大纲。',
             16_000,
           ),
           revision,
@@ -195,7 +195,7 @@ export function bookChapterTools(
             model,
             chapterId,
             action,
-            { author, arrangement: direction },
+            { currentAuthor: author, arrangement: direction },
             {
               agentDirected: true,
               skill: await skills.load('write-chapter', ctx.diagnostic),

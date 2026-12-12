@@ -19,6 +19,7 @@ import { Gate, ScriptedProvider } from '../electron/agent/scripted.js';
 import { SkillCatalog } from '../electron/agent/skills.js';
 import { fileURLToPath } from 'node:url';
 import { chapterContext } from '../electron/agent/chapter-context.js';
+import { bookChapterTools } from '../electron/agent/book-chapter-tools.js';
 import { draftChapter } from '../electron/agent/draft.js';
 import { chapterCheckpoints } from '../electron/agent/chapter-checkpoint.js';
 import { inputEstimate, planModelBudget } from '../electron/agent/context-budget.js';
@@ -682,7 +683,15 @@ test('a whole-book draft splits twice after provider deadlines and commits the c
   const chapter = await workspace.readDocument(id, chapterTwo);
   assert.equal((await workspace.writeDocument(id, { ...chapter, body: '' })).error, undefined);
   const trace = collectDiagnostics();
-  const fragmentText = ['她抬着灯，走到沙地上。', '沙地上有一串旧脚印。', '脚印通往潮线。'];
+  const fragmentText = [
+    '她抬着灯，走到沙地上。沙地上有一串旧脚印。',
+    '她沿着脚印走到潮线。',
+    '水已经退到第一块礁石。',
+  ];
+  const planned = {
+    first: '她把灯从旧屋里取出来。',
+    second: '她走到沙地，发现脚印并决定去潮线。',
+  };
   const requests: ModelRequest[] = [];
   const timedOut = (phase: 'total' | 'idle') => (request: ModelRequest) => {
     requests.push(request);
@@ -691,17 +700,31 @@ test('a whole-book draft splits twice after provider deadlines and commits the c
   };
   const prose = (segment: number) => (request: ModelRequest) => {
     requests.push(request);
-    assert.ok(!request.system.includes('TIMED_OUT_PROVISIONAL_TEXT'));
-    if (segment) assert.ok(request.system.includes(fragmentText[segment - 1]));
+    assert.doesNotMatch(request.system, /TIMED_OUT_PROVISIONAL_TEXT|写完整的新章|1200–1800/);
+    assert.match(request.system, /本次只写同一章的一个连续情节段/);
+    if (segment) {
+      assert.ok(request.system.includes(fragmentText[segment - 1]));
+      assert.match(request.system, /实际已写到的位置优先于计划/);
+    }
     return text(fragmentText[segment]);
+  };
+  const firstPlan = (request: ModelRequest) => {
+    plannedBeats(request);
+    return call('scene-plan', 'submit_chapter_beats', planned);
+  };
+  const secondPlan = (request: ModelRequest) => {
+    assert.ok(request.system.includes(planned.second));
+    assert.ok(request.system.includes(fragmentText[0]));
+    assert.doesNotMatch(request.system, /TIMED_OUT_PROVISIONAL_TEXT|只交新增的 Markdown/);
+    return plannedBeats(request);
   };
   const model = Object.assign(
     new ScriptedProvider([
       timedOut('total'),
-      plannedBeats,
+      firstPlan,
       prose(0),
       timedOut('idle'),
-      plannedBeats,
+      secondPlan,
       prose(1),
       prose(2),
     ]),
@@ -752,6 +775,117 @@ test('a whole-book draft splits twice after provider deadlines and commits the c
   assert.doesNotMatch(JSON.stringify(trace.rows), /TIMED_OUT_PROVISIONAL_TEXT/);
   assert.deepEqual(trace.rejected, []);
 });
+
+for (const scenario of ['idle-planned', 'first-payload-resume'] as const) {
+  test(`the chapter tool only dispatches the remaining prose after recovery (${scenario})`, async (t) => {
+    const { workspace, id, runs, session, catalog } = await fixture(t);
+    const start = await workspace.readDocument(id, chapterTwo);
+    assert.equal((await workspace.writeDocument(id, { ...start, body: '' })).error, undefined);
+    const prior = await workspace.readDocument(id, { type: 'chapter', id: 'one' });
+    const trace = collectDiagnostics();
+    const prompt = '以她的第一人称写完整部约二十章的小说，另存全书大纲。';
+    const direction = '沿已知线索找到沙地上的脚印；沿脚印去海边为本章终点。';
+    const preview = 'UNFINISHED_STREAM_MARKER';
+    const first = '我走上沙地。第一枚脚印陷在礁石旁。';
+    const second = '我沿着印痕走到潮线，灯光映亮最远的石头。';
+    const paused = scenario === 'first-payload-resume';
+    const firstBeat = '离开小门，在沙地边停下。';
+    const secondBeat = '在沙地上发现脚印，沿脚印走到潮线。';
+    const rest = (request: ModelRequest) => {
+      assert.deepEqual(request.tools, []);
+      assert.match(request.system, /连续情节段（约 800 字）/);
+      assert.match(request.system, /实际已写到的位置优先于计划/);
+      assert.ok(request.system.includes(first));
+      assert.doesNotMatch(request.system, /写完整的新章|UNFINISHED_STREAM_MARKER/);
+      assert.match(JSON.stringify(request.history), /整章创作安排（情节走向参考/);
+      assert.match(JSON.stringify(request.history), /第一人称/);
+      assert.ok(request.system.includes(secondBeat) === !paused);
+      return text(second);
+    };
+    const execute = (author: string, model: ScriptedProvider, resume = false) => {
+      const tool = bookChapterTools(workspace, id, model, catalog, author).find(
+        ({ name }) => name === 'book_generate_chapter',
+      )!;
+      runs.start(
+        session.id,
+        author,
+        async (ctx) => {
+          await tool.execute({ chapterId: 'two', mode: 'draft', direction, resume }, ctx);
+        },
+        undefined,
+        trace.report,
+      );
+      return runs.wait(session.id);
+    };
+    await execute(
+      prompt,
+      new ScriptedProvider([
+        (request) => {
+          assert.match(request.system, /写完整的新章/);
+          assert.ok(request.chapterDraftStream);
+          if (!paused) request.onText(preview);
+          throw new ProviderDeadlineError(paused ? 'first_payload' : 'idle');
+        },
+        (request) => {
+          assert.deepEqual(
+            request.tools.map(({ name }) => name),
+            ['submit_chapter_beats'],
+          );
+          if (paused)
+            throw new ProviderError('Planning stream interrupted', 'protocol', 'incomplete_stream');
+          return call('scene-plan', 'submit_chapter_beats', { first: firstBeat, second: secondBeat });
+        },
+        ({ system }) => {
+          assert.match(system, /连续情节段（约 800 字）/);
+          assert.doesNotMatch(system, /写完整的新章|UNFINISHED_STREAM_MARKER/);
+          assert.ok(system.includes(firstBeat) === !paused);
+          return text(first);
+        },
+        paused
+          ? () => {
+              throw new ProviderError('Temporary failure', 'network');
+            }
+          : rest,
+      ]),
+    );
+    if (paused) {
+      assert.equal(runs.get(session.id).run?.status, 'failed');
+      assert.equal((await workspace.readDocument(id, chapterTwo)).body, '');
+      const checkpoint = await chapterCheckpoints(
+        runs.directory,
+        session.id,
+        id,
+        new AbortController().signal,
+      ).load('two', 'draft');
+      assert.deepEqual(
+        checkpoint?.fragments.map(({ text }) => text),
+        [first],
+      );
+      assert.deepEqual(
+        checkpoint?.pending.map(({ path, beat }) => [path, beat]),
+        [['1', undefined]],
+      );
+      await execute('继续', new ScriptedProvider([rest]), true);
+      assert.ok(
+        trace.rows.some(
+          ({ event, fields }) => event === 'writing.task_resume' && fields.outcome === 'reused',
+        ),
+      );
+    }
+    assert.equal(runs.get(session.id).run?.status, 'completed', runs.get(session.id).run?.error);
+    assert.equal((await workspace.readDocument(id, chapterTwo)).body, `${first}\n\n${second}`);
+    assert.deepEqual(await workspace.readDocument(id, prior), prior);
+    assert.equal(trace.rows.filter(({ event }) => event === 'workspace.document.committed').length, 1);
+    assert.equal(
+      trace.rows.find(
+        ({ event, fields }) => event === 'chapter.timeout_recovery' && fields.recovery === 'split',
+      )?.fields.timeoutPhase,
+      paused ? 'first_payload' : 'idle',
+    );
+    assert.doesNotMatch(JSON.stringify(trace.rows), /UNFINISHED_STREAM_MARKER/);
+    assert.deepEqual(trace.rejected, []);
+  });
+}
 
 for (const kind of ['headers', 'local', 'minimum', 'before-dispatch', 'changed-source'] as const) {
   test(`a draft keeps ${kind} timeout terminal without replaying the same unit`, async (t) => {
