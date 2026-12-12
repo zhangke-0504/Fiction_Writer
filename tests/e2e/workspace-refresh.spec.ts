@@ -7,17 +7,26 @@ import {
 } from '@playwright/test';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { RuntimeView } from '../../shared/contracts';
+import type {
+  DesktopChangesWriteReport,
+  DesktopDocumentWriteReport,
+  Manuscript,
+  RuntimeView,
+} from '../../shared/contracts';
 import type { Push } from '../../shared/rpc';
 import { readDiagnostics } from './diagnostic-files';
 import { firstWindowInChinese } from './interface-language';
+import { holdWorkspaceReply } from './workspace-ipc';
 
 const a = 'book-a';
 const b = 'book-b';
 const chapter = 'one';
 const title = (bookId: string) => `刷新夹具 ${bookId}`;
 const chapterTitle = '刷新测试章';
-const chapterText = (body: string) => `---\ntitle: ${chapterTitle}\norder: 1\n---\n${body}\n`;
+const nextChapter = 'two';
+const nextChapterTitle = '排序测试章';
+const chapterText = (body: string, name = chapterTitle, order = 1) =>
+  `---\ntitle: ${name}\norder: ${order}\n---\n${body}\n`;
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
 const editor = (page: Page) => page.getByLabel('Markdown 编辑器', { exact: true });
 const rpc = <T>(page: Page, method: string, args?: unknown) =>
@@ -111,13 +120,22 @@ async function instrument(app: ElectronApplication) {
 
 type Instrument = Awaited<ReturnType<typeof instrument>>;
 
-async function launch(root: string) {
+async function launch(root: string, sortOrders?: readonly [number, number]) {
   for (const id of [a, b]) {
     const dir = join(root, 'library', id);
     await mkdir(join(dir, 'chapters'), { recursive: true });
     await writeFile(join(dir, 'book.md'), `---\ntitle: ${title(id)}\n---\n测试简介。\n`);
     await writeFile(join(dir, 'outline.md'), '# 初始大纲\n');
-    await writeFile(chapterFile(root, id), chapterText('初始正文。'));
+    await writeFile(
+      chapterFile(root, id),
+      chapterText('初始正文。', chapterTitle, id === b ? sortOrders?.[0] : undefined),
+    );
+    if (id === b && sortOrders) {
+      await writeFile(
+        join(dir, 'chapters', `${nextChapter}.md`),
+        chapterText('相邻章节。', nextChapterTitle, sortOrders[1]),
+      );
+    }
   }
   return electron.launch({
     args: ['.'],
@@ -447,6 +465,210 @@ test('unconfirmed notification metadata and a fresh Worker keep the conservative
     await probe.send(first);
     await expect.poll(navigationCount).toBeGreaterThan(before);
     await expectReload(root, first, 'book_change');
+    await probe.resumeSnapshots();
+  } finally {
+    await app.close();
+  }
+});
+
+const chapterDraft = '这段章节草稿还没有提交。';
+const externalTitle = '外部修改的章节名';
+const selectedChapter = { type: 'chapter', id: chapter } as const;
+
+async function openChapterDraft(app: ElectronApplication, root: string) {
+  const page = await firstWindowInChinese(app);
+  const probe = await instrument(app);
+  await ready(page, probe, chapterTitle, '初始正文。');
+  await probe.holdBookChanges();
+  await button(page, '源码').click();
+  const readChapter = () => rpc<Manuscript>(page, 'book.doc.read', { bookId: b, doc: selectedChapter });
+  const original = await readChapter();
+  const initialView = async () => {
+    const rows = await readDiagnostics(root, 'frontend');
+    const section = rows.findLast(
+      ({ event, fields }) => event === 'ui.section' && fields.section === 'chapter',
+    );
+    return rows.findLast(
+      ({ event, fields }) =>
+        event === 'ui.revision_applied' && fields.documentRef === section?.fields.documentRef,
+    );
+  };
+  await expect.poll(initialView).toBeDefined();
+  const baseline = (await initialView())!.fields;
+  await editor(page).fill(chapterDraft);
+  return { page, probe, original, baseline, readChapter };
+}
+
+async function expectChapterConflict(
+  root: string,
+  page: Page,
+  baseline: { documentRef?: string; revision?: string },
+) {
+  await expect(page.getByRole('heading', { name: externalTitle, exact: true })).toBeVisible();
+  await expect(editor(page)).toHaveText(chapterDraft);
+  await expect(page.getByText('存在编辑冲突', { exact: true })).toBeVisible();
+  await expect(button(page, '复制草稿')).toBeVisible();
+  await expect(button(page, '保存')).toBeDisabled();
+  await expect
+    .poll(
+      async () =>
+        (await readDiagnostics(root, 'frontend')).findLast(
+          ({ event, fields }) =>
+            event === 'ui.draft_preserved' && fields.documentRef === baseline.documentRef,
+        )?.fields.expectedRevision,
+    )
+    .toBe(baseline.revision);
+}
+
+test('a confirmed reorder lets the author save a chapter draft at the new revision', async ({}, info) => {
+  const root = info.outputPath('app');
+  const app = await launch(root, [1, 2]);
+  try {
+    const { page, original, readChapter } = await openChapterDraft(app, root);
+    await button(page, '下移章节').click();
+    await expect(button(page, '上移章节')).toBeEnabled();
+    const reordered = await readChapter();
+    expect(reordered.fields.order).toBe(2);
+    expect(reordered.body).toBe(original.body);
+    expect(reordered.revision).not.toBe(original.revision);
+    await expect(editor(page)).toHaveText(chapterDraft);
+    await expect(page.getByText('未保存', { exact: true })).toBeVisible();
+    await expect(button(page, '复制草稿')).toHaveCount(0);
+
+    await button(page, '保存').click();
+    await expect.poll(async () => (await readChapter()).body).toBe(chapterDraft);
+    await expect(page.getByText('已保存', { exact: true })).toBeVisible();
+    expect((await readChapter()).fields.order).toBe(2);
+  } finally {
+    await app.close();
+  }
+});
+
+for (const currentCommitted of [true, false]) {
+  const outcome = currentCommitted ? 'rewrites the current chapter' : 'skips the current chapter';
+  test(`reorder preserves the draft when it ${outcome} and an external edit follows`, async ({}, info) => {
+    const root = info.outputPath('app');
+    const app = await launch(root, currentCommitted ? [1, 2] : [2, 3]);
+    try {
+      const { page, original, baseline, readChapter } = await openChapterDraft(app, root);
+      const write = await holdWorkspaceReply(app, { method: 'book.changes.write', bookId: b });
+      await button(page, '下移章节').click();
+      const report = await write.wait<DesktopChangesWriteReport>();
+      expect(report).toMatchObject({ pending: [] });
+      expect(report?.error).toBeUndefined();
+      expect(report?.committed.map(({ id }) => id).sort()).toEqual(
+        currentCommitted ? [chapter, nextChapter] : [nextChapter],
+      );
+      const reordered = await readChapter();
+      expect(reordered.fields.order).toBe(2);
+      expect(reordered.body).toBe(original.body);
+      expect(report?.committedRevisions.find(({ doc }) => doc.id === chapter)?.revision).toBe(
+        currentCommitted ? reordered.revision : undefined,
+      );
+      if (!currentCommitted) expect(reordered.revision).toBe(original.revision);
+
+      await writeFile(chapterFile(root, b), chapterText('初始正文。', externalTitle, 2));
+      const external = await readChapter();
+      expect(external.revision).not.toBe(reordered.revision);
+      expect(external.body).toBe(reordered.body);
+      await write.release();
+
+      await expectChapterConflict(root, page, baseline);
+      expect(await readChapter()).toEqual(external);
+    } finally {
+      await app.close();
+    }
+  });
+}
+
+test('reorder preserves the draft when its planning read sees external changes', async ({}, info) => {
+  const root = info.outputPath('app');
+  const app = await launch(root, [1, 2]);
+  try {
+    const { page, original, baseline, readChapter } = await openChapterDraft(app, root);
+    const planning = await holdWorkspaceReply(app, {
+      method: 'book.doc.read',
+      bookId: b,
+      docId: chapter,
+      phase: 'before',
+    });
+    await button(page, '下移章节').click();
+    await planning.wait();
+    await writeFile(chapterFile(root, b), chapterText('初始正文。', externalTitle));
+    const external = await readChapter();
+    expect(external.revision).not.toBe(original.revision);
+    expect(external.body).toBe(original.body);
+    await planning.release();
+
+    await expect(button(page, '上移章节')).toBeEnabled();
+    await expectChapterConflict(root, page, baseline);
+    const reordered = await readChapter();
+    expect(reordered.fields).toMatchObject({ title: externalTitle, order: 2 });
+    expect(reordered.body).toBe(external.body);
+    expect(reordered.revision).not.toBe(external.revision);
+  } finally {
+    await app.close();
+  }
+});
+
+test('a late save readback cannot replace an accepted external revision or clear the draft', async ({}, info) => {
+  const root = info.outputPath('app');
+  const app = await launch(root);
+  try {
+    const { page, probe, original, baseline, readChapter } = await openChapterDraft(app, root);
+    await probe.pauseSnapshots();
+    const write = await holdWorkspaceReply(app, {
+      method: 'book.doc.write',
+      bookId: b,
+      docId: chapter,
+    });
+    await button(page, '保存').click();
+    const report = await write.wait<DesktopDocumentWriteReport>();
+    const committed = await readChapter();
+    expect(report?.committedRevision).toBe(committed.revision);
+    expect(committed.body).toBe(chapterDraft);
+    expect(committed.revision).not.toBe(original.revision);
+
+    // Start the ordinary reread first, but let the subsequent save reread fetch the file first.
+    const ordinaryRead = await holdWorkspaceReply(app, {
+      method: 'book.doc.read',
+      bookId: b,
+      docId: chapter,
+      phase: 'before',
+    });
+    await probe.send({ type: 'focus' });
+    await ordinaryRead.wait();
+    const saveRead = await holdWorkspaceReply(app, {
+      method: 'book.doc.read',
+      bookId: b,
+      docId: chapter,
+    });
+    await write.release();
+    expect(await saveRead.wait<Manuscript>()).toEqual(committed);
+
+    await writeFile(chapterFile(root, b), chapterText('外部写入的正文。', externalTitle));
+    const external = await readChapter();
+    expect(external.revision).not.toBe(committed.revision);
+    await ordinaryRead.release();
+    await expectChapterConflict(root, page, baseline);
+
+    // Keep the refresh after the save from correcting a stale update before we can see it.
+    const refresh = await holdWorkspaceReply(app, {
+      method: 'book.doc.read',
+      bookId: b,
+      docId: chapter,
+    });
+    await saveRead.release();
+    expect(await refresh.wait<Manuscript>()).toEqual(external);
+    await expectChapterConflict(root, page, baseline);
+    await refresh.release();
+
+    expect(await readChapter()).toEqual(external);
+    await writeFile(chapterFile(root, b), chapterText('初始正文。'));
+    expect((await readChapter()).revision).toBe(original.revision);
+    await probe.send({ type: 'focus' });
+    await expect(button(page, '保存')).toBeEnabled();
+    await expect(editor(page)).toHaveText(chapterDraft);
     await probe.resumeSnapshots();
   } finally {
     await app.close();

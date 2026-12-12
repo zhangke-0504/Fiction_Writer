@@ -17,13 +17,15 @@ import { useLanguage } from './i18n';
 import { PaneSeparator } from './PaneSeparator';
 import { mergeFileDiagnostics, useBookDiagnostics } from './use-book-diagnostics';
 import { sameReviewDocument, type EditReview } from './use-edit-review';
-import { bookDraftAfterCommit, type Draft, type Drafts } from './workspace-drafts';
+import { draftAfterCommit, type Draft, type Drafts } from './workspace-drafts';
 import type { MarkdownMode, WorkspaceLayout } from './workspace-layout';
 import type { UiRefreshContext, UiReloadContext } from '../shared/diagnostics';
 import { Dialog, ErrorText, Icon, errorDetails, type DisplayFeedback } from './ui';
 import type {
   BookNavigationView,
+  Change,
   ChapterPreview,
+  DesktopChangesWriteReport,
   DesktopDocumentWriteReport,
   DocRef,
   DocMetadata,
@@ -52,6 +54,7 @@ const icons = {
 } as const;
 const matches = (doc: DocRef, ref: DocRef) => doc.type === ref.type && doc.id === ref.id;
 const documentReference = ({ type, id }: DocRef) => `${type}/${id}`;
+const documentKey = (bookId: string, doc: DocRef) => `${bookId}/${documentReference(doc)}`;
 class DocumentWriteFailure extends Error {
   constructor(readonly report: WriteReport) {
     super(report.error);
@@ -129,6 +132,13 @@ export function Workspace({
   const writingDraftKey = useRef<string>(undefined);
   const content = useRef<HTMLDivElement>(null);
   const assetListScroll = useRef({ subject: 0, clue: 0 });
+  const activeSelection = useRef<DocRef>(undefined);
+  useLayoutEffect(() => {
+    activeSelection.current = selection;
+    return () => {
+      activeSelection.current = undefined;
+    };
+  }, [selection]);
   const generation = useMemo<UiReloadContext>(
     () => ({ ...refresh, workspaceRef: bookId }),
     [bookId, refresh, tick],
@@ -190,7 +200,7 @@ export function Workspace({
   useLayoutEffect(() => {
     if (content.current) content.current.scrollTop = listType ? assetListScroll.current[listType] : 0;
   }, [listType, selectionType, selectionId]);
-  const draftKey = `${bookId}/${selection.type}/${selection.id}`,
+  const draftKey = documentKey(bookId, selection),
     draft = drafts.get(draftKey);
   const live =
     !draft && current?.type === 'chapter'
@@ -367,26 +377,30 @@ export function Workspace({
       lastReadDocument.current !== documentRef && origin.reason !== 'load' ? 'user' : origin.reason;
     lastReadDocument.current = documentRef;
     const reload = startReload('document', { ...origin, reason, workspaceRef: bookId, documentRef });
+    const acceptRead = drafts.trackRead(draftKey);
     void api.request<Manuscript>('book.doc.read', { bookId, doc: selection }).then(
       (d) => {
-        if (active) {
+        const accepted =
+          active && activeSelection.current === selection && acceptRead(d.revision) === 'accepted';
+        if (accepted) {
           setLoaded({ selection, doc: d, origin: reload.origin });
           setDocumentRead({ selection, generation });
         }
-        reload.finish(active ? 'ok' : 'superseded', { revision: d.revision });
+        reload.finish(accepted ? 'ok' : 'superseded', { revision: d.revision });
       },
       (e) => {
-        if (active) {
+        const accepted = active && activeSelection.current === selection && acceptRead() === 'accepted';
+        if (accepted) {
           setLoaded(undefined);
           setDocumentRead({ selection, generation, error: errorDetails(e) });
         }
-        reload.finish(active ? 'failed' : 'superseded');
+        reload.finish(accepted ? 'failed' : 'superseded');
       },
     );
     return () => {
       active = false;
     };
-  }, [bookId, selection, generation]);
+  }, [bookId, selection, generation, drafts, draftKey]);
   const lastVisible = useRef('');
   const currentRef = current && `${current.type}/${current.id}`;
   const revision = current?.revision,
@@ -511,29 +525,32 @@ export function Workspace({
       });
     redraw((n) => n + 1);
   }
-  async function readCommittedBook(
+  async function readCommittedDocument(
     original: Manuscript,
+    report: WriteReport,
     committedRevision: string | undefined,
     submittedText?: string,
   ) {
-    const latest = await api.request<Manuscript>('book.doc.read', { bookId, doc: original });
-    const key = `${bookId}/book/${original.id}`;
+    if (committedRevision === undefined) return;
+    const key = documentKey(bookId, original);
+    const acceptRead = drafts.trackRead(key, 'readback');
+    const latest = await api
+      .request<Manuscript>('book.doc.read', { bookId, doc: original })
+      .catch((error: unknown) => {
+        check(report);
+        throw error;
+      });
+    if (!matches(latest, original)) return;
+    const visible = activeSelection.current === selection && matches(selection, original);
+    const status = acceptRead(latest.revision, visible);
+    if (status === 'superseded') return;
     const pending = drafts.get(key);
-    const next = bookDraftAfterCommit(pending, original, latest, committedRevision, submittedText);
+    const next = draftAfterCommit(pending, original, latest, committedRevision, submittedText);
     if (next !== pending) {
       if (next) drafts.set(key, next);
       else drafts.delete(key);
     }
-    setLoaded((old) =>
-      old &&
-      old.selection === selection &&
-      matches(old.doc, original) &&
-      (old.doc.revision === original.revision ||
-        old.doc.revision === committedRevision ||
-        old.doc.revision === latest.revision)
-        ? { ...old, doc: latest, origin: undefined }
-        : old,
-    );
+    if (visible && status === 'accepted') setLoaded({ selection, doc: latest });
   }
   async function saveBody() {
     const pending = drafts.get(draftKey);
@@ -559,31 +576,12 @@ export function Workspace({
         bookId,
         doc: { ...manuscript, revision: pending.base, body: pending.text },
       });
+      await readCommittedDocument(manuscript, report, report.committedRevision, pending.text);
       check(report);
-      if (manuscript.type === 'book') {
-        await readCommittedBook(manuscript, report.committedRevision, pending.text);
-        refreshLocal();
-        return;
-      }
-      const latest = await api.request<Manuscript>('book.doc.read', { bookId, doc: manuscript });
-      const next = drafts.get(draftKey);
-      if (next === pending) drafts.delete(draftKey);
-      else if (next?.base === pending.base && latest.body === pending.text) {
-        if (next.text === latest.body) drafts.delete(draftKey);
-        else drafts.set(draftKey, { ...next, base: latest.revision, baseText: latest.body });
-      }
-      setLoaded((old) =>
-        old?.selection === selection &&
-        matches(old.doc, manuscript) &&
-        old.doc.revision === manuscript.revision
-          ? { ...old, doc: latest, origin: undefined }
-          : old,
-      );
-      refreshLocal();
     } catch (e) {
       setError(workspaceError(e));
-      refreshLocal();
     } finally {
+      refreshLocal();
       writingDraftKey.current = undefined;
       setSaving(false);
     }
@@ -623,10 +621,12 @@ export function Workspace({
     try {
       const reordered = [...chapters];
       [reordered[index], reordered[index + offset]] = [b, a];
-      const changes = [];
+      const changes: Change[] = [];
+      let currentBeforeReorder: Manuscript | undefined;
       for (const [i, item] of reordered.entries()) {
         if (item.fields.order === i + 1) continue;
         const full = await api.request<Manuscript>('book.doc.read', { bookId, doc: item });
+        if (current && matches(full, current)) currentBeforeReorder = full;
         changes.push({
           type: item.type,
           id: item.id,
@@ -635,13 +635,16 @@ export function Workspace({
           body: full.body,
         });
       }
-      check(await api.request<WriteReport>('book.changes.write', { bookId, changes }));
-      if (current?.type === 'chapter') {
-        const latest = await api.request<Manuscript>('book.doc.read', { bookId, doc: current });
-        const previous = drafts.get(draftKey);
-        if (previous?.base === current.revision && latest.body === current.body)
-          drafts.set(draftKey, { ...previous, base: latest.revision });
+      const report = await api.request<DesktopChangesWriteReport>('book.changes.write', {
+        bookId,
+        changes,
+      });
+      const original = currentBeforeReorder;
+      if (original) {
+        const committed = report.committedRevisions.find(({ doc }) => matches(doc, original));
+        await readCommittedDocument(original, report, committed?.revision);
       }
+      check(report);
     } catch (e) {
       setError(workspaceError(e));
     } finally {
@@ -675,7 +678,7 @@ export function Workspace({
       });
       check(report);
       setEditing(undefined);
-      await readCommittedBook(original, report.committedRevision);
+      await readCommittedDocument(original, report, report.committedRevision);
     } catch (e) {
       setError(
         e instanceof DocumentWriteFailure && e.report.reason === 'conflict'
@@ -724,24 +727,14 @@ export function Workspace({
     const ref = { type, id };
     const body = original?.body ?? (type === 'chapter' ? '' : String(values.get('body') ?? ''));
     try {
-      check(
-        await api.request<WriteReport>('book.doc.write', {
-          bookId,
-          doc: { ...ref, revision: original?.revision ?? '', body, fields },
-        }),
-      );
+      const report = await api.request<DesktopDocumentWriteReport>('book.doc.write', {
+        bookId,
+        doc: { ...ref, revision: original?.revision ?? '', body, fields },
+      });
+      check(report);
       setEditing(undefined);
       if (original) {
-        const latest = await api.request<Manuscript>('book.doc.read', { bookId, doc: ref });
-        const key = `${bookId}/${type}/${id}`;
-        const pending = drafts.get(key);
-        if (pending?.base === original.revision && latest.body === original.body)
-          drafts.set(key, { ...pending, base: latest.revision });
-        setLoaded((old) =>
-          old?.selection === selection && matches(old.doc, ref) && old.doc.revision === original.revision
-            ? { ...old, doc: latest, origin: undefined }
-            : old,
-        );
+        await readCommittedDocument(original, report, report.committedRevision);
       } else if (type === 'chapter') {
         select(ref);
       }

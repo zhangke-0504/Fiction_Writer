@@ -1,0 +1,74 @@
+import { expect, type ElectronApplication } from '@playwright/test';
+import { randomUUID } from 'node:crypto';
+import type { DesktopReply } from '../../shared/rpc';
+
+type WorkspaceGate = {
+  method: string;
+  bookId: string;
+  docId?: string;
+  phase?: 'before' | 'after';
+};
+
+type WorkspacePause = { reached: boolean; reply?: DesktopReply; release: () => void };
+type MainWithPauses = typeof globalThis & { workspacePauses?: Map<string, WorkspacePause> };
+
+export async function holdWorkspaceReply(app: ElectronApplication, rule: WorkspaceGate) {
+  const key = randomUUID();
+  await app.evaluate(
+    ({ ipcMain }, { key, rule }) => {
+      type RequestArgs = { bookId?: string; doc?: { id: string } };
+      type Handler = (
+        event: Electron.IpcMainInvokeEvent,
+        method: string,
+        args?: RequestArgs,
+      ) => Promise<DesktopReply>;
+      const channel = 'fw:request';
+      const original = (
+        ipcMain as typeof ipcMain & { _invokeHandlers: Map<string, Handler> }
+      )._invokeHandlers.get(channel)!;
+      const { promise, resolve } = Promise.withResolvers<void>();
+      const pause: WorkspacePause = { reached: false, release: resolve };
+      ((globalThis as MainWithPauses).workspacePauses ??= new Map()).set(key, pause);
+
+      let matched = false;
+      ipcMain.removeHandler(channel);
+      ipcMain.handle(channel, async (event, method, args?: RequestArgs) => {
+        if (
+          matched ||
+          method !== rule.method ||
+          args?.bookId !== rule.bookId ||
+          (rule.docId !== undefined && args.doc?.id !== rule.docId)
+        )
+          return original(event, method, args);
+        matched = true;
+        if (rule.phase === 'before') {
+          pause.reached = true;
+          await promise;
+          return original(event, method, args);
+        }
+        pause.reply = await original(event, method, args);
+        pause.reached = true;
+        await promise;
+        return pause.reply;
+      });
+    },
+    { key, rule },
+  );
+
+  const state = () =>
+    app.evaluate((_, key) => {
+      const { reached, reply } = (globalThis as MainWithPauses).workspacePauses!.get(key)!;
+      return { reached, reply };
+    }, key);
+
+  return {
+    async wait<T = unknown>() {
+      await expect.poll(async () => (await state()).reached).toBe(true);
+      const { reply } = await state();
+      if (reply && 'error' in reply) throw new Error(reply.error);
+      return reply?.result as T | undefined;
+    },
+    release: () =>
+      app.evaluate((_, key) => (globalThis as MainWithPauses).workspacePauses!.get(key)!.release(), key),
+  };
+}

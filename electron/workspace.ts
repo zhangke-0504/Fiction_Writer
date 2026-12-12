@@ -10,6 +10,8 @@ import type {
   BookSummary,
   BookView,
   Change,
+  DesktopChangesWriteReport,
+  DesktopDocumentWriteReport,
   DocRef,
   DocMetadata,
   DocType,
@@ -18,7 +20,6 @@ import type {
   LibraryView,
   Manuscript,
   TrashedBook,
-  DesktopDocumentWriteReport,
   WriteReport,
 } from '../shared/contracts.js';
 import type { DiagnosticFeedback, FeedbackMessage } from '../shared/feedback.js';
@@ -1325,23 +1326,41 @@ export class WorkspaceService {
     doc: Manuscript,
     diagnostic = noDiagnostic,
   ): Promise<DesktopDocumentWriteReport> {
-    if (doc.type !== 'book') return this.writeDocument(bookId, doc, undefined, diagnostic);
-    let committedRevision: string | undefined;
-    const report = await this.writeChanges(
+    const { committedRevisions, ...report } = await this.writeDesktopChanges(
       bookId,
       [{ ...refOf(doc), expect: doc.revision || null, fields: doc.fields, body: doc.body }],
+      diagnostic,
+    );
+    const committedRevision = committedRevisions.find(
+      ({ doc: target }) => docKey(target) === docKey(doc),
+    )?.revision;
+    return committedRevision === undefined ? report : { ...report, committedRevision };
+  }
+  async writeDesktopChanges(
+    bookId: string,
+    changes: Change[],
+    diagnostic = noDiagnostic,
+  ): Promise<DesktopChangesWriteReport> {
+    const committedRevisions: DesktopChangesWriteReport['committedRevisions'] = [];
+    const report = await this.writeChanges(
+      bookId,
+      changes,
       undefined,
       [],
       diagnostic,
       false,
       undefined,
       {
-        onCommitted: async (_, revision) => {
-          committedRevision = revision;
+        onCommitted: async (doc, revision) => {
+          if (revision !== undefined) committedRevisions.push({ doc, revision });
         },
       },
     );
-    return committedRevision === undefined ? report : { ...report, committedRevision };
+    return {
+      ...report,
+      committedRevisions,
+      ...(report.errorFeedback && { errorFeedback: report.errorFeedback }),
+    };
   }
   managedPath(path: string): { bookId: string; doc: DocRef } | undefined {
     const parts = relative(this.canonicalRoot, path).split(sep),

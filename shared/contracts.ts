@@ -96,9 +96,13 @@ export interface WriteReport {
   error?: string;
   errorFeedback?: FeedbackMessage;
 }
-/** Single-document desktop writes can identify the exact revision committed for a book. */
+/** Revision of the requested document, if this desktop write committed it. */
 export interface DesktopDocumentWriteReport extends WriteReport {
   committedRevision?: string;
+}
+/** Each entry identifies a committed replacement. Deletions have no revision. */
+export interface DesktopChangesWriteReport extends WriteReport {
+  committedRevisions: { doc: DocRef; revision: string }[];
 }
 export const modelProtocols = ['chat', 'responses', 'messages', 'genai'] as const;
 export type Protocol = (typeof modelProtocols)[number];
