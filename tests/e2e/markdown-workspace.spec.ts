@@ -1,5 +1,12 @@
 import { catalogRpc, modelFixtureRpc } from './model-fixtures';
-import { _electron as electron, expect, test, type Locator, type Page } from '@playwright/test';
+import {
+  _electron as electron,
+  expect,
+  test,
+  type ElectronApplication,
+  type Locator,
+  type Page,
+} from '@playwright/test';
 import { access, readFile, unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -16,9 +23,11 @@ import type {
   Session,
   WriteReport,
 } from '../../shared/contracts';
+import type { ReportableUiEvents } from '../../shared/diagnostics';
 import { readDiagnostics } from './diagnostic-files';
 import { composerModelTrigger, expectComposerSelection, selectComposerModel } from './composer-controls';
 import { firstWindowInChinese } from './interface-language';
+import { holdWorkspaceReply } from './workspace-ipc';
 
 const bookTitle = 'Markdown 稿件';
 const chapter = { type: 'chapter', id: 'chapter-one' } as const;
@@ -890,6 +899,191 @@ test('asset attributes and Markdown descriptions commit independently', async ({
     await app.close();
   }
 });
+
+type DraftPreservation = ReportableUiEvents['ui.draft_preserved'];
+type ConflictRevisions = Pick<DraftPreservation, 'expectedRevision' | 'revision'>;
+type MainWithDraftConflict = typeof globalThis & { saveReadbackConflict?: ConflictRevisions };
+
+async function isolateSaveReadback(app: ElectronApplication, bookId: string, doc: DocRef) {
+  // Leave the save's explicit readback as the first opportunity to observe the external edit.
+  await app.evaluate(
+    ({ BrowserWindow, ipcMain }, { bookId, documentRef }) => {
+      const contents = BrowserWindow.getAllWindows()[0].webContents;
+      const send = contents.send.bind(contents);
+      contents.send = (channel, ...args) => {
+        if (channel === 'fw:push' && ['book-change', 'focus'].includes(args[0]?.type)) return;
+        send(channel, ...args);
+      };
+      // Capture the synthetic fixture's revisions before the log writer redacts them.
+      ipcMain.on(
+        'fw:diagnostic',
+        (_, { event, fields }: { event: string; fields?: DraftPreservation }) => {
+          if (
+            event === 'ui.draft_preserved' &&
+            fields?.workspaceRef === bookId &&
+            fields.documentRef === documentRef &&
+            fields.reason === 'conflict'
+          )
+            (globalThis as MainWithDraftConflict).saveReadbackConflict = {
+              expectedRevision: fields.expectedRevision,
+              revision: fields.revision,
+            };
+        },
+      );
+    },
+    { bookId, documentRef: `${doc.type}/${doc.id}` },
+  );
+  return () => app.evaluate(() => (globalThis as MainWithDraftConflict).saveReadbackConflict);
+}
+
+async function expectRecoverableDraft(
+  page: Page,
+  bookId: string,
+  original: Manuscript,
+  external: Manuscript,
+  draft: string,
+  conflict: () => Promise<ConflictRevisions | undefined>,
+) {
+  await expect(page.getByText('存在编辑冲突', { exact: true })).toBeVisible();
+  await expect(source(page)).toHaveText(draft);
+  await expect(button(page, '保存')).toBeDisabled();
+  await expect.poll(conflict).toEqual({
+    expectedRevision: original.revision,
+    revision: external.revision,
+  });
+
+  await page.evaluate(() => {
+    Object.defineProperty(navigator.clipboard, 'writeText', {
+      value: async (text: string) => {
+        document.body.dataset.testClipboard = text;
+      },
+    });
+  });
+  await button(page, '复制草稿').click();
+  await expect(page.locator('body')).toHaveAttribute('data-test-clipboard', draft);
+  expect(await readDoc(page, bookId, original)).toEqual(external);
+}
+
+test('a description draft keeps its original base when external metadata changes before readback', async ({}, info) => {
+  const root = info.outputPath('app');
+  const { app, page } = await launchWide(root);
+  try {
+    const bookId = await seedBook(page);
+    await openDocument(page, subject);
+    const original = await readDoc(page, bookId, subject);
+    const draft = '尚未保存的主体说明';
+    const writerName = '雾纹石';
+    const externalName = '外部编辑器的名称';
+    await source(page).fill(draft);
+    await button(page, '编辑资料').click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByLabel('名称').fill(writerName);
+    const conflict = await isolateSaveReadback(app, bookId, subject);
+    const write = await holdWorkspaceReply(app, { method: 'book.doc.write', bookId, docId: subject.id });
+    await dialog.getByRole('button', { name: '保存', exact: true }).click();
+    const report = await write.wait<WriteReport>();
+    expect(report?.committed).toContainEqual(subject);
+    const committed = await readDoc(page, bookId, subject);
+    expect(committed.fields.name).toBe(writerName);
+    expect(committed.body).toBe(original.body);
+    expect(committed.revision).not.toBe(original.revision);
+
+    const file = join(root, 'library', bookId, 'subjects', `${subject.id}.md`);
+    const bytes = (await readFile(file, 'utf8')).replace(`name: ${writerName}`, `name: ${externalName}`);
+    await writeFile(file, bytes, 'utf8');
+    const external = await readDoc(page, bookId, subject);
+    expect(external.fields.name).toBe(externalName);
+    expect(external.body).toBe(committed.body);
+    expect(external.revision).not.toBe(committed.revision);
+
+    await write.release();
+    await expect(dialog).toBeHidden();
+    await expectRecoverableDraft(page, bookId, original, external, draft, conflict);
+    expect(await readFile(file, 'utf8')).toBe(bytes);
+  } finally {
+    await app.close();
+  }
+});
+
+for (const { name, continued, externalEdit } of [
+  {
+    name: 'keeps the submitted draft after external body replacement',
+    continued: false,
+    externalEdit: 'body',
+  },
+  {
+    name: 'keeps continued typing on its original base after external metadata',
+    continued: true,
+    externalEdit: 'metadata',
+  },
+  {
+    name: 'keeps continued typing on the confirmed commit base',
+    continued: true,
+    externalEdit: undefined,
+  },
+] as const) {
+  test(`chapter body save ${name}`, async ({}, info) => {
+    const root = info.outputPath('app');
+    const { app, page } = await launchWide(root);
+    try {
+      const bookId = await seedBook(page);
+      await openDocument(page, chapter);
+      const editor = source(page);
+      const save = button(page, '保存');
+      const original = await readDoc(page, bookId, chapter);
+      const submitted = '作者提交的正文';
+      const draft = continued ? '作者在保存期间继续输入的正文' : submitted;
+      await editor.fill(submitted);
+      const conflict = externalEdit ? await isolateSaveReadback(app, bookId, chapter) : undefined;
+      const write = await holdWorkspaceReply(app, {
+        method: 'book.doc.write',
+        bookId,
+        docId: chapter.id,
+      });
+      await save.click();
+      const report = await write.wait<WriteReport>();
+      expect(report?.committed).toContainEqual(chapter);
+      const committed = await readDoc(page, bookId, chapter);
+      expect(committed.body).toBe(submitted);
+      expect(committed.revision).not.toBe(original.revision);
+      if (continued) await editor.fill(draft);
+
+      if (externalEdit) {
+        const file = join(root, 'library', bookId, 'chapters', `${chapter.id}.md`);
+        const sourceBytes = await readFile(file, 'utf8');
+        const externalBody = '外部编辑器替换的正文';
+        const externalTitle = '外部编辑器的章节标题';
+        const bytes =
+          externalEdit === 'body'
+            ? sourceBytes.replace(submitted, externalBody)
+            : sourceBytes.replace(`title: ${chapterTitle}`, `title: ${externalTitle}`);
+        await writeFile(file, bytes, 'utf8');
+        const external = await readDoc(page, bookId, chapter);
+        expect(external).toMatchObject({
+          fields: { title: externalEdit === 'metadata' ? externalTitle : chapterTitle },
+          body: externalEdit === 'body' ? externalBody : submitted,
+        });
+        expect(external.revision).not.toBe(committed.revision);
+
+        await write.release();
+        await expectRecoverableDraft(page, bookId, original, external, draft, conflict!);
+        expect(await readFile(file, 'utf8')).toBe(bytes);
+      } else {
+        await write.release();
+        await expect(editor).toHaveText(draft);
+        await expect(page.getByText('未保存', { exact: true })).toBeVisible();
+        await expect(save).toBeEnabled();
+        expect(await readDoc(page, bookId, chapter)).toEqual(committed);
+
+        await save.click();
+        await expect(page.getByText('已保存', { exact: true })).toBeVisible();
+        expect((await readDoc(page, bookId, chapter)).body).toBe(draft);
+      }
+    } finally {
+      await app.close();
+    }
+  });
+}
 
 test('external writes and deletion preserve a recoverable description draft', async ({}, info) => {
   const root = info.outputPath('app');

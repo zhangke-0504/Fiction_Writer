@@ -7,11 +7,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   digest,
+  parseDocument,
   parseDocumentMetadata,
   readFrontmatter,
   renderDocument,
 } from '../electron/documents.js';
-import { bookDraftAfterCommit, Drafts } from '../src/workspace-drafts.js';
+import { draftAfterCommit, Drafts } from '../src/workspace-drafts.js';
 import { WorkspaceError, WorkspaceService } from '../electron/workspace.js';
 
 async function setup() {
@@ -163,8 +164,8 @@ test('an external metadata write before readback cannot become a synopsis draft 
   const latest = await service.readDocument(id, ref);
   assert.equal(latest.body, original.body);
   assert.notEqual(latest.revision, written.committedRevision);
-  assert.equal(bookDraftAfterCommit(draft, original, latest, written.committedRevision), draft);
-  assert.equal(bookDraftAfterCommit(draft, original, latest, undefined), draft);
+  assert.equal(draftAfterCommit(draft, original, latest, written.committedRevision), draft);
+  assert.equal(draftAfterCommit(draft, original, latest, undefined), draft);
 
   const report = await service.writeDesktopDocument(id, { ...original, body: draft.text });
   assert.equal(report.reason, 'conflict');
@@ -173,15 +174,87 @@ test('an external metadata write before readback cannot become a synopsis draft 
   const saved = await service.writeDesktopDocument(id, { ...latest, body: submitted });
   const readback = await service.readDocument(id, ref);
   const inFlight = { ...draft, base: latest.revision, text: '保存期间继续编辑' };
-  assert.deepEqual(
-    bookDraftAfterCommit(inFlight, latest, readback, saved.committedRevision, submitted),
-    {
-      base: readback.revision,
-      baseText: submitted,
-      text: inFlight.text,
-    },
-  );
+  assert.deepEqual(draftAfterCommit(inFlight, latest, readback, saved.committedRevision, submitted), {
+    base: readback.revision,
+    baseText: submitted,
+    text: inFlight.text,
+  });
 });
+test('draft reconciliation requires its document, submitted baseline and expected body', () => {
+  const original = { type: 'chapter' as const, id: 'a', fields: {}, revision: 'before', body: 'saved' };
+  const committed = { ...original, revision: 'after' };
+  const draft = { base: original.revision, baseText: original.body, text: 'unsaved' };
+
+  for (const latest of [
+    { ...committed, id: 'b' },
+    { ...committed, type: 'subject' as const },
+    { ...committed, revision: 'external' },
+    { ...committed, body: 'unexpected' },
+  ])
+    assert.equal(draftAfterCommit(draft, original, latest, committed.revision), draft);
+
+  for (const other of [
+    { ...draft, base: 'external' },
+    { ...draft, baseText: 'different' },
+  ])
+    assert.equal(draftAfterCommit(other, original, committed, committed.revision), other);
+
+  assert.deepEqual(draftAfterCommit(draft, original, committed, committed.revision), {
+    ...draft,
+    base: committed.revision,
+  });
+});
+
+test('a confirmed outline write reconciles its decoded body with a leading BOM', () => {
+  const ref = { type: 'outline' as const, id: 'outline' };
+  const original = { ...ref, fields: {}, revision: 'before', body: 'saved' };
+  const text = '\uFEFF# Outline';
+  const committed = parseDocument(ref, Buffer.from(renderDocument(ref, {}, text)));
+  assert.equal(committed.body, '# Outline');
+  const draft = { base: original.revision, baseText: original.body, text };
+  assert.equal(draftAfterCommit(draft, original, committed, committed.revision, text), undefined);
+
+  const continued = { ...draft, text: `${text}\nMore` };
+  assert.deepEqual(draftAfterCommit(continued, original, committed, committed.revision, text), {
+    ...continued,
+    base: committed.revision,
+    baseText: committed.body,
+  });
+
+  const withoutBom = { ...draft, text: committed.body };
+  assert.deepEqual(draftAfterCommit(withoutBom, original, committed, committed.revision, text), {
+    ...withoutBom,
+    base: committed.revision,
+    baseText: committed.body,
+  });
+});
+
+test('a late read cannot replace a newer observation of the same document', () => {
+  const drafts = new Drafts();
+  const key = 'book/chapter/a';
+
+  const older = drafts.trackRead(key);
+  const newer = drafts.trackRead(key);
+  assert.equal(newer('restored-original'), 'accepted');
+  assert.equal(older('committed'), 'superseded');
+  assert.equal(older('restored-original'), 'same');
+
+  const earlierRefresh = drafts.trackRead(key);
+  const readback = drafts.trackRead(key, 'readback');
+  assert.equal(earlierRefresh('external'), 'accepted');
+  assert.equal(readback('committed'), 'superseded');
+
+  const readWhileVisible = drafts.trackRead(key);
+  const readAfterLeaving = drafts.trackRead(key);
+  assert.equal(readAfterLeaving('committed', false), 'accepted');
+  assert.equal(readWhileVisible('restored-original'), 'accepted');
+
+  const beforeMissing = drafts.trackRead(key);
+  assert.equal(drafts.trackRead(key)(), 'accepted');
+  assert.equal(beforeMissing('committed'), 'superseded');
+  assert.equal(drafts.trackRead('other/chapter/a')('committed'), 'accepted');
+});
+
 test('stable ids survive edits and revision conflicts refuse writes', async () => {
   const { service } = await setup();
   const { id } = await service.createBook({ title: 'A', summary: 'S' });
@@ -361,6 +434,75 @@ test('related cleanup keeps prose and inline code untouched, and does not delete
   );
 });
 
+test('a desktop outline write reports its own revision when it also updates a chapter', async (t) => {
+  const { root, service } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { id } = await service.createBook({ title: 'A', summary: 'S' });
+  const outline = await service.readDocument(id, { type: 'outline', id: 'outline' });
+  assert.equal(
+    (await service.writeDocument(id, { ...outline, body: '<!-- beat:retired -->\n' })).error,
+    undefined,
+  );
+  const chapter = { type: 'chapter', id: 'outline' } as const;
+  assert.equal(
+    (
+      await service.writeChanges(id, [
+        {
+          ...chapter,
+          expect: null,
+          fields: { title: '第一章', order: 1, beatIds: ['retired'] },
+          body: '正文',
+        },
+      ])
+    ).error,
+    undefined,
+  );
+  const original = await service.readDocument(id, outline);
+  const report = await service.writeDesktopDocument(id, { ...original, body: '# 新大纲\n' });
+  assert.equal(report.error, undefined);
+  assert.deepEqual(report.committed, [{ type: 'outline', id: 'outline' }, chapter]);
+  const file = join(root, 'library', id, 'outline.md');
+  assert.equal(report.committedRevision, digest(await readFile(file)));
+  assert.notEqual(report.committedRevision, original.revision);
+  const updatedChapter = await service.readDocument(id, chapter);
+  assert.deepEqual(updatedChapter.fields.beatIds, []);
+  assert.notEqual(report.committedRevision, updatedChapter.revision);
+  await writeFile(file, '# 外部修订\n');
+  assert.notEqual(report.committedRevision, (await service.readDocument(id, outline)).revision);
+});
+
+test('desktop batch receipts include replacements but have no revision for deleted documents', async (t) => {
+  const { root, service } = await setup();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { id } = await service.createBook({ title: 'A', summary: 'S' });
+  const chapter = { type: 'chapter', id: 'shared' } as const;
+  const subject = { type: 'subject', id: 'shared' } as const;
+  const seeded = await service.writeChanges(id, [
+    { ...chapter, expect: null, fields: { title: '第一章', order: 1 }, body: '正文' },
+    { ...subject, expect: null, fields: { name: '灯塔', kind: 'scene' }, body: '' },
+  ]);
+  assert.equal(seeded.error, undefined);
+  const original = await service.readDocument(id, chapter);
+  const removed = await service.readDocument(id, subject);
+  const report = await service.writeDesktopChanges(id, [
+    {
+      ...chapter,
+      expect: original.revision,
+      fields: { ...original.fields, order: 2 },
+      body: original.body,
+    },
+    { ...subject, expect: removed.revision, delete: true },
+  ]);
+  assert.equal(report.error, undefined);
+  assert.deepEqual(report.committed, [chapter, subject]);
+  assert.deepEqual(report.pending, []);
+  const file = join(root, 'library', id, 'chapters', 'shared.md');
+  assert.deepEqual(report.committedRevisions, [
+    { doc: chapter, revision: digest(await readFile(file)) },
+  ]);
+  await assert.rejects(service.readDocument(id, subject), { code: 'ENOENT' });
+});
+
 test('mid-batch failure preserves the old bytes of uncommitted files and reports exact outcomes', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'fw-partial-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -370,7 +512,8 @@ test('mid-batch failure preserves the old bytes of uncommitted files and reports
     libraryRoot: root,
     onChange: (_id, refs) => events.push(refs.map((r) => r.id)),
     beforeReplace(path) {
-      if (inject && path.endsWith('b.md')) throw new Error('injected sharing violation');
+      if (inject && path.endsWith('b.md'))
+        throw new WorkspaceError('injected sharing violation', undefined, { id: 'writeFailed' });
     },
   });
   await service.init();
@@ -388,11 +531,9 @@ test('mid-batch failure preserves the old bytes of uncommitted files and reports
   const before = (await service.readAll(id)).documents.filter((d) => d.type === 'chapter');
   inject = true;
   const trace = collectDiagnostics();
-  const report = await service.writeChanges(
+  const report = await service.writeDesktopChanges(
     id,
     before.map((doc) => ({ ...doc, expect: doc.revision, body: 'new text' })),
-    undefined,
-    [],
     trace.report,
   );
   assert.deepEqual(trace.rejected, []);
@@ -418,6 +559,12 @@ test('mid-batch failure preserves the old bytes of uncommitted files and reports
   assert.deepEqual(report.committed, [{ type: 'chapter', id: 'a' }]);
   assert.deepEqual(report.pending, [{ type: 'chapter', id: 'b' }]);
   assert.match(report.error ?? '', /sharing violation/);
+  assert.deepEqual(report.errorFeedback, { id: 'writeFailed' });
+  assert.equal(Object.prototype.propertyIsEnumerable.call(report, 'errorFeedback'), true);
+  const file = join(root, id, 'chapters', 'a.md');
+  assert.deepEqual(report.committedRevisions, [
+    { doc: { type: 'chapter', id: 'a' }, revision: digest(await readFile(file)) },
+  ]);
   assert.deepEqual(events.at(-1), ['a']);
   assert.equal((await service.readDocument(id, before[0])).body, 'new text');
   assert.equal((await service.readDocument(id, before[1])).revision, before[1].revision);

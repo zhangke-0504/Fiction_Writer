@@ -590,9 +590,7 @@ async function handle(
     case 'book.doc.write':
       return writeReply(workspace.writeDesktopDocument(args.bookId, args.doc as Manuscript, report));
     case 'book.changes.write':
-      return writeReply(
-        workspace.writeChanges(args.bookId, args.changes as Change[], undefined, [], report),
-      );
+      return writeReply(workspace.writeDesktopChanges(args.bookId, args.changes as Change[], report));
     case 'book.doc.delete':
       return writeReply(workspace.deleteDocument(args.bookId, args.doc as DocRef, undefined, report));
     case 'book.delete':
