@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { getGlobalDispatcher } from 'undici';
 import { diagnosticScope, noDiagnostic, type ReportDiagnostic } from '../../shared/diagnostics.js';
+import { diagnosticToolNames } from '../diagnostics/contract.js';
 import { classified, DiagnosticFailure, elapsed, safeReporter } from '../diagnostics/trace.js';
 import type { CheckResult, Effort, ModelProfile, ThinkingOptionId } from '../../shared/contracts.js';
 import type { FeedbackMessage } from '../../shared/feedback.js';
@@ -1348,6 +1349,10 @@ function makeProvider(
           maxOutputTokens: capabilities.maxOutputTokens,
           estimatedInput,
           maxTokens,
+          ...(request.mainAgentTurn && {
+            toolCount: request.tools.length,
+            toolNames: diagnosticToolNames(request.tools),
+          }),
           ...(thinking
             ? {
                 effort: thinking.option,

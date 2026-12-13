@@ -31,6 +31,7 @@ import {
 import type { RunContext } from './runs.js';
 import type { ToolResult } from '../../shared/contracts.js';
 import { ActiveContext } from './active-context.js';
+import type { ReadHandoff } from './active-book-evidence.js';
 import { discoverTools } from './tool-discovery.js';
 import {
   contextOverflow,
@@ -216,6 +217,7 @@ async function runLoop<Context extends ReadToolContext>(
     ctx.signal,
     diagnosticScope(trace, { lane: 'compaction' }),
   );
+  const traceWindows = !!parent?.session.bookId && discovery?.continueWindows === true;
   const context = new ActiveContext(
     system,
     session.prelude,
@@ -223,6 +225,7 @@ async function runLoop<Context extends ReadToolContext>(
     prompt,
     initialTools,
     provider.textHistoryInPrompt,
+    traceWindows,
   );
   let history: Turn[] = [];
   let finalAnswer: AssistantTurn | undefined;
@@ -242,7 +245,6 @@ async function runLoop<Context extends ReadToolContext>(
     windowProgressStart = 0;
   let advanceWindow = false,
     windowExhausted = false;
-  const traceWindows = !!parent?.session.bookId && discovery?.continueWindows === true;
   const roundLimit =
     typeof budget === 'number' ? budget : Math.min(defaultRoundLimit, budget.roundLimit());
   const knownProgress = new Set<string>();
@@ -307,6 +309,7 @@ async function runLoop<Context extends ReadToolContext>(
               if (commit) {
                 receipt.commitCount++;
                 if (receipt.commits.length < commitReceiptLimit) receipt.commits.push(commit);
+                context.observeBookCommit(commit);
               }
             }
             if (event === 'writing.checkpoint' && fields?.action === 'saved' && fields.unitId)
@@ -314,6 +317,7 @@ async function runLoop<Context extends ReadToolContext>(
             report?.(event, fields);
           },
         });
+        context.observeBookRead(tool.name, value, id);
         if (tool.name === 'run_command') {
           const command = commandOutcome(value);
           receipt.outcome = command.outcome;
@@ -496,6 +500,7 @@ async function runLoop<Context extends ReadToolContext>(
               const first = !transferred;
               transferred = true;
               if (first) outbound.splice(0, results.length);
+              const dispatchedReads: ReadHandoff[] = [];
               for (const { id, candidate, result, tool, answer } of results) {
                 const actual = answer ? wire.handoffs.get(answer)?.get(id) : wire.latest.get(id);
                 if (!actual) {
@@ -515,10 +520,16 @@ async function runLoop<Context extends ReadToolContext>(
                 tool?.onResultDispatched?.(actual, sent);
                 if (actual.ok) candidate.traceDispatch?.(sent, actual);
                 if (first) {
+                  if (
+                    traceWindows &&
+                    (tool?.name === 'book_get_context' || tool?.name === 'book_search_text')
+                  )
+                    dispatchedReads.push({ id, tool: tool.name, result: actual });
                   tool?.onResultSent?.(actual, sent);
                   if (actual.ok) candidate.observeDispatch?.(sent, actual);
                 }
               }
+              if (first && traceWindows) context.recordBookDispatch(dispatchedReads);
             },
           });
         };

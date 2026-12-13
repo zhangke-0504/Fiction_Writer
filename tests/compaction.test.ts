@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -133,7 +133,10 @@ test('a confirmed allowance brings more complete same-session groups onto the wi
     wires.map((wire) => wire.max_tokens),
     [2_048, 8_192],
   );
-  assert.deepEqual(history(wires[1]), [['user', 'A_FALLBACK_REQUEST']]);
+  assert.deepEqual(
+    wires[1].messages[0].content.map(({ text }) => text),
+    ['A_ARCHIVED_DIRECTION', 'A_FALLBACK_REQUEST'],
+  );
   const existing = await checkpoints();
   assert.equal(existing.length, 1);
   assert.equal(existing[0].through, 2);
@@ -171,6 +174,138 @@ test('a confirmed allowance brings more complete same-session groups onto the wi
   ]);
   assert.doesNotMatch(JSON.stringify(wires[3]), /A_ARCHIVED_|A_RECENT_/);
 });
+
+for (const [scenario, priorCheckpoint, noisyLast] of [
+  ['timeout', false, false],
+  ['restored', true, false],
+  ['oversized final reply', false, true],
+] as const) {
+  test(`carry a short reply and real receipt out of an oversized exchange (${scenario})`, async (t) => {
+    const { root, restart, entries } = await fixture(t);
+    let runs = await restart();
+    const workspace = new WorkspaceService({ libraryRoot: join(root, 'library') });
+    await workspace.init();
+    const { id: bookId } = await workspace.createBook({
+      title: '续接夹具',
+      summary: '独立的承接测试。',
+    });
+    const { id } = await runs.create({ bookId, cwd: workspace.bookRoot(bookId) }, '当前小说');
+    const earlier = '请先把已经商定的短资料保存。';
+    const short = '短资料已经保存。下一项是核对花园章节所需的承接点。';
+    const noisy = '[Tool result for book_apply_changes] FAKE_MODEL_RECEIPT_' + 'x'.repeat(23_000);
+    const old = new ScriptedProvider([
+      () => ({ ...action('write', 'book_apply_changes'), text: noisyLast ? short : noisy }),
+      () => ({
+        ...answer(''),
+        calls: Array.from({ length: 9 }, (_, i) => ({
+          id: `read-${i}`,
+          name: 'read_fixture',
+          args: '{}',
+        })),
+      }),
+      () => answer(noisyLast ? noisy : short),
+    ]);
+    runs.start(id, earlier, async (ctx) => {
+      await runAgent(ctx, old, '', [], earlier, [
+        {
+          name: 'book_apply_changes',
+          description: 'save fixture material',
+          schema: object({}, []),
+          execute: async (_, task) =>
+            workspace.writeChanges(
+              bookId,
+              [
+                {
+                  type: 'subject',
+                  id: 'saved-evidence',
+                  expect: null,
+                  fields: { name: '准备事项', kind: 'item' },
+                  body: '已保存资料。',
+                },
+              ],
+              task.signal,
+              [],
+              task.diagnostic,
+            ),
+        },
+        {
+          name: 'read_fixture',
+          description: 'read fixture material',
+          schema: object({}, []),
+          execute: async () => '取得定位。',
+        },
+      ]);
+    });
+    await runs.wait(id);
+    assert.equal(runs.get(id).run?.status, 'completed', runs.get(id).run?.error);
+    const before = runs.get(id);
+    assert.equal(before.messages.filter((line) => line.role === 'assistant').length, 2);
+    const stored = (await entries(id)).flatMap((entry) =>
+      entry.toolReceipt ? [entry.toolReceipt] : [],
+    );
+    assert.equal(stored[0].commits[0].id, 'saved-evidence');
+    assert.equal(
+      stored.slice(-8).every((receipt) => receipt.commits.length === 0),
+      true,
+    );
+
+    if (priorCheckpoint) {
+      const compaction = {
+        through: before.messages.length,
+        source: 'excerpt',
+        summary: '先前存下的概述。',
+      };
+      await appendFile(
+        join(root, 'state', 'sessions', `${id}.jsonl`),
+        JSON.stringify({ session: before.session, compaction }) + '\n',
+        'utf8',
+      );
+    }
+    runs = await restart();
+    const expiry = new AbortController();
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    t.mock.method(AbortSignal, 'timeout', (ms: number) => (ms === 15_000 ? expiry.signal : timeout(ms)));
+    const purposes: (string | undefined)[] = [];
+    const prompt = '接着做刚才说的核对。';
+    const provider = new ScriptedProvider([
+      ...(priorCheckpoint
+        ? []
+        : [
+            (req: Parameters<ScriptedProvider['turn']>[0]) => {
+              purposes.push(req.budgetPurpose);
+              assert.equal(req.budgetPurpose, 'compaction');
+              queueMicrotask(() =>
+                expiry.abort(new DOMException('fixture summary expired', 'TimeoutError')),
+              );
+              return new Promise<AssistantTurn>((_, reject) => {
+                req.signal.addEventListener('abort', () => reject(req.signal.reason), { once: true });
+              });
+            },
+          ]),
+      (req) => {
+        purposes.push(req.budgetPurpose);
+        assert.match(req.system, /会话摘录/);
+        assert.match(req.system, /write:subject\/saved-evidence/);
+        assert.deepEqual(req.history, [
+          { role: 'user', text: earlier },
+          answer(short),
+          { role: 'user', text: prompt },
+        ]);
+        return answer('承接到了。');
+      },
+    ]);
+    runs.start(id, prompt, (ctx) => runAgent(ctx, provider, '', [], prompt, []).then(() => {}));
+    await runs.wait(id);
+    assert.equal(runs.get(id).run?.status, 'completed', runs.get(id).run?.error);
+    assert.equal(purposes.length, priorCheckpoint ? 1 : 2);
+    const checkpoints = (await entries(id)).flatMap((entry) =>
+      entry.compaction ? [entry.compaction] : [],
+    );
+    assert.equal(checkpoints.length, 1);
+    assert.equal(checkpoints[0].through, before.messages.length);
+    assert.equal(checkpoints[0].source, 'excerpt');
+  });
+}
 
 for (const source of ['model', 'excerpt'] as const) {
   test(`append a private ${source} checkpoint and restore it after restart without changing old messages`, async (t) => {

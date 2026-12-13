@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { ActiveContext } from '../electron/agent/active-context.js';
+import { bookChapterTools } from '../electron/agent/book-chapter-tools.js';
 import { bookReadTools, readBookContext } from '../electron/agent/book-read-tools.js';
 import {
   recallBookMemory,
@@ -12,11 +13,16 @@ import {
   type ReportMemoryDispatch,
 } from '../electron/agent/book-memory.js';
 import { FileTools } from '../electron/agent/files.js';
+import { runAgent } from '../electron/agent/loop.js';
 import type { RunContext } from '../electron/agent/runs.js';
 import { ScriptedProvider } from '../electron/agent/scripted.js';
 import { SkillCatalog } from '../electron/agent/skills.js';
 import { taskReadTools } from '../electron/agent/task-read-tools.js';
-import { projectReadResult, type DocumentPage } from '../electron/agent/tool-context.js';
+import {
+  projectReadResult,
+  type BookSearchPage,
+  type DocumentPage,
+} from '../electron/agent/tool-context.js';
 import { discoverTools } from '../electron/agent/tool-discovery.js';
 import { WorkspaceService } from '../electron/workspace.js';
 import type { ToolResult } from '../shared/contracts.js';
@@ -115,6 +121,136 @@ test('typed document pages use only the target read', async (t) => {
   assert.equal(page.value.document.id, first.id);
   assert.equal(single.mock.callCount(), 1);
   assert.equal(all.mock.callCount(), 0);
+});
+
+test('scoped search projection keeps a reread location when exact text does not fit', () => {
+  const range: [number, number] = [30, 530];
+  const page: BookSearchPage = {
+    offset: 4,
+    nextOffset: null,
+    pageState: 'complete',
+    search: {
+      queries: ['铜印'],
+      scope: { from: 1, to: 2 },
+      scanned: 2,
+      selected: 2,
+      complete: true,
+      matched: 5,
+    },
+    matches: [
+      {
+        ...first,
+        revision: 'a'.repeat(64),
+        range: [56, 58],
+        preview: '铜印',
+        excerpt: { range, text: '潮'.repeat(500) },
+      },
+    ],
+  };
+  const project = (limit: number) =>
+    projectReadResult('book_search_text', { ok: true, value: page }, limit)!;
+  assert.equal((project(2048).value as BookSearchPage).matches[0].excerpt?.text?.length, 500);
+  const small = project(200);
+  const reduced = small.value as BookSearchPage;
+  assert.ok(small.cost <= 200);
+  assert.equal(reduced.search?.complete, true);
+  assert.deepEqual(reduced.matches[0].excerpt, { range });
+  assert.equal(reduced.nextOffset, null);
+  const empty = project(0);
+  const deferred = empty.value as BookSearchPage;
+  assert.equal(empty.cost, 0);
+  assert.deepEqual(deferred.matches, []);
+  assert.equal(deferred.pageState, 'deferred');
+  assert.equal(deferred.nextOffset, page.offset);
+});
+
+test('scoped search uses available space for exact excerpts across documents before previews', () => {
+  const text = '涟'.repeat(180);
+  const range: [number, number] = [0, text.length];
+  const page: BookSearchPage = {
+    offset: 0,
+    nextOffset: null,
+    pageState: 'complete',
+    search: {
+      queries: ['涟'],
+      scope: { from: 1, to: 3 },
+      scanned: 3,
+      selected: 3,
+      complete: true,
+      matched: 3,
+    },
+    matches: [first, second, { ...second, id: 'third' }].map((doc) => ({
+      ...doc,
+      revision: 'a'.repeat(64),
+      range: [0, 1],
+      preview: text,
+      excerpt: { range, text },
+    })),
+  };
+  const noPreview = { ...page, matches: page.matches.map((hit) => ({ ...hit, preview: '' })) };
+  const needed = projectReadResult('book_search_text', { ok: true, value: noPreview }, 2_048)!.cost;
+  const result = projectReadResult('book_search_text', { ok: true, value: page }, needed)!;
+  assert.ok(result.cost <= needed);
+  const projected = result.value as BookSearchPage;
+  assert.deepEqual(
+    projected.matches.map((hit) => hit.excerpt?.text),
+    [text, text, text],
+  );
+  assert.equal(projected.nextOffset, null);
+});
+
+test('one scoped search supplies a same-revision quote to the existing chapter patch', async (t) => {
+  const { ws, bookId, ctx, tools } = await fixture(t);
+  const trace = collectDiagnostics();
+  const provider = new ScriptedProvider([
+    () => ({
+      role: 'assistant',
+      text: '',
+      calls: [stringCall('book_search_text', { queries: ['铜印', '灯塔'], scope: { from: 1, to: 2 } })],
+    }),
+    ({ history }) => {
+      const result = history.at(-1);
+      assert.ok(result?.role === 'tool' && result.result.ok);
+      const page = result.result.value as BookSearchPage;
+      assert.equal(page.search?.complete, true);
+      assert.ok(page.matches.some(({ id }) => id === second.id));
+      const hit = page.matches.find(({ id }) => id === first.id)!;
+      const excerpt = hit.excerpt;
+      assert.ok(excerpt?.text?.includes(quote));
+      assert.equal(excerpt.text, body.slice(...excerpt.range));
+      return {
+        role: 'assistant',
+        text: '',
+        calls: [
+          stringCall('book_patch_chapter', {
+            chapterId: hit.id,
+            revision: hit.revision,
+            edits: [{ quote: excerpt.text, replacement: excerpt.text.replace(quote, replacement) }],
+          }),
+        ],
+      };
+    },
+    () => ({ role: 'assistant', text: '已修改。', calls: [] }),
+  ]);
+  const skills = new SkillCatalog('skills');
+  await runAgent(
+    { ...ctx, diagnostic: trace.report },
+    provider,
+    '按作者要求精确修改现稿。',
+    [],
+    author,
+    [...tools, ...bookChapterTools(ws, bookId, provider, skills, author)],
+    undefined,
+    { bootstrap: ['book_search_text', 'book_patch_chapter'], continueWindows: true },
+  );
+  assert.equal((await ws.readDocument(bookId, first)).body, body.replace(quote, replacement));
+  assert.equal((await ws.readDocument(bookId, second)).body, '灯塔仍在。');
+  assert.deepEqual(
+    trace.rows.filter(({ event }) => event === 'tool.requested').map(({ fields }) => fields.tool),
+    ['book_search_text', 'book_patch_chapter'],
+  );
+  assert.ok(trace.rows.some(({ event }) => event === 'book.context.source_dispatched'));
+  assert.ok(trace.rows.some(({ event }) => event === 'workspace.document.committed'));
 });
 
 test('delegated tool catalogs are scoped to pure queries from the bound session', async (t) => {

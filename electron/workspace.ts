@@ -597,9 +597,16 @@ export class WorkspaceService {
     const { documents, ...diagnostics } = await this.readAll(bookId);
     return { documents: documents.map(({ body: _, ...summary }) => summary), ...diagnostics };
   }
-  private async readMetadata(root: string, bookId: string, ref: DocRef): Promise<DocMetadata> {
+  private async readMetadata(
+    root: string,
+    bookId: string,
+    ref: DocRef,
+    signal?: AbortSignal,
+  ): Promise<DocMetadata> {
+    signal?.throwIfAborted();
     const path = docPath(root, bookId, ref);
     const info = await this.checkedFile(root, path);
+    signal?.throwIfAborted();
     if (ref.type === 'outline') return { ...ref, fields: {} };
     const file = await fs.open(path, 'r');
     let header: Uint8Array | undefined;
@@ -608,15 +615,17 @@ export class WorkspaceService {
     } finally {
       await file.close();
     }
+    signal?.throwIfAborted();
     const fields = header
       ? parseDocumentMetadata(ref, header)
-      : (await this.readAt(root, bookId, ref)).fields;
+      : (await this.readAt(root, bookId, ref, signal)).fields;
     return { ...ref, fields };
   }
-  async readNavigation(bookId: string): Promise<BookNavigationView> {
-    await this.waitForWrites(bookId);
+  async readNavigation(bookId: string, signal?: AbortSignal): Promise<BookNavigationView> {
+    await this.waitForWrites(bookId, signal);
+    signal?.throwIfAborted();
     const root = await this.checkedRoot(bookId);
-    const { refs, directories, diagnostics } = await this.enumerate(root, bookId, undefined, true);
+    const { refs, directories, diagnostics } = await this.enumerate(root, bookId, signal, true);
     const documents: DocMetadata[] = [],
       unreadable: DocRef[] = [];
     const width = 12;
@@ -624,8 +633,9 @@ export class WorkspaceService {
       const results = await Promise.all(
         refs.slice(offset, offset + width).map(async (ref) => {
           try {
-            return { document: await this.readMetadata(root, bookId, ref) };
+            return { document: await this.readMetadata(root, bookId, ref, signal) };
           } catch (e) {
+            signal?.throwIfAborted();
             // A disappearance after enumeration is not proof that the directory was complete.
             const missingRootFile = (ref.type === 'book' || ref.type === 'outline') && absent(e);
             return {
@@ -641,6 +651,7 @@ export class WorkspaceService {
         if (result.diagnostic) diagnostics.push(result.diagnostic);
       }
     }
+    signal?.throwIfAborted();
     documents.sort(compare);
     return { documents, unreadable, directories, ...diagnosticView(diagnostics) };
   }

@@ -1,8 +1,9 @@
 import type { ToolResult, WorkProgress } from '../../shared/contracts.js';
 import { DiagnosticFailure } from '../diagnostics/trace.js';
+import { ActiveBookEvidence, type ReadHandoff } from './active-book-evidence.js';
 import { contextOverflow, excerpt, inputEstimate, tokens } from './context-budget.js';
 import type { AssistantTurn, ToolSpec, Turn } from './model.js';
-import { callRef, recentReceiptLimit, type ToolReceipt } from './tool-receipts.js';
+import { callRef, recentReceiptLimit, type CommitReceipt, type ToolReceipt } from './tool-receipts.js';
 import { projectReadResult, readIdentity, readResultBudget } from './tool-context.js';
 import { projectTaskReports, taskReportBudget, type TaskWaitResult } from './task-result.js';
 
@@ -26,6 +27,7 @@ export class ActiveContext {
   private compacted = false;
   private removed = 0;
   private reductions = 0;
+  private readonly bookEvidence?: ActiveBookEvidence;
 
   constructor(
     private readonly base: string,
@@ -34,12 +36,24 @@ export class ActiveContext {
     private readonly prompt: string,
     private readonly tools: ToolSpec[],
     private readonly textHistoryInPrompt = false,
-  ) {}
+    retainBookEvidence = false,
+  ) {
+    if (retainBookEvidence) this.bookEvidence = new ActiveBookEvidence();
+  }
   get stats() {
     return { removed: this.removed, reductions: this.reductions };
   }
   setProgress(value: WorkProgress) {
     this.progress = value;
+  }
+  observeBookRead(tool: string, value: unknown, id?: string) {
+    this.bookEvidence?.observeRead(tool, value, id);
+  }
+  observeBookCommit(receipt: CommitReceipt) {
+    this.bookEvidence?.observeCommit(receipt);
+  }
+  recordBookDispatch(results: readonly ReadHandoff[]) {
+    this.bookEvidence?.recordDispatch(results);
   }
   keepRecentCycles() {
     if (this.cycles.length > recentCycleLimit) {
@@ -119,8 +133,8 @@ export class ActiveContext {
       .filter(Boolean)
       .join('\n');
   }
-  private wire(limit: number, selections: ResultTurn[][], notice?: string) {
-    const system = [this.base, this.prelude, this.activeSummary(limit), notice]
+  private wire(limit: number, selections: ResultTurn[][], evidence: string, notice?: string) {
+    const system = [this.base, this.prelude, this.activeSummary(limit), evidence, notice]
       .filter(Boolean)
       .join('\n\n');
     const flat = this.textHistoryInPrompt && this.past.length;
@@ -136,7 +150,7 @@ export class ActiveContext {
     ];
     return { system, history };
   }
-  private select(allowance: number, compactWeb: boolean) {
+  private select(allowance: number, compactWeb: boolean, historicalReservation = 0) {
     let newReadEstimate = 0,
       historicalReadEstimate = 0,
       projectedResults = 0;
@@ -174,7 +188,8 @@ export class ActiveContext {
         const lane = historical
           ? readResultBudget.history - historicalReadEstimate
           : readResultBudget.batch - newReadEstimate;
-        const available = Math.max(0, Math.min(allowance, lane));
+        const reserved = historical ? historicalReservation : 0;
+        const available = Math.max(0, Math.min(allowance, lane) - reserved);
         const share = historical ? available : Math.floor(available / Math.max(1, remainingRows));
         const identity = readIdentity(tool, row.result.value);
         const web = tool === 'web_fetch' || tool === 'web_search';
@@ -200,17 +215,53 @@ export class ActiveContext {
       projectedResults,
       newTaskEstimate,
       historicalTaskEstimate,
+      allowance,
     };
+  }
+
+  private nativeReads(selections: ResultTurn[][]): ReadHandoff[] {
+    return selections.flatMap((results, cycle) =>
+      results.map(({ id, result }, index) => ({
+        id,
+        tool: this.cycles[cycle].assistant.calls[index].name,
+        result,
+      })),
+    );
   }
 
   fit(limit: number, keep?: ProtectedResult, notice?: string, tools = this.tools, compactWeb = false) {
     const measure = (allowance: number) => {
-      const selection = this.select(allowance, compactWeb);
-      const wire = this.wire(limit, selection.selections, notice);
+      let selection = this.select(allowance, compactWeb);
+      let evidence: ReturnType<ActiveBookEvidence['project']> | undefined;
+      if (this.bookEvidence && allowance > 0) {
+        const capacity = () =>
+          Math.min(
+            readResultBudget.single,
+            readResultBudget.history - selection.historicalReadEstimate,
+            selection.allowance,
+          );
+        const wanted = this.bookEvidence.project(
+          this.nativeReads(selection.selections),
+          Math.min(readResultBudget.single, allowance),
+        );
+        if (wanted.cost > capacity()) {
+          // Share the historical lane with excerpts and search coverage after earlier cycles leave it.
+          selection = this.select(allowance, compactWeb, wanted.cost);
+        }
+        evidence = this.bookEvidence.project(this.nativeReads(selection.selections), capacity());
+        selection.historicalReadEstimate += evidence.cost;
+      }
+      const wire = this.wire(limit, selection.selections, evidence?.text ?? '', notice);
       const latest = selection.selections.at(-1) ?? [];
       if (keep && !latest.some((row) => row.id === keep.id && row.result === keep.result))
         throw contextOverflow();
-      return { wire, selection, latest, size: inputEstimate(wire.system, wire.history, tools) };
+      return {
+        wire,
+        selection,
+        latest,
+        evidence,
+        size: inputEstimate(wire.system, wire.history, tools),
+      };
     };
     // Reserve space for non-rereadable controls and paired reference envelopes before allocating text.
     let floor = measure(0);
@@ -237,7 +288,7 @@ export class ActiveContext {
       final = spare > 0 ? measure(spare) : floor;
       if (final.size > limit) final = floor;
     }
-    const { wire, selection, latest } = final;
+    const { wire, selection, latest, evidence } = final;
     // Never resurrect material withheld on a prior request or silently change its cursor later.
     for (const [i, cycle] of this.cycles.entries()) {
       const outgoing = selection.selections[i];
@@ -262,6 +313,8 @@ export class ActiveContext {
         newReadEstimate: selection.newReadEstimate,
         historicalReadEstimate: selection.historicalReadEstimate,
         projectedResults: selection.projectedResults,
+        ...(evidence?.sourceCount && { retainedBookSourceCount: evidence.sourceCount }),
+        ...(evidence?.searchCount && { retainedBookSearchCount: evidence.searchCount }),
         ...(selection.newTaskEstimate && { newTaskEstimate: selection.newTaskEstimate }),
         ...(selection.historicalTaskEstimate && {
           historicalTaskEstimate: selection.historicalTaskEstimate,

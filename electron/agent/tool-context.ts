@@ -5,11 +5,13 @@ import { excerpt, tokens } from './context-budget.js';
 export const readResultBudget = { single: 2_048, batch: 6_144, history: 8_192 } as const;
 const rereadHint = '此结果只保留可回读信息；需要原文时缩小查询或单独回读。';
 
+export const bookChapterOrder = Symbol('bookChapterOrder');
 export type ReadDocument = DocRef & {
   revision: string;
   fields?: Fields;
   bodyLength: number;
   body?: string;
+  [bookChapterOrder]?: number;
 };
 export type DocumentPage = {
   document: ReadDocument;
@@ -23,7 +25,33 @@ export type ReadPage<T, K extends string> = {
   nextOffset: number | null;
   pageState: 'partial' | 'complete' | 'deferred';
 } & Record<K, T[]>;
-export type BookHit = DocRef & { revision: string; range: [number, number]; preview: string };
+export type BookHit = DocRef & {
+  revision: string;
+  range: [number, number];
+  preview: string;
+  order?: number;
+  hits?: { query: string; range: [number, number] }[];
+  excerpt?: { range: [number, number]; text?: string };
+};
+export type BookSearchScan = {
+  queries: string[];
+  scope?: { from?: number; to?: number };
+  type?: DocRef['type'];
+  documentId?: string;
+  scanned: number;
+  selected: number;
+  complete: boolean;
+  matched: number;
+};
+export type BookSearchSource = DocRef & { revision: string; order?: number };
+// The main loop can observe revisions from the scan before serializing the public result.
+export const bookSearchSources = Symbol('bookSearchSources');
+export type BookSearchPage = ReadPage<BookHit, 'matches'> & {
+  search?: BookSearchScan;
+  incomplete?: boolean;
+  hint?: string;
+  [bookSearchSources]?: BookSearchSource[];
+};
 export type ArtifactPage = {
   artifactId: string;
   length: number;
@@ -68,6 +96,7 @@ function projectDocument(page: DocumentPage, limit: number, historical: boolean)
     document,
   } = page;
   const { body, fields } = document;
+  const order = document[bookChapterOrder] ?? fields?.order;
   if (body === undefined && page.pageState !== 'changed') return { value: page, cost: 0 };
   const base: DocumentPage = {
     ...page,
@@ -87,6 +116,7 @@ function projectDocument(page: DocumentPage, limit: number, historical: boolean)
       document: {
         ...documentRef(document),
         ...(includeFields && { fields }),
+        ...(document.type === 'chapter' && typeof order === 'number' && { [bookChapterOrder]: order }),
         body: body.slice(0, length),
       },
       range: [start, next],
@@ -122,8 +152,13 @@ function projectRows<K extends string>(value: Record<string, unknown>, key: K, l
   let output: Record<string, unknown> = base;
   for (const entry of entries) {
     const row = entry as ReadDocument;
+    const hit = entry as BookHit;
     const choices =
-      key === 'documents' ? [entry, { ...row, body: undefined }, documentRef(row)] : [entry];
+      key === 'documents'
+        ? [entry, { ...row, body: undefined }, documentRef(row)]
+        : key === 'matches' && (value.search || hit.excerpt)
+          ? searchHitChoices(hit)
+          : [entry];
     let appended = false;
     for (const choice of choices) {
       const nextOffset =
@@ -146,6 +181,44 @@ function projectRows<K extends string>(value: Record<string, unknown>, key: K, l
   if (!entries.length) return { value, cost: 0 };
   if (!rows.length) return { value: base, cost: 0 };
   return { value: output, cost: rowCost(rows) };
+}
+
+function searchHitChoices(hit: BookHit) {
+  const { type, id, revision, range, order, excerpt } = hit;
+  const locator = {
+    type,
+    id,
+    revision,
+    range,
+    order,
+    preview: '',
+    ...(excerpt && { excerpt: { range: excerpt.range } }),
+  };
+  return excerpt?.text
+    ? [hit, { ...hit, preview: '' }, { ...locator, excerpt }, locator]
+    : [hit, locator];
+}
+
+function projectSearchPage(page: Record<string, unknown>, limit: number): Result {
+  if (!page.search) return projectRows(page, 'matches', limit);
+  const withoutScan = { ...page, search: undefined };
+  const scanCost = charge(page, withoutScan);
+  const retainedScan = scanCost <= limit ? scanCost : 0;
+  const source = retainedScan ? page : withoutScan;
+  const available = limit - retainedScan;
+  const matches = page.matches as BookHit[];
+  // Spend space on exact text across the page before keeping duplicate preview text.
+  const compact =
+    estimate(matches) - estimate([]) > available
+      ? {
+          ...source,
+          matches: matches.map((hit) =>
+            hit.excerpt?.text && hit.preview ? { ...hit, preview: '' } : hit,
+          ),
+        }
+      : source;
+  const result = projectRows(compact, 'matches', available);
+  return { value: result.value, cost: result.cost + retainedScan };
 }
 
 function projectMemory(value: BookRecall, limit: number): Result {
@@ -265,7 +338,7 @@ export function projectReadResult(
       if (Array.isArray(row[key])) return projectRows(row, key, limit);
   }
   if (tool === 'book_search_text' && row && Array.isArray(row.matches))
-    return projectRows(row, 'matches', limit);
+    return projectSearchPage(row, limit);
   if (tool === 'book_memory_recall' && row && Array.isArray(row.earlierStory))
     return projectMemory(row as BookRecall, limit);
   if (tool === 'read_file' || tool === 'search_text' || tool === 'list_files') {
