@@ -174,6 +174,47 @@ export function sessionHistoryAllowance({ inputTokens, capabilitySource, spare }
   return Math.min(space, ceiling);
 }
 
+const turnCost = (turns: Turn[]) => tokens(JSON.stringify(turns)) + turns.length * 12;
+
+function recentExchange(lines: readonly ChatLine[], authorIndex: number, limit: number): Turn[] {
+  if (authorIndex < 0) return [];
+  const author = lines[authorIndex];
+  let direction = turnOf(author);
+  if (turnCost([direction]) > limit) {
+    const text = excerpt(author.text, Math.min(1850, Math.floor((limit - 52) / 2)));
+    if (!text) return [];
+    direction = { role: 'user', text: `上一条作者消息摘录：\n${text}` };
+    if (turnCost([direction]) > limit) return [];
+  }
+  for (let i = lines.length - 1; i > authorIndex; i--) {
+    const reply = lines[i];
+    if (reply.role !== 'assistant' || !reply.text.trim()) continue;
+    const exchange = [direction, turnOf(reply)];
+    if (turnCost(exchange) <= limit) return exchange;
+  }
+  return [direction];
+}
+
+function recentReceiptText(receipts: readonly ToolReceipt[], limit: number) {
+  // A receipt is evidence of execution at that time, not proof of the current disk revision.
+  const label = '本会话近期工具回执（历史状态，续做须读现稿）：\n';
+  const newest = [...receipts].reverse();
+  const recent = [...newest.filter(({ commits }) => commits.length), ...newest.slice(0, 8)];
+  const candidates = Array.from(new Set(recent), ({ tool, outcome, reason, commits, commitCount }) => ({
+    tool,
+    outcome,
+    reason,
+    commitCount,
+    docs: commits.slice(0, 4).map(({ type, id, operation }) => `${operation}:${type}/${id}`),
+  }));
+  const rows: typeof candidates = [];
+  for (const row of candidates) {
+    if (tokens(label + JSON.stringify([...rows, row])) <= limit) rows.push(row);
+    if (rows.length === 8) break;
+  }
+  return rows.length ? label + JSON.stringify(rows) : '';
+}
+
 /** The cursor counts original JSONL chat lines, including invisible-to-model status/tool lines. */
 export async function prepareSessionHistory(
   source: SessionHistory | undefined,
@@ -186,27 +227,38 @@ export async function prepareSessionHistory(
   const { lines } = source;
   const { spare } = budget;
   const allowance = sessionHistoryAllowance(budget);
+  let authorIndex = lines.length - 1;
+  while (authorIndex >= 0 && lines[authorIndex].role !== 'user') authorIndex--;
+  const recent = recentExchange(lines, authorIndex, allowance);
+  const receiptText = recentReceiptText(
+    source.receipts,
+    Math.min(720, Math.floor(spare * 0.09), allowance - turnCost(recent)),
+  );
+  const turnAllowance = allowance - tokens(receiptText);
   const previous = source.checkpoint;
   let through = previous?.through ?? 0;
   const retained: Turn[] = [];
-  // Keep whole user-originated exchanges; old raw turns contain no native continuation.
+  // Complete exchanges still take priority when they fit.
   const groups: { start: number; turns: Turn[] }[] = [];
   for (let i = through; i < lines.length; i++) {
     const line = lines[i];
     if (line.role === 'user') groups.push({ start: i, turns: [turnOf(line)] });
     else if (line.role === 'assistant') groups.at(-1)?.turns.push(turnOf(line));
   }
-  let left = allowance;
+  let left = turnAllowance;
+  let keptRecentExchange = false;
   for (let i = groups.length - 1; i >= 0; i--) {
     const group = groups[i];
-    const cost = tokens(JSON.stringify(group.turns)) + group.turns.length * 12;
+    const cost = turnCost(group.turns);
     if (cost > left) {
       through = groups[i + 1]?.start ?? lines.length;
       break;
     }
     left -= cost;
     retained.unshift(...group.turns);
+    if (group.start === authorIndex) keptRecentExchange = true;
   }
+  if (!keptRecentExchange) retained.push(...recent);
   let checkpoint = previous;
   if (through > (previous?.through ?? 0)) {
     const summary = await summarize(
@@ -222,6 +274,7 @@ export async function prepareSessionHistory(
     report?.('context.checkpoint', { count: through, source: checkpoint.source });
   }
   const pins = lines.slice(0, through).filter((line) => line.role === 'user' && line.text.trim());
+  const recentDirection = retained.length && authorIndex >= 0 ? lines[authorIndex].text : undefined;
   const preserved = pins.length ? [...new Set([pins[0].text, pins.at(-1)!.text])] : [];
   const compactText = checkpoint?.summary
     ? `${checkpoint.source === 'model' ? '会话摘要' : '会话摘录'}：\n${excerpt(checkpoint.summary, Math.min(1900, Math.floor(spare * 0.19)))}`
@@ -229,20 +282,11 @@ export async function prepareSessionHistory(
   const authorities = preserved
     .map(
       (text, i) =>
+        text !== recentDirection &&
         `${i ? '近先前' : '最早'}作者方向：${excerpt(text, Math.min(1850, Math.floor(spare * 0.15)))}`,
     )
+    .filter(Boolean)
     .join('\n');
-  // A receipt is evidence of execution at that time, not proof of the current disk revision.
-  const receipts = source.receipts.slice(-8).map(({ tool, outcome, reason, commits, commitCount }) => ({
-    tool,
-    outcome,
-    reason,
-    commitCount,
-    docs: commits.slice(0, 4).map(({ type, id, operation }) => `${operation}:${type}/${id}`),
-  }));
-  const receiptText = receipts.length
-    ? `本会话近期工具回执（历史状态，续做须读现稿）：\n${excerpt(JSON.stringify(receipts), Math.min(720, Math.floor(spare * 0.09)))}`
-    : '';
   return {
     prelude: [authorities, compactText, receiptText].filter(Boolean).join('\n\n'),
     turns: retained,

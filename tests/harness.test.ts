@@ -515,8 +515,13 @@ test('tool discovery exposes only session tools on the next dispatched turn', as
   assert.equal(await readFile(output, 'utf8'), 'discovered');
   assert.deepEqual(trace.rejected, []);
   assert.deepEqual(
-    trace.rows.filter((row) => row.event === 'tool.discovery').map((row) => row.fields.count),
-    [0, 1],
+    trace.rows
+      .filter((row) => row.event === 'tool.discovery')
+      .map(({ fields }) => [fields.count, fields.toolNames]),
+    [
+      [0, ''],
+      [1, 'write_file'],
+    ],
   );
 
   const followUp = new ScriptedProvider([

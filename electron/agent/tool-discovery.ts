@@ -1,3 +1,4 @@
+import { diagnosticToolNames } from '../diagnostics/contract.js';
 import type { LocalTool, ReadToolContext } from './local-tool.js';
 
 const readTools = new Set([
@@ -93,7 +94,11 @@ export function discoverTools<Context extends ReadToolContext>(
         selected.push(...ranked.map(({ tool }) => tool));
       }
       for (const tool of selected) exposed.add(tool.name);
-      ctx.diagnostic?.('tool.discovery', { count: selected.length, outcome: 'ok' });
+      ctx.diagnostic?.('tool.discovery', {
+        count: selected.length,
+        outcome: 'ok',
+        toolNames: diagnosticToolNames(selected),
+      });
       return {
         candidates: selected.map((tool) => ({
           id: tool.name,

@@ -200,6 +200,7 @@ const tool = one(
   'session_read_attachment',
   'book_patch_chapter',
   'book_patch_asset',
+  'book_work_note',
   'book_clean_insert_echo',
   'book_generate_assets',
   'book_read_chapter',
@@ -220,6 +221,22 @@ const tool = one(
   'fixture_value',
   'unknown',
 );
+const toolNamesLimit = 64;
+const toolNames: Rule = (value) => {
+  if (typeof value !== 'string' || value.length > 2_048) return;
+  const names = value ? value.split(',') : [];
+  return names.length <= toolNamesLimit && names.every((name) => tool(name) !== undefined)
+    ? value
+    : undefined;
+};
+
+export function diagnosticToolNames(tools: readonly { name: string }[]) {
+  return tools
+    .slice(0, toolNamesLimit)
+    .map(({ name }) => tool(name) ?? 'unknown')
+    .join(',');
+}
+
 const skill = one('story-consistency', 'write-chapter', 'generate-novel', 'humanizer');
 const area = one('runtime', 'library', 'workspace', 'document');
 const refreshReason = one(
@@ -505,6 +522,8 @@ const diag = new Map<string, Definition>(
     }),
     'model.budget_dispatched': worker({
       ...connectionAttempt,
+      toolCount: count,
+      toolNames,
       thinkingOption: one(...thinkingOptionIds),
       dispatchedThinkingOption: one(...thinkingOptionIds),
       thinkingDisabled: bool,
@@ -594,7 +613,30 @@ const diag = new Map<string, Definition>(
       reason,
       dispatchCount: connectionCount,
     }),
-    'book.context.source_dispatched': worker({ rangeStart: count, rangeEnd: count, revision }),
+    'book.context.source_dispatched': worker({
+      rangeStart: count,
+      rangeEnd: count,
+      revision,
+      chapterOrder: sequence,
+    }),
+    'book.search.dispatched': worker({
+      mode: one('legacy', 'expanded'),
+      chapterFrom: sequence,
+      chapterTo: sequence,
+      queryCount: count,
+      scannedCount: count,
+      selectedCount: count,
+      matchedCount: count,
+      scanComplete: bool,
+      scanSent: bool,
+      offset: count,
+      nextOffset: count,
+      pageState: one('partial', 'complete', 'deferred'),
+      matchCount: count,
+      excerptCount: count,
+      docType,
+      documentScoped: bool,
+    }),
     'model.whole_book_timeout_recovery': worker({
       recovery: one(
         'evaluated',
@@ -653,6 +695,8 @@ const diag = new Map<string, Definition>(
       newReadEstimate: count,
       historicalReadEstimate: count,
       projectedResults: count,
+      retainedBookSourceCount: count,
+      retainedBookSearchCount: count,
       settledCyclesRemoved: count,
       savedResumeCandidate: bool,
       preScopeCyclesOmitted: count,
@@ -813,7 +857,7 @@ const diag = new Map<string, Definition>(
       argumentTokenLimit: count,
     }),
     'tool.started': worker({ tool }),
-    'tool.discovery': worker({ count, outcome }),
+    'tool.discovery': worker({ count, outcome, toolNames }),
     'writing.task_scope': worker({ count, outcome, reason }),
     'writing.task_scope_result': worker(
       {

@@ -380,6 +380,8 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
           '作者要求一致性校验或联动修订时，发现 book_reconcile_consistency。明确要求修订直接用一次 mode=repair 调用，它会同时核对并提交。纯校验用 mode=check。全部伏笔用 scope.types=["clue"]、全部主体用 ["subject"]；明确要求所有材料才选 scope.wholeBook=true。',
           '工具报告 document_busy 时，不等待、不自动重试、不改用别的工具写同一目标；继续独立项，并向作者说明被占用的文档、来源会话、原因和实际保存结果。',
           '写好的主体、伏笔和大纲 Markdown 直接用 book_apply_changes 保存；更新或追加使用当前修订。目录可以分小批保存。写章用 book_generate_chapter，一次写一章，不覆盖作者旧稿。',
+          '核对已有章节时，可用 tool_search 找 book_search_text，一次提交多个 queries 和目录章号范围 scope.from/to，按需使用同一结果的逐字原文或续页。',
+          '作者要求精确修改已有正文时，可用 tool_search 找 book_patch_chapter。用已经取得的当前修订和唯一原文提交对应修改，再按需要核对联动章节。',
           '作者明确要自然化润色已有正文时，可发现 book_humanize_chapter，用章节目录定位后逐章处理，不用 book_generate_chapter 重新创作。全书仅在明确要求时覆盖起始目录的非空章；不明范围且未指向选中章时先问。工具直接读正文，无需先加载指南或抄全文。',
           '多章或整书人性化润色使用 book_humanize_chapters，一次调用处理全范围；明确继续时可用 book_maintenance_progress 找到任务 ID。作者指定文风样文时使用 sample（会话粘贴原文、现有章节或已附参考文件）。单章历史回执可在目录查看。',
           '查询已有正文的 AI 率时，可发现 aigc_text_detector 一次检测作者指定的范围。最终回复逐行列出工具返回的章号与百分比，并说明空章与未完成状态。整书结果可用紧凑两列 Markdown 表格。',

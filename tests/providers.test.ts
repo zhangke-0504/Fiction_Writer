@@ -166,8 +166,11 @@ test('GenAI streams visible text and replays exact signed parts with parallel to
     key,
   );
   const visible: string[] = [];
+  const trace = collectDiagnostics();
   const request = {
     ...ctx(),
+    diagnostic: trace.report,
+    mainAgentTurn: true,
     outputTarget: 256,
     tools: [{ name: 'read_file', description: 'Read names', schema }],
     onText: (text: string) => visible.push(text),
@@ -184,6 +187,10 @@ test('GenAI streams visible text and replays exact signed parts with parallel to
   assert.notEqual(a.id, 'remote-call');
   const next = await provider.turn({
     ...request,
+    tools: [
+      ...request.tools,
+      { name: 'book_patch_chapter', description: 'Patch a fixture chapter', schema },
+    ],
     history: [
       ...request.history,
       assistant,
@@ -193,6 +200,15 @@ test('GenAI streams visible text and replays exact signed parts with parallel to
   });
   assert.equal(next.text, '完成');
   assert.deepEqual(visible, ['一', '完成']);
+  const dispatches = trace.rows.filter(({ event }) => event === 'model.budget_dispatched');
+  assert.deepEqual(
+    dispatches.map(({ fields }) => [fields.toolCount, fields.toolNames]),
+    requests.map(({ body }) => {
+      const names = body.tools[0].functionDeclarations.map(({ name }: { name: string }) => name);
+      return [names.length, names.join(',')];
+    }),
+  );
+  assert.deepEqual(trace.rejected, []);
   for (const wire of requests) {
     assert.equal(wire.path, '/gate/v1/models/gemini-fixture:streamGenerateContent?alt=sse');
     assert.equal(wire.headers['x-goog-api-key'], key);

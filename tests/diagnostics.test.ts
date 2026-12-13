@@ -11,7 +11,7 @@ import {
   dateIndex,
   type DiagnosticDisk,
 } from '../electron/diagnostics/daily.js';
-import { validateDiagnostic } from '../electron/diagnostics/contract.js';
+import { diagnosticToolNames, validateDiagnostic } from '../electron/diagnostics/contract.js';
 
 async function fixture(t: import('node:test').TestContext) {
   const base = await realpath(tmpdir()),
@@ -99,6 +99,20 @@ test('diagnostic contract rejects forged sources, arbitrary text, unknown fields
   assert.ok(viaUi && viaWorker);
   assert.equal(viaUi.fields.documentRef, viaWorker.fields.documentRef);
   assert.doesNotMatch(JSON.stringify(viaUi), /untrusted-name/);
+});
+
+test('dispatch diagnostics retain registered tool names without logging arbitrary names', () => {
+  const salt = Buffer.from('unit-fixture');
+  const toolNames = diagnosticToolNames([
+    { name: 'book_search_text' },
+    { name: 'private-fixture-name' },
+    { name: 'book_patch_chapter' },
+  ]);
+  assert.equal(toolNames, 'book_search_text,unknown,book_patch_chapter');
+  const dispatch = { event: 'model.budget_dispatched', fields: { toolNames } };
+  assert.equal(validateDiagnostic('worker', dispatch, salt)?.fields.toolNames, toolNames);
+  dispatch.fields.toolNames = 'book_search_text,private-fixture-name';
+  assert.equal(validateDiagnostic('worker', dispatch, salt), undefined);
 });
 
 test('two boots append both streams without overwriting and a missing final newline is repaired', async (t) => {

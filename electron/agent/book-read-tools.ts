@@ -1,16 +1,22 @@
 import { setImmediate as yieldToWorker } from 'node:timers/promises';
-import type { Manuscript } from '../../shared/contracts.js';
+import type { DocRef, Manuscript, ToolResult } from '../../shared/contracts.js';
+import type { ReportDiagnostic } from '../../shared/diagnostics.js';
 import { digest, docKey, storyBeats } from '../documents.js';
 import type { WorkspaceService } from '../workspace.js';
-import type { ToolResult } from '../../shared/contracts.js';
+import type { RunContext } from './runs.js';
 import type { HumanizationStamp } from './tool-receipts.js';
 import { object, str, ToolFailure, type LocalTool, type ReadToolContext } from './local-tool.js';
 import {
+  bookChapterOrder,
+  bookSearchSources,
   charBoundary,
   documentRef,
   documentRow,
   fitBookPage,
   type BookHit,
+  type BookSearchPage,
+  type BookSearchScan,
+  type BookSearchSource,
   type DocumentPage,
   type ReadDocument,
   type ReadPage,
@@ -54,6 +60,9 @@ export const bookContextDiscovery = {
 };
 
 type BookQuery = { type?: Manuscript['type']; documentId?: string; offset?: number };
+type ChapterScope = NonNullable<BookSearchScan['scope']>;
+type BookSearchArgs = BookQuery & { query?: string; queries?: string[]; scope?: ChapterScope };
+type BookSearchContext = ReadToolContext & Pick<RunContext, 'onToolResultDispatch'>;
 export type BookContextArgs = BookQuery & {
   length?: number;
   index?: ReferenceIndex | 'summary';
@@ -205,37 +214,333 @@ export async function readBookContext(
   return { value: fitBookPage('book_get_context', value) };
 }
 
-export function bookSearchTool(workspace: WorkspaceService, bookId: string): LocalTool<ReadToolContext> {
+const searchPageSize = 20;
+const excerptContext = 72;
+const excerptLimit = 360;
+const groupHitLimit = 12;
+type Range = [number, number];
+type LiteralHit = NonNullable<BookHit['hits']>[number];
+type HitGroup = { range: Range; hits: LiteralHit[] };
+
+function searchTerms(query: string | undefined, queries: string[] | undefined) {
+  if (queries !== undefined && !Array.isArray(queries))
+    throw new ToolFailure('invalid_arguments', 'queries 应为字面词列表。');
+  const terms = [...new Set([...(query === undefined ? [] : [query]), ...(queries ?? [])])];
+  if (
+    !terms.length ||
+    terms.some((term) => typeof term !== 'string' || !term.length || term.length > 120)
+  )
+    throw new ToolFailure('invalid_arguments', '请在 query 或 queries 提供要搜索的非空字面词。');
+  return terms;
+}
+
+function checkChapterScope(scope: ChapterScope | undefined) {
+  if (scope === undefined) return;
+  const ordinal = (value: unknown) =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+  if (!scope || typeof scope !== 'object' || Array.isArray(scope))
+    throw new ToolFailure('invalid_arguments', 'scope 应为章号范围。');
+  const { from, to } = scope;
+  if (
+    (from !== undefined && !ordinal(from)) ||
+    (to !== undefined && !ordinal(to)) ||
+    (from !== undefined && to !== undefined && from > to)
+  )
+    throw new ToolFailure('invalid_arguments', '请提供有效的起止章号。');
+  return { ...(from !== undefined && { from }), ...(to !== undefined && { to }) };
+}
+
+function inChapterScope(order: number | undefined, scope: ChapterScope) {
+  return order !== undefined && order >= (scope.from ?? 1) && order <= (scope.to ?? Infinity);
+}
+
+function chapterEnvelope(documents: readonly Pick<Manuscript, 'type' | 'fields'>[]) {
+  let from = Infinity;
+  let to = 0;
+  for (const {
+    type,
+    fields: { order },
+  } of documents) {
+    if (type !== 'chapter' || typeof order !== 'number' || !Number.isSafeInteger(order) || order < 1)
+      continue;
+    from = Math.min(from, order);
+    to = Math.max(to, order);
+  }
+  return to ? { chapterFrom: from, chapterTo: to } : {};
+}
+
+function sourceRange(body: string, [start, end]: Range): Range {
+  const floor = charBoundary(body, Math.max(0, start - excerptContext));
+  const ceiling = charBoundary(body, Math.min(body.length, end + excerptContext));
+  const preceding = /(?:\r?\n)[ \t]*(?:\r?\n)/g;
+  let left = floor;
+  for (const boundary of body.slice(floor, start).matchAll(preceding))
+    left = floor + boundary.index + boundary[0].length;
+  const following = body.slice(end, ceiling).search(/(?:\r?\n)[ \t]*(?:\r?\n)/u);
+  return [left, following < 0 ? ceiling : end + following];
+}
+
+function* literalGroups(body: string, terms: string[]): Generator<HitGroup> {
+  const positions = terms.map((term) => body.indexOf(term));
+  let group: HitGroup | undefined;
+  for (;;) {
+    let next = -1;
+    for (const [i, at] of positions.entries()) {
+      if (at >= 0 && (next < 0 || at < positions[next])) next = i;
+    }
+    if (next < 0) break;
+    const query = terms[next];
+    const start = positions[next];
+    const end = start + query.length;
+    positions[next] = body.indexOf(query, end);
+    if (charBoundary(body, start) !== start || charBoundary(body, end) !== end) continue;
+    const hit: LiteralHit = { query, range: [start, end] };
+    const [left, right] = sourceRange(body, hit.range);
+    if (group) {
+      const [prevStart, prevEnd] = group.range;
+      const combined: Range = [Math.min(prevStart, left), Math.max(prevEnd, right)];
+      const nearby = left <= prevEnd || (left - prevEnd <= 4 && !body.slice(prevEnd, left).trim());
+      if (nearby && combined[1] - combined[0] <= excerptLimit && group.hits.length < groupHitLimit) {
+        group.range = combined;
+        group.hits.push(hit);
+        continue;
+      }
+      yield group;
+    }
+    group = { range: [left, right], hits: [hit] };
+  }
+  if (group) yield group;
+}
+
+function searchRow(document: Manuscript, { range, hits }: HitGroup): BookHit {
+  const { type, id, revision, fields, body } = document;
+  const [start, end] = hits[0].range;
+  const left = charBoundary(body, Math.max(0, start - 24));
+  const right = charBoundary(body, Math.min(body.length, end + 24));
+  return {
+    type,
+    id,
+    revision,
+    ...(type === 'chapter' && { order: fields.order }),
+    range: hits[0].range,
+    hits,
+    preview: body.slice(left, right),
+    excerpt: { range, text: body.slice(...range) },
+  };
+}
+
+async function searchBookExcerpts(
+  workspace: WorkspaceService,
+  bookId: string,
+  { query, queries: terms, scope: rawScope, type, documentId }: BookSearchArgs,
+  offset: number,
+  { signal, onToolResultDispatch }: BookSearchContext,
+): Promise<BookSearchPage> {
+  const queries = searchTerms(query, terms);
+  const scope = checkChapterScope(rawScope);
+  const navigation = await workspace.readNavigation(bookId, signal);
+  signal.throwIfAborted();
+  const requested = (doc: DocRef) =>
+    (!scope || doc.type === 'chapter') &&
+    (!type || doc.type === type) &&
+    (!documentId || doc.id === documentId);
+  const candidates = navigation.documents.filter(
+    (doc) => requested(doc) && (!scope || inChapterScope(doc.fields.order, scope)),
+  );
+  const unreadable = navigation.unreadable.filter(requested);
+  let complete =
+    !unreadable.length &&
+    !Object.entries(navigation.directories).some(
+      ([name, state]) =>
+        state === 'unreadable' && (!scope || name === 'chapter') && (!type || name === type),
+    );
+  const sources: BookSearchSource[] = [];
+  let streams: { document: Manuscript; groups: Generator<HitGroup> }[] = [];
+  for (const candidate of candidates) {
+    let document: Manuscript;
+    try {
+      document = await workspace.readDocument(bookId, candidate, signal);
+    } catch {
+      signal.throwIfAborted();
+      complete = false;
+      continue;
+    }
+    if (scope && candidate.fields.order !== document.fields.order) {
+      complete = false;
+      if (!inChapterScope(document.fields.order, scope)) continue;
+    }
+    const { id, type, revision, fields } = document;
+    sources.push({ id, type, revision, ...(type === 'chapter' && { order: fields.order }) });
+    streams.push({ document, groups: literalGroups(document.body, queries) });
+  }
+
+  const matches: BookHit[] = [];
+  let matched = 0;
+  // Page in catalog order across documents before returning secondary passages from any one document.
+  while (streams.length) {
+    const remaining: typeof streams = [];
+    for (const stream of streams) {
+      const group = stream.groups.next();
+      if (group.done) continue;
+      if (matched >= offset && matches.length < searchPageSize)
+        matches.push(searchRow(stream.document, group.value));
+      remaining.push(stream);
+      if (++matched % 512 === 0) {
+        await yieldToWorker();
+        signal.throwIfAborted();
+      }
+    }
+    streams = remaining;
+  }
+  signal.throwIfAborted();
+  const nextOffset = offset + matches.length < matched ? offset + matches.length : null;
+  const search: BookSearchScan = {
+    queries,
+    ...(scope && { scope }),
+    ...(type && { type }),
+    ...(documentId && { documentId }),
+    scanned: sources.length,
+    selected: candidates.length + unreadable.length,
+    complete,
+    matched,
+  };
+  observeSearchDispatch(onToolResultDispatch, {
+    mode: 'expanded',
+    ...chapterEnvelope(candidates),
+    queryCount: queries.length,
+    scannedCount: search.scanned,
+    selectedCount: search.selected,
+    matchedCount: matched,
+    scanComplete: complete,
+    docType: scope ? 'chapter' : type,
+    documentScoped: !!documentId,
+  });
+  const value = fitBookPage('book_search_text', {
+    offset,
+    matches,
+    nextOffset,
+    pageState: nextOffset === null ? 'complete' : 'partial',
+    search,
+    ...(!complete && { incomplete: true }),
+    hint: complete
+      ? 'excerpt.text 是当前修订的逐字原文。只有定位时可按 excerpt.range 回读。'
+      : '范围未完整扫描。已返 excerpt.text 为对应修订的原文；未读取部分可另行核对。',
+  } satisfies BookSearchPage);
+  return { ...value, [bookSearchSources]: sources };
+}
+
+function reportBookSource(
+  doc: DocRef & { revision: string },
+  range: Range,
+  report: ReportDiagnostic,
+  order?: number,
+) {
+  report('book.context.source_dispatched', {
+    documentRef: docKey(doc),
+    revision: doc.revision,
+    rangeStart: range[0],
+    rangeEnd: range[1],
+    ...(doc.type === 'chapter' &&
+      typeof order === 'number' &&
+      Number.isSafeInteger(order) &&
+      order > 0 && { chapterOrder: order }),
+  });
+}
+
+type SearchScanDiagnostic = {
+  mode: 'legacy' | 'expanded';
+  chapterFrom?: number;
+  chapterTo?: number;
+  queryCount: number;
+  scannedCount: number;
+  selectedCount: number;
+  matchedCount: number;
+  scanComplete: boolean;
+  docType?: DocRef['type'];
+  documentScoped: boolean;
+};
+
+function exactSearchExcerpt(match: BookHit) {
+  const excerpt = match.excerpt;
+  if (excerpt?.text && excerpt.text.length === excerpt.range[1] - excerpt.range[0]) return excerpt;
+}
+
+function observeSearchDispatch(
+  register: RunContext['onToolResultDispatch'],
+  scan: SearchScanDiagnostic,
+) {
+  register?.(
+    (report, result) => {
+      if (!result.ok || !result.value) return;
+      const page = result.value as BookSearchPage;
+      report('book.search.dispatched', {
+        ...scan,
+        scanSent: !!page.search,
+        offset: page.offset,
+        nextOffset: page.nextOffset ?? undefined,
+        pageState: page.pageState,
+        matchCount: page.matches.length,
+        excerptCount: page.matches.filter(exactSearchExcerpt).length,
+      });
+    },
+    { diagnosticOnly: true },
+  );
+}
+
+export function bookSearchTool(
+  workspace: WorkspaceService,
+  bookId: string,
+): LocalTool<BookSearchContext> {
   return {
     name: 'book_search_text',
     description:
-      '在当前作品按字面搜索正文或资料，按可选类型和文档 ID 缩小范围；返回修订、位置和预览，不是写入原文证据。按 nextOffset 翻页。',
+      '在当前作品搜索字面词。用 queries 一次查多个词（任一命中），scope.from/to 指定含首尾章号的范围，可再按 type 或 documentId 筛选。扩展查询返回分组定位、修订及 excerpt.text 逐字原文；旧 query 单词查询仅给预览。按 nextOffset 翻页。',
     discovery: {
-      purpose: '在作品中搜索章节原文或资料中的字面词句，定位匹配位置',
-      aliases: ['全文搜索', '章内关键词', '查找原文片段', '只读查找'],
+      purpose: '在按章号选定的范围内同时搜索多个字面词，查找修订所需的精确原文',
+      aliases: ['全文搜索', '章内关键词', '查找原文片段', '多词范围检索', '只读查找'],
     },
     schema: object(
       {
         query: str('要查的原文字面词句', 120),
+        queries: {
+          type: 'array',
+          minItems: 1,
+          items: str('任一字面词命中即收录', 120),
+        },
+        scope: object(
+          {
+            from: { type: 'integer', minimum: 1, description: '起始章号，包含此章，可省略' },
+            to: { type: 'integer', minimum: 1, description: '结束章号，包含此章，可省略' },
+          },
+          [],
+        ),
         type: typeSchema,
         documentId: bookDocumentIdSchema,
         offset: page,
       },
-      ['query'],
+      [],
     ),
-    async execute({ query, type, documentId, offset: start }, { signal }) {
+    async execute(args: BookSearchArgs, ctx) {
+      const { query, type, documentId, offset: start } = args;
+      const { signal, onToolResultDispatch } = ctx;
+      signal.throwIfAborted();
+      const offset = Math.min(Number.MAX_SAFE_INTEGER, start ?? 0);
+      if (args.queries !== undefined || args.scope !== undefined)
+        return searchBookExcerpts(workspace, bookId, args, offset, ctx);
       if (typeof query !== 'string' || !query.length)
         throw new ToolFailure('invalid_arguments', '请提供要搜索的非空文字。');
-      signal.throwIfAborted();
       const { documents, diagnostics } = await workspace.readAll(bookId, signal);
-      const offset = Math.min(Number.MAX_SAFE_INTEGER, start ?? 0);
+      const isSelected = (doc: DocRef) =>
+        (!type || doc.type === type) && (!documentId || doc.id === documentId);
+      const selected = documents.filter(isSelected);
       const matches: BookHit[] = [];
-      let seen = 0,
+      let scanned = 0,
+        seen = 0,
         more = false;
       for (const [i, doc] of documents.entries()) {
         if (i && i % 16 === 0) await yieldToWorker();
         signal.throwIfAborted();
-        if ((type && doc.type !== type) || (documentId && doc.id !== documentId)) continue;
+        if (!isSelected(doc)) continue;
         for (
           let at = doc.body.indexOf(query);
           at !== -1;
@@ -248,7 +553,7 @@ export function bookSearchTool(workspace: WorkspaceService, bookId: string): Loc
             }
             continue;
           }
-          if (matches.length === 20) {
+          if (matches.length === searchPageSize) {
             more = true;
             break;
           }
@@ -264,8 +569,20 @@ export function bookSearchTool(workspace: WorkspaceService, bookId: string): Loc
           });
         }
         if (more) break;
+        scanned++;
       }
       signal.throwIfAborted();
+      observeSearchDispatch(onToolResultDispatch, {
+        mode: 'legacy',
+        ...(documentId && chapterEnvelope(selected)),
+        queryCount: 1,
+        scannedCount: scanned,
+        selectedCount: selected.length,
+        matchedCount: seen,
+        scanComplete: !more && !diagnostics.length,
+        docType: type,
+        documentScoped: !!documentId,
+      });
       return fitBookPage('book_search_text', {
         offset,
         matches,
@@ -274,6 +591,13 @@ export function bookSearchTool(workspace: WorkspaceService, bookId: string): Loc
         ...(diagnostics.length && { incomplete: true }),
         hint: '命中仅用于定位；需精确依据时在同一修订按范围回读。',
       });
+    },
+    onResultDispatched(result, report) {
+      if (!result.ok || !result.value) return;
+      for (const match of (result.value as BookSearchPage).matches) {
+        const excerpt = exactSearchExcerpt(match);
+        if (excerpt) reportBookSource(match, excerpt.range, report, match.order);
+      }
     },
   };
 }
@@ -297,12 +621,7 @@ export function bookReadTools(
         const page = result.value as Partial<DocumentPage> & { documents?: ReadDocument[] };
         const source = (doc: ReadDocument, range: [number, number]) => {
           if (typeof doc.body !== 'string' || range[1] <= range[0]) return;
-          report('book.context.source_dispatched', {
-            documentRef: docKey(doc),
-            revision: doc.revision,
-            rangeStart: range[0],
-            rangeEnd: range[1],
-          });
+          reportBookSource(doc, range, report, doc.fields?.order ?? doc[bookChapterOrder]);
         };
         if (page.document && page.range) source(page.document, page.range);
         for (const doc of page.documents ?? []) source(doc, [0, doc.bodyLength]);
