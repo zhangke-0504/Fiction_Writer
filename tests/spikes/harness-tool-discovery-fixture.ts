@@ -93,12 +93,18 @@ export async function discoveryCatalogs(): Promise<Record<CatalogName, Catalog>>
           ...bookTasks.tools,
         ],
         ctx: bookCtx,
-        bootstrap: ['book_get_context', 'book_apply_changes', 'book_generate_chapter'],
+        bootstrap: [
+          'book_get_context',
+          'book_apply_changes',
+          'book_generate_chapter',
+          'start_task',
+          'wait_tasks',
+        ],
       },
       child: {
         tools: [...reads, { ...toolSpec(report), execute: unexpected }],
         ctx: bookCtx,
-        bootstrap: ['task_report'],
+        bootstrap: ['book_search_text', 'task_report'],
       },
     };
   } finally {

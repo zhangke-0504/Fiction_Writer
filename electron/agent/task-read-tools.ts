@@ -8,5 +8,7 @@ export function taskReadTools(
   files: FileTools,
   session: ReadToolContext['session'],
 ) {
-  return session.bookId ? bookReadTools(workspace, session.bookId) : files.readTools();
+  return session.bookId
+    ? bookReadTools(workspace, session.bookId).filter(({ name }) => name === 'book_search_text')
+    : files.readTools();
 }

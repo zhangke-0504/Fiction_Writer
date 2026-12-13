@@ -136,6 +136,7 @@ type Discovery = { bootstrap?: string[]; continueWindows?: boolean; savedResume?
 interface TaskLoopOptions {
   beforeRequest: () => void;
   finished: () => boolean;
+  finalizing?: () => boolean;
 }
 
 export async function runAgent(
@@ -425,8 +426,8 @@ async function runLoop<Context extends ReadToolContext>(
     void (async () => {
       try {
         ctx.signal.throwIfAborted();
-        const dispatchedTools = (catalog?.visible() ?? tools).map(toToolSpec);
-        const dispatchedNames = new Set(dispatchedTools.map(({ name }) => name));
+        let dispatchedTools: ToolSpec[] = [];
+        let dispatchedNames = new Set<string>();
         const budget = planModelBudget(provider);
         if (traceWindows) context.keepRecentCycles();
         const results = [...outbound];
@@ -455,14 +456,22 @@ async function runLoop<Context extends ReadToolContext>(
         };
         let firstWire: ReturnType<ActiveContext['fit']> | undefined;
         const send = (attemptId: string, replayDeadline?: number, onReplayDispatch?: () => void) => {
+          task?.beforeRequest();
+          const finalizing = task?.finalizing?.() ?? false;
+          dispatchedTools = (catalog?.visible() ?? tools)
+            .filter(({ name }) => !finalizing || name === 'task_report')
+            .map(toToolSpec);
+          dispatchedNames = new Set(dispatchedTools.map(({ name }) => name));
           const compactRecovery = !!recovery && recovery.reason !== 'invalid_json';
           const wire = recovery ? prepareWire(compactRecovery) : (firstWire ??= prepareWire(false));
           history = wire.history;
           answeredSpanId = attemptId;
           let firstDispatch = true;
-          task?.beforeRequest();
           return provider.turn({
-            system: wire.system,
+            system: finalizing
+              ? wire.system +
+                '\n子任务配额已到保留报告轮次。立即使用 task_report 提交当前发现；证据不完整时使用 partial 并列出 unresolved，不要再搜索。'
+              : wire.system,
             history,
             tools: dispatchedTools,
             signal: ctx.signal,

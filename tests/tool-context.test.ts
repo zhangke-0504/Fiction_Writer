@@ -259,15 +259,14 @@ test('delegated tool catalogs are scoped to pure queries from the bound session'
   const book = taskReadTools(ws, files, ctx.session);
   assert.deepEqual(
     book.map(({ name }) => name),
-    ['book_get_context', 'book_search_text'],
+    ['book_search_text'],
   );
   assert.ok(!Object.hasOwn(book[0].schema.properties as object, 'novelGoal'));
+  assert.ok(!book.some(({ name }) => name === 'book_get_context'));
   const before = await ws.readDocument(bookId, first);
-  const page = await book[0].execute(
-    { type: first.type, documentId: first.id, novelGoal: { action: 'register' } },
-    ctx,
-  );
-  assert.equal((page as DocumentPage).document.revision, before.revision);
+  const page = (await book[0].execute({ queries: [quote], scope: { from: 1, to: 1 } }, ctx)) as
+    BookSearchPage | undefined;
+  assert.equal(page?.matches[0]?.id, first.id);
   assert.equal((await ws.readDocument(bookId, first)).revision, before.revision);
   const session = { cwd: ctx.session.cwd };
   const ordinary = taskReadTools(ws, files, session);

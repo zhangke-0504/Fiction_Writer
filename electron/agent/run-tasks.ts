@@ -31,6 +31,7 @@ export interface TaskExecution {
   request(): void;
   read(): void;
   finished(): boolean;
+  finalizing(): boolean;
   report(value: TaskReport, state: 'progress' | 'completed' | 'partial'): void;
 }
 
@@ -95,6 +96,13 @@ export class RunTasks {
     let quota: DiagnosticFailure | undefined;
     let report: TaskReport | undefined;
     let final: 'completed' | 'partial' | undefined;
+    const readFinalization = () =>
+      (this.limits.reads > 2 && usage.reads >= this.limits.reads - 2) ||
+      (this.limits.totalReads > 2 && this.used.reads >= this.limits.totalReads - 2);
+    const finalizing = () =>
+      usage.requests >= this.limits.requests ||
+      this.used.requests >= this.limits.totalRequests ||
+      readFinalization();
     const check = () => {
       if (!signal.aborted && performance.now() >= deadline) controller.abort(expired());
       signal.throwIfAborted();
@@ -117,8 +125,13 @@ export class RunTasks {
           signal,
           diagnostic,
           request: () => reserve('requests', 'totalRequests'),
-          read: () => reserve('reads', 'totalReads'),
+          read: () => {
+            check();
+            if (readFinalization()) throw new Error('子任务读取额度已保留给报告，请使用 task_report。');
+            reserve('reads', 'totalReads');
+          },
           finished: () => !!(final || quota),
+          finalizing,
           report(value, state) {
             check();
             report = value;

@@ -111,6 +111,39 @@ test('bound book discovery ranks precise edits, insertions and text lookup by ac
   assert.equal(result?.access, 'read');
 });
 
+test('bound book exposes first-turn delegation and keeps child tools read-only', async () => {
+  const { book, child } = await discoveryCatalogs();
+  const { query, visible } = catalog(book.tools, book.ctx, book.bootstrap);
+  const initiallyVisible = new Set(visible().map(({ name }) => name));
+  const research = await query('并行盘点人物或伏笔');
+  const waiting = await query('等待调查结果');
+
+  assert.ok(initiallyVisible.has('start_task'));
+  assert.ok(initiallyVisible.has('wait_tasks'));
+  assert.ok(research.some(({ id, access }) => id === 'start_task' && access === 'control'));
+  assert.ok(waiting.some(({ id, access }) => id === 'wait_tasks' && access === 'control'));
+
+  const childNames = new Set(child.tools.map(({ name }) => name));
+  const childInitiallyVisible = new Set(
+    catalog(child.tools, child.ctx, child.bootstrap)
+      .visible()
+      .map(({ name }) => name),
+  );
+  assert.ok(childNames.has('task_report'));
+  assert.ok(childNames.has('book_search_text'));
+  assert.ok(childInitiallyVisible.has('book_search_text'));
+  assert.ok(childInitiallyVisible.has('task_report'));
+  assert.ok(!childNames.has('book_get_context'));
+  for (const name of [
+    'book_apply_changes',
+    'book_generate_chapter',
+    'book_patch_chapter',
+    'start_task',
+    'wait_tasks',
+  ])
+    assert.ok(!childNames.has(name), `${name} must not be available to a child task`);
+});
+
 test('exact IDs and lexical matches share a deterministic six-candidate limit', async () => {
   const ids = Array.from({ length: 8 }, (_, i) => `sample_${i}`);
   const tools = ids.map((id) => definition(id, '资料检索'));

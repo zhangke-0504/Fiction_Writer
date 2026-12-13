@@ -103,7 +103,8 @@ function decode(protocol: Protocol, raw: string) {
     names,
     results,
     step: [...results.keys()].at(-1),
-    child: system.includes('只读子任务'),
+    child: system.includes('你是当前 Fiction Writer Run 的只读子任务'),
+    system,
     initial,
   };
 }
@@ -112,6 +113,7 @@ const cases = [
   ['messages', 'parallel'],
   ['chat', 'parallel'],
   ['responses', 'parallel'],
+  ['messages', 'book-guidance'],
   ['messages', 'deadline'],
   ['messages', 'stop'],
   ['messages', 'delete-session'],
@@ -125,7 +127,8 @@ const cases = [
 for (const [protocol, mode] of cases) {
   test(`${protocol}: Run-local delegation (${mode})`, async ({}, info) => {
     const root = info.outputPath('app');
-    const bookSession = mode === 'delete-book' || mode === 'truncated-parent';
+    const bookSession =
+      mode === 'delete-book' || mode === 'truncated-parent' || mode === 'book-guidance';
     const errors: string[] = [];
     const started = new Set<string>();
     const active = new Set<string>();
@@ -160,6 +163,12 @@ for (const [protocol, mode] of cases) {
           expect(raw).not.toContain('PRIVATE_PARENT');
           expect(wire.names).not.toContain('start_task');
           expect(wire.names).not.toContain('write_file');
+          expect(wire.system).toContain('工具读取和模型请求都有额度');
+          if (bookSession) {
+            expect(wire.names).toContain('book_search_text');
+            expect(wire.names).not.toContain('book_get_context');
+            expect(wire.names).toContain('task_report');
+          }
           const label = JSON.parse(wire.initial).brief;
           expect(raw).not.toContain(label === 'PRIVATE_TASK_A' ? 'PRIVATE_TASK_B' : 'PRIVATE_TASK_A');
           if (!wire.step) {
@@ -186,11 +195,30 @@ for (const [protocol, mode] of cases) {
           publish.set(label, () => send(report(label)));
           return;
         }
+        if (bookSession) {
+          expect(wire.names).toContain('start_task');
+          expect(wire.names).toContain('wait_tasks');
+          expect(wire.system).toContain('较大的小说取材可考虑并行');
+          expect(wire.system).toContain('小型精确修订通常直接搜索并补丁更快');
+          expect(wire.system).toContain('报告会影响下一步决定时再用 wait_tasks 等待');
+          expect(wire.system).toContain('每次先启动最多两个子任务');
+          expect(wire.system).toContain('不要原样重启相同范围');
+          expect(wire.system).toContain('作者要求调查报告、证据清单或比较结论时');
+        } else expect(wire.system).not.toContain('较大的小说取材可考虑并行');
         expect(raw).not.toContain('PRIVATE_CHILD_SOURCE');
         const start = (id: string, brief: string) =>
           call(id, 'start_task', { brief, deliverable: 'a finding' });
         if (!wire.step) {
-          expect(wire.names).not.toContain('start_task');
+          if (mode === 'delete-book') {
+            expect(wire.initial).toContain('全书人物');
+            expect(wire.initial).toContain('伏笔');
+            return send(start('launch-a', 'PRIVATE_TASK_A'));
+          }
+          if (!bookSession) {
+            expect(wire.names).not.toContain('start_task');
+            expect(wire.names).not.toContain('wait_tasks');
+          }
+          if (mode === 'book-guidance') return text('已收到任务。');
           return send(call('discover', 'tool_search', { query: 'start_task wait_tasks list_files' }));
         }
         if (wire.step === 'discover') {
@@ -293,7 +321,10 @@ for (const [protocol, mode] of cases) {
       ({ runId } = await rpc<{ runId: string }>(page, 'session.start', {
         id: session.id,
         profileId: profile.id,
-        prompt: 'PRIVATE_PARENT',
+        prompt:
+          mode === 'delete-book'
+            ? '请盘点全书人物和伏笔在各章节中的证据，按互不重叠的章节范围并行调查。'
+            : 'PRIVATE_PARENT',
       }));
       if (['stop', 'delete-session', 'delete-book', 'exit'].includes(mode)) {
         await expect.poll(() => waiting && active.size === 1).toBe(true);
@@ -315,7 +346,11 @@ for (const [protocol, mode] of cases) {
       const finished = rows.find(({ event }) => event === 'run.finished')!;
       const attempts = rows.filter(({ event }) => event === 'task.accepted');
       const ends = rows.filter(({ event }) => event === 'task.finished');
-      if (mode === 'parallel') {
+      if (mode === 'book-guidance') {
+        expect(attempts).toHaveLength(0);
+        expect(ends).toHaveLength(0);
+        expect(finished.fields.outcome).toBe('ok');
+      } else if (mode === 'parallel') {
         expect(independent).toBe(true);
         expect(peak).toBe(2);
         expect(attempts).toHaveLength(2);

@@ -122,6 +122,71 @@ test('two task reservations share limits, wait can time out, and an earlier repo
   }
 });
 
+test('novel child reserves a report-only model turn before its read quota runs out', async () => {
+  const controller = new AbortController();
+  const parent = parentContext(controller.signal);
+  const bookContext: RunContext = {
+    ...parent,
+    session: { ...parent.session, bookId: 'fixture-book' },
+  };
+  const requests: string[][] = [];
+  const provider: ModelProvider = {
+    effort: 'default',
+    async turn(request) {
+      const names = request.tools.map(({ name }) => name);
+      requests.push(names);
+      if (requests.length < 3) {
+        assert.ok(names.includes('book_search_text'));
+        assert.ok(names.includes('task_report'));
+        return reply(
+          call(`search-${requests.length}-a`, 'book_search_text', { query: 'character' }),
+          call(`search-${requests.length}-b`, 'book_search_text', { query: 'clue' }),
+        );
+      }
+      assert.deepEqual(names, ['task_report']);
+      return reply(
+        call('final-report', 'task_report', {
+          status: 'partial',
+          summary: 'Found bounded evidence.',
+          references: [],
+          unresolved: ['Additional chapters remain unchecked.'],
+        }),
+      );
+    },
+  };
+  const search: LocalTool<ReadToolContext> = {
+    name: 'book_search_text',
+    description: 'Search the current book.',
+    schema: { type: 'object', properties: { query: { type: 'string' } } },
+    async execute() {
+      return { matches: [] };
+    },
+  };
+  const tasks = createTaskTools(bookContext, provider, [search], {
+    requests: 4,
+    totalRequests: 4,
+    reads: 6,
+    totalReads: 6,
+  });
+  try {
+    const started = (await tasks.tools[0].execute(
+      { brief: 'Search one bounded chapter range.', deliverable: 'Report up to three findings.' },
+      bookContext,
+    )) as { taskId: string };
+    const result = (await tasks.tools[1].execute(
+      { taskIds: [started.taskId], waitMs: 1000 },
+      bookContext,
+    )) as TaskWaitResult;
+
+    assert.equal(requests.length, 3);
+    assert.deepEqual(requests[2], ['task_report']);
+    assert.equal(result.tasks[0].status, 'partial');
+    assert.equal(result.tasks[0].report?.summary, 'Found bounded evidence.');
+  } finally {
+    await tasks.close();
+  }
+});
+
 test('deadline is a task terminal, and close waits for abortion to settle', async () => {
   const ended = Promise.withResolvers<void>();
   const entered = Promise.withResolvers<void>();
