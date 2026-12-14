@@ -5,11 +5,12 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isOfficialDeepSeek } from '../../shared/model-providers.js';
+import { parseStoredProfiles } from '../../electron/agent/profile-records.js';
 import type { Manuscript, ModelCatalog, RuntimeView, Session } from '../../shared/contracts.js';
 import { parseDocument, renderDocument } from '../../electron/documents.js';
 import { readReceipt } from '../../electron/agent/tool-receipts.js';
 import { WorkspaceService } from '../../electron/workspace.js';
-import { catalogRpc, modelRef, readSingleModelProfiles } from './model-fixtures.js';
+import { catalogRpc, modelRef } from './model-fixtures.js';
 import { readDiagnostics, type Log } from './diagnostic-files.js';
 
 const rpc = <T>(page: Page, method: string, args?: unknown) => catalogRpc<T>(page, method, args);
@@ -18,19 +19,23 @@ const treatmentRoot = resolve(process.cwd());
 const resultBase = resolve(
   process.env.FW_PARALLEL_NOVEL_RESEARCH_RESULT_ROOT ?? 'data/state/parallel-novel-research-live',
 );
-const sourceAttachment = resolve('D:/novels/一之城/一之城-小说设定与剧情大纲.md');
+const sourceLibrary = resolve(process.env.FW_PARALLEL_NOVEL_RESEARCH_SOURCE_LIBRARY ?? 'data/library');
+const sourceAttachment = resolve('design/20261214/一之城-小说设定与剧情大纲.md');
+const SMOKE_PROMPT =
+  '请不要先自行读取全书。先启动两个互不重叠的只读子任务：A只查第66–68章无限手套是否留在地球及灭霸如何逃脱；B只查第68章之后是否仍追杀灭霸。每个子任务用book_search_text搜到第一项可核验原文后，立即用task_report(status=progress)保存摘要、出处和详细content；当前brief已有足够证据时马上completed，不足时partial并列unresolved。两个任务启动后你再独立检查目录，随后wait_tasks并用read_task_report读取完整页面，只读汇总，不修改作品。';
+const observationLimitMs = Number(process.env.FW_PARALLEL_NOVEL_RESEARCH_WINDOW_MS ?? 43_200_000);
+const noProgressGraceMs = 5 * 60_000;
 const chapterPrompt =
   '有个不合理的地方需要纠正，66章必须要把无限手套也留在地球，不然按照灭霸的刚烈性格，哪怕身体状态不好，回到花园也会以生命为代价打出那个响指的。所以这一点需要纠正。\n' +
   '让手套于第66章被留在地球，灭霸侥幸逃走，68依旧会追杀灭霸。这样改动相对较小';
-const observationLimitMs = Number(process.env.FW_PARALLEL_NOVEL_RESEARCH_WINDOW_MS ?? 43_200_000);
 const checkIntervalMs = 30_000;
 const checkpointIntervalMs = 5 * 60_000;
-const noProgressGraceMs = 5 * 60_000;
-const maxWritingContinuations = 8;
 
 type Condition = 'baseline' | 'treatment';
-type CaseName = 'city' | 'chapters-66-68' | 'whole-book-audit';
+type CaseName =
+  'city' | 'chapters-66-68' | 'whole-book-audit' | 'delegation-smoke' | 'gemini-city' | 'gpt-chapters';
 type Checkpoint = {
+  reportPages: number;
   elapsedMs: number;
   condition: Condition;
   caseName: CaseName;
@@ -108,6 +113,10 @@ function metrics(
     fullReports: rows.filter(
       ({ event, fields }) => event === 'task.report_dispatch' && fields.delivery === 'full',
     ).length,
+    reportPages: rows.filter(
+      ({ event, fields }) =>
+        event === 'tool.started' && fields.lane === 'agent' && fields.tool === 'read_task_report',
+    ).length,
     parentRequests: requests.filter(({ fields }) => fields.lane === 'agent').length,
     parentBookReads: rows.filter(
       ({ event, fields }) =>
@@ -128,15 +137,10 @@ function metrics(
   };
 }
 
-async function prepareBook(
-  workspace: WorkspaceService,
-  caseName: CaseName,
-  library: string,
-  condition: Condition,
-) {
-  if (caseName === 'city') return undefined;
+async function prepareBook(caseName: CaseName, library: string, condition: Condition) {
+  if (caseName === 'city' || caseName === 'gemini-city') return undefined;
 
-  const source = new WorkspaceService({ libraryRoot: resolve('data/library') });
+  const source = new WorkspaceService({ libraryRoot: sourceLibrary });
   const entries = (await source.listBooks()).books.filter(({ title }) => title === '星锋纪元');
   expect(entries).toHaveLength(1);
   const original = entries[0];
@@ -166,7 +170,10 @@ async function prepareBook(
     await writeFile(memoryFile, JSON.stringify({ ...memory, bookId }), 'utf8');
   }
   expect(await fingerprints(sourceRoot)).toEqual(sourceFingerprint);
-  return bookId;
+  return {
+    bookId,
+    sourceBookSha256: createHash('sha256').update(JSON.stringify(sourceFingerprint)).digest('hex'),
+  };
 }
 
 async function runCondition(caseName: CaseName, condition: Condition, appRoot: string) {
@@ -182,13 +189,36 @@ async function runCondition(caseName: CaseName, condition: Condition, appRoot: s
     mkdir(snapshots, { recursive: true }),
   ]);
 
-  const savedProfiles = readSingleModelProfiles(
-    await readFile('data/state/profiles.json', 'utf8'),
-  ).filter(({ name }) => name === 'ds_for_test');
-  expect(savedProfiles).toHaveLength(1);
-  expect(isOfficialDeepSeek(savedProfiles[0])).toBe(true);
-  expect(savedProfiles[0].model).toBe('deepseek-flash');
-  expect(savedProfiles[0].protocol).toBe('messages');
+  const profileName =
+    caseName === 'gemini-city'
+      ? 'gemini_for_test'
+      : caseName === 'gpt-chapters'
+        ? 'gpt_for_test'
+        : 'ds_for_test';
+  const modelName =
+    caseName === 'gemini-city'
+      ? 'gemini-4-neon'
+      : caseName === 'gpt-chapters'
+        ? 'gpt-6.2-sol'
+        : 'deepseek-flash';
+  const stored = parseStoredProfiles(await readFile('data/state/profiles.json', 'utf8'));
+  const sourceProfile = stored.profiles.find(({ name }) => name === profileName);
+  expect(sourceProfile).toBeTruthy();
+  if (caseName === 'chapters-66-68') expect(sourceProfile!.name).toBe('ds_for_test');
+  const selectedModel = sourceProfile!.models.find(({ model }) => model === modelName);
+  expect(selectedModel).toBeTruthy();
+  const { models: _models, ...connection } = sourceProfile!;
+  const savedProfiles = [
+    {
+      ...connection,
+      model: selectedModel!.model,
+      manualLimits: selectedModel!.manualLimits,
+      capabilities: selectedModel!.capabilities,
+      manualThinking: selectedModel!.manualThinking,
+    },
+  ];
+  if (profileName === 'ds_for_test') expect(isOfficialDeepSeek(savedProfiles[0])).toBe(true);
+  expect(savedProfiles[0].model).toBe(modelName);
   await writeFile(join(state, 'profiles.json'), JSON.stringify(savedProfiles), {
     encoding: 'utf8',
     flag: 'wx',
@@ -205,23 +235,29 @@ async function runCondition(caseName: CaseName, condition: Condition, appRoot: s
   });
 
   const workspace = new WorkspaceService({ libraryRoot: library });
-  const preparedBookId = await prepareBook(workspace, caseName, library, condition);
-  const attachments = caseName === 'city' ? [sourceAttachment] : [];
-  const prompt =
+  const preparedBook = await prepareBook(caseName, library, condition);
+  const attachments = ['city', 'gemini-city'].includes(caseName) ? [sourceAttachment] : [];
+  const basePrompt =
     caseName === 'city'
-      ? '基于该附件，生成一整本小说，体量100章左右'
+      ? '基于该附件，生成一整本小说，体量50章左右；相关世界观设定需要联网查询，严格遵循原作设定；主体和伏笔要尽可能生成全面'
       : caseName === 'whole-book-audit'
-        ? '请盘点全书主要人物的动机变化和重要伏笔的回收情况，列出已写正文的关键证据，并指出跨章节矛盾。只检查当前正文，不修改作品。'
-        : chapterPrompt;
+        ? '请把全书主要人物动机变化和重要伏笔回收拆成互不重叠的只读调查。先用 tool_search 查找 start_task 和 wait_tasks，再按人物与伏笔分别委派；列出已写正文的关键证据，并指出跨章节矛盾。只检查当前正文，不修改作品。'
+        : caseName === 'delegation-smoke'
+          ? SMOKE_PROMPT
+          : chapterPrompt;
+  const prompt =
+    caseName === 'chapters-66-68'
+      ? basePrompt +
+        '\n如果启动了子任务，必须继续等待并取回报告，直到每个子任务自然完成、主动报告 partial，或以阻塞性错误失败后再结束本 Run；不要因暂时没有章节提交而提前结束。'
+      : basePrompt;
 
   let app: Awaited<ReturnType<typeof electron.launch>> | undefined;
   const startedAt = Date.now();
   let running = true;
   const runIds: string[] = [];
-  const selectedThinking = 'max';
+  let selectedThinking = 'default';
   let lastChapterCount = 0;
   let lastProgressAt = startedAt;
-  let stalledContinuations = 0;
   let nextCheckpointAt = checkpointIntervalMs;
   const recordsPath = join(root, 'checkpoints.jsonl');
   console.log(`${caseName}/${condition} isolated data root: ${root}`);
@@ -238,13 +274,15 @@ async function runCondition(caseName: CaseName, condition: Condition, appRoot: s
     });
     const page = await app.firstWindow();
     const catalog = await rpc<ModelCatalog>(page, 'profiles.list');
-    const profile = catalog.profiles.find(({ name }) => name === 'ds_for_test');
+    const profile = catalog.profiles.find(({ name }) => name === profileName);
     expect(profile).toBeTruthy();
     const entry = profile!.models[0];
-    expect(entry.model).toBe('deepseek-flash');
-    expect(entry.thinking.options).toContain('max');
+    expect(entry.model).toBe(modelName);
+    selectedThinking = entry.thinking.options.includes('max')
+      ? 'max'
+      : (entry.thinking.options.at(-1) ?? 'default');
     const bookId =
-      preparedBookId ??
+      preparedBook?.bookId ??
       (
         await rpc<{ id: string }>(page, 'book.create', {
           title: `一之城--${condition}-${Date.now()}`,
@@ -261,11 +299,19 @@ async function runCondition(caseName: CaseName, condition: Condition, appRoot: s
           appRoot,
           bookId,
           sessionId: activeSession.id,
+          selectedProfileName: sourceProfile!.name,
           selectedModel: savedProfiles[0].model,
           protocol: savedProfiles[0].protocol,
           baseUrl: savedProfiles[0].baseUrl,
           selectedThinking,
           observationLimitMs,
+          promptSha256: createHash('sha256').update(prompt).digest('hex'),
+          ...(preparedBook && { sourceBookSha256: preparedBook.sourceBookSha256 }),
+          ...(attachments[0] && {
+            attachmentSha256: createHash('sha256')
+              .update(await readFile(attachments[0]))
+              .digest('hex'),
+          }),
         },
         null,
         2,
@@ -278,7 +324,7 @@ async function runCondition(caseName: CaseName, condition: Condition, appRoot: s
         id: activeSession.id,
         model: modelRef(profile!),
         prompt: runPrompt,
-        thinkingOption: 'max',
+        thinkingOption: selectedThinking,
         ...(includeAttachment && { attachments }),
       });
       runIds.push(result.runId);
@@ -292,7 +338,7 @@ async function runCondition(caseName: CaseName, condition: Condition, appRoot: s
       const documents = (await workspace.readIndexed(bookId)).documents;
       const { chapters, nonempty, focused } = snapshotDocuments(
         documents,
-        caseName === 'chapters-66-68' ? ['66', '67', '68', '69'] : undefined,
+        ['chapters-66-68', 'gpt-chapters'].includes(caseName) ? ['66', '67', '68', '69'] : undefined,
       );
       const focusHashes: Record<string, string> = {};
       for (const [order, document] of Object.entries(focused)) {
@@ -311,11 +357,13 @@ async function runCondition(caseName: CaseName, condition: Condition, appRoot: s
       const dispatched = diagnostics.filter(({ event }) => event === 'model.budget_dispatched');
       if (dispatched.length) {
         const started = diagnostics.filter(({ event }) => event === 'model.started');
-        expect(started.every(({ fields }) => fields.protocol === 'messages')).toBe(true);
-        expect(started.every(({ fields }) => fields.thinkingOption === 'max')).toBe(true);
+        expect(started.every(({ fields }) => fields.protocol === profile!.protocol)).toBe(true);
+        expect(started.every(({ fields }) => fields.thinkingOption === selectedThinking)).toBe(true);
         const startedSpans = new Set(started.map(({ fields }) => fields.spanId));
         expect(dispatched.every(({ fields }) => startedSpans.has(fields.spanId))).toBe(true);
-        expect(dispatched.every(({ fields }) => fields.dispatchedThinkingOption === 'max')).toBe(true);
+        expect(
+          dispatched.every(({ fields }) => fields.dispatchedThinkingOption === selectedThinking),
+        ).toBe(true);
       }
       const row = metrics(
         diagnostics,
@@ -364,20 +412,35 @@ async function runCondition(caseName: CaseName, condition: Condition, appRoot: s
 
       if (run.status !== 'running') {
         const captured = await capture(run.status);
-        if (
-          caseName === 'city' &&
-          captured.chapterCount < 100 &&
-          run.status === 'completed' &&
-          runIds.length <= maxWritingContinuations
-        ) {
-          stalledContinuations = captured.chapterCount > lastChapterCount ? 0 : stalledContinuations + 1;
-          if (stalledContinuations >= 2) {
-            running = false;
-            break;
+        if (caseName === 'city' && captured.chapterCount < 50) {
+          const blockingFeedbackIds = new Set([
+            'providerHttpAuth',
+            'providerHttpFailed',
+            'providerQuotaExhausted',
+            'providerDnsFailed',
+            'providerCertificateFailed',
+            'providerRedirectRefused',
+            'providerDispatchFailed',
+            'providerConnectionFailed',
+            'providerConnectionRetryExhausted',
+            'runContextOverflow',
+            'runStateSaveFailed',
+            'runExitedIncomplete',
+            'runWorkspaceUnavailable',
+          ]);
+          const feedbackId = run.errorFeedback?.id;
+          const canContinue =
+            run.status === 'completed' ||
+            (run.status === 'failed' && !!feedbackId && !blockingFeedbackIds.has(feedbackId));
+          if (canContinue) {
+            lastChapterCount = captured.chapterCount;
+            currentRunId = await startRun('继续', false);
+            continue;
           }
-          lastChapterCount = captured.chapterCount;
-          currentRunId = await startRun('继续', false);
-          continue;
+          console.log(
+            `${caseName}/${condition} stopped before target: status=${run.status} ` +
+              `feedback=${feedbackId ?? 'unknown'} chapters=${captured.chapterCount}/50`,
+          );
         }
         running = false;
         break;
@@ -418,7 +481,7 @@ async function runCondition(caseName: CaseName, condition: Condition, appRoot: s
     const finalDocuments = (await workspace.readIndexed(bookId)).documents;
     const finalSnapshot = snapshotDocuments(
       finalDocuments,
-      caseName === 'chapters-66-68' ? ['66', '67', '68', '69'] : undefined,
+      ['chapters-66-68', 'gpt-chapters'].includes(caseName) ? ['66', '67', '68', '69'] : undefined,
     );
     const finalBodies = Object.fromEntries(
       Object.entries(finalSnapshot.focused).map(([order, document]) => [order, document.body]),
@@ -450,7 +513,7 @@ async function runCondition(caseName: CaseName, condition: Condition, appRoot: s
       { encoding: 'utf8', flag: 'wx' },
     );
 
-    if (caseName === 'chapters-66-68') {
+    if (['chapters-66-68', 'gpt-chapters'].includes(caseName)) {
       const hasTargetCommit = receipts.some(
         ({ outcome, commits }) => outcome === 'ok' && commits.some(({ type }) => type === 'chapter'),
       );
@@ -458,7 +521,7 @@ async function runCondition(caseName: CaseName, condition: Condition, appRoot: s
         `${caseName}/${condition} completed status=${final.row.status ?? 'unknown'} ` +
           `targetChapterReceipt=${hasTargetCommit}`,
       );
-    } else if (caseName === 'whole-book-audit') {
+    } else if (caseName === 'whole-book-audit' || caseName === 'delegation-smoke') {
       console.log(
         `${caseName}/${condition} completed status=${final.row.status ?? 'unknown'} ` +
           `taskAccepted=${final.row.taskAccepted} childRequests=${final.row.childRequests} ` +
@@ -468,7 +531,20 @@ async function runCondition(caseName: CaseName, condition: Condition, appRoot: s
       expect(final.row.childRequests).toBeGreaterThan(0);
       expect(final.row.childFinished).toBeGreaterThan(0);
       expect(final.row.fullReports).toBeGreaterThan(0);
+      if (caseName === 'delegation-smoke') expect(final.row.reportPages).toBeGreaterThan(0);
       expect(final.row.commits).toBe(0);
+    } else if (caseName === 'gemini-city' || caseName === 'gpt-chapters') {
+      console.log(
+        `${caseName}/${condition} functional run status=${final.row.status ?? 'unknown'} ` +
+          `nonemptyChapters=${final.row.nonemptyChapters} commits=${final.row.commits} ` +
+          `tasks=${final.row.taskAccepted} reports=${final.row.fullReports}`,
+      );
+    } else if (caseName === 'city') {
+      console.log(
+        `${caseName}/${condition} delivered ${final.row.nonemptyChapters}/50 nonempty chapters ` +
+          `after ${Math.round((Date.now() - startedAt) / 60_000)}m`,
+      );
+      expect(final.row.nonemptyChapters).toBeGreaterThanOrEqual(50);
     } else
       console.log(
         `${caseName}/${condition} stopped with ${final.row.nonemptyChapters} nonempty chapters ` +
@@ -499,7 +575,7 @@ for (const [caseName, condition] of [
     await runCondition(caseName, condition, appRoot);
   });
 
-test('live whole-book audit proactively dispatches a read-only subtask', async () => {
+test('live whole-book audit follows an explicit request to delegate read-only research', async () => {
   test.skip(
     process.env.FW_PARALLEL_NOVEL_RESEARCH_PROBE !== '1',
     'Set FW_PARALLEL_NOVEL_RESEARCH_PROBE=1 to run the isolated DeepSeek delegation probe.',
@@ -507,4 +583,34 @@ test('live whole-book audit proactively dispatches a read-only subtask', async (
   test.setTimeout(0);
   await mkdir(resultBase, { recursive: true });
   await runCondition('whole-book-audit', 'treatment', treatmentRoot);
+});
+
+test('live narrow novel delegation completes and returns paged reports', async () => {
+  test.skip(
+    process.env.FW_PARALLEL_NOVEL_RESEARCH_SMOKE !== '1',
+    'Set FW_PARALLEL_NOVEL_RESEARCH_SMOKE=1 to run the isolated narrow DeepSeek delegation smoke.',
+  );
+  test.setTimeout(0);
+  await mkdir(resultBase, { recursive: true });
+  await runCondition('delegation-smoke', 'treatment', treatmentRoot);
+});
+
+test('live Gemini whole-book functional check', async () => {
+  test.skip(
+    process.env.FW_PARALLEL_NOVEL_RESEARCH_FUNCTIONAL !== '1',
+    'Set FW_PARALLEL_NOVEL_RESEARCH_FUNCTIONAL=1 to run the isolated Gemini functional check.',
+  );
+  test.setTimeout(0);
+  await mkdir(resultBase, { recursive: true });
+  await runCondition('gemini-city', 'treatment', treatmentRoot);
+});
+
+test('live GPT chapter-edit functional check', async () => {
+  test.skip(
+    process.env.FW_PARALLEL_NOVEL_RESEARCH_FUNCTIONAL !== '1',
+    'Set FW_PARALLEL_NOVEL_RESEARCH_FUNCTIONAL=1 to run the isolated GPT chapter-edit check.',
+  );
+  test.setTimeout(0);
+  await mkdir(resultBase, { recursive: true });
+  await runCondition('gpt-chapters', 'treatment', treatmentRoot);
 });

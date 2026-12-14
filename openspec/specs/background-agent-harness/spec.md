@@ -1169,7 +1169,7 @@ Harness SHALL 对主 Agent 实际出站的可重读工具资料分别应用单�
 
 绑定小说与普通目录会话 SHALL 共用通用任务委派。主 Agent SHALL 能通过现有工具发现查看委派与等待能力，按需显式调用启动工具，传入有界任务说明、预期产物及可选来源引用。启动工具 SHALL 返回本 Run 的任务 ID 而不等待子模型；主 Agent 可继续执行独立工作或再启动任务。主工具执行顺序不变。后台 MUST NOT 根据作者措辞、书名、Skill、读取结果或模型触限自动委派，不要求作者另行选择委派模式或再审批。
 
-子任务 SHALL 继承当前 Run 的作品或目录绑定与模型配置，维护独立模型上下文、工具往返和工具目录，不继承父或兄弟任务的历史、原生状态或未显式传入的附件内容。子工具目录 SHALL 只提供适用当前会话的纯查询和任务本地报告能力，不提供业务写入、记忆持久化、命令执行、范围登记、整书激活、递归委派或创建会话；子任务 MUST NOT 改动作品、工作区文件、父会话或进度。允许以有界报告返回查证、审阅、比较结果或候选文字，不视为保存。子任务 MUST NOT 使用仅适用于主 Agent 的同轮应用层恢复。
+子任务 SHALL 继承当前 Run 的作品或目录绑定与模型配置，维护独立模型上下文、工具往返和工具目录，不继承父或兄弟任务的历史、原生状态或未显式传入的附件内容。子工具目录 SHALL 只提供适用当前会话的纯查询和任务本地报告能力，不提供业务写入、记忆持久化、命令执行、范围登记、整书激活、递归委派或创建会话；子任务 MUST NOT 改动作品、工作区文件、父会话或进度。允许以 Run-scoped 报告返回查证、审阅、比较结果或候选文字，不视为保存。绑定小说子任务 SHALL 使用主 Agent 已有的符合条件的同轮恢复，并保持独立任务历史、工具和已接受结果；MUST NOT 增加子任务专用的应用层 Provider 流重试或整项任务重启。
 
 #### Scenario: Start independent tasks and make parent progress before waiting
 
@@ -1188,33 +1188,76 @@ Harness SHALL 对主 Agent 实际出站的可重读工具资料分别应用单�
 
 ### Requirement: Bound delegated task resources and finish them with the parent Run
 
-Harness SHALL 至多同时运行两个子任务，并设置每任务及本 Run 子任务合计的模型请求、读取、结果体积和耗时上限，以及本 Run 接受任务总数上限。启动容量不足或累计预算耗尽 SHALL 返回可区分结果，不排队、不启动超额工作。失败、截止和取消保持可区分；一项失败 MUST NOT 清除其他任务的结果，也不自动重试整项任务。父 Run 取消、失败或正常结束时 SHALL 停止新子工作、取消未完成子任务并等待其退出，然后才完成 Run 的收口。任务 ID、子状态和报告 MUST NOT 跨 Run 可用或在重启后自动恢复；不会产生额外活跃 Run，也不占用额外会话。
+Delegated child tasks SHALL use the parent Run's selected model configuration and the same Provider-enforced per-request model context, output budget, connection handling, and request timeout as the parent Agent. The task manager MUST NOT add per-task or per-Run model-request, tool-read, elapsed-time, concurrent-task, accepted-task-count, or cumulative-report-size ceilings. Request and read counts MAY be retained for diagnostics but MUST NOT reject or stop a task. Shared per-request Provider limits remain in force.
 
-#### Scenario: Refuse capacity and stop an exhausted child without discarding another result
+Each child Agent SHALL use the same 200-round model-loop window as the main Agent. Ordinary-directory children SHALL end at that window limit with the same iteration-limit outcome as an ordinary-directory main Agent. A bound-novel child MAY continue into another 200-round window only when it made new book-research progress in the previous window; duplicate results without new progress SHALL NOT extend the task. Bound-novel children SHALL retain the main Agent's eligible same-round recovery while keeping their own history, tools, and accepted results. No child-specific task timer, cross-Run continuation, application-level Provider stream retry, or whole-task retry is added.
 
-- **WHEN** 两个子任务在途时尝试启动第三个，且随后一项达到自己的资源上限而另一项正常提交报告
-- **THEN** 第三个明确未启动；超额任务停止新增派发或读取，另一项的结果仍可独立交付。已取得完整的阶段报告可标为部分结果，没有可用报告则明确终止原因，不猜补截断数据
+The parent Run SHALL own each task's lifetime. When the parent Run is stopped, fails, or completes, the Harness SHALL stop new child work, cancel unfinished children, and join them before Run cleanup. Task IDs, child status, and report artifacts MUST NOT become available to another Run or resume automatically after restart. Failure, timeout, and cancellation SHALL remain distinguishable; one task's failure MUST NOT erase another task's result.
+
+#### Scenario: Continue beyond former per-task and per-Run quotas
+
+- **WHEN** a child exceeds the former request, read, or elapsed-time allowance, or a Run starts more than four tasks and runs more than two concurrently
+- **THEN** the task manager does not reject or stop the child because of those former task-level or Run-level quotas, while shared per-request Provider limits still apply
+
+#### Scenario: Use the shared model-round window
+
+- **WHEN** an ordinary-directory child reaches the shared 200-round window limit without a completed deliverable
+- **THEN** it ends with the ordinary Agent's iteration-limit outcome rather than a child-specific request or elapsed-time quota
+
+#### Scenario: Continue bound-novel research only after new progress
+
+- **WHEN** a bound-novel child reaches the shared window limit after a new successful book-research result
+- **THEN** it may enter another shared window; duplicate results without new progress do not extend the task
+
+#### Scenario: Allow successive and concurrent explicit tasks without manager ceilings
+
+- **WHEN** the parent explicitly starts more than two overlapping tasks or more than four tasks in one Run
+- **THEN** each start launches without a task-capacity or accepted-count rejection
 
 #### Scenario: Join children before stopping or releasing the Run
 
-- **WHEN** 父 Run 被停止、因错误或正常结束，尚有子模型或受管理的读取在途
-- **THEN** 父停止或结束前取消并等待子任务退出，受管理的停止、删除工作区或会话操作不留下子任务；下一 Run 不能查询前一 Run 的 ID，重启也不恢复它
+- **WHEN** the parent Run is stopped, fails, or completes while child model requests or managed reads are in flight
+- **THEN** the Harness cancels and joins every unfinished child before Run cleanup, and the next Run cannot query prior task IDs or report artifacts
 
 ### Requirement: Deliver bounded delegated reports on demand
 
-等待工具 SHALL 只查询指定的本 Run 任务，有新终态时返回，不启动或重跑任务。SHALL 区分完成、部分结果、失败、任务超时和取消，及本次等待到时仍在运行的 ID；等待到时 MUST NOT 取消任务。单个未知 ID 不丢弃其他已知任务的状态、报告或终止原因。阶段报告必须来自此前完整接受的内容，不使用截断工具参数、半截文字或原生流。
+The wait tool SHALL query only task IDs from the current Run and SHALL distinguish completed, partial, failed, timed-out, and cancelled tasks from tasks that are still running. A wait timeout MUST NOT cancel a task. An unknown task ID MUST NOT discard the state, compact summary, or terminal reason of other known tasks. Progress reports MUST be based on fully accepted content, never truncated tool arguments, partial text, or native streaming fragments.
 
-报告 SHALL 有界，包含可用发现、可回读出处和未查项；未知不得写成不存在。父请求只携带实际选中的报告和状态，不继承子提示、逐轮内容、调用或原生状态。Harness SHALL 仅在向父请求传输层交付完整报告时标记该报告送达；同一请求去重，限额所致的延期只返回明确状态并保持可再次获取。后续历史可在配额内保留近期报告或退为短引用；重复等待已派发报告只返回状态，不新增正文副本。配对和必要控制状态维持现有规则；一次合法的同轮请求重发不算再次交付或执行。
+Each task report SHALL include a compact status summary, available references, and unresolved questions. `task_report` SHALL accept optional detailed content appended across multiple progress calls. Detailed report content MUST NOT have a per-task or per-Run cumulative token/byte ceiling; each individual model response remains subject to the shared Provider output budget. A child SHOULD save verifiable findings as progress, submit completed when the deliverable has sufficient evidence, or submit partial with unresolved items when evidence is insufficient.
 
-#### Scenario: Poll and wait without conflating wait timeout and task timeout
+`wait_tasks` SHALL return task state, compact summary, and a Run-scoped report reference without embedding the full detailed report. The parent SHALL be able to request report pages by task ID and offset/limit using `read_task_report`. Pages SHALL return the actual range, current report length, and continuation offset. Text reduced or omitted to fit the parent context MUST remain retrievable. Reports remain readable until the parent Run closes and are then cleared without becoming book, workspace, or persistent-session writes.
 
-- **WHEN** A、B 都在运行，一次等待先到时，之后 A 完成而 B 仍运行；对照中 B 后来达到自己的截止
-- **THEN** 首次等待不结束 A 或 B；后续等待可先交付 A 而不等 B，B 的任务超时单独报告；重复等待不启动 A 或 B 也不重复注入已派发报告
+The Harness MUST distinguish summary/reference delivery from detailed page delivery and MUST NOT mark the detailed report fully delivered until the union of page ranges actually sent to parent model requests covers the complete terminal report. Repeated reads MUST NOT start or rerun a task. Task report text MUST NOT be duplicated into later parent history automatically.
+
+#### Scenario: Poll and wait without conflating wait timeout and child outcome
+
+- **WHEN** A and B are running, a wait call times out, and later A completes while B remains active or fails on a Provider request
+- **THEN** the wait timeout does not cancel either child; a later wait can return A's report and B's distinct status, and repeated waits do not restart tasks or duplicate delivered reports
+
+#### Scenario: Save useful findings before continuing investigation
+
+- **WHEN** a child obtains a verifiable finding but still has follow-up searches
+- **THEN** it can append a progress report with the finding and source, then submit completed when the deliverable has sufficient evidence or partial with unresolved items when evidence is insufficient
+
+#### Scenario: Retrieve every page of a detailed report
+
+- **WHEN** a child appends detailed content larger than the former cumulative report limit and the parent requests successive pages
+- **THEN** every page returns its actual offset range and continuation information, content remains available until Run cleanup, and full delivery is recorded only after all report ranges reach parent requests
+
+#### Scenario: Retry a page omitted by parent-context projection
+
+- **WHEN** a requested report page is shortened or omitted because the current parent request cannot fit it
+- **THEN** only the text range actually transmitted is counted as delivered, and the remaining range can be requested later
+
+#### Scenario: Keep report delivery within the parent model context
+
+- **WHEN** a parent requests multiple report pages while retaining other current tool results
+- **THEN** normal active-context planning fits or projects each page using the same read-result context budget as other paged reads, without discarding stored report content
 
 #### Scenario: Redeliver a report whose earlier wait only dispatched a reference
 
-- **WHEN** 任务已有终态报告，但父模型请求预算只允许携带状态或未派发；随后父 Agent 在同 Run 再次等待该 ID
-- **THEN** 第一次不记为报告送达，仍可在下一次装得下的派发中交付；同一父请求中多个等待结果指向同一报告时只携带一份，保持每个工具调用和结果配对
+- **WHEN** a task has a terminal report but the parent model request only carried status, a report reference, or no report content, and the parent waits again in the same Run
+- **THEN** the earlier reference is not counted as full report delivery and the report remains available for a later page request
 
 ### Requirement: Compact tool activity in Harness conversations
 

@@ -187,6 +187,7 @@ const tool = one(
   'run_command',
   'book_get_context',
   'book_read_writing_artifact',
+  'read_task_report',
   'book_search_text',
   'aigc_text_detector',
   'book_propose_edits',
@@ -801,6 +802,7 @@ const diag = new Map<string, Definition>(
     'loop.round.finished': worker({ ...final, toolCount: count }),
     'loop.window.started': worker({}),
     'loop.window.finished': worker({ ...final, count }),
+
     'task.accepted': worker({ activeCount: count }, undefined, ['runId', 'taskId', 'callId']),
     'task.finished': worker(
       {

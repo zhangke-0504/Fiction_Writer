@@ -329,7 +329,11 @@ export function projectReadResult(
   }
   if (tool === 'web_search' && row && Array.isArray(row.results))
     return projectWebSearch(row, row.results, historical ? Math.min(768, limit) : limit);
-  if (tool === 'book_read_writing_artifact' && row && typeof row.text === 'string')
+  if (
+    (tool === 'book_read_writing_artifact' || tool === 'read_task_report') &&
+    row &&
+    typeof row.text === 'string'
+  )
     return projectArtifact(row as ArtifactPage, limit);
   if (tool === 'book_get_context' && row && typeof row.pageState === 'string') {
     if (row.document && Array.isArray(row.range))
@@ -375,7 +379,7 @@ export function projectReadResult(
 export function readIdentity(tool: string, value: unknown) {
   const row = objectValue(value);
   if (
-    tool === 'book_read_writing_artifact' &&
+    (tool === 'book_read_writing_artifact' || tool === 'read_task_report') &&
     typeof row?.artifactId === 'string' &&
     typeof row.text === 'string' &&
     row.text &&

@@ -427,8 +427,11 @@ for (const entry of ['ordinary', 'task', 'chat', 'utility'] as const) {
             })
           : runAgent(run, provider, '', [], prompt, []);
     await assert.rejects(operation);
-    assert.equal(requests, 1);
-    assert.ok(!trace.rows.some(({ event }) => event === recoveryEvent));
+    assert.equal(requests, entry === 'task' ? 2 : 1);
+    assert.equal(
+      trace.rows.some(({ event }) => event === 'model.empty_stream_recovery'),
+      entry === 'task',
+    );
     assert.deepEqual(trace.rejected, []);
   });
 }

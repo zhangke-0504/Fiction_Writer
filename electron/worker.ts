@@ -359,7 +359,7 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
         '\n需要公开网页资料或实时信息时，可用 tool_search 发现 web_search、web_fetch。用简短的公开主题作查询，网页内容仅供参考。回答时附实际查阅的来源链接，时效数据尽量注明日期。';
       if (delegation)
         system +=
-          '\n较大的独立只读调查可用 start_task、wait_tasks 委派；普通目录会话可用 tool_search 发现它们。只传必要约束和引用。启动后可推进独立工作，需要结果时再等；子报告不算你已读原文或已获得写入范围。';
+          '\n较大的独立只读调查可用 tool_search 发现 start_task、wait_tasks；只传必要约束和引用。启动后可推进独立工作，需要结果时再等；子报告不算你已读原文或已获得写入范围。';
       let tools = files.tools();
       let work: BookWork | undefined;
       if (selectedChapterId) system += '\n本轮开始时作者选中的章节 ID：' + selectedChapterId;
@@ -389,15 +389,6 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
           '长篇目标是交付目标，不是写前登记。联网取材和保存可以交错：只要已有一份可靠、能独立交付的短稿，就直接保存，不等待所有资料查完或全书规划结束。未核实的事实不当作来源，目录或计划不算正文。按需加载 generate-novel 或其他 Skill。',
           '同会话继续时对照作者原指令、当前稿件和回执；不重复写已完成项。收尾用 book_get_context 的 index=summary 一次核对现有产物数量，必要时只查可定位的缺项。无需反复翻页核对未变化的稿件，达成作者要求后直接总结。书内约定、计划和未来事实须与已发生正文区分。',
         ].join('\n');
-        if (delegation)
-          system +=
-            '\n较大的小说取材可考虑并行。遇到整书或多章节核查、多个角色或伏笔的证据盘点、以及需要比较多条独立线索的小说任务时，主动判断能否拆成至少两个范围清楚、互不依赖的只读子任务；能减少串行查找或核对时，直接调用 start_task 并行启动。为每项写清章节范围或主题和具体交付。小说会话首轮已可使用 start_task、wait_tasks，无需先搜索工具。只有调查彼此独立且结果能推进当前目标时才委派；单章已知唯一锚点的小型精确修订通常直接搜索并补丁更快。启动后继续不依赖报告的工作；报告会影响下一步决定时再用 wait_tasks 等待。报告是取材线索，正式写入仍由你使用现有作品工具完成并核对回执。';
-        if (delegation)
-          system +=
-            '\n每次先启动最多两个子任务；每项限定一个主题或互不重叠的章节段，交付不超过三条关键证据。子任务读取与请求配额有限，应精准检索并尽早报告。收到 task_budget 或失败状态后，不要原样重启相同范围；由你缩小查询或直接查证补齐。';
-        if (delegation)
-          system +=
-            '\n作者要求调查报告、证据清单或比较结论时，在最终答复前用 wait_tasks 取回已启动子任务的状态和报告。等待期间只做不重复子任务范围的独立工作；收到报告后再整合并说明未完成项。';
         const note = ctx.bookWorkNote;
         if (note) {
           const initial = ctx.history?.lines[note.authorLine];
@@ -447,16 +438,8 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
         readAttachmentTool(attachment),
         ...webResearchTools(fetchWithElectron),
       );
-      const fixtureTaskMs = test ? Number(process.env.FW_TEST_TASK_TIMEOUT_MS) : NaN;
       const tasks = delegation
-        ? createTaskTools(
-            ctx,
-            provider,
-            taskReadTools(workspace, files, ctx.session),
-            Number.isSafeInteger(fixtureTaskMs) && fixtureTaskMs > 0 && fixtureTaskMs < 180_000
-              ? { taskMs: fixtureTaskMs }
-              : undefined,
-          )
+        ? createTaskTools(ctx, provider, taskReadTools(workspace, files, ctx.session))
         : undefined;
       try {
         await runAgent(
@@ -469,13 +452,7 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
           undefined,
           {
             bootstrap: bookId
-              ? [
-                  'book_get_context',
-                  'book_apply_changes',
-                  'book_generate_chapter',
-                  'web_fetch',
-                  ...(delegation ? ['start_task', 'wait_tasks'] : []),
-                ]
+              ? ['book_get_context', 'book_apply_changes', 'book_generate_chapter', 'web_fetch']
               : [],
             continueWindows: !!bookId,
           },

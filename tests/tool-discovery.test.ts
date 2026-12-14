@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { LocalTool, ReadToolContext } from '../electron/agent/local-tool.js';
 import { discoverTools } from '../electron/agent/tool-discovery.js';
+import { diagnosticToolNames } from '../electron/diagnostics/contract.js';
 import { discoveryCatalogs } from './spikes/harness-tool-discovery-fixture.js';
 
 const context: ReadToolContext = { session: { cwd: '.' }, signal: new AbortController().signal };
@@ -111,17 +112,18 @@ test('bound book discovery ranks precise edits, insertions and text lookup by ac
   assert.equal(result?.access, 'read');
 });
 
-test('bound book exposes first-turn delegation and keeps child tools read-only', async () => {
+test('bound book discovers delegation and report paging on demand while child tools stay read-only', async () => {
   const { book, child } = await discoveryCatalogs();
   const { query, visible } = catalog(book.tools, book.ctx, book.bootstrap);
   const initiallyVisible = new Set(visible().map(({ name }) => name));
-  const research = await query('并行盘点人物或伏笔');
-  const waiting = await query('等待调查结果');
+  for (const name of ['start_task', 'wait_tasks', 'read_task_report'])
+    assert.ok(!initiallyVisible.has(name), `${name} must remain on demand`);
 
-  assert.ok(initiallyVisible.has('start_task'));
-  assert.ok(initiallyVisible.has('wait_tasks'));
-  assert.ok(research.some(({ id, access }) => id === 'start_task' && access === 'control'));
-  assert.ok(waiting.some(({ id, access }) => id === 'wait_tasks' && access === 'control'));
+  const delegation = await query('start_task wait_tasks');
+  const reports = await query('read_task_report');
+  assert.ok(delegation.some(({ id, access }) => id === 'start_task' && access === 'control'));
+  assert.ok(delegation.some(({ id, access }) => id === 'wait_tasks' && access === 'control'));
+  assert.ok(reports.some(({ id, access }) => id === 'read_task_report' && access === 'control'));
 
   const childNames = new Set(child.tools.map(({ name }) => name));
   const childInitiallyVisible = new Set(
@@ -130,6 +132,7 @@ test('bound book exposes first-turn delegation and keeps child tools read-only',
       .map(({ name }) => name),
   );
   assert.ok(childNames.has('task_report'));
+  assert.ok(!childNames.has('read_task_report'));
   assert.ok(childNames.has('book_search_text'));
   assert.ok(childInitiallyVisible.has('book_search_text'));
   assert.ok(childInitiallyVisible.has('task_report'));
@@ -143,7 +146,13 @@ test('bound book exposes first-turn delegation and keeps child tools read-only',
   ])
     assert.ok(!childNames.has(name), `${name} must not be available to a child task`);
 });
-
+test('ordinary directory discovers report paging after delegation', async () => {
+  const { directory } = await discoveryCatalogs();
+  const { query, visible } = catalog(directory.tools, directory.ctx, directory.bootstrap);
+  assert.ok(!visible().some(({ name }) => name === 'read_task_report'));
+  const candidates = await query('full child report pages');
+  assert.ok(candidates.some(({ id, access }) => id === 'read_task_report' && access === 'control'));
+});
 test('exact IDs and lexical matches share a deterministic six-candidate limit', async () => {
   const ids = Array.from({ length: 8 }, (_, i) => `sample_${i}`);
   const tools = ids.map((id) => definition(id, '资料检索'));
@@ -156,4 +165,8 @@ test('exact IDs and lexical matches share a deterministic six-candidate limit', 
     (await query('sample_7 资料检索')).map(({ id }) => id),
     ['sample_7', ...ids.slice(0, 5)],
   );
+});
+
+test('diagnostic tool-name contract retains report paging as a named control tool', () => {
+  assert.equal(diagnosticToolNames([{ name: 'read_task_report' }]), 'read_task_report');
 });
