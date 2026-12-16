@@ -52,7 +52,7 @@ test('move and restore keep the same manuscript, sidecars and sessions across re
   const ordinary = await runs.create({ cwd: active }, 'Folder');
   const sibling = await runs.create({ bookId: other.id, cwd: workspace.bookRoot(other.id) }, 'Sibling');
   const original = await readFile(join(active, 'book.md'));
-  await mkdir(join(active, '.fiction-writer'));
+  await mkdir(join(active, '.fiction-writer'), { recursive: true });
   await writeFile(join(active, '.fiction-writer', 'memory.json'), '{"note":"saved"}');
   await writeFile(join(active, 'chapters', 'extra.md'), 'previous version');
   await assert.rejects(service.purge(id), hasFeedback('bookTrashNotFound'));

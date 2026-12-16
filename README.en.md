@@ -29,19 +29,13 @@ This builds and launches the Electron desktop app. No separate web server is nee
 
 Maintainers can build and check the [Windows installer](docs/windows-release.md) from a clean checkout.
 
-## Start writing
-
-Writer defaults to English. Choose your interface language in **Settings** → **Language**. The change takes effect immediately and Writer remembers your choice.
-
-In **Library**, click **New Novel**, fill in **Novel title** and **Summary**, then click **Create Novel**. Open the novel’s **…** menu and select **Edit**. In **Chapters**, click **+** (**New Chapter**), fill in **Chapter title**, and click **Create**. Press `Ctrl+S` to save your writing.
-
-**Want to try the AI assistant?** Go to **Settings** → **Model Configuration**, choose a vendor or **Custom Vendor**, and click **New**. Enter the name and API key, confirm or enter the API base URL, then check the protocol in **Advanced Options**. Add model IDs manually or use **Choose models** to fetch the connection's catalog without sending a generation request. Limits and thinking options are configured per model.
-
-After saving, use **Test Connection** on the profile to check text and tool round trips for its first model, then click **Enable**. Only one profile can be enabled at a time. Open a novel and press `Ctrl+Alt+I` to select one of the enabled profile's models in Harness. Try asking, “Draft chapter one from the outline.”
-
 To see how the editor and Harness work, or to add your own tools and skills, read the [technical guide (Simplified Chinese)](docs/architecture.md).
 
 See [AGENTS.md](AGENTS.md) for development and contribution guidelines.
+
+## Quick Start
+
+https://github.com/user-attachments/assets/237de24f-f13c-4537-a07e-3bf61ff16a9d
 
 ## Acknowledgments
 

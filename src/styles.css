@@ -271,6 +271,9 @@ textarea {
   min-height: 0;
   overflow: clip;
 }
+.library-list.personal-list {
+  --book-row-height: 100px;
+}
 .book-row {
   display: flex;
   align-items: center;
@@ -311,6 +314,15 @@ textarea {
 }
 .book-meta {
   display: block;
+}
+.personal-list .book-meta {
+  font-size: var(--text-xs);
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+.personal-list .book-title {
+  min-height: 0;
+  line-height: 1.35;
 }
 .book-summary {
   margin: 3px 0 1px;
@@ -371,6 +383,12 @@ textarea {
   }
   .library-list {
     --book-row-height: 70px;
+  }
+  .library-list.personal-list {
+    --book-row-height: 92px;
+  }
+  .personal-list .book-row {
+    padding-block: 5px;
   }
 }
 .empty-mini {

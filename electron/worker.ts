@@ -2,7 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { net } from 'electron';
-import { bookDreamsStartMethod, type BookDreamProfileChoices, type RpcRequest } from '../shared/rpc.js';
+import {
+  bookDreamsStartMethod,
+  duplicateBookMethod,
+  type BookDreamProfileChoices,
+  type RpcRequest,
+} from '../shared/rpc.js';
+import { BookCopies } from './book-copies.js';
 import { aigcSettingsMethods } from '../shared/aigc.js';
 import { inlineCompletionMethods, type InlineCompletionRequest } from '../shared/inline-completion.js';
 import type {
@@ -190,6 +196,8 @@ const files = new FileTools(
   (report) => invalidate('command', undefined, report),
   userData,
 );
+const bookCopies = new BookCopies(workspace, (id) => invalidate('command', id));
+let testCopyGate: { gate: Gate; ready: Promise<void> } | undefined;
 const bookDeletions = new BookDeletions(
   stateRoot,
   workspace,
@@ -554,8 +562,11 @@ async function handle(
   switch (method) {
     case 'ping':
       return { pid: process.pid, libraryRoot };
-    case 'library.list':
-      return bookDeletions.libraryView();
+    case 'library.list': {
+      const view = await bookCopies.libraryView(() => bookDeletions.libraryView());
+      if (args?.reconcile) void workspace.checkLibraryTimes(view.books.map((b) => b.id));
+      return view;
+    }
     case bookDreamsStartMethod:
       for (const [id, choices] of Object.entries((args ?? {}) as BookDreamProfileChoices)) {
         if (Array.isArray(choices)) dreamProfiles.set(id, choices.filter(isModelReference));
@@ -565,6 +576,10 @@ async function handle(
         runBookDreams();
       }
       return;
+    case duplicateBookMethod: {
+      const gate = test && testCopyGate;
+      return bookCopies.start(args?.bookId, gate ? () => gate.ready : undefined);
+    }
     case 'book.create':
       return workspace.createBook(args, report);
     case 'book.read':
@@ -720,6 +735,16 @@ async function handle(
         Promise.allSettled([...reviewDecisions.values()].map((entry) => entry.result)),
       ]);
       return;
+    case 'test.holdCopy': {
+      if (!test) throw new Error('仅在 E2E 模式可用');
+      testCopyGate?.gate.release();
+      testCopyGate = undefined;
+      if (args.hold) {
+        const gate = new Gate();
+        testCopyGate = { gate, ready: gate.wait(new AbortController().signal) };
+      }
+      return;
+    }
     case 'test.crash': {
       if (!test) throw new Error('仅在 E2E 模式可用');
       process.exit(23);

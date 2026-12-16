@@ -1,10 +1,18 @@
 import { diagnosticScope, noDiagnostic, type ReportDiagnostic } from '../shared/diagnostics.js';
 import { classified, elapsed, safeReporter } from './diagnostics/trace.js';
 import { randomUUID } from 'node:crypto';
-import { watch, type BigIntStats, type FSWatcher } from 'node:fs';
-import { promises as fs } from 'node:fs';
+import { watch, promises as fs, type FSWatcher } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setImmediate as yieldToIo } from 'node:timers/promises';
+import { documentStamp, initializeHistory, LibraryHistory, type FileRecord } from './library-history.js';
+import { compareBooks, type PersonalBook } from '../shared/contracts.js';
+import {
+  confirmSource,
+  CopySourceChanged,
+  recoverBookCopies,
+  stageManuscript,
+  withCopyDirectory,
+} from './book-copies.js';
 import type {
   BookNavigationView,
   BookSummary,
@@ -19,6 +27,7 @@ import type {
   InvalidReference,
   LibraryView,
   Manuscript,
+  PendingCopy,
   TrashedBook,
   WriteReport,
 } from '../shared/contracts.js';
@@ -85,8 +94,6 @@ interface WorkspaceOptions {
   occupancy?: DocumentOccupancy;
 }
 type IndexedDocument = { stamp: string; document: Manuscript };
-const documentStamp = ({ dev, ino, size, mtimeNs, ctimeNs }: BigIntStats) =>
-  `${dev}/${ino}/${size}/${mtimeNs}/${ctimeNs}`;
 const itemTypes = Object.keys(itemFolders) as (keyof typeof itemFolders)[];
 const absent = (error: unknown) => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
 const refOf = ({ type, id }: DocRef): DocRef => ({ type, id });
@@ -166,13 +173,27 @@ export class WorkspaceService {
   private canonicalRoot: string;
   private readonly writes = new Map<string, Promise<unknown>>();
   private readonly locationEpochs = new Map<string, number>();
+  private readonly manuscriptVersions = new Map<string, number>();
   private readonly indexedBooks = new Map<string, Map<string, IndexedDocument>>();
+  private readonly histories = new Map<string, LibraryHistory>();
+  private readonly pendingChecks = new Set<string>();
+  private checking = false;
+  private externalChange?: (id?: string) => void;
+  private history(bookId: string) {
+    let history = this.histories.get(bookId);
+    if (!history) {
+      history = new LibraryHistory();
+      this.histories.set(bookId, history);
+    }
+    return history;
+  }
   constructor(private readonly options: WorkspaceOptions) {
     this.canonicalRoot = this.libraryRoot = resolve(options.libraryRoot);
   }
   async init() {
     await fs.mkdir(this.libraryRoot, { recursive: true });
     this.canonicalRoot = await fs.realpath(this.libraryRoot);
+    await recoverBookCopies(this.canonicalRoot);
   }
   bookRoot(bookId: string) {
     if (!isId(bookId)) throw new WorkspaceError('无效作品 ID', 'invalid_id', { id: 'bookInvalidId' });
@@ -302,6 +323,7 @@ export class WorkspaceService {
     const key = this.locationKey(bookId);
     this.locationEpochs.set(key, (this.locationEpochs.get(key) ?? 0) + 1);
     this.indexedBooks.delete(bookId);
+    this.histories.delete(bookId);
   }
   moveBookToTrash(bookId: string) {
     return this.enqueue(
@@ -658,13 +680,25 @@ export class WorkspaceService {
     return { documents, unreadable, directories, ...diagnosticView(diagnostics) };
   }
   async listBooks(): Promise<LibraryView> {
-    const books: BookSummary[] = [],
+    const books: PersonalBook[] = [],
       diagnostics: ReturnType<typeof readDiagnostic>[] = [];
     for (const dir of await fs.readdir(this.canonicalRoot, { withFileTypes: true })) {
       if (!dir.isDirectory() || dir.isSymbolicLink() || !isId(dir.name)) continue;
       try {
-        const doc = await this.readDocument(dir.name, { type: 'book', id: dir.name });
-        books.push(this.summaryOf(doc));
+        const id = dir.name;
+        books.push(
+          await this.enqueue(id, async () => {
+            const root = await this.checkedRoot(id);
+            const doc = await this.readAt(root, id, { type: 'book', id });
+            const first = !this.histories.has(id);
+            const history = this.history(id);
+            const times = await history.read(root, this.externalChange ? 'summary' : 'reconcile');
+            if (first && this.externalChange) this.pendingChecks.add(id);
+            if (history.failed)
+              diagnostics.push(readDiagnostic(id, '作品时间记录不可用', { id: 'bookTimeUnavailable' }));
+            return { ...this.summaryOf(doc), ...times };
+          }),
+        );
       } catch (e) {
         diagnostics.push(
           readDiagnostic(
@@ -675,7 +709,8 @@ export class WorkspaceService {
         );
       }
     }
-    books.sort((a, b) => a.title.localeCompare(b.title, 'zh-CN'));
+    books.sort(compareBooks);
+    if (this.pendingChecks.size) void this.checkLibraryTimes();
     return { books, trash: [], ...diagnosticView(diagnostics) };
   }
   async createBook(
@@ -699,7 +734,9 @@ export class WorkspaceService {
         for (const folder of Object.values(itemFolders)) await fs.mkdir(join(staging, folder));
         await fs.writeFile(join(staging, 'book.md'), text, 'utf8');
         await fs.writeFile(join(staging, 'outline.md'), '', 'utf8');
+        const initial = await initializeHistory(staging, new Date().toISOString());
         await fs.rename(staging, root);
+        this.histories.set(id, new LibraryHistory(initial));
       } catch (error) {
         const actual = await fs.realpath(staging).catch(() => undefined);
         if (actual && beneath(this.canonicalRoot, actual) && !relative(actual, staging))
@@ -724,6 +761,41 @@ export class WorkspaceService {
       operation.finish('failed', 0, 2, classified(error));
       throw error;
     }
+  }
+  prepareDuplicate(bookId: string) {
+    return this.enqueue(bookId, async () => {
+      const root = await this.checkedRoot(bookId);
+      const original = await this.readAt(root, bookId, { type: 'book', id: bookId });
+      const key = this.locationKey(bookId);
+      const epoch = this.locationEpochs.get(key);
+      const version = this.manuscriptVersions.get(key);
+      const identity = await fs.lstat(root, { bigint: true });
+      const id = randomUUID();
+      const book: PendingCopy = {
+        ...this.summaryOf(original),
+        id,
+        createdAt: new Date().toISOString(),
+        lastEditedAt: null,
+        copying: true,
+      };
+      const publish = (beforePublish?: () => Promise<void>) =>
+        withCopyDirectory(this.canonicalRoot, id, async (staging) => {
+          const { files, initial } = await stageManuscript(root, staging, original, book);
+          await beforePublish?.();
+          await this.enqueue(bookId, async () => {
+            if (epoch !== this.locationEpochs.get(key) || version !== this.manuscriptVersions.get(key))
+              throw new CopySourceChanged();
+            const current = await fs.lstat(await this.checkedRoot(bookId), { bigint: true });
+            if (current.dev !== identity.dev || current.ino !== identity.ino)
+              throw new CopySourceChanged();
+            await confirmSource(root, files);
+            if (!(await this.trashDirectoryMissing(id))) throw this.trashConflict();
+            await this.moveDirectory(staging, this.bookRoot(id));
+            this.histories.set(id, new LibraryHistory(initial));
+          });
+        });
+      return { book, publish };
+    });
   }
   private locationKey(bookId: string) {
     if (!isId(bookId)) throw new WorkspaceError('无效作品 ID', 'invalid_id', { id: 'bookInvalidId' });
@@ -761,7 +833,7 @@ export class WorkspaceService {
             location === 'trash' ? await this.checkedTrashBook(bookId) : await this.checkedRoot(bookId);
           operation.trace('workspace.preconditions', { outcome: 'ok', count: 1 });
           await fs.rm(dir, { recursive: true, force: false });
-          this.indexedBooks.delete(bookId);
+          this.locationChanged(bookId);
           operation.trace('workspace.document.committed', {
             ...traceDocument(ref),
             operation: 'delete',
@@ -944,6 +1016,7 @@ export class WorkspaceService {
     let invalidReferences: InvalidReference[] | undefined;
     const committed: DocRef[] = [];
     const changedDocuments: DocRef[] = [];
+    const savedRevisions = new Map<string, FileRecord | undefined>();
     if (!changes.length) return { committed, pending };
     const operation = beginCommit(
       bookId,
@@ -1225,6 +1298,12 @@ export class WorkspaceService {
         }
         committed.push(item.ref);
         const revision = item.text === undefined ? undefined : projected.get(docKey(item.ref))?.revision;
+        // Capture the stamp before any later commit or callback can change the file again.
+        const stamp = revision && (await fs.lstat(path, { bigint: true }).then(documentStamp, () => ''));
+        savedRevisions.set(
+          relative(root, path).split(sep).join('/'),
+          revision ? { revision, stamp: stamp ?? '' } : undefined,
+        );
         if (item.text === undefined || revision !== item.expect) changedDocuments.push(item.ref);
         pending.shift();
         operation.trace('workspace.document.committed', {
@@ -1273,6 +1352,16 @@ export class WorkspaceService {
       // The desktop RPC copies this property onto its reply. Tool receipts keep their original JSON.
       return feedback ? Object.defineProperty(report, 'errorFeedback', { value: feedback }) : report;
     } finally {
+      if (committed.length) {
+        const key = this.locationKey(bookId);
+        if (changedDocuments.length)
+          this.manuscriptVersions.set(key, (this.manuscriptVersions.get(key) ?? 0) + 1);
+        await this.history(bookId).committed(
+          this.bookRoot(bookId),
+          savedRevisions,
+          changedDocuments.length > 0,
+        );
+      }
       if (review) await this.options.review?.finish(review, committed).catch(() => undefined);
       const captured = new Set(review?.files.map(({ after }) => docKey(after)));
       this.options.review?.interrupt(
@@ -1454,6 +1543,35 @@ export class WorkspaceService {
       throw new WorkspaceError(JSON.stringify(report), report.reason, report.errorFeedback);
     return report;
   }
+  async reconcileBookTime(id: string) {
+    return this.enqueue(id, async () => {
+      const root = await this.checkedRoot(id);
+      const history = this.history(id);
+      const before = await history.read(root, 'summary');
+      const failed = history.failed;
+      const after = await history.read(root, 'reconcile');
+      return (
+        failed !== history.failed ||
+        before.createdAt !== after.createdAt ||
+        before.lastEditedAt !== after.lastEditedAt
+      );
+    });
+  }
+  async checkLibraryTimes(ids: string[] = []) {
+    for (const id of ids) this.pendingChecks.add(id);
+    if (this.checking) return;
+    this.checking = true;
+    try {
+      // Scan one book at a time, yielding between books to keep desktop requests responsive.
+      for (const id of this.pendingChecks) {
+        this.pendingChecks.delete(id);
+        await yieldToIo();
+        if (await this.reconcileBookTime(id).catch(() => false)) this.externalChange?.(id);
+      }
+    } finally {
+      this.checking = false;
+    }
+  }
   watchExternal(invalidate: (bookId?: string) => void) {
     let watcher: FSWatcher | undefined, debounce: ReturnType<typeof setTimeout> | undefined;
     const books = new Set<string>();
@@ -1469,18 +1587,30 @@ export class WorkspaceService {
         debounce = setTimeout(() => {
           const impacted = [...books];
           books.clear();
-          for (const bookId of impacted) invalidate(bookId || undefined);
+          for (const bookId of impacted) {
+            // Queue the time update before the existing notification. A library reread waits on
+            // this same book queue, so the timestamp does not need a second journal entry.
+            const affected = bookId ? [bookId] : [...this.histories.keys()];
+            for (const id of affected) {
+              this.pendingChecks.delete(id);
+              void this.reconcileBookTime(id).catch(() => {});
+            }
+            invalidate(bookId || undefined);
+          }
         }, 120);
       });
+      this.externalChange = invalidate;
       watcher.on('error', () => {
         watcher?.close();
         watcher = undefined;
+        this.externalChange = undefined;
         invalidate();
       });
     } catch {
       /* Focus reconciling still works when recursive watch is unavailable. */
     }
     return () => {
+      this.externalChange = undefined;
       clearTimeout(debounce);
       watcher?.close();
     };

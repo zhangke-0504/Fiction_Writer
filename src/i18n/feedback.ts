@@ -216,6 +216,7 @@ export const feedbackZh: FeedbackResource = {
   assetDirectoryUnreadable: '无法读取目录',
   markdownUnreadable: '无法读取 Markdown 文件',
   bookUnreadable: '无法读取作品',
+  bookTimeUnavailable: '无法读取或保存作品时间，显示的时间可能不准确。',
   outlineDuplicateBeatIds: '大纲情节点 ID 重复',
   writeDuplicateDocument: '同一次批量操作不能重复修改同一文档',
   writeChapterOrderChanged: '章节顺序或前后已写状态已变化，请重新核对衔接。',
@@ -445,6 +446,8 @@ export const feedbackEn: FeedbackResource = {
   assetDirectoryUnreadable: 'Could not read the folder.',
   markdownUnreadable: 'Could not read the Markdown file.',
   bookUnreadable: 'Could not read the novel.',
+  bookTimeUnavailable:
+    'Could not read or save the novel’s timestamps. The displayed time may be inaccurate.',
   outlineDuplicateBeatIds: 'The outline contains duplicate story beat IDs.',
   writeDuplicateDocument: 'A document can only be modified once in a batch.',
   writeChapterOrderChanged: 'Chapter order or draft status changed. Check continuity again.',

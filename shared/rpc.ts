@@ -25,6 +25,10 @@ export interface AttachmentRevealArgs {
   attachmentId: string;
 }
 export const bookDreamsStartMethod = 'dreams.start';
+export const duplicateBookMethod = 'book.duplicate';
+export interface DuplicateBookArgs {
+  bookId: string;
+}
 export type BookDreamProfileChoices = Record<string, ModelReference[]>;
 export interface DisplayThemeArgs {
   theme: unknown;
