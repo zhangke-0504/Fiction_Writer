@@ -4,7 +4,13 @@ import { ActiveBookEvidence, type ReadHandoff } from './active-book-evidence.js'
 import { contextOverflow, excerpt, inputEstimate, tokens } from './context-budget.js';
 import type { AssistantTurn, ToolSpec, Turn } from './model.js';
 import { callRef, recentReceiptLimit, type CommitReceipt, type ToolReceipt } from './tool-receipts.js';
-import { bookReadBudget, projectReadResult, readIdentity, readResultBudget } from './tool-context.js';
+import {
+  planBookReadBudget,
+  projectReadResult,
+  readIdentity,
+  readResultBudget,
+  type BookReadBudget,
+} from './tool-context.js';
 import { projectTaskReports, taskReportBudget, type TaskWaitResult } from './task-result.js';
 
 type ResultTurn = Extract<Turn, { role: 'tool' }>;
@@ -15,7 +21,7 @@ type Cycle = {
   receipts: ToolReceipt[];
   projected: Set<string>;
 };
-const recentCycleLimit = 4;
+export const recentCycleLimit = 20;
 
 /** A disposable request projection. Neither the Pi loop's messages nor the disk transcript are rewritten. */
 export class ActiveContext {
@@ -150,7 +156,12 @@ export class ActiveContext {
     ];
     return { system, history };
   }
-  private select(allowance: number, compactWeb: boolean, historicalReservation = 0) {
+  private select(
+    allowance: number,
+    compactWeb: boolean,
+    readBudget: Pick<BookReadBudget, 'single' | 'batch' | 'history'>,
+    historicalReservation = 0,
+  ) {
     let newReadEstimate = 0,
       historicalReadEstimate = 0,
       projectedResults = 0;
@@ -159,7 +170,6 @@ export class ActiveContext {
     const selections: ResultTurn[][] = [];
     const seen = new Set<string>();
     const seenTasks = new Set<string>();
-    const readBudget = this.bookEvidence ? bookReadBudget : readResultBudget;
     const latest = this.cycles.length - 1;
     for (let c = latest; c >= 0; c--) {
       const cycle = this.cycles[c];
@@ -191,11 +201,23 @@ export class ActiveContext {
           : readBudget.batch - newReadEstimate;
         const reserved = historical ? historicalReservation : 0;
         const available = Math.max(0, Math.min(allowance, lane) - reserved);
-        const share = historical ? available : Math.floor(available / Math.max(1, remainingRows));
+        let share: number;
+        if (historical) {
+          share = available;
+        } else {
+          const evenShare = Math.floor(available / Math.max(1, remainingRows));
+          if (this.bookEvidence) {
+            const minPerCall = Math.min(12_288, readBudget.single);
+            share = available >= minPerCall ? Math.max(evenShare, minPerCall) : available;
+          } else {
+            share = evenShare;
+          }
+        }
         const identity = readIdentity(tool, row.result.value);
         const web = tool === 'web_fetch' || tool === 'web_search';
         const cap = compactWeb && web ? (historical ? 0 : 768) : readBudget.single;
-        const budget = historical && identity && seen.has(identity) ? 0 : Math.min(cap, share);
+        const budget =
+          historical && identity && seen.has(identity) ? 0 : Math.min(cap, share, available);
         const projected = projectReadResult(tool, row.result, budget, historical);
         if (!projected) return row;
         remainingRows--;
@@ -231,16 +253,22 @@ export class ActiveContext {
   }
 
   fit(limit: number, keep?: ProtectedResult, notice?: string, tools = this.tools, compactWeb = false) {
+    const bookBudget = this.bookEvidence ? planBookReadBudget(limit) : undefined;
+    if (bookBudget) this.bookEvidence?.setBudget(bookBudget.history);
+    const readBudget = bookBudget ?? readResultBudget;
     const measure = (allowance: number) => {
-      let selection = this.select(allowance, compactWeb);
+      let selection = this.select(allowance, compactWeb, readBudget);
       let evidence: ReturnType<ActiveBookEvidence['project']> | undefined;
-      if (this.bookEvidence && allowance > 0) {
-        const evidenceCap = Math.min(49_152, bookReadBudget.history);
+      if (this.bookEvidence && bookBudget && allowance > 0) {
+        const evidenceCap = bookBudget.evidenceCap;
         const capacity = () =>
-          Math.min(
-            evidenceCap,
-            bookReadBudget.history - selection.historicalReadEstimate,
-            selection.allowance,
+          Math.max(
+            0,
+            Math.min(
+              evidenceCap,
+              bookBudget.history - selection.historicalReadEstimate,
+              selection.allowance,
+            ),
           );
         const wanted = this.bookEvidence.project(
           this.nativeReads(selection.selections),
@@ -248,7 +276,7 @@ export class ActiveContext {
         );
         if (wanted.cost > capacity()) {
           // Share the historical lane with excerpts and search coverage after earlier cycles leave it.
-          selection = this.select(allowance, compactWeb, wanted.cost);
+          selection = this.select(allowance, compactWeb, readBudget, wanted.cost);
         }
         evidence = this.bookEvidence.project(this.nativeReads(selection.selections), capacity());
         selection.historicalReadEstimate += evidence.cost;

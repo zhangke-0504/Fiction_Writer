@@ -142,6 +142,16 @@ export class ActiveBookEvidence {
   >();
   private readonly pendingSearches = new Map<string, SearchSnapshot>();
   private readonly searchCoverage = new Map<string, SearchCoverage>();
+  private historyBudget: number;
+
+  constructor(historyBudget: number = bookReadBudget.history) {
+    this.historyBudget = Math.max(bookReadBudget.history, Math.floor(historyBudget));
+  }
+
+  setBudget(historyBudget: number) {
+    if (typeof historyBudget !== 'number' || !Number.isFinite(historyBudget)) return;
+    this.historyBudget = Math.max(bookReadBudget.history, Math.floor(historyBudget));
+  }
 
   private renderSource(row: Fragment): Source {
     const { kind: _kind, ...source } = row;
@@ -280,10 +290,10 @@ export class ActiveBookEvidence {
       this.recent.splice(i, 1);
     }
     // A broad merged range may exceed the entire cache. Keep the newest exact page in that case.
-    this.recent.unshift(estimate(merged) <= bookReadBudget.history ? merged : incoming);
+    this.recent.unshift(estimate(merged) <= this.historyBudget ? merged : incoming);
     let cost = this.recent.reduce((total, fragment) => total + estimate(fragment), 0);
     // Evict older search excerpts before evicting full chapter reads.
-    while (cost > bookReadBudget.history && this.recent.length > 1) {
+    while (cost > this.historyBudget && this.recent.length > 1) {
       let evictIndex = -1;
       for (let i = this.recent.length - 1; i >= 1; i--) {
         if (this.recent[i].kind === 'search') {

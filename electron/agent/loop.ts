@@ -234,7 +234,7 @@ async function runLoop<Context extends ReadToolContext>(
   let history: Turn[] = [];
   let finalAnswer: AssistantTurn | undefined;
   let receiptFailure = false;
-  let previousCompaction = 0;
+  let previousRemoved = 0;
   const registered = new Map(registry.map((tool) => [tool.name, tool]));
   const outbound: {
     id: string;
@@ -455,8 +455,8 @@ async function runLoop<Context extends ReadToolContext>(
             compactRecovery,
           );
           const stats = context.stats;
-          if (stats.removed + stats.reductions !== previousCompaction) {
-            previousCompaction = stats.removed + stats.reductions;
+          if (stats.removed !== previousRemoved) {
+            previousRemoved = stats.removed;
             report('context.compacted', { count: stats.removed, omittedCount: stats.reductions });
           }
           return wire;

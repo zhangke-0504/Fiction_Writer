@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test, { type TestContext } from 'node:test';
 import type { Change, ChatAttachment, ChatLine, DocRef, Manuscript } from '../shared/contracts.js';
+import { recentCycleLimit } from '../electron/agent/active-context.js';
 import { bookChapterTools } from '../electron/agent/book-chapter-tools.js';
 import { bookReadTools } from '../electron/agent/book-read-tools.js';
 import { bookApplyChangesTool } from '../electron/agent/book-write-tools.js';
@@ -325,7 +326,7 @@ test('the original selection is reread after tool-cycle removal and survives a s
       session.id,
       prompt,
       (ctx: RunContext) =>
-        runAgent(ctx, new ScriptedProvider(script), '', [], prompt, tools, 20, {
+        runAgent(ctx, new ScriptedProvider(script), '', [], prompt, tools, recentCycleLimit + 20, {
           bootstrap: ['book_get_context', 'book_apply_changes', writer],
           continueWindows: true,
         }),
@@ -369,6 +370,10 @@ test('the original selection is reread after tool-cycle removal and survives a s
         assert.equal(result<{ status: string }>(request, writer).status, 'saved');
         return call('book_get_context', { index: 'summary' });
       },
+      ...Array.from(
+        { length: recentCycleLimit - 5 },
+        () => () => call('book_get_context', { index: 'summary' }),
+      ),
       () => call('tool_search', { query: list }),
       ({ history, system }) => {
         const wire = JSON.stringify({ history, system });

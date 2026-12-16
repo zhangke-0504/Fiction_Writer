@@ -5,6 +5,22 @@ import { excerpt, tokens } from './context-budget.js';
 
 export const readResultBudget = { single: 2_048, batch: 6_144, history: 8_192 } as const;
 export const bookReadBudget = { single: 5_120, batch: 16_384, history: 65_536 } as const;
+export type BookReadBudget = {
+  single: number;
+  batch: number;
+  history: number;
+  evidenceCap: number;
+};
+
+export function planBookReadBudget(inputTokens?: number): BookReadBudget {
+  const input =
+    typeof inputTokens === 'number' && Number.isFinite(inputTokens) && inputTokens > 0 ? inputTokens : 0;
+  const single = Math.min(16_384, Math.max(bookReadBudget.single, Math.floor(input * 0.02)));
+  const batch = Math.min(131_072, Math.max(bookReadBudget.batch, Math.floor(input * 0.15)));
+  const history = Math.min(262_144, Math.max(bookReadBudget.history, Math.floor(input * 0.3)));
+  const evidenceCap = Math.min(Math.floor(history * 0.75), history);
+  return { single, batch, history, evidenceCap };
+}
 const rereadHint = '此结果只保留可回读信息；需要原文时缩小查询或单独回读。';
 
 export const bookChapterOrder = Symbol('bookChapterOrder');
@@ -254,8 +270,12 @@ function projectMemory(value: BookRecall, limit: number): Result {
   return { value: { ...output, limited: true, hint: rereadHint }, cost: charge(output, base) };
 }
 
-export function fitBookPage<T>(name: 'book_get_context' | 'book_search_text', value: T): T {
-  return (projectReadResult(name, { ok: true, value }, bookReadBudget.single)?.value ?? value) as T;
+export function fitBookPage<T>(
+  name: 'book_get_context' | 'book_search_text',
+  value: T,
+  limit: number = bookReadBudget.single,
+): T {
+  return (projectReadResult(name, { ok: true, value }, limit)?.value ?? value) as T;
 }
 
 export function wireToolResult(result: ToolResult): ToolResult {
