@@ -35,7 +35,7 @@ See [AGENTS.md](AGENTS.md) for development and contribution guidelines.
 
 ## Quick Start
 
-[![Watch the Fiction Writer quick start video in Chinese (58 seconds)](docs/assets/quick-start.jpg)](docs/assets/quick-start.mp4)
+https://github.com/user-attachments/assets/237de24f-f13c-4537-a07e-3bf61ff16a9d
 
 ## Acknowledgments
 

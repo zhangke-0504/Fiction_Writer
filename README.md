@@ -35,7 +35,7 @@ npm run dev
 
 ## 快速开始
 
-[![播放 Fiction Writer 快速开始视频（中文，58 秒）](docs/assets/quick-start.jpg)](docs/assets/quick-start.mp4)
+https://github.com/user-attachments/assets/237de24f-f13c-4537-a07e-3bf61ff16a9d
 
 ## 致谢
 
