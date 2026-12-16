@@ -2,16 +2,17 @@ import { useContext, useLayoutEffect, useRef, type RefObject } from 'react';
 import { basicSetup, EditorView } from 'codemirror';
 import { markdown } from '@codemirror/lang-markdown';
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
-import { Annotation, Compartment, EditorState, Transaction } from '@codemirror/state';
+import { Compartment, EditorState, Transaction } from '@codemirror/state';
 import { tags } from '@lezer/highlight';
 import { diffLines } from 'diff';
 import { useLanguage } from './i18n';
 import { ThemeContext } from './interface-preferences';
 import { CompletionProfileContext } from './completion-preferences';
 import { inlineCompletion } from './inline-completion';
+import type { ReviewRange } from '../shared/edit-review';
+import { external, reviewHistory, trackedRanges } from './review-tracking';
 import type { MarkdownMode } from './workspace-layout';
 
-const external = Annotation.define<boolean>();
 const appearance = new Compartment();
 const language = new Compartment();
 const completion = new Compartment();
@@ -118,7 +119,7 @@ export function MarkdownEditor({
   preserveReadingPosition,
 }: {
   value: string;
-  onChange: (s: string) => void;
+  onChange: (s: string, ranges?: ReviewRange[]) => void;
   readOnly?: boolean;
   onApplied?: () => void;
   hidden?: boolean;
@@ -142,6 +143,8 @@ export function MarkdownEditor({
       doc: callbacks.current.value,
       extensions: [
         basicSetup,
+        trackedRanges,
+        reviewHistory,
         editorTheme,
         markdown(),
         EditorView.lineWrapping,
@@ -151,7 +154,7 @@ export function MarkdownEditor({
         completion.of([]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged && !update.transactions.some((t) => t.annotation(external)))
-            callbacks.current.onChange(update.state.doc.toString());
+            callbacks.current.onChange(update.state.doc.toString(), update.state.field(trackedRanges));
         }),
       ],
     });

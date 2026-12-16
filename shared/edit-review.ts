@@ -31,7 +31,43 @@ export type EditReviewConflict =
   | 'cancelled'
   | 'write_failed';
 
+/** Editor coordinates are UTF-16 with LF separators; to includes a claimed final separator. */
+export interface ReviewRange {
+  /** Immutable fingerprint of the published member, not its current offset. */
+  source: string;
+  from: number;
+  to: number;
+  tail: boolean;
+  deletion: boolean;
+  empty?: boolean;
+  blocked?: boolean;
+}
+
+export interface ReviewMapping {
+  base: string;
+  generation: number;
+  ranges: ReviewRange[];
+}
+
+export interface ReviewReplacement {
+  from: number;
+  to: number;
+  insert: string;
+}
+
+/** Only returned for actual commits against a supplied draft. */
+export interface ReviewDraftReceipt {
+  doc: DocRef;
+  generation: number;
+  before: string;
+  after: string;
+  body: string;
+  text: string;
+  ranges?: ReviewRange[];
+}
+
 export interface EditReviewHunk {
+  tracking?: ReviewRange;
   id: string;
   unitId: string;
   before: string;
@@ -63,6 +99,7 @@ export interface EditReviewDraft {
   baseText: string;
   text: string;
   generation: number;
+  ranges?: ReviewRange[];
 }
 
 export interface EditReviewDecision extends EditReviewRun {
@@ -83,5 +120,6 @@ export interface EditReviewOutcome {
 
 export interface EditReviewDecisionResult {
   outcomes: EditReviewOutcome[];
+  receipts?: ReviewDraftReceipt[];
   stale?: boolean;
 }

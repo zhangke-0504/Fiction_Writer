@@ -97,10 +97,6 @@
   font-size: var(--text-xs);
 }
 
-.markdown-workspace[hidden] {
-  display: none;
-}
-
 .markdown-workspace:has(> .edit-review-current-actions, > .edit-review-navigation) {
   position: relative;
 }

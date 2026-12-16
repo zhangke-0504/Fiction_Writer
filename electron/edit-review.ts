@@ -13,10 +13,22 @@ import type {
   EditReviewRun,
   EditReviewScope,
   EditReviewSnapshot,
+  ReviewMapping,
+  ReviewDraftReceipt,
 } from '../shared/edit-review.js';
 import { digest, docKey, isId, renderDocument } from './documents.js';
 import type { DocumentOccupancy } from './document-occupancy.js';
-import { mapBodyRanges } from './edit-review-diff.js';
+import { editorText, validReviewRange } from '../shared/review-ranges.js';
+import {
+  locateParts,
+  reviewSource,
+  mappedBinding,
+  afterUndo,
+  undoInDraft,
+  type Target,
+  type SavedRanges,
+  type Binding,
+} from './edit-review-ranges.js';
 import {
   reviewUnits,
   type RecordedReviewCommit,
@@ -37,6 +49,7 @@ interface SavedRun {
   run: EditReviewRun;
   startedAt: string;
   commits: RecordedReviewCommit[];
+  mappings?: Record<string, SavedRanges>;
   boundaries?: string[];
   decisions: Record<string, { acceptedThrough?: string; kept?: boolean; undo: InverseWrite[] }>;
   unavailable?: boolean;
@@ -46,9 +59,6 @@ interface ReviewProjection {
   cutoff?: string;
   epochs: ReviewUnit[][];
 }
-
-type Position = { from: number; to: number };
-type Location = Position | Extract<EditReviewConflict, 'changed' | 'ambiguous' | 'missing'>;
 
 const refOf = ({ type, id }: DocRef): DocRef => ({ type, id });
 const scopeOf = ({ bookId, sessionId, runId }: EditReviewRun): EditReviewRun => ({
@@ -92,6 +102,32 @@ function isReviewDocument(value: unknown, allowInitial = false): value is Review
   );
 }
 
+function validMappings(mappings: unknown) {
+  return (
+    isRecord(mappings) &&
+    Object.values(mappings).every((doc) => {
+      if (
+        !isRecord(doc) ||
+        !revision(doc.revision) ||
+        typeof doc.body !== 'string' ||
+        !Array.isArray(doc.members)
+      )
+        return false;
+      const body = doc.body;
+      return doc.members.every(
+        (member: Binding) =>
+          member &&
+          typeof member.restore === 'string' &&
+          member.range &&
+          revision(member.range.source) &&
+          typeof member.range.tail === 'boolean' &&
+          typeof member.range.deletion === 'boolean' &&
+          validReviewRange(member.range, body),
+      );
+    })
+  );
+}
+
 function isSavedRun(value: unknown, runId: string): value is SavedRun {
   if (
     !isRecord(value) ||
@@ -102,6 +138,7 @@ function isSavedRun(value: unknown, runId: string): value is SavedRun {
     !isId(value.run.sessionId) ||
     value.run.runId !== runId ||
     !Array.isArray(value.commits) ||
+    (value.mappings !== undefined && !validMappings(value.mappings)) ||
     (value.boundaries !== undefined &&
       (!Array.isArray(value.boundaries) || !value.boundaries.every(isId))) ||
     !isRecord(value.decisions)
@@ -165,58 +202,10 @@ async function currentDocument(workspace: WorkspaceService, bookId: string, ref:
   }
 }
 
-function locateParts(
-  parts: readonly ReviewPart[],
-  current?: Manuscript,
-  lineLocations?: Map<ReviewPart, Position>,
-) {
-  const locations = new Map<ReviewPart, Location>();
-  const snapshots = new Map<Manuscript, ReviewPart[]>();
-  for (const part of parts) {
-    if (!current) locations.set(part, 'missing');
-    else if (!part.edit) locations.set(part, { from: 0, to: 0 });
-    else snapshots.set(part.after, [...(snapshots.get(part.after) ?? []), part]);
-  }
-  if (current)
-    for (const [snapshot, group] of snapshots) {
-      const ranges = group.map(({ edit }) => ({ from: edit!.fromAfter, to: edit!.toAfter }));
-      const lineRanges = lineLocations
-        ? group.flatMap((part) => {
-            const line = part.edit?.lineDiff;
-            return line ? [{ part, from: line.fromAfter, to: line.toAfter }] : [];
-          })
-        : [];
-      const mapped = mapBodyRanges(snapshot.body, current.body, [...ranges, ...lineRanges]);
-      group.forEach((part, index) => locations.set(part, mapped[index]));
-      lineRanges.forEach(({ part }, index) => {
-        const line = mapped[group.length + index];
-        const exact = locations.get(part);
-        if (
-          typeof line === 'object' &&
-          typeof exact === 'object' &&
-          line.from <= exact.from &&
-          line.to >= exact.to
-        )
-          lineLocations?.set(part, line);
-      });
-    }
-  return locations;
-}
-
 function setField(current: Fields, before: Fields, field: 'beatIds' | 'setupBeatId' | 'payoffBeatId') {
   if (before[field] === undefined) delete current[field];
   else if (field === 'beatIds') current[field] = before[field];
   else current[field] = before[field];
-}
-
-function draftConflict(drafts: readonly EditReviewDraft[], current: Manuscript, ranges: Position[]) {
-  const draft = drafts.find(({ doc }) => docKey(doc) === docKey(current));
-  if (!draft || draft.baseText === draft.text || !ranges.length) return false;
-  const atBase = mapBodyRanges(current.body, draft.baseText, ranges);
-  if (atBase.some((range) => typeof range === 'string')) return true;
-  return mapBodyRanges(draft.baseText, draft.text, atBase as Position[]).some(
-    (range) => typeof range === 'string',
-  );
 }
 
 function writeConflict(report: WriteReport): EditReviewConflict {
@@ -288,6 +277,17 @@ export class EditReviewStore {
   }
 
   private async writeSnapshot(state: SavedRun) {
+    if (state.mappings) {
+      const remaining = new Set(
+        this.pendingUnits(state).flatMap(({ parts }) => parts.map(reviewSource)),
+      );
+      state.mappings = Object.fromEntries(
+        Object.entries(state.mappings).flatMap(([key, doc]) => {
+          const members = doc.members.filter((m) => remaining.has(m.range.source));
+          return members.length ? [[key, { ...doc, members }]] : [];
+        }),
+      );
+    }
     const content = JSON.stringify(state);
     await mkdir(this.directory, { recursive: true });
     const target = this.path(state.run.runId);
@@ -313,6 +313,75 @@ export class EditReviewStore {
   private find(run: EditReviewRun) {
     const state = this.states.get(run.runId);
     return state && sameScope(run, state.run) ? state : undefined;
+  }
+
+  async saved(bookId: string, before: Manuscript, after: Manuscript, mapping: ReviewMapping) {
+    if (
+      mapping.base !== before.revision ||
+      !Number.isSafeInteger(mapping.generation) ||
+      !Array.isArray(mapping.ranges) ||
+      docKey(before) !== docKey(after)
+    )
+      return;
+    const submitted = new Map(mapping.ranges.map((range) => [range.source, range]));
+    const key = docKey(before);
+    for (const state of this.states.values()) {
+      if (state.run.bookId !== bookId) continue;
+      const matches = () =>
+        this.pendingUnits(state).flatMap(({ unit, parts }) =>
+          parts
+            .filter((part) => part.edit && docKey(part.after) === key)
+            .map((part) => ({ unit, part, source: reviewSource(part) })),
+        );
+      if (!matches().some(({ source }) => submitted.has(source))) continue;
+      await this.queueWrite(state.run.runId, async () => {
+        if (this.find(state.run) !== state) return;
+        const selected = matches();
+        const previous = state.mappings?.[key];
+        const locations = locateParts(
+          selected.map(({ part }) => part),
+          before,
+          previous,
+        );
+        const body = editorText(after.body);
+        const members: Binding[] = [];
+        for (const { unit, part, source } of selected) {
+          const at = locations.get(part);
+          const range = submitted.get(source);
+          if (!at || typeof at === 'string' || !at.binding || !range) {
+            // Do not turn a stale/unlocatable member into a new edit by text matching.
+            if (previous?.members.some((m) => m.range.source === source))
+              members.push({
+                range: { source, from: 0, to: 0, tail: false, deletion: false, blocked: true },
+                restore: '',
+              });
+            continue;
+          }
+          const next = mappedBinding(at.binding, range, body);
+          const { from, to, blocked } = next.range;
+          if (
+            !blocked &&
+            unit.parts.length === 1 &&
+            !unit.unavailable &&
+            !part.edit!.lineDiff?.removed &&
+            !part.edit!.before &&
+            !next.restore &&
+            from === to &&
+            at.binding.range.from !== at.binding.range.to
+          ) {
+            state.decisions[unit.id] = { kept: true, undo: [] };
+          } else members.push(next);
+        }
+        state.mappings ??= {};
+        state.mappings[key] = { revision: after.revision, body, members };
+        try {
+          await this.writeSnapshot(state);
+        } catch {
+          state.unavailable = true;
+        }
+        this.publish(state);
+      });
+    }
   }
 
   async prepare(commit: ReviewCommit) {
@@ -468,6 +537,7 @@ export class EditReviewStore {
         state.run,
         cutoff,
         state.boundaries ?? [],
+        Object.entries(state.mappings ?? {}).map(([key, value]) => [key, value.revision]),
         pending.map(({ unit, parts }) => [
           unit.id,
           unit.unavailable,
@@ -530,9 +600,10 @@ export class EditReviewStore {
         ),
       ),
     );
-    const lineLocations = new Map<ReviewPart, Position>();
     const locations = new Map(
-      [...grouped].flatMap(([key, parts]) => [...locateParts(parts, current.get(key), lineLocations)]),
+      [...grouped].flatMap(([key, parts]) => [
+        ...locateParts(parts, current.get(key), state.mappings?.[key]),
+      ]),
     );
     for (const { unit, parts } of units) {
       const located = parts.map((part) => ({ part, location: locations.get(part)! }));
@@ -571,14 +642,16 @@ export class EditReviewStore {
                 .map(({ after }) => [docKey(after), refOf(after)] as const),
             ).values(),
           ],
-          ...(typeof location === 'object' ? location : {}),
+          ...(typeof location === 'object'
+            ? { from: location.from, to: location.to, tracking: location.binding?.range }
+            : {}),
           ...(typeof conflict === 'string' && { conflict }),
           ...(line && {
             lineDiff: {
               before: line.before,
               added: line.added,
               removed: line.removed,
-              ...lineLocations.get(part),
+              ...(typeof location === 'object' && location.line),
             },
           }),
         });
@@ -664,7 +737,9 @@ export class EditReviewStore {
       }
       // A failed admission must not appear in later publication/persistence of the shared state.
       try {
-        await this.writeSnapshot({ ...state, boundaries, decisions });
+        const updated = { ...state, boundaries, decisions };
+        await this.writeSnapshot(updated);
+        state.mappings = updated.mappings;
       } catch {
         for (const { unit } of selected)
           outcomes.push({ unitId: unit.id, status: 'failed', reason: 'unavailable' });
@@ -677,24 +752,27 @@ export class EditReviewStore {
     });
     if (!admission.selected) return admission;
     const { selected } = admission;
+    const receipts = new Map<string, ReviewDraftReceipt>();
 
     if (input.action === 'keep') {
       for (const { unit } of selected) outcomes.push({ unitId: unit.id, status: 'kept' });
     } else {
+      const drafts = new Map(input.drafts?.map((d) => [docKey(d.doc), d]));
       // Later epochs may modify earlier pending text. Unwind the latest changes first.
       for (const { unit } of [...selected].sort((a, b) => b.epoch - a.epoch)) {
         if (signal?.aborted) outcomes.push({ unitId: unit.id, status: 'failed', reason: 'cancelled' });
-        else outcomes.push(await this.undo(state, unit, input.drafts ?? [], workspace, signal));
+        else outcomes.push(await this.undo(state, unit, drafts, receipts, workspace, signal));
       }
     }
     if (outcomes.length) this.publish(state);
-    return { outcomes };
+    return receipts.size ? { outcomes, receipts: [...receipts.values()] } : { outcomes };
   }
 
   private async undo(
     state: SavedRun,
     unit: ReviewUnit,
-    drafts: readonly EditReviewDraft[],
+    drafts: Map<string, EditReviewDraft>,
+    receipts: Map<string, ReviewDraftReceipt>,
     workspace: WorkspaceService,
     signal?: AbortSignal,
   ): Promise<EditReviewOutcome> {
@@ -715,12 +793,13 @@ export class EditReviewStore {
     }
     const changes: Change[] = [];
     const inverse: InverseWrite[] = [];
+    const commits = new Map<string, () => void>();
     for (const parts of grouped.values()) {
       const current = await currentDocument(workspace, bookId, parts[0].after);
       if (!current) return conflict('missing');
       const fields = { ...current.fields };
-      const edits: (Position & { insert: string })[] = [];
-      const locations = locateParts(parts, current);
+      const edits: Target[] = [];
+      const locations = locateParts(parts, current, state.mappings?.[docKey(current)]);
       // A reference field may have been cleaned up more than once in one continuous run.
       for (const part of [...parts].reverse()) {
         for (const field of part.fields) {
@@ -730,7 +809,7 @@ export class EditReviewStore {
         }
         const location = locations.get(part)!;
         if (typeof location === 'string') return conflict(location);
-        if (part.edit) edits.push({ ...location, insert: part.edit.before });
+        if (part.edit) edits.push(location);
       }
       edits.sort((a, b) => b.from - a.from || b.to - a.to);
       if (
@@ -739,16 +818,31 @@ export class EditReviewStore {
         )
       )
         return conflict('ambiguous');
-      if (draftConflict(drafts, current, edits)) return conflict('draft');
+      const key = docKey(current);
+      const draft = drafts.get(key);
+      const updated = draft && undoInDraft(draft, current, edits);
+      if (draft && !updated) return conflict('draft');
       let body = current.body;
       for (const edit of edits) body = body.slice(0, edit.from) + edit.insert + body.slice(edit.to);
       const ref = refOf(current);
       changes.push({ ...ref, expect: current.revision, body, fields });
-      inverse.push({
-        doc: ref,
-        before: current.revision,
-        after: digest(renderDocument(ref, fields, body)),
-        status: 'prepared',
+      const after = digest(renderDocument(ref, fields, body));
+      inverse.push({ doc: ref, before: current.revision, after, status: 'prepared' });
+      commits.set(key, () => {
+        const saved = state.mappings?.[key];
+        if (saved) state.mappings![key] = afterUndo(saved, current, edits, body, after);
+        if (!updated || !draft) return;
+        // Chain successful members on this document only. The renderer sees a
+        // single receipt from its original generation to the final revision.
+        drafts.set(key, { ...draft, ...updated, base: after, baseText: body });
+        receipts.set(key, {
+          doc: ref,
+          generation: draft.generation,
+          before: receipts.get(key)?.before ?? draft.base,
+          after,
+          body,
+          ...updated,
+        });
       });
     }
 
@@ -771,10 +865,11 @@ export class EditReviewStore {
       undefined,
       {
         reviewUndo: true,
-        onCommitted: async (document) => {
+        onCommitted: async (document, revision) => {
           const write = inverse.find(({ doc }) => docKey(doc) === docKey(document));
           if (!write) return;
           write.status = 'committed';
+          if (write.after === revision) commits.get(docKey(document))?.();
           await this.persist(state);
         },
       },
@@ -796,11 +891,12 @@ export class EditReviewStore {
 
   private async remove(state: SavedRun) {
     const { runId } = state.run;
-    await this.writes.get(runId);
-    await unlink(this.path(runId)).catch((error: unknown) => {
-      if (!absent(error)) throw error;
+    await this.queueWrite(runId, async () => {
+      await unlink(this.path(runId)).catch((error: unknown) => {
+        if (!absent(error)) throw error;
+      });
+      this.states.delete(runId);
     });
-    this.states.delete(runId);
     this.publish(state);
   }
 

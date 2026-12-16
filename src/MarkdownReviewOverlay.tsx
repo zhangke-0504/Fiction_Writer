@@ -1,19 +1,19 @@
 import { useLayoutEffect, useRef, useState, type RefObject } from 'react';
-import { StateEffect, StateField, type Range } from '@codemirror/state';
-import { Decoration, EditorView, WidgetType, type DecorationSet } from '@codemirror/view';
-import type { EditReviewDocument, EditReviewHunk } from '../shared/edit-review';
+import { StateEffect, StateField, type Text, type Range } from '@codemirror/state';
+import { Decoration, EditorView, WidgetType } from '@codemirror/view';
+import type { EditReviewDocument, EditReviewHunk, ReviewRange } from '../shared/edit-review';
 import { reviewDocumentLabel, useEditReviewMessages } from './EditReviewPanel';
 import { Icon } from './ui';
+import { bindRanges, trackedRanges } from './review-tracking';
 import { sameReviewDocument, type EditReview } from './use-edit-review';
 
 export type MarkdownReview = {
   controller: EditReview;
   document: EditReviewDocument;
   showPositions: boolean;
+  ranges?: ReviewRange[];
   close: () => void;
 };
-
-type LocatedHunk = EditReviewHunk & { from: number; to: number };
 
 function reviewSign(document: Document, change: 'add' | 'remove') {
   const sign = document.createElement('span');
@@ -72,74 +72,43 @@ class PreviousText extends WidgetType {
   }
 }
 
-const setReviewDecorations = StateEffect.define<DecorationSet>();
-const reviewDecorations = StateField.define<DecorationSet>({
-  create: () => Decoration.none,
+type Display = { hunks: EditReviewHunk[]; label: string; activeId?: string };
+const setDisplay = StateEffect.define<Display | null>();
+const display = StateField.define<Display | null>({
+  create: () => null,
   update(previous, transaction) {
-    const effect = transaction.effects.find((effect) => effect.is(setReviewDecorations));
-    return effect?.value ?? (transaction.docChanged ? Decoration.none : previous);
+    for (const effect of transaction.effects) if (effect.is(setDisplay)) return effect.value;
+    return previous;
   },
-  provide: (field) => EditorView.decorations.from(field),
+  provide: (field) =>
+    EditorView.decorations.compute([field, trackedRanges, 'doc'], (state) => {
+      const config = state.field(field);
+      return config ? decorateHunks(state.doc, config, state.field(trackedRanges)) : Decoration.none;
+    }),
 });
 const viewportListeners = new WeakMap<EditorView, () => void>();
-const reviewViewport = EditorView.updateListener.of(({ view, viewportChanged, geometryChanged }) => {
-  if (viewportChanged || geometryChanged) viewportListeners.get(view)?.();
-});
+const reviewViewport = EditorView.updateListener.of(
+  ({ view, viewportChanged, geometryChanged, docChanged }) => {
+    if (docChanged || viewportChanged || geometryChanged) viewportListeners.get(view)?.();
+  },
+);
 
-function locateHunks(hunks: EditReviewHunk[], value: string): LocatedHunk[] {
-  // CodeMirror treats CRLF as one character in document positions.
-  const crlf = [...value.matchAll(/\r\n/g)].map(({ index }) => index);
-  function offset(position: number) {
-    let low = 0;
-    let high = crlf.length;
-    while (low < high) {
-      const middle = (low + high) >>> 1;
-      if (crlf[middle] < position) low = middle + 1;
-      else high = middle;
-    }
-    return position - low;
-  }
-  const located: LocatedHunk[] = [];
-  for (const hunk of hunks) {
-    const { from, to, lineDiff } = hunk;
-    if (from === undefined || to === undefined || from < 0 || to < from || to > value.length) continue;
-    const lineFrom = lineDiff?.from;
-    const lineTo = lineDiff?.to;
-    const validLines =
-      lineFrom !== undefined &&
-      lineTo !== undefined &&
-      lineFrom >= 0 &&
-      lineTo >= lineFrom &&
-      lineTo <= value.length;
-    located.push({
-      ...hunk,
-      from: offset(from),
-      to: offset(to),
-      lineDiff: lineDiff && {
-        ...lineDiff,
-        from: validLines ? offset(lineFrom) : undefined,
-        to: validLines ? offset(lineTo) : undefined,
-      },
-    });
-  }
-  return located;
-}
-
-function decorateHunks(view: EditorView, hunks: LocatedHunk[], label: string, activeId?: string) {
+function decorateHunks(text: Text, { hunks, label, activeId }: Display, tracked: ReviewRange[]) {
   const ranges: Range<Decoration>[] = [];
   const markedLines = new Set<number>();
-  const text = view.state.doc;
+  const positions = new Map(tracked.map((range) => [range.source, range]));
   for (const hunk of hunks) {
+    const span = hunk.tracking && positions.get(hunk.tracking.source);
+    if (!span || span.blocked || span.to > text.length) continue;
     const current = activeId === hunk.id;
     const activeClass = current ? ' edit-review-current' : '';
-    const from = Math.min(hunk.from, text.length);
-    const to = Math.min(hunk.to, text.length);
-    const lineFrom = Math.min(hunk.lineDiff?.from ?? from, text.length);
-    const lineTo = Math.min(hunk.lineDiff?.to ?? to, text.length);
-    const first = text.lineAt(lineFrom);
+    const from = span.from,
+      to = span.to - Number(span.tail);
+    const first = text.lineAt(from);
     const attributes = { 'data-review-hunk': hunk.id };
-    if ((hunk.lineDiff?.added ?? Number(from < to)) > 0) {
-      const last = text.lineAt(Math.max(lineFrom, lineTo - 1));
+    const previousText = hunk.lineDiff?.before ?? hunk.before;
+    if (!span.deletion && (!span.empty || !previousText)) {
+      const last = text.lineAt(to);
       for (let number = first.number; number <= last.number; number++) {
         const line = text.line(number);
         ranges.push(
@@ -155,7 +124,6 @@ function decorateHunks(view: EditorView, hunks: LocatedHunk[], label: string, ac
     }
     if (from < to && hunk.after.trim())
       ranges.push(Decoration.mark({ class: 'edit-review-inserted', attributes }).range(from, to));
-    const previousText = hunk.lineDiff?.before ?? hunk.before;
     if (previousText) {
       const widget = Decoration.widget({
         widget: new PreviousText(hunk.id, previousText, label, current),
@@ -177,7 +145,7 @@ export function MarkdownReviewOverlay({
   review: MarkdownReview;
   value: string;
 }) {
-  const { controller, document, showPositions, close } = review;
+  const { controller, document, showPositions, ranges, close } = review;
   const { target, navigation, position, decisionDisabled, detail } = controller;
   const messages = useEditReviewMessages();
   const [visible, setVisible] = useState<string>();
@@ -202,21 +170,32 @@ export function MarkdownReviewOverlay({
   useLayoutEffect(() => {
     const view = editor.current;
     if (!view) return;
-    const configured = view.state.field(reviewDecorations, false) !== undefined;
+    const configured = view.state.field(display, false) !== undefined;
     if (!configured && !showPositions) return;
-    const hunks = showPositions ? locateHunks(document.hunks, value) : [];
+    const previous = view.state.field(display, false);
+    const positions = showPositions ? (ranges ?? document.hunks.flatMap((h) => h.tracking ?? [])) : [];
+    if (
+      previous?.hunks === document.hunks &&
+      previous.activeId === visibleId &&
+      previous.label === messages.deleted &&
+      view.state.field(trackedRanges) === positions
+    )
+      return;
     view.dispatch({
       effects: [
-        ...(!configured ? [StateEffect.appendConfig.of([reviewDecorations, reviewViewport])] : []),
-        setReviewDecorations.of(decorateHunks(view, hunks, messages.deleted, visibleId)),
+        ...(!configured ? [StateEffect.appendConfig.of([display, reviewViewport])] : []),
+        bindRanges.of(positions),
+        setDisplay.of(
+          showPositions ? { hunks: document.hunks, label: messages.deleted, activeId: visibleId } : null,
+        ),
       ],
     });
-  }, [editor, document.hunks, value, showPositions, messages.deleted, visibleId]);
+  }, [editor, document.hunks, ranges, value, showPositions, messages.deleted, visibleId]);
 
   useLayoutEffect(() => {
     const view = editor.current;
     return () => {
-      if (view?.dom.isConnected) view.dispatch({ effects: setReviewDecorations.of(Decoration.none) });
+      if (view?.dom.isConnected) view.dispatch({ effects: [setDisplay.of(null), bindRanges.of([])] });
     };
   }, [editor]);
 
@@ -230,11 +209,12 @@ export function MarkdownReviewOverlay({
       !sameReviewDocument(document.doc, target.doc)
     )
       return;
-    const destination = locateHunks(document.hunks, value).find((hunk) => hunk.id === target.hunkId);
+    const source = document.hunks.find((h) => h.id === target.hunkId)?.tracking?.source;
+    const destination = view.state.field(trackedRanges).find((r) => r.source === source && !r.blocked);
     if (!destination) return;
     handled.current = target.serial;
     view.dispatch({ effects: EditorView.scrollIntoView(destination.from, { y: 'center' }) });
-  }, [editor, document, showPositions, target, value]);
+  }, [editor, document, ranges, showPositions, target, value]);
 
   useLayoutEffect(() => {
     const view = editor.current;
@@ -276,7 +256,7 @@ export function MarkdownReviewOverlay({
       viewportListeners.delete(view);
       view.scrollDOM.removeEventListener('scroll', measure);
     };
-  }, [editor, document.hunks, value, showPositions, target]);
+  }, [editor, document.hunks, showPositions, target]);
 
   function navigate(direction: number) {
     const item =
@@ -309,7 +289,7 @@ export function MarkdownReviewOverlay({
             <button
               type="button"
               disabled={decisionDisabled}
-              title={current.conflict ? messages.reason[current.conflict] : undefined}
+              title={current.conflict ? messages.reason[current.conflict] : messages.undoHint}
               onClick={() => void controller.decide('undo', current.unitId)}
             >
               {messages.undo}
@@ -343,7 +323,7 @@ export function MarkdownReviewOverlay({
               <button
                 type="button"
                 aria-label={messages.undoNavigation}
-                title={messages.undoNavigation}
+                title={messages.undoHint}
                 disabled={decisionDisabled || !showPositions}
                 onClick={() => void controller.decide('undo', navigationHunk.unitId)}
               >

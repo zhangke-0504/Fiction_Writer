@@ -530,7 +530,7 @@ test('the writing interface changes language while manuscript and linked names s
   }
 });
 
-test('all five documents share modes and live drafts while restart restores only the mode', async ({}, info) => {
+test('all five documents share modes and live drafts while restart restores the last location and mode without drafts', async ({}, info) => {
   test.setTimeout(90_000);
   const root = info.outputPath('app');
   const { app, page } = await launchWide(root);
@@ -598,6 +598,9 @@ test('all five documents share modes and live drafts while restart restores only
   const reopened = await launchWide(root);
   try {
     await button(reopened.page, `${bookTitle}`).click();
+    await expect(previewHeading(reopened.page, '伏笔原说明')).toBeVisible();
+    await expect(source(reopened.page)).toBeHidden();
+    await button(reopened.page, '基本信息').click();
     await expect(preview(reopened.page)).toHaveText('测试稿件的简介。');
     await expect(source(reopened.page)).toBeHidden();
     await openDocument(reopened.page, chapter);
@@ -1191,6 +1194,37 @@ test('chapter generation follows every Markdown mode through commit and cancella
     await expect(page.getByText('已保存', { exact: true })).toBeVisible();
     await expect(rendered.getByText('海面亮了。潮水开始退却。', { exact: true })).toHaveCount(1);
     expect((await readDoc(page, bookId, chapter)).body).toBe(committedBody);
+  } finally {
+    await app.close();
+  }
+});
+
+test('left navigation opens a known review in the regular source editor and preserves split when chosen', async ({}, info) => {
+  const { app, page } = await launchWide(info.outputPath('app'));
+  try {
+    const bookId = await seedBook(page);
+    const { sessionId } = await rpc<{ sessionId: string }>(page, 'test.start', {
+      bookId,
+      chapterId: chapter.id,
+      addSubject: false,
+      reviewOutline: '# 修订大纲',
+    });
+    await expect.poll(async () => (await readDoc(page, bookId, outline)).body).toBe('# 修订大纲');
+    await mode(page, '预览').click();
+    await openDocument(page, outline);
+    await expect(mode(page, '源码')).toHaveAttribute('aria-pressed', 'true');
+    await expect(source(page)).toBeEditable();
+    await source(page).press('Control+End');
+    await page.keyboard.insertText('续');
+    await mode(page, '分屏').click();
+    await openDocument(page, subject);
+    await openDocument(page, outline);
+    await expect(mode(page, '分屏')).toHaveAttribute('aria-pressed', 'true');
+    await expect(source(page).locator('.edit-review-added-line')).toContainText('修订大纲续');
+    await expect(previewHeading(page, '修订大纲续')).toBeVisible();
+    await expect(preview(page)).not.toContainText('原始大纲');
+    await expect(button(page, '保存')).toBeEnabled();
+    await rpc(page, 'session.stop', { id: sessionId });
   } finally {
     await app.close();
   }
