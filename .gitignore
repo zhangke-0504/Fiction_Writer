@@ -37,3 +37,4 @@ secrets.json
 /.claude/
 /.codex/
 /.github/
+/.agent/

@@ -10,6 +10,11 @@ import {
   type FormEvent,
 } from 'react';
 import { api } from './bridge';
+import {
+  readBookReadingPosition,
+  saveBookReadingPosition,
+  type BookReadingPosition,
+} from './book-reading-position';
 import { ChapterNavigation } from './ChapterNavigation';
 import { startReload } from './diagnostics';
 import { useEditReviewMessages } from './EditReviewPanel';
@@ -99,6 +104,7 @@ export function Workspace({
   const { actions, workspace, feedback } = useLanguage();
   const reviewMessages = useEditReviewMessages();
   const title = (doc?: DocMetadata) => doc?.fields.title ?? doc?.fields.name ?? workspace.untitled;
+  const savedPosition = readBookReadingPosition(bookId);
   const [navigation, setNavigation] = useState<{
       generation: UiReloadContext;
       view?: BookNavigationView;
@@ -110,7 +116,9 @@ export function Workspace({
       selection: DocRef;
       error?: DisplayFeedback;
     }>(),
-    [selection, setSelection] = useState<DocRef>({ type: 'book', id: bookId });
+    [selection, setSelection] = useState<DocRef>(
+      () => savedPosition?.doc ?? { type: 'book', id: bookId },
+    );
   const [error, setError] = useState<
       | ReturnType<typeof workspaceError>
       | 'missingBookTitle'
@@ -133,6 +141,55 @@ export function Workspace({
   const content = useRef<HTMLDivElement>(null);
   const assetListScroll = useRef({ subject: 0, clue: 0 });
   const activeSelection = useRef<DocRef>(undefined);
+  const pendingRestoreRef = useRef<{ doc: DocRef; line: number } | undefined>(
+    savedPosition?.viewportLine !== undefined && savedPosition.doc.id
+      ? { doc: savedPosition.doc, line: savedPosition.viewportLine }
+      : undefined,
+  );
+  const currentPositionRef = useRef<BookReadingPosition>(
+    savedPosition ?? { doc: { type: 'book', id: bookId } },
+  );
+  const dirtyReadingPositionRef = useRef(false);
+  const persistTimerRef = useRef<number | undefined>(undefined);
+  const flushReadingPosition = useCallback(() => {
+    if (persistTimerRef.current !== undefined) {
+      window.clearTimeout(persistTimerRef.current);
+      persistTimerRef.current = undefined;
+    }
+    if (!dirtyReadingPositionRef.current) return;
+    dirtyReadingPositionRef.current = false;
+    saveBookReadingPosition(bookId, currentPositionRef.current);
+  }, [bookId]);
+  const handleLineChange = useCallback(
+    (line: number) => {
+      const currentDoc = activeSelection.current;
+      if (!currentDoc || !currentDoc.id) return;
+      pendingRestoreRef.current = undefined;
+      currentPositionRef.current = { doc: currentDoc, viewportLine: line };
+      dirtyReadingPositionRef.current = true;
+      if (persistTimerRef.current !== undefined) {
+        window.clearTimeout(persistTimerRef.current);
+      }
+      persistTimerRef.current = window.setTimeout(() => {
+        persistTimerRef.current = undefined;
+        flushReadingPosition();
+      }, 300);
+    },
+    [flushReadingPosition],
+  );
+  const handleLineRestored = useCallback(() => {
+    pendingRestoreRef.current = undefined;
+  }, []);
+  useEffect(() => {
+    const flush = () => flushReadingPosition();
+    window.addEventListener('pagehide', flush);
+    window.addEventListener('beforeunload', flush);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      window.removeEventListener('beforeunload', flush);
+      flushReadingPosition();
+    };
+  }, [flushReadingPosition]);
   useLayoutEffect(() => {
     activeSelection.current = selection;
     return () => {
@@ -268,10 +325,17 @@ export function Workspace({
     if (!reviewTarget) return;
     if (listType && content.current) assetListScroll.current[listType] = content.current.scrollTop;
     setError(undefined);
+    if (!sameReviewDocument(selection, reviewTarget.doc)) {
+      flushReadingPosition();
+      pendingRestoreRef.current = undefined;
+      currentPositionRef.current = { doc: reviewTarget.doc };
+      dirtyReadingPositionRef.current = true;
+      flushReadingPosition();
+    }
     setSelection((previous) =>
       sameReviewDocument(previous, reviewTarget.doc) ? previous : reviewTarget.doc,
     );
-  }, [reviewTarget, listType]);
+  }, [reviewTarget, listType, selection, flushReadingPosition]);
   useLayoutEffect(() => {
     if (!reviewKey || !reviewDocument) {
       setReviewView((previous) => (previous?.temporary ? { ...previous, temporary: false } : previous));
@@ -323,7 +387,17 @@ export function Workspace({
     setDismissedReview(undefined);
     if (listType && content.current) assetListScroll.current[listType] = content.current.scrollTop;
     setError(undefined);
-    setSelection({ type: ref.type, id: ref.id });
+    const next: DocRef = { type: ref.type, id: ref.id };
+    if (!matches(selection, next)) {
+      flushReadingPosition();
+      pendingRestoreRef.current = undefined;
+      currentPositionRef.current = { doc: next };
+      dirtyReadingPositionRef.current = true;
+      flushReadingPosition();
+    } else {
+      flushReadingPosition();
+    }
+    setSelection(next);
   };
   const latestSelect = useRef(select);
   useLayoutEffect(() => {
@@ -486,11 +560,15 @@ export function Workspace({
           reason: 'missing',
         });
       }
-      setSelection(
+      const fallback: DocRef =
         selection.type === 'chapter' || selection.type === 'outline'
           ? { type: 'book', id: bookId }
-          : { type: selection.type, id: '' },
-      );
+          : { type: selection.type, id: '' };
+      pendingRestoreRef.current = undefined;
+      currentPositionRef.current = { doc: fallback };
+      dirtyReadingPositionRef.current = true;
+      flushReadingPosition();
+      setSelection(fallback);
     }
   }, [
     view,
@@ -504,6 +582,7 @@ export function Workspace({
     bookId,
     generation,
     pendingDocument?.revision,
+    flushReadingPosition,
   ]);
   useEffect(() => {
     if (editing?.type === 'book') return () => bookEditButton.current?.focus();
@@ -785,7 +864,13 @@ export function Workspace({
       >
         <aside id="workspace-nav" className="workspace-nav">
           <div className="workspace-brand">
-            <button className="text-button workspace-back" onClick={back}>
+            <button
+              className="text-button workspace-back"
+              onClick={() => {
+                flushReadingPosition();
+                back();
+              }}
+            >
               <Icon name="back" size={16} />
               {actions.backToLibrary}
             </button>
@@ -1114,6 +1199,13 @@ export function Workspace({
                     hidden={savedReview}
                     readOnly={!!live || temporarySource}
                     completionDisabled={manuscript.type === 'book' || !!reviewDocument}
+                    initialLine={
+                      pendingRestoreRef.current && matches(pendingRestoreRef.current.doc, manuscript)
+                        ? pendingRestoreRef.current.line
+                        : undefined
+                    }
+                    onLineChange={handleLineChange}
+                    onLineRestored={handleLineRestored}
                     onApplied={savedReview ? undefined : observeVisible}
                     review={
                       editReview && reviewDocument && !savedReview
