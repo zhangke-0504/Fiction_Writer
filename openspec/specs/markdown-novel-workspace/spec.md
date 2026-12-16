@@ -50,7 +50,7 @@
 
 在回收站点击「清理」SHALL 显示点名该作品的确认，明确稿件和关联会话将永久删除、且无法恢复。取消 MUST NOT 发起清理请求。后台 SHALL 仅为回收站中的作品受理新的硬删除，不得将清理请求转向个人作品目录。已受理但未完成的清理 SHALL 在回收站显示待清理状态、失败时报告阶段和已完成部分并允许重试；MUST NOT 允许恢复，也不得因稿件目录或 `book.md` 已部分清理而丢失待清理入口。
 
-硬删除 SHALL 在作品目录、关联会话及其持久状态完成清理后才报告成功。收到清理完成结果或重启续删完成的通知后，书库 SHALL 移除回收站条目并清除目标 `bookId` 的会话模型偏好。移入或清理失败不得清除偏好。升级前已受理的硬删除 SHALL 按旧规则完成，不转换为可恢复条目；这不是新受理的个人目录清理请求。
+硬删除 SHALL 在作品目录、关联会话及其持久状态完成清理后才报告成功。收到清理完成结果或重启续删完成的通知后，书库 SHALL 移除回收站条目并清除目标 `bookId` 的会话模型偏好与阅读停留位置记录。移入或清理失败不得清除偏好或停留记录。升级前已受理的硬删除 SHALL 按旧规则完成，不转换为可恢复条目；这不是新受理的个人目录清理请求。
 
 #### Scenario: Move a novel to the trash and restore it after restarting
 
@@ -66,12 +66,12 @@
 #### Scenario: Confirm the permanent purge of one trashed novel
 
 - **WHEN** 作者点击某条作品的「清理」，先取消，再重新点击并确认
-- **THEN** 取消不改变稿件、条目或会话；确认后仅清理该作品，清理完成后移除条目及其模型偏好，不影响另一同名作品
+- **THEN** 取消不改变稿件、条目或会话；确认后仅清理该作品，清理完成后移除条目及其模型偏好与阅读停留位置记录，不影响另一同名作品
 
 #### Scenario: Reject a purge for a personal novel
 
 - **WHEN** 一个清理请求针对仍在个人书库且没有回收站条目的作品
-- **THEN** 后台拒绝该请求，作品目录、会话和模型偏好均不受影响
+- **THEN** 后台拒绝该请求，作品目录、会话、模型偏好与阅读停留位置记录均不受影响
 
 #### Scenario: Keep a partially purged novel visible and retryable
 
@@ -182,7 +182,7 @@
 
 ### Requirement: Independent navigation and document loading on workspace open
 
-从书库打开可编辑的作品时，工作区 SHALL 先显示该作品书名和返回入口，默认仍进入基本信息。章节目录 SHALL 从 Markdown 的文件身份和元数据重建，保持章序、查找和选择。目录与当前文档 SHALL 独立就绪，不以通读普通未选中文档的正文、计算其全文修订或完成整书引用诊断作为前提。不需要模型配置或预先建立索引。
+从书库打开可编辑的作品时，工作区 SHALL 先显示该作品书名和返回入口；若本机存有该作品的有效停留位置记录，工作区 SHALL 直接进入该记录对应的页面并按规则恢复阅读位置，否则默认进入基本信息。章节目录 SHALL 从 Markdown 的文件身份和元数据重建，保持章序、查找和选择。目录与当前文档 SHALL 独立就绪，不以通读普通未选中文档的正文、计算其全文修订或完成整书引用诊断作为前提。不需要模型配置或预先建立索引。
 
 界面 SHALL 区别目录加载中、已确认没有章节、局部错误和读取失败；未确认目录为空时 MUST NOT 显示「暂无章节」。一个文件的读取或解析错误 SHALL 得到局部提示，不妨碍其他正常文档打开。需要全文的整书诊断 SHALL 在工作区可用后完成，不能挡住目录浏览、选章和编辑，也不得改变实际文件。
 
@@ -190,7 +190,7 @@
 
 #### Scenario: Open the default document while the directory is loading
 
-- **WHEN** 未配置模型的作者首次从书库打开一本已有作品，且章节目录仍在读取
+- **WHEN** 未配置模型的作者首次从书库打开一本没有停留记录的已有作品，且章节目录仍在读取
 - **THEN** 显示该作品书名、返回入口和目录加载状态，基本信息在自己的文档读取完成后可用，不等待章节目录
 
 #### Scenario: Find and edit a chapter before the full-book diagnostics finish
@@ -526,3 +526,30 @@ The library SHALL search the full collection using the existing title and author
 
 - **WHEN** 作者选择小说导航顶部的「返回书库」
 - **THEN** 应用回到书库，并按原有规则恢复此前的搜索词和页码
+
+### Requirement: Persist and restore per-book reading position
+
+应用 SHALL 按作品（`bookId`）在本机持久化作者离开该作品工作区前的最后停留位置，包括所选工作区页面（基本信息、主体列表或具体主体详情、伏笔列表或具体伏笔详情、全书大纲、具体章节详情）以及 Markdown 文档详情页的视口逻辑源码行号。停留位置记录 SHALL 跨越返回书库、切换其他作品以及关闭并重启应用持续有效，且书库列表不因此增加额外的阅读进度状态文案。
+
+从书库打开存有有效停留记录的作品时，工作区 SHALL 在初始化阶段即定位到已记录的页面，不得先渲染「基本信息」再跳转。当停留页面为包含 Markdown 编辑/预览区的详情页且存在已记录的视口行号时，应用 SHALL 在文档内容就绪后按逻辑源码行号恢复视口滚动位置，适配源码、分屏和纯预览三种模式及窗口或侧栏尺寸变化，且仅恢复视口位置，不自动聚焦编辑器或修改选区。当已记录的文档行数因外部编辑而减少时，视口行号 SHALL 钳制到当前文档有效范围内；当已记录的目标文档已被删除或不可用时，工作区 SHALL 按既有缺失回退规则转入对应列表页或「基本信息」，并更新该作品的停留记录。
+
+#### Scenario: Restore a chapter and viewport line after returning to the library and restarting
+
+- **WHEN** 作者在某部作品中打开第 2 章、将正文滚动到指定行号后返回书库，再关闭并重新启动应用，随后从书库点击该作品
+- **THEN** 书库不显示额外阅读位置标记，点击后直接打开第 2 章详情页（不先闪现基本信息），文档就绪后视口恢复到离开前的对应行位置，且编辑器不自动获得焦点
+
+#### Scenario: Restore asset details, list views, and whole-book outline per book
+
+- **WHEN** 作者在作品 A 中停留在某个主体详情页（或伏笔详情页、主体/伏笔列表页、全书大纲页）的指定滚动位置后返回书库，再打开作品 B 并返回，最后重新打开作品 A
+- **THEN** 作品 B 独立保持自身的停留状态，重新打开作品 A 时直接回到作品 A 离开前的对应页面与视口行位置
+
+#### Scenario: Restore viewport line across Markdown modes and window widths
+
+- **WHEN** 作者在分屏模式下将长章节滚动到某一行并离开该书，随后切换为纯预览模式或调整窗口/侧栏宽度，再重新打开该书
+- **THEN** 工作区进入该章节并按逻辑源码行号将视图对齐到对应的段落位置
+
+#### Scenario: Clamp out-of-range line numbers and fall back when the saved document is missing
+
+- **WHEN** 离开作品后，外部编辑缩短了已记录章节的行数，或直接删除了已记录的章节或主体文件，作者随后重新打开该作品
+- **THEN** 行数缩短时视口平滑定位到该章末尾而不报错；目标文件已删除时工作区回退到「基本信息」或对应资产列表页并更新停留记录
+

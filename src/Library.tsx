@@ -4,6 +4,7 @@ import { useLanguage } from './i18n';
 import { api } from './bridge';
 import type { UiRefreshContext } from '../shared/diagnostics';
 import { startReload } from './diagnostics';
+import { forgetBookReadingPosition } from './book-reading-position';
 import { forgetBookModelPreferences } from './session-model-preferences';
 import { Dialog, ErrorText, Icon, errorDetails, norm, type DisplayFeedback } from './ui';
 import './library-actions.css';
@@ -172,7 +173,10 @@ export function Library({
     const reload = startReload('library', { reason: 'user' });
     try {
       const result = await api.request<LibraryView>('library.list');
-      result.completedBookDeletions?.forEach(forgetBookModelPreferences);
+      result.completedBookDeletions?.forEach((id) => {
+        forgetBookModelPreferences(id);
+        forgetBookReadingPosition(id);
+      });
       if (sequence === requestSequence.current) setView(result);
       reload.finish(sequence === requestSequence.current ? 'ok' : 'superseded', {
         count: result.books.length,
@@ -191,7 +195,10 @@ export function Library({
     void api.request<LibraryView>('library.list').then(
       (v) => {
         if (current()) {
-          v.completedBookDeletions?.forEach(forgetBookModelPreferences);
+          v.completedBookDeletions?.forEach((id) => {
+            forgetBookModelPreferences(id);
+            forgetBookReadingPosition(id);
+          });
           setView(v);
         }
         reload.finish(current() ? 'ok' : 'superseded', {
@@ -241,7 +248,10 @@ export function Library({
     setInProgress(id);
     try {
       await api.request(method, { bookId: id });
-      if (method === 'book.purge') forgetBookModelPreferences(id);
+      if (method === 'book.purge') {
+        forgetBookModelPreferences(id);
+        forgetBookReadingPosition(id);
+      }
       setNotice(
         method === 'book.delete'
           ? shell.trashMoved

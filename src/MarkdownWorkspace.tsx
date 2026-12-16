@@ -73,6 +73,9 @@ export function MarkdownWorkspace({
   completionDisabled,
   hidden,
   review,
+  initialLine,
+  onLineChange,
+  onLineRestored,
 }: {
   mode: MarkdownMode;
   value: string;
@@ -83,6 +86,9 @@ export function MarkdownWorkspace({
   completionDisabled?: boolean;
   hidden?: boolean;
   review?: MarkdownReview;
+  initialLine?: number;
+  onLineChange?: (line: number) => void;
+  onLineRestored?: () => void;
 }) {
   const { workspace } = useLanguage();
   const editor = useRef<EditorView | null>(null);
@@ -90,16 +96,30 @@ export function MarkdownWorkspace({
   const scroll = useRef<ReturnType<typeof connectMarkdownScroll> | null>(null);
   const previewValue = useDeferredValue(value);
   const previewCurrent = previewValue === value;
+  const pendingRestore = useRef(initialLine);
+  const lineChangeCallback = useRef(onLineChange);
+  const lineRestoredCallback = useRef(onLineRestored);
+  lineChangeCallback.current = onLineChange;
+  lineRestoredCallback.current = onLineRestored;
 
   useLayoutEffect(() => {
-    const connection = connectMarkdownScroll(editor.current!, preview.current!);
+    const connection = connectMarkdownScroll(editor.current!, preview.current!, (line) => {
+      pendingRestore.current = undefined;
+      lineChangeCallback.current?.(line);
+    });
     scroll.current = connection;
     return connection.dispose;
   }, []);
 
   useLayoutEffect(() => {
     scroll.current?.update(mode, previewCurrent, previewValue.split(/\r\n?|\n/).length);
-  }, [mode, previewCurrent, previewValue]);
+    if (!hidden && pendingRestore.current !== undefined && (mode === 'source' || previewCurrent)) {
+      const target = pendingRestore.current;
+      pendingRestore.current = undefined;
+      scroll.current?.restoreLine(target);
+      lineRestoredCallback.current?.();
+    }
+  }, [hidden, mode, previewCurrent, previewValue]);
 
   useEffect(() => {
     if (mode === 'preview' && previewCurrent) onApplied?.();

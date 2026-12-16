@@ -75,7 +75,11 @@ function interpolate(anchors: Anchor[], value: number, from: keyof Anchor, to: k
   return start[to] + (end[to] - start[to]) * (span ? fraction((value - start[from]) / span) : 0);
 }
 
-export function connectMarkdownScroll(editor: EditorView, preview: HTMLElement) {
+export function connectMarkdownScroll(
+  editor: EditorView,
+  preview: HTMLElement,
+  onLineChange?: (line: number) => void,
+) {
   const panes = { source: editor.scrollDOM, preview };
   const viewportSize = () =>
     `${panes.source.clientWidth}:${panes.source.clientHeight}:${preview.clientWidth}:${preview.clientHeight}`;
@@ -101,18 +105,31 @@ export function connectMarkdownScroll(editor: EditorView, preview: HTMLElement) 
     if (Math.abs(viewport.scrollTop - previous) > 0.5) expected[pane] = viewport.scrollTop;
   }
 
-  function move(pane: Pane) {
-    if (line === Infinity) setTop(pane, panes[pane].scrollHeight);
-    else if (pane === 'source') moveSource(line);
+  function moveBottomSource() {
+    setTop('source', panes.source.scrollHeight);
+    editor.requestMeasure();
+    if (sourceCorrection) cancelAnimationFrame(sourceCorrection);
+    sourceCorrection = requestAnimationFrame(() => {
+      const top = isVisible('source') && line === Infinity ? panes.source.scrollHeight : undefined;
+      sourceCorrection = 0;
+      if (top !== undefined) setTop('source', top);
+    });
+  }
+
+  function move(pane: Pane, forceMeasure = false) {
+    if (line === Infinity) {
+      if (pane === 'source') moveBottomSource();
+      else setTop('preview', panes.preview.scrollHeight);
+    } else if (pane === 'source') moveSource(line, forceMeasure);
     else setTop(pane, interpolate(currentAnchors(), line, 'line', 'top'));
   }
 
-  function moveSource(target: number) {
+  function moveSource(target: number, forceMeasure = false) {
     setTop('source', sourceTop(editor, target));
     if (target < 1) return;
     const doc = editor.state.doc;
     const position = doc.line(Math.min(doc.lines, Math.floor(target))).from;
-    if (position >= editor.viewport.from && position <= editor.viewport.to) return;
+    if (!forceMeasure && position >= editor.viewport.from && position <= editor.viewport.to) return;
 
     // A large seek starts with estimated wrapped heights. Reapply the same source
     // position after CodeMirror has measured the new viewport before following it back.
@@ -137,6 +154,7 @@ export function connectMarkdownScroll(editor: EditorView, preview: HTMLElement) 
       else if (origin === 'source') line = sourceLine(editor);
       else line = interpolate(currentAnchors(), preview.scrollTop, 'top', 'line');
       if (mode === 'split' && previewCurrent) move(origin === 'source' ? 'preview' : 'source');
+      onLineChange?.(line);
     } else {
       if (restoreSource && isVisible('source')) move('source');
       if (isVisible('preview') && (mode === 'preview' || previewCurrent)) move('preview');
@@ -188,6 +206,18 @@ export function connectMarkdownScroll(editor: EditorView, preview: HTMLElement) 
       previewCurrent = current;
       anchors = undefined;
       schedule();
+    },
+    restoreLine(target: number) {
+      if (!Number.isFinite(target) || target >= editor.state.doc.lines + 1) {
+        line = Infinity;
+      } else {
+        line = Math.max(0, target);
+      }
+      anchors = undefined;
+      pendingOrigin = undefined;
+      restoreSource = false;
+      if (isVisible('source')) move('source', true);
+      if (isVisible('preview') && (mode === 'preview' || previewCurrent)) move('preview');
     },
     dispose() {
       if (frame) cancelAnimationFrame(frame);
