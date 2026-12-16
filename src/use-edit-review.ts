@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { DocRef } from '../shared/contracts';
+import type { DocRef, Manuscript } from '../shared/contracts';
 import type { UiRefreshContext } from '../shared/diagnostics';
 import type {
   EditReviewDecision,
@@ -15,7 +15,7 @@ import type {
 import { api } from './bridge';
 import type { Drafts } from './workspace-drafts';
 
-export type ReviewTarget = { doc: DocRef; hunkId: string; serial: number; explicitlyReview: boolean };
+export type ReviewTarget = { doc: DocRef; hunkId: string; serial: number };
 
 export function sameReviewDocument(a: DocRef, b: DocRef) {
   return a.type === b.type && a.id === b.id;
@@ -31,6 +31,7 @@ type ReviewResult = EditReviewRun & {
   outcomes: EditReviewOutcome[];
   documents: Pick<EditReviewDocument, 'doc' | 'title'>[];
   failed?: boolean;
+  draftNotRebased?: boolean;
   stale?: boolean;
   showInEditor: boolean;
   advanceFromSerial?: number;
@@ -210,7 +211,7 @@ export function useEditReview({
       pendingNavigation.current = undefined;
       const first = firstReviewHunk(detail, pending.doc);
       if (first && first.id !== chosen?.target?.hunkId) {
-        revealInRun(detail, pending.doc, first.id, false);
+        revealInRun(detail, pending.doc, first.id);
         return;
       }
     }
@@ -242,7 +243,7 @@ export function useEditReview({
       index,
       target:
         resolved && displayedResult?.advanceFromSerial === serial.current
-          ? { doc: next.doc, hunkId: next.hunk.id, serial: ++serial.current, explicitlyReview: true }
+          ? { doc: next.doc, hunkId: next.hunk.id, serial: ++serial.current }
           : undefined,
     });
   }, [chosen, fresh, run, busy, selectedIndex, displayedResult, navigation, position, detail, document]);
@@ -281,12 +282,7 @@ export function useEditReview({
     setResult(undefined);
   }
 
-  function revealInRun(
-    value: EditReviewDetail | undefined,
-    doc: DocRef,
-    hunkId: string,
-    explicitlyReview: boolean,
-  ) {
+  function revealInRun(value: EditReviewDetail | undefined, doc: DocRef, hunkId: string) {
     if (!value) return;
     const hunk = value.documents
       .find((entry) => sameReviewDocument(entry.doc, doc))
@@ -300,20 +296,20 @@ export function useEditReview({
       runId,
       hunk: { doc, hunk },
       index: nav.findIndex((candidate) => candidate.hunk.id === hunkId),
-      target: { doc, hunkId, serial: ++serial.current, explicitlyReview },
+      target: { doc, hunkId, serial: ++serial.current },
     });
   }
 
-  function reveal(doc: DocRef, hunkId: string, explicitlyReview = true) {
+  function reveal(doc: DocRef, hunkId: string) {
     pendingNavigation.current = undefined;
-    revealInRun(detail, doc, hunkId, explicitlyReview);
+    revealInRun(detail, doc, hunkId);
   }
 
   function revealFromPanel(doc: DocRef, hunkId: string) {
     if (!panelRun || !panel.detail) return;
     pendingNavigation.current = undefined;
     setRequestedRun(panelRun);
-    revealInRun(panel.detail, doc, hunkId, true);
+    revealInRun(panel.detail, doc, hunkId);
   }
 
   function openDocument(doc: DocRef) {
@@ -323,7 +319,7 @@ export function useEditReview({
     const opening = detailFor(scope);
     pendingNavigation.current = scope && !opening.fresh ? { run: scope, doc } : undefined;
     const first = firstReviewHunk(opening.detail, doc);
-    if (first) revealInRun(opening.detail, doc, first.id, false);
+    if (first) revealInRun(opening.detail, doc, first.id);
     else setSelection(undefined);
   }
 
@@ -349,7 +345,6 @@ export function useEditReview({
     // a view the author has replaced before the decision settles.
     const advanceFromSerial = previewOnly ? undefined : serial.current;
     const decision: EditReviewDecision = { ...scope, action, unitId, decisionId, reviewVersion };
-    if (action === 'undo') decision.drafts = drafts.snapshot(bookId);
     const docs =
       action === 'undo'
         ? detail.documents.flatMap(({ doc, hunks }) =>
@@ -358,14 +353,41 @@ export function useEditReview({
               .flatMap((hunk) => [doc, ...(hunk.linkedDocuments ?? [])]),
           )
         : [];
+    if (action === 'undo')
+      decision.drafts = drafts
+        .snapshot(bookId)
+        .filter(({ doc }) => docs.some((target) => sameReviewDocument(target, doc)));
     inFlight.current = { id: decisionId, bookId, docs, cancelled: false };
     setBusy(true);
     setResult(undefined);
     const documents = detail.documents.map(({ doc, title }) => ({ doc, title }));
     try {
-      const { outcomes, stale } = await api.request<EditReviewDecisionResult>('review.decide', decision);
+      const {
+        outcomes,
+        stale,
+        receipts = [],
+      } = await api.request<EditReviewDecisionResult>('review.decide', decision);
+      // Once the worker has settled, applying our own verified changes must not cancel the decision.
+      inFlight.current.docs = [];
+      const applied = await Promise.all(
+        receipts.map((receipt) =>
+          drafts
+            .reconcileReview(bookId, receipt, () =>
+              api.request<Manuscript>('book.doc.read', { bookId, doc: receipt.doc }),
+            )
+            .catch(() => false),
+        ),
+      );
       if (currentBook.current === bookId)
-        setResult({ ...scope, documents, outcomes, stale, showInEditor, advanceFromSerial });
+        setResult({
+          ...scope,
+          documents,
+          outcomes,
+          stale,
+          draftNotRebased: applied.includes(false),
+          showInEditor,
+          advanceFromSerial,
+        });
     } catch {
       if (currentBook.current === bookId)
         setResult({ ...scope, documents, outcomes: [], failed: true, showInEditor });
@@ -379,7 +401,10 @@ export function useEditReview({
   const editorResult =
     result?.showInEditor &&
     result.bookId === bookId &&
-    (result.stale || result.failed || result.outcomes.some(({ reason }) => reason))
+    (result.stale ||
+      result.failed ||
+      result.draftNotRebased ||
+      result.outcomes.some(({ reason }) => reason))
       ? result
       : displayedResult;
   return {

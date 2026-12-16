@@ -13,14 +13,12 @@ export type EditReviewMessages = {
   previous: string;
   next: string;
   close: string;
-  saved: string;
-  viewSaved: string;
-  viewChanges: string;
+  undoHint: string;
+  draftNotRebased: string;
   changedSinceReview: string;
   lineCounts: (added: number, removed: number) => string;
   unavailable: string;
   deleted: string;
-  updating: string;
   result: (count: number, status: 'kept' | 'undone' | 'conflict' | 'failed' | 'partial') => string;
   appliedTo: (files: string) => string;
   pendingIn: (files: string) => string;
@@ -43,15 +41,14 @@ export const editReviewEn: EditReviewMessages = {
   previous: 'Previous AI change',
   next: 'Next AI change',
   close: 'Close change review',
-  saved: 'Reviewing the saved manuscript. Your draft and live preview are preserved.',
-  viewSaved: 'Review saved manuscript',
-  viewChanges: 'Show AI changes',
+  undoHint: 'Restore the original text, including undoing your edits inside the highlighted changes.',
+  draftNotRebased:
+    'The undo was saved, but your draft could not be updated safely. Your draft is unchanged.',
   changedSinceReview: 'The pending changes changed. Your decision was not applied.',
   lineCounts: (added, removed) =>
     `${added} ${added === 1 ? 'line' : 'lines'} added, ${removed} ${removed === 1 ? 'line' : 'lines'} deleted`,
   unavailable: 'Some AI changes could not be loaded.',
   deleted: 'Previous text',
-  updating: 'Locating changes in the saved manuscript…',
   result: (count, status) =>
     `${count} ${{ kept: 'kept', undone: 'undone', conflict: 'conflicted', failed: 'failed', partial: 'partially undone' }[status]}`,
   appliedTo: (files) => `Changes undone in ${files}`,
@@ -90,14 +87,12 @@ export const editReviewZh: EditReviewMessages = {
   previous: '上一处 AI 改动',
   next: '下一处 AI 改动',
   close: '关闭改动审阅',
-  saved: '正在审阅已保存的正文。草稿和实时预览已保留。',
-  viewSaved: '审阅已保存的正文',
-  viewChanges: '查看 AI 改动',
+  undoHint: '恢复修改前的原文，包括撤销绿框内的润色。',
+  draftNotRebased: '撤回已写入文件，但无法安全同步草稿。已保留你的草稿。',
   changedSinceReview: '待审改动已更新，未执行本次操作。',
   lineCounts: (added, removed) => `新增 ${added} 行，删除 ${removed} 行`,
   unavailable: '部分 AI 改动无法加载。',
   deleted: '修改前的文字',
-  updating: '正在定位已保存正文里的改动…',
   result: (count, status) =>
     `${count} 处${{ kept: '已保留', undone: '已撤回', conflict: '有冲突', failed: '失败', partial: '已部分撤回' }[status]}`,
   appliedTo: (files) => `${files}中的部分改动已撤回`,

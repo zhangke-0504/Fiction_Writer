@@ -8,7 +8,7 @@ import { inlineCompletionMethods, type InlineCompletionRequest } from '../shared
 import type {
   Change,
   DocRef,
-  Manuscript,
+  DesktopDocumentWrite,
   ModelReference,
   StartRun,
   WriteReport,
@@ -591,8 +591,10 @@ async function handle(
       return runs.attachment(args?.sessionId, args?.attachmentId)?.path;
     case 'book.doc.read':
       return workspace.readDocument(args.bookId, args.doc as DocRef);
-    case 'book.doc.write':
-      return writeReply(workspace.writeDesktopDocument(args.bookId, args.doc as Manuscript, report));
+    case 'book.doc.write': {
+      const { bookId, doc, review } = args as DesktopDocumentWrite;
+      return writeReply(workspace.writeDesktopDocument(bookId, doc, report, review));
+    }
     case 'book.changes.write':
       return writeReply(workspace.writeDesktopChanges(args.bookId, args.changes as Change[], report));
     case 'book.doc.delete':

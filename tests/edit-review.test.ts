@@ -6,6 +6,8 @@ import { basename, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { DocRef, Fields, Manuscript } from '../shared/contracts.js';
 import type { EditReviewDecision, EditReviewScope } from '../shared/edit-review.js';
+import { mapReviewRanges } from '../shared/review-ranges.js';
+import type { ReviewReplacement } from '../shared/edit-review.js';
 import { runAgent } from '../electron/agent/loop.js';
 import { bookApplyChangesTool } from '../electron/agent/book-write-tools.js';
 import { bookReadTools } from '../electron/agent/book-read-tools.js';
@@ -379,8 +381,22 @@ test('a coupled cross-file undo keeps its actual partial receipt and retries onl
     replacements.push(basename(path));
     if (replacements.length === 2) throw new Error('fixture second replacement failed');
   };
-  const attempt = await f.decide('undo');
+  const drafts = await Promise.all(
+    [outline, chapter].map(
+      async (doc) =>
+        (
+          await polish(f, doc, [
+            { from: 0, to: 0, insert: '保留在草稿里\n' },
+            { from: 1, to: 1, insert: '框内' },
+          ])
+        ).draft,
+    ),
+  );
+  const attempt = await f.decide('undo', { drafts });
   assert.equal(attempt.outcomes[0]?.status, 'partial');
+  assert.equal(attempt.receipts?.length, 1);
+  assert.deepEqual(attempt.receipts?.[0].doc, attempt.outcomes[0]?.committed?.[0]);
+  assert.equal(attempt.receipts?.[0].text, '保留在草稿里\n' + attempt.receipts?.[0].body);
   assert.equal(attempt.outcomes[0]?.committed?.length, 1);
   const remaining = replacements[1];
   replacements = [];
@@ -721,4 +737,184 @@ test('a failed decision save does not leak into a later managed publication', as
     (await restored.detail(f.run, f.workspace)).documents.map(({ doc }) => doc),
     [outline, subject],
   );
+});
+
+async function polish(
+  f: Awaited<ReturnType<typeof fixture>>,
+  doc: DocRef,
+  changes: ReviewReplacement[],
+) {
+  const current = await f.read(doc);
+  const { hunks } = (await f.detail()).documents.find((d) => d.doc.id === doc.id)!;
+  const ranges = mapReviewRanges(
+    hunks.flatMap((h) => h.tracking ?? []),
+    changes,
+  );
+  let text = current.body;
+  for (const { from, to, insert } of [...changes].reverse())
+    text = text.slice(0, from) + insert + text.slice(to);
+  const draft = { doc, base: current.revision, baseText: current.body, text, generation: 4, ranges };
+  const save = () =>
+    f.workspace.writeDesktopDocument(f.run.bookId, { ...current, body: text }, undefined, draft);
+  return { draft, save };
+}
+
+test('a repeated passage stays bound across author saves, stale decisions and restart', async (t) => {
+  const f = await fixture(t);
+  await f.write(outline, '重复\n原稿\n重复');
+  await f.write(outline, '重复\n改稿\n重复', 'ai');
+  const first = await f.detail();
+  const change = await polish(f, outline, [{ from: 3, to: 5, insert: '重复' }]);
+  assert.ok((await change.save()).committedRevision);
+  const second = await f.detail();
+  assert.equal(second.documents[0].hunks[0].id, first.documents[0].hunks[0].id);
+  assert.equal(second.documents[0].hunks[0].from, 3);
+  assert.ok((await f.decide('undo', { reviewVersion: first.reviewVersion })).stale);
+  const next = await polish(f, outline, [
+    { from: 0, to: 0, insert: '前言\n' },
+    { from: 3, to: 5, insert: '一\n二' },
+  ]);
+  assert.ok((await next.save()).committedRevision);
+  assert.equal((await change.save()).reason, 'conflict');
+  const restarted = new EditReviewStore(f.stateRoot);
+  await restarted.init();
+  await restarted.recover(f.workspace);
+  const detail = await restarted.detail(f.run, f.workspace);
+  assert.equal(detail.pending, 1);
+  assert.equal(detail.documents[0].hunks[0].tracking?.from, 6);
+  assert.equal(detail.documents[0].hunks[0].lineDiff?.before, '原稿\n');
+  assert.deepEqual(detail.documents[0].lineCounts, { added: 1, removed: 1 });
+  assert.equal((await f.decide('undo', {}, restarted)).outcomes[0].status, 'undone');
+  assert.equal((await f.read(outline)).body, '前言\n重复\n原稿\n重复');
+});
+
+test('an overlapping external write is not an in-place polish and a new AI commit remains independent', async (t) => {
+  const f = await fixture(t);
+  await f.write(outline, '原文\n中间\n尾');
+  await f.write(outline, '改动\n中间\n尾', 'ai');
+  const { save } = await polish(f, outline, [{ from: 0, to: 2, insert: '润色' }]);
+  await save();
+  await f.write(outline, '外部更新\n中间\n尾');
+  await f.write(outline, '外部更新\n中间\n新结尾', 'later');
+  const result = await f.decide('undo');
+  assert.deepEqual(result.outcomes.map((o) => o.status).sort(), ['conflict', 'undone']);
+  assert.equal((await f.read(outline)).body, '外部更新\n中间\n尾');
+});
+
+test('only a successful author save settles a fully cancelled standalone insertion', async (t) => {
+  const f = await fixture(t);
+  await f.write(outline, '尾');
+  await f.write(outline, '新增\n尾', 'ai');
+  const { save } = await polish(f, outline, [{ from: 0, to: 3, insert: '' }]);
+  f.hook.beforeReplace = async () => {
+    throw new Error('fixture');
+  };
+  assert.ok((await save()).error);
+  assert.equal((await f.detail()).pending, 1);
+  f.hook.beforeReplace = undefined;
+  assert.ok((await save()).committedRevision);
+  assert.equal((await f.detail()).pending, 0);
+  assert.deepEqual(f.snapshot().runs, []);
+});
+
+test('undo removes saved and unsaved in-place polish while outside input stays draft-only', async (t) => {
+  const f = await fixture(t);
+  await f.write(outline, '开头\n他推开木门。\n结尾');
+  await f.write(outline, '开头\n他推开铁门。\n结尾', 'ai');
+  const { save } = await polish(f, outline, [{ from: 3, to: 3, insert: '随后，' }]);
+  assert.ok((await save()).committedRevision);
+  const { draft } = await polish(f, outline, [
+    { from: 0, to: 0, insert: '作者的开场\n' },
+    { from: 6, to: 7, insert: '她' },
+    { from: 13, to: 13, insert: '另写的' },
+  ]);
+  const result = await f.decide('undo', { drafts: [draft] });
+  const disk = await f.read(outline);
+  assert.equal(result.outcomes[0].status, 'undone');
+  assert.equal(disk.body, '开头\n他推开木门。\n结尾');
+  assert.equal(result.receipts?.[0].text, '作者的开场\n开头\n他推开木门。\n另写的结尾');
+  assert.equal(result.receipts?.[0].after, disk.revision);
+});
+
+test('bulk undo composes two ranges in one document and keeps a second document draft', async (t) => {
+  const f = await fixture(t);
+  await f.write(outline, '原句\n中间\n原末');
+  await f.write(chapter, '原章', undefined, chapterFields);
+  await f.write(outline, '很长的改句\n中间\n尾', 'ai');
+  await f.write(chapter, '改章', 'ai2');
+  const a = await polish(f, outline, [
+    { from: 1, to: 2, insert: '润色' },
+    { from: 6, to: 6, insert: '留' },
+    { from: 9, to: 10, insert: '换尾' },
+  ]);
+  const b = await polish(f, chapter, [
+    { from: 0, to: 0, insert: '外部\n' },
+    { from: 1, to: 2, insert: '稿' },
+  ]);
+  const result = await f.decide('undo', { drafts: [a.draft, b.draft] });
+  assert.deepEqual(
+    result.outcomes.map((o) => o.status),
+    ['undone', 'undone', 'undone'],
+  );
+  assert.equal(result.receipts?.length, 2);
+  const receipt = result.receipts?.find((r) => r.doc.type === 'outline');
+  assert.equal(receipt?.text, '原句\n留中间\n原末');
+  assert.equal(receipt?.before, a.draft.base);
+  assert.equal(receipt?.after, (await f.read(outline)).revision);
+  assert.equal(result.receipts?.find((r) => r.doc.type === 'chapter')?.text, '外部\n原章');
+  assert.equal((await f.read(chapter)).body, '原章');
+});
+
+test('a deletion anchor survives a save and reinserts before ordinary draft text', async (t) => {
+  const f = await fixture(t);
+  await f.write(outline, '前\n消失的段落\n后');
+  await f.write(outline, '前\n后', 'ai');
+  const { save } = await polish(f, outline, [{ from: 2, to: 2, insert: '新增' }]);
+  await save();
+  const { draft } = await polish(f, outline, [{ from: 2, to: 2, insert: '普通' }]);
+  const result = await f.decide('undo', { drafts: [draft] });
+  assert.equal((await f.read(outline)).body, '前\n消失的段落\n新增后');
+  assert.equal(result.receipts?.[0].text, '前\n消失的段落\n普通新增后');
+});
+
+test('a cross-boundary replacement conflicts without suppressing independent edits', async (t) => {
+  const f = await fixture(t);
+  await f.write(outline, '原\n中间\n旧');
+  await f.write(outline, '新\n中间\n末', 'ai');
+  const { draft } = await polish(f, outline, [{ from: 0, to: 3, insert: '混合' }]);
+  const result = await f.decide('undo', { drafts: [draft] });
+  assert.deepEqual(result.outcomes.map((o) => o.status).sort(), ['conflict', 'undone']);
+  assert.equal(result.receipts?.[0].text, '混合间\n旧');
+  assert.equal((await f.read(outline)).body, '新\n中间\n旧');
+});
+
+test('an earlier independent edit on the same line is not part of a later polish', async (t) => {
+  const f = await fixture(t);
+  await f.write(outline, '他推开木门，走进了房间。');
+  await f.write(outline, '他推开铁门，走进了房间。', 'ai');
+  await f.write(outline, '后来他推开铁门，走进了房间。');
+  const { save } = await polish(f, outline, [{ from: 0, to: 0, insert: '雨中，' }]);
+  await save();
+  assert.equal((await f.decide('undo')).outcomes[0].status, 'undone');
+  assert.equal((await f.read(outline)).body, '后来他推开木门，走进了房间。');
+});
+
+test('a saved ambiguous cross-boundary edit stays conflicted while a known independent hunk can be undone', async (t) => {
+  const f = await fixture(t);
+  await f.write(outline, '原\n中间\n末');
+  await f.write(outline, '改\n中间\n尾', 'ai');
+  const { save } = await polish(f, outline, [
+    { from: 0, to: 3, insert: '混合' },
+    { from: 5, to: 6, insert: '作者润色' },
+  ]);
+  await save();
+  const again = new EditReviewStore(f.stateRoot);
+  await again.init();
+  await again.recover(f.workspace);
+  assert.deepEqual((await f.decide('undo', {}, again)).outcomes.map((o) => o.status).sort(), [
+    'conflict',
+    'undone',
+  ]);
+  assert.equal((await f.read(outline)).body, '混合间\n末');
+  assert.equal((await again.detail(f.run, f.workspace)).pending, 1);
 });

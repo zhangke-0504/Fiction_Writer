@@ -10,6 +10,7 @@ import {
   type FormEvent,
 } from 'react';
 import { api } from './bridge';
+import type { ReviewRange } from '../shared/edit-review';
 import {
   readBookReadingPosition,
   saveBookReadingPosition,
@@ -22,7 +23,7 @@ import { useLanguage } from './i18n';
 import { PaneSeparator } from './PaneSeparator';
 import { mergeFileDiagnostics, useBookDiagnostics } from './use-book-diagnostics';
 import { sameReviewDocument, type EditReview } from './use-edit-review';
-import { draftAfterCommit, type Draft, type Drafts } from './workspace-drafts';
+import { draftAfterCommit, reviewForSave, type Draft, type Drafts } from './workspace-drafts';
 import type { MarkdownMode, WorkspaceLayout } from './workspace-layout';
 import type { UiRefreshContext, UiReloadContext } from '../shared/diagnostics';
 import { Dialog, ErrorText, Icon, errorDetails, type DisplayFeedback } from './ui';
@@ -31,6 +32,7 @@ import type {
   Change,
   ChapterPreview,
   DesktopChangesWriteReport,
+  DesktopDocumentWrite,
   DesktopDocumentWriteReport,
   DocRef,
   DocMetadata,
@@ -259,6 +261,14 @@ export function Workspace({
   }, [listType, selectionType, selectionId]);
   const draftKey = documentKey(bookId, selection),
     draft = drafts.get(draftKey);
+  useLayoutEffect(() => {
+    drafts.onReviewCommitted = (key, doc) => {
+      if (key === draftKey && activeSelection.current === selection) setLoaded({ selection, doc });
+    };
+    return () => {
+      drafts.onReviewCommitted = undefined;
+    };
+  }, [drafts, draftKey, selection]);
   const live =
     !draft && current?.type === 'chapter'
       ? previews.find(
@@ -274,15 +284,17 @@ export function Workspace({
   const reviewResult = editReview?.result;
   const reviewProblem = reviewResult?.stale
     ? reviewMessages.changedSinceReview
-    : reviewResult?.failed
-      ? reviewMessages.reason.write_failed
-      : [
-          ...new Set(
-            reviewResult?.outcomes.flatMap(({ reason }) =>
-              reason ? [reviewMessages.reason[reason]] : [],
+    : reviewResult?.draftNotRebased
+      ? reviewMessages.draftNotRebased
+      : reviewResult?.failed
+        ? reviewMessages.reason.write_failed
+        : [
+            ...new Set(
+              reviewResult?.outcomes.flatMap(({ reason }) =>
+                reason ? [reviewMessages.reason[reason]] : [],
+              ),
             ),
-          ),
-        ].join(' ');
+          ].join(' ');
   const pendingDocument = editReview?.detail?.documents.find(({ doc }) =>
     sameReviewDocument(doc, selection),
   );
@@ -298,24 +310,25 @@ export function Workspace({
     (!currentJump || dismissedReview.serial === currentJump.serial);
   const reviewDocument =
     manuscript && manuscript.type !== 'book' && !dismissed ? pendingDocument : undefined;
-  const [reviewView, setReviewView] = useState<{
-    key: string;
-    serial?: number;
-    saved: boolean;
-    temporary: boolean;
-  }>();
-  const hasReviewDraft = !!(draft || live);
-  const inspecting =
-    !!reviewView &&
-    reviewView.key === reviewKey &&
-    (!currentJump || reviewView.serial === currentJump.serial);
-  const temporarySource =
-    !!reviewDocument && mode === 'preview' && (!!currentJump || (inspecting && reviewView.temporary));
-  const inspectionMode = temporarySource ? 'source' : mode;
-  const reviewingSaved = !!reviewDocument && hasReviewDraft && inspecting && reviewView.saved;
-  const previewOnly = inspectionMode === 'preview';
-  const savedReview = !previewOnly && reviewingSaved;
-  const reviewMatches = !!manuscript && reviewDocument?.revision === manuscript.revision;
+  const previewOnly = mode === 'preview';
+  // A confirmed document read and review.detail can arrive in either order.
+  const confirmedReview = useRef<{ key: string; revision: string; ranges: ReviewRange[] } | undefined>(
+    undefined,
+  );
+  const confirmed = confirmedReview.current;
+  const reviewRanges = draft
+    ? (draft.ranges ?? [])
+    : confirmed?.key === draftKey &&
+        confirmed.revision === manuscript?.revision &&
+        reviewDocument?.revision !== confirmed.revision
+      ? confirmed.ranges
+      : undefined;
+  const reviewMatches =
+    !!manuscript &&
+    (reviewRanges
+      ? reviewRanges.length > 0 && (!conflict || saving)
+      : reviewDocument?.revision === manuscript.revision);
+  const reviewConflict = !!draft && (!reviewMatches || reviewRanges?.some((r) => r.blocked));
 
   useLayoutEffect(() => {
     onDocument?.(selection.id ? { bookId, doc: selection, previewOnly } : undefined);
@@ -337,38 +350,14 @@ export function Workspace({
     );
   }, [reviewTarget, listType, selection, flushReadingPosition]);
   useLayoutEffect(() => {
-    if (!reviewKey || !reviewDocument) {
-      setReviewView((previous) => (previous?.temporary ? { ...previous, temporary: false } : previous));
-      return;
-    }
-    if (!currentJump) return;
-    setReviewView((previous) =>
-      previous?.key === reviewKey && previous.serial === currentJump.serial
-        ? previous
-        : {
-            key: reviewKey,
-            serial: currentJump.serial,
-            saved: !!draft || (!!live && currentJump.explicitlyReview),
-            temporary: mode === 'preview',
-          },
-    );
-  }, [reviewKey, currentJump, reviewDocument, draft, live, mode]);
+    if (currentJump && previewOnly) layout.setMode('source');
+  }, [currentJump, previewOnly, layout]);
   function changeMode(next: MarkdownMode) {
     editReview?.cancelNavigation();
-    setReviewView((previous) => (previous?.temporary ? { ...previous, temporary: false } : previous));
     layout.setMode(next);
   }
   function closeReview() {
     if (reviewKey) setDismissedReview({ ...inspection, key: reviewKey });
-  }
-  function showSavedReview() {
-    if (!reviewKey) return;
-    if (!currentJump) {
-      const first =
-        pendingDocument?.hunks.find((hunk) => hunk.from !== undefined) ?? pendingDocument?.hunks[0];
-      if (first) editReview?.reveal(selection, first.id);
-    }
-    setReviewView({ ...inspection, key: reviewKey, saved: true, temporary: temporarySource });
   }
   let displayError: string | DisplayFeedback | undefined;
   if (typeof error === 'string') displayError = workspace[error];
@@ -587,7 +576,7 @@ export function Workspace({
   useEffect(() => {
     if (editing?.type === 'book') return () => bookEditButton.current?.focus();
   }, [editing]);
-  function editText(text: string) {
+  function editText(text: string, ranges?: ReviewRange[]) {
     if (!manuscript) return;
     const pending = drafts.get(draftKey);
     if (
@@ -600,6 +589,7 @@ export function Workspace({
       drafts.set(draftKey, {
         base: pending?.base ?? manuscript.revision,
         baseText: pending?.baseText ?? manuscript.body,
+        ranges: ranges?.length ? ranges : undefined,
         text,
       });
     redraw((n) => n + 1);
@@ -627,7 +617,11 @@ export function Workspace({
     const next = draftAfterCommit(pending, original, latest, committedRevision, submittedText);
     if (next !== pending) {
       if (next) drafts.set(key, next);
-      else drafts.delete(key);
+      else {
+        const saved = pending && reviewForSave(original, pending);
+        if (saved) confirmedReview.current = { key, revision: latest.revision, ranges: saved.ranges };
+        drafts.delete(key);
+      }
     }
     if (visible && status === 'accepted') setLoaded({ selection, doc: latest });
   }
@@ -639,7 +633,6 @@ export function Workspace({
       saving ||
       live ||
       mode === 'preview' ||
-      savedReview ||
       editing
     )
       return;
@@ -654,7 +647,8 @@ export function Workspace({
       const report = await api.request<DesktopDocumentWriteReport>('book.doc.write', {
         bookId,
         doc: { ...manuscript, revision: pending.base, body: pending.text },
-      });
+        review: reviewForSave(manuscript, pending),
+      } satisfies DesktopDocumentWrite);
       await readCommittedDocument(manuscript, report, report.committedRevision, pending.text);
       check(report);
     } catch (e) {
@@ -1177,27 +1171,19 @@ export function Workspace({
                     </button>
                   </div>
                 )}
-                {reviewDocument &&
-                  (hasReviewDraft || !reviewMatches || inspectionMode === 'preview') && (
-                    <p className="edit-review-inspection" role="status">
-                      {!reviewMatches && reviewMessages.updating}
-                      {savedReview && reviewMessages.saved}
-                      {((hasReviewDraft && !savedReview) || inspectionMode === 'preview') && (
-                        <button className="text-button" onClick={showSavedReview}>
-                          {hasReviewDraft ? reviewMessages.viewSaved : reviewMessages.viewChanges}
-                        </button>
-                      )}
-                    </p>
-                  )}
+                {reviewDocument && !previewOnly && reviewConflict && (
+                  <p className="edit-review-inspection" role="status">
+                    {reviewMessages.reason.draft}
+                  </p>
+                )}
                 <Suspense fallback={<p>{workspace.editorLoading}</p>}>
                   <MarkdownWorkspace
                     key={`${manuscript.type}/${manuscript.id}`}
-                    mode={inspectionMode}
+                    mode={mode}
                     value={manuscriptText}
                     isOutline={manuscript.type === 'outline'}
                     onChange={editText}
-                    hidden={savedReview}
-                    readOnly={!!live || temporarySource}
+                    readOnly={!!live}
                     completionDisabled={manuscript.type === 'book' || !!reviewDocument}
                     initialLine={
                       pendingRestoreRef.current && matches(pendingRestoreRef.current.doc, manuscript)
@@ -1206,36 +1192,19 @@ export function Workspace({
                     }
                     onLineChange={handleLineChange}
                     onLineRestored={handleLineRestored}
-                    onApplied={savedReview ? undefined : observeVisible}
+                    onApplied={observeVisible}
                     review={
-                      editReview && reviewDocument && !savedReview
+                      editReview && reviewDocument && !live
                         ? {
                             controller: editReview,
                             document: reviewDocument,
-                            showPositions: reviewMatches && !hasReviewDraft,
+                            showPositions: reviewMatches,
+                            ranges: reviewRanges,
                             close: closeReview,
                           }
                         : undefined
                     }
                   />
-                  {reviewingSaved && editReview && reviewDocument && (
-                    <MarkdownWorkspace
-                      key={`review/${manuscript.type}/${manuscript.id}`}
-                      mode={inspectionMode}
-                      value={manuscript.body}
-                      hidden={!savedReview}
-                      isOutline={manuscript.type === 'outline'}
-                      onChange={() => {}}
-                      readOnly
-                      onApplied={savedReview ? markApplied : undefined}
-                      review={{
-                        controller: editReview,
-                        document: reviewDocument,
-                        showPositions: reviewMatches,
-                        close: closeReview,
-                      }}
-                    />
-                  )}
                 </Suspense>
                 {manuscript.type === 'clue' && (
                   <div
@@ -1273,7 +1242,7 @@ export function Workspace({
                     <small>{workspace.saveShortcut}</small>
                     <button
                       className="primary"
-                      disabled={saving || !draft || conflict || !!live || savedReview}
+                      disabled={saving || !draft || conflict || !!live}
                       onClick={() => void saveBody()}
                     >
                       <Icon name="check" />

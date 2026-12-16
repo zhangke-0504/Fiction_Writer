@@ -96,6 +96,11 @@ export interface WriteReport {
   error?: string;
   errorFeedback?: FeedbackMessage;
 }
+export interface DesktopDocumentWrite {
+  bookId: string;
+  doc: Manuscript;
+  review?: import('./edit-review.js').ReviewMapping;
+}
 /** Revision of the requested document, if this desktop write committed it. */
 export interface DesktopDocumentWriteReport extends WriteReport {
   committedRevision?: string;

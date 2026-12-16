@@ -1,16 +1,34 @@
 import type { DocRef, Manuscript } from '../shared/contracts';
-import type { EditReviewDraft } from '../shared/edit-review';
+import type {
+  EditReviewDraft,
+  ReviewRange,
+  ReviewDraftReceipt,
+  ReviewMapping,
+} from '../shared/edit-review';
 
 export type Draft = {
   base: string;
   text: string;
   baseText?: string;
   generation?: number;
+  ranges?: ReviewRange[];
 };
 
 function submittedBody(doc: DocRef, text: string): string {
   // The whole-file decoder removes a leading BOM from a plain Markdown outline.
   return doc.type === 'outline' ? text.replace(/^\uFEFF/u, '') : text;
+}
+
+/** The plain outline decoder strips its BOM before calculating editor positions. */
+export function reviewForSave(doc: DocRef, draft: Draft): ReviewMapping | undefined {
+  const { base, generation, text, ranges } = draft;
+  if (!ranges?.length || generation === undefined) return;
+  if (submittedBody(doc, text) === text) return { base, generation, ranges };
+  return {
+    base,
+    generation,
+    ranges: ranges.map((r) => ({ ...r, from: Math.max(0, r.from - 1), to: Math.max(0, r.to - 1) })),
+  };
 }
 
 export function draftAfterCommit(
@@ -47,6 +65,31 @@ export class Drafts extends Map<string, Draft> {
   private readSequence = 0;
   private readonly latestReads = new Map<string, { sequence: number; revision: string | undefined }>();
   onBodyChange?: (bookId: string, doc: DocRef) => void;
+
+  onReviewCommitted?: (key: string, latest: Manuscript) => void;
+
+  async reconcileReview(bookId: string, receipt: ReviewDraftReceipt, read: () => Promise<Manuscript>) {
+    const { doc, generation, before, after, body, text, ranges } = receipt;
+    const key = [bookId, doc.type, doc.id].join('/');
+    const acceptRead = this.trackRead(key, 'readback');
+    const latest = await read();
+    const draft = this.get(key);
+    if (
+      latest.id !== doc.id ||
+      latest.type !== doc.type ||
+      latest.revision !== after ||
+      latest.body !== body ||
+      !draft ||
+      draft.generation !== generation ||
+      draft.base !== before ||
+      acceptRead(after) === 'superseded'
+    )
+      return false;
+    if (text === body) this.delete(key);
+    else this.set(key, { text, base: after, baseText: body, ranges });
+    this.onReviewCommitted?.(key, latest);
+    return true;
+  }
 
   trackRead(key: string, kind: 'reload' | 'readback' = 'reload') {
     // Drafts and their read history survive leaving and reopening the workspace.
@@ -90,6 +133,7 @@ export class Drafts extends Map<string, Draft> {
         baseText: value.baseText,
         text: value.text,
         generation: value.generation,
+        ...(value.ranges && { ranges: value.ranges }),
       });
     }
     return drafts;

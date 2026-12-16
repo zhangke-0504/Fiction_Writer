@@ -1,6 +1,7 @@
 import { createElement, memo, useDeferredValue, useEffect, useLayoutEffect, useRef } from 'react';
 import type { ComponentPropsWithoutRef } from 'react';
 import type { EditorView } from 'codemirror';
+import type { ReviewRange } from '../shared/edit-review';
 import Markdown, { type Components, type ExtraProps } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useLanguage } from './i18n';
@@ -71,7 +72,6 @@ export function MarkdownWorkspace({
   readOnly,
   onApplied,
   completionDisabled,
-  hidden,
   review,
   initialLine,
   onLineChange,
@@ -79,12 +79,11 @@ export function MarkdownWorkspace({
 }: {
   mode: MarkdownMode;
   value: string;
-  onChange: (value: string) => void;
+  onChange: (value: string, ranges?: ReviewRange[]) => void;
   isOutline?: boolean;
   readOnly?: boolean;
   onApplied?: () => void;
   completionDisabled?: boolean;
-  hidden?: boolean;
   review?: MarkdownReview;
   initialLine?: number;
   onLineChange?: (line: number) => void;
@@ -113,26 +112,26 @@ export function MarkdownWorkspace({
 
   useLayoutEffect(() => {
     scroll.current?.update(mode, previewCurrent, previewValue.split(/\r\n?|\n/).length);
-    if (!hidden && pendingRestore.current !== undefined && (mode === 'source' || previewCurrent)) {
+    if (pendingRestore.current !== undefined && (mode === 'source' || previewCurrent)) {
       const target = pendingRestore.current;
       pendingRestore.current = undefined;
       scroll.current?.restoreLine(target);
       lineRestoredCallback.current?.();
     }
-  }, [hidden, mode, previewCurrent, previewValue]);
+  }, [mode, previewCurrent, previewValue]);
 
   useEffect(() => {
     if (mode === 'preview' && previewCurrent) onApplied?.();
   }, [mode, onApplied, previewCurrent, previewValue]);
 
   return (
-    <div className={`markdown-workspace markdown-workspace-${mode}`} hidden={hidden}>
+    <div className={`markdown-workspace markdown-workspace-${mode}`}>
       <MarkdownEditor
         value={value}
         onChange={onChange}
         readOnly={readOnly}
         onApplied={onApplied}
-        hidden={hidden || mode === 'preview'}
+        hidden={mode === 'preview'}
         viewRef={editor}
         completionMode={mode}
         completionDisabled={completionDisabled}
@@ -147,12 +146,10 @@ export function MarkdownWorkspace({
         tabIndex={0}
       >
         <div className="markdown-preview-body" lang={textLang(previewValue)}>
-          {!hidden && mode !== 'source' && (
-            <MarkdownContent value={previewValue} isOutline={isOutline} />
-          )}
+          {mode !== 'source' && <MarkdownContent value={previewValue} isOutline={isOutline} />}
         </div>
       </div>
-      {review && !hidden && mode !== 'preview' && (
+      {review && mode !== 'preview' && (
         <MarkdownReviewOverlay editor={editor} review={review} value={value} />
       )}
     </div>

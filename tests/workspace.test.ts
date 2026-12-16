@@ -12,7 +12,7 @@ import {
   readFrontmatter,
   renderDocument,
 } from '../electron/documents.js';
-import { draftAfterCommit, Drafts } from '../src/workspace-drafts.js';
+import { draftAfterCommit, Drafts, reviewForSave } from '../src/workspace-drafts.js';
 import { WorkspaceError, WorkspaceService } from '../electron/workspace.js';
 
 async function setup() {
@@ -695,4 +695,73 @@ test('mid-batch failure preserves the old bytes of uncommitted files and reports
   assert.deepEqual(events.at(-1), ['a']);
   assert.equal((await service.readDocument(id, before[0])).body, 'new text');
   assert.equal((await service.readDocument(id, before[1])).revision, before[1].revision);
+});
+
+test('only a matching save readback advances the base without replacing newer review positions', () => {
+  const original = { type: 'chapter' as const, id: 'a', fields: {}, revision: 'one', body: 'B' };
+  const latest = { ...original, body: 'C', revision: 'two' };
+  const draft = {
+    base: 'one',
+    baseText: 'B',
+    text: '前\nD',
+    ranges: [{ source: 'h', from: 2, to: 3, tail: false, deletion: false }],
+  };
+  assert.equal(draftAfterCommit(draft, original, latest, 'other', 'C'), draft);
+  const next = draftAfterCommit(draft, original, latest, 'two', 'C');
+  assert.deepEqual(next, { ...draft, base: 'two', baseText: 'C' });
+  assert.equal(next?.ranges, draft.ranges);
+});
+
+test('review receipts only rebase matching drafts, including inactive documents and late edits', async () => {
+  const drafts = new Drafts();
+  const doc = { type: 'outline' as const, id: 'outline' };
+  const key = 'book/outline/outline';
+  const latest = { ...doc, fields: {}, revision: 'after', body: 'A' };
+  const initial = { base: 'before', baseText: 'B', text: 'C outside' };
+  drafts.set(key, initial);
+  const receipt = {
+    doc,
+    generation: drafts.get(key)!.generation!,
+    before: 'before',
+    after: 'after',
+    body: 'A',
+    text: 'A outside',
+  };
+  assert.equal(
+    await drafts.reconcileReview('book', receipt, async () => ({ ...latest, revision: 'external' })),
+    false,
+  );
+  assert.ok(await drafts.reconcileReview('book', receipt, async () => latest));
+  assert.equal(drafts.get(key)?.base, 'after');
+  assert.equal(drafts.get(key)?.text, 'A outside');
+  drafts.set(key, initial);
+  receipt.generation = drafts.get(key)!.generation!;
+  assert.equal(
+    await drafts.reconcileReview('book', receipt, async () => {
+      drafts.set(key, { ...initial, text: 'new input' });
+      return latest;
+    }),
+    false,
+  );
+  assert.equal(drafts.get(key)?.text, 'new input');
+  assert.equal(drafts.get(key)?.base, 'before');
+  drafts.set(key, { ...initial, text: 'C' });
+  assert.ok(
+    await drafts.reconcileReview(
+      'book',
+      { ...receipt, generation: drafts.get(key)!.generation!, text: 'A' },
+      async () => latest,
+    ),
+  );
+  assert.equal(drafts.has(key), false);
+});
+
+test('outline save coordinates follow BOM decoding without mutating the draft', () => {
+  const range = { source: 'target', from: 3, to: 4, tail: false, deletion: false };
+  const draft = { text: '\uFEFF前\n改', base: 'v1', generation: 1, ranges: [range] };
+  assert.deepEqual(reviewForSave({ type: 'outline', id: 'outline' }, draft)?.ranges, [
+    { ...range, from: 2, to: 3 },
+  ]);
+  assert.equal(reviewForSave({ type: 'chapter', id: 'a' }, draft)?.ranges[0], range);
+  assert.equal(range.from, 3);
 });

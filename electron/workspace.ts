@@ -23,7 +23,7 @@ import type {
   WriteReport,
 } from '../shared/contracts.js';
 import type { DiagnosticFeedback, FeedbackMessage } from '../shared/feedback.js';
-import type { EditReviewRun } from '../shared/edit-review.js';
+import type { EditReviewRun, ReviewMapping } from '../shared/edit-review.js';
 import { DocumentBusyError, type DocumentOccupancy } from './document-occupancy.js';
 import { feedbackOf } from './feedback.js';
 import {
@@ -66,6 +66,7 @@ interface ReviewRecorder {
   prepare(commit: ReviewCommit): Promise<void>;
   confirm(commit: ReviewCommit, document: DocRef, identity?: string): Promise<void>;
   finish(commit: ReviewCommit, committed: DocRef[]): Promise<void>;
+  saved?(bookId: string, before: Manuscript, after: Manuscript, mapping: ReviewMapping): Promise<void>;
   interrupt(bookId: string, documents: DocRef[]): void;
 }
 interface WorkspaceWriteOptions {
@@ -73,6 +74,7 @@ interface WorkspaceWriteOptions {
   writerSessionId?: string;
   coupled?: boolean;
   reviewUndo?: boolean;
+  reviewMapping?: ReviewMapping;
   onCommitted?: (document: DocRef, revision?: string) => Promise<void>;
 }
 interface WorkspaceOptions {
@@ -1236,6 +1238,15 @@ export class WorkspaceService {
             .confirm(review, item.ref, await fileIdentity(path))
             .catch(() => undefined);
         await options?.onCommitted?.(item.ref, revision).catch(() => undefined);
+        if (options?.reviewMapping) {
+          const key = docKey(item.ref),
+            before = original.get(key),
+            after = projected.get(key);
+          if (before && after && before.revision === options.reviewMapping.base)
+            await this.options.review
+              ?.saved?.(bookId, before, after, options.reviewMapping)
+              .catch(() => undefined);
+        }
       }
       return { committed, pending };
     } catch (error) {
@@ -1336,11 +1347,13 @@ export class WorkspaceService {
     bookId: string,
     doc: Manuscript,
     diagnostic = noDiagnostic,
+    reviewMapping?: ReviewMapping,
   ): Promise<DesktopDocumentWriteReport> {
     const { committedRevisions, ...report } = await this.writeDesktopChanges(
       bookId,
       [{ ...refOf(doc), expect: doc.revision || null, fields: doc.fields, body: doc.body }],
       diagnostic,
+      reviewMapping,
     );
     const committedRevision = committedRevisions.find(
       ({ doc: target }) => docKey(target) === docKey(doc),
@@ -1351,6 +1364,7 @@ export class WorkspaceService {
     bookId: string,
     changes: Change[],
     diagnostic = noDiagnostic,
+    reviewMapping?: ReviewMapping,
   ): Promise<DesktopChangesWriteReport> {
     const committedRevisions: DesktopChangesWriteReport['committedRevisions'] = [];
     const report = await this.writeChanges(
@@ -1362,6 +1376,7 @@ export class WorkspaceService {
       false,
       undefined,
       {
+        reviewMapping,
         onCommitted: async (doc, revision) => {
           if (revision !== undefined) committedRevisions.push({ doc, revision });
         },

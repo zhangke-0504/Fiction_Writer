@@ -133,6 +133,7 @@ export function EditReviewPanel({ review }: { review: EditReviewPanelController 
           <button
             type="button"
             disabled={review.decisionDisabled}
+            title={messages.undoHint}
             onClick={() => void review.decide('undo')}
           >
             {messages.undoAll}
@@ -142,6 +143,7 @@ export function EditReviewPanel({ review }: { review: EditReviewPanelController 
       {(unavailable || result) && (
         <div className="edit-review-result" role="status">
           {unavailable && <div>{messages.unavailable}</div>}
+          {result?.draftNotRebased && <div>{messages.draftNotRebased}</div>}
           {result?.failed && <div>{messages.reason.write_failed}</div>}
           {result?.stale && <div>{messages.changedSinceReview}</div>}
           {!!result?.outcomes.length && <div>{resultText(result.outcomes, messages)}</div>}
