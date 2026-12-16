@@ -35,7 +35,7 @@ npm run dev
 
 ## 快速开始
 
-https://github.com/user-attachments/assets/237de24f-f13c-4537-a07e-3bf61ff16a9d
+https://github.com/user-attachments/assets/70d46307-ff01-495a-a059-740134504a61
 
 ## 致谢
 
