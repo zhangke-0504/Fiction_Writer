@@ -685,3 +685,56 @@ test('the book summary counts all catalog and prose beyond a page without packag
     /Private subject note|An outline, not chapter prose|Not included in the summary|catalog-72/i,
   );
 });
+
+test('book_patch_chapter commits multi-block paragraph edits end-to-end with revision protection', async (t) => {
+  const { id, session, runs, workspace } = await fixture(t);
+  const ref = { type: 'chapter', id: 'ch-66' } as const;
+  const initialBody = [
+    '第一段：瓦坎达战场火光冲天。',
+    '第二段：灭霸正欲带着无限手套撤离。',
+    '第三段：众人全力拦截。',
+    '第四段：手套留在地球，灭霸侥幸逃向花园。',
+  ].join('\n\n');
+  await workspace.writeChanges(id, [
+    { ...ref, expect: null, fields: { title: '第六十六章', order: 66 }, body: initialBody },
+  ]);
+  const doc = await workspace.readDocument(id, ref);
+  const patchTool = bookChapterTools(workspace, id, new ScriptedProvider([]), skills, '修订剧情').find(
+    ({ name }) => name === 'book_patch_chapter',
+  )!;
+  runs.start(session.id, '修订第66章', async (ctx) => {
+    const receipt = (await patchTool.execute(
+      {
+        chapterId: ref.id,
+        revision: doc.revision,
+        blocks: [
+          {
+            from: 2,
+            to: 3,
+            replacement: '第二段：众人合力斩落无限手套。\n\n第三段：无限手套重重砸落在瓦坎达焦土上。',
+          },
+          {
+            from: 4,
+            to: 4,
+            replacement: '第四段：失去手套的灭霸重伤遁入空间裂缝逃往花园，众人决定立即追击。',
+          },
+        ],
+      },
+      ctx,
+    )) as { status: string; revision: string };
+    assert.equal(receipt.status, 'committed');
+    const updated = await workspace.readDocument(id, ref);
+    assert.equal(updated.revision, receipt.revision);
+    assert.equal(
+      updated.body,
+      [
+        '第一段：瓦坎达战场火光冲天。',
+        '第二段：众人合力斩落无限手套。',
+        '第三段：无限手套重重砸落在瓦坎达焦土上。',
+        '第四段：失去手套的灭霸重伤遁入空间裂缝逃往花园，众人决定立即追击。',
+      ].join('\n\n'),
+    );
+  });
+  await runs.wait(session.id);
+  assert.equal(runs.get(session.id)?.run?.status, 'completed', runs.get(session.id)?.run?.error);
+});

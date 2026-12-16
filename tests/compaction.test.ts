@@ -57,7 +57,7 @@ test('old dialogue allowance uses the planned input limit only for confirmed pro
     });
   };
   const confirmed = { ...deepSeekLimits, source: 'provider' } as const;
-  assert.equal(allowance(confirmed), 51_959);
+  assert.equal(allowance(confirmed), 50_730);
   assert.equal(allowance({ ...confirmed, maxInputTokens: 32_000 }), 1_600);
   assert.equal(allowance({ ...confirmed, contextWindow: 24_000, maxOutputTokens: 2_000 }), 1_040);
   assert.equal(allowance(confirmed, 20_001), 8_600);
@@ -131,7 +131,7 @@ test('a confirmed allowance brings more complete same-session groups onto the wi
   await send(id, 'A_FALLBACK_REQUEST', 'provider-fallback');
   assert.deepEqual(
     wires.map((wire) => wire.max_tokens),
-    [2_048, 8_192],
+    [2_048, 32_768],
   );
   assert.deepEqual(
     wires[1].messages[0].content.map(({ text }) => text),

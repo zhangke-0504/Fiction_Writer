@@ -1882,7 +1882,8 @@ test('DeepSeek uses a shared window with distinct standard, long-writing and sma
     const { inputTokens, maxTokens } = planModelBudget(provider, purpose);
     return [inputTokens, maxTokens];
   };
-  assert.deepEqual(summary(), [1_039_184, 8_192]);
+  assert.deepEqual(summary(), [1_014_608, 32_768]);
+  assert.deepEqual(summary('output-limit-recovery'), [981_840, 65_536]);
   assert.deepEqual(summary('long-writing'), [981_840, 65_536]);
   assert.deepEqual(summary('compaction'), [1_045_328, 2_048]);
   assert.deepEqual(summary('readback'), [1_045_328, 2_048]);
@@ -2807,7 +2808,7 @@ for (const protocol of ['chat', 'responses', 'messages'] as const) {
   });
 }
 
-test('length recovery reduces research payload and completes normal tools on the same DeepSeek Messages budget and maximum effort', async (t) => {
+test('length recovery expands output budget, reduces research payload, and completes normal tools on DeepSeek Messages maximum effort', async (t) => {
   const trace = collectDiagnostics();
   const requestBodies: {
     thinking?: { type: string };
@@ -2921,7 +2922,9 @@ test('length recovery reduces research payload and completes normal tools on the
     assert.deepEqual(body.output_config, { effort: 'max' });
   }
   assert.match(JSON.stringify(next.messages), /PRIVATE_RECOVERY_THINKING/);
-  assert.equal(after.max_tokens, before.max_tokens);
+  assert.equal(before.max_tokens, 32_768);
+  assert.equal(after.max_tokens, 65_536);
+  assert.equal(next.max_tokens, 32_768);
   assert.deepEqual(after.tools, before.tools);
   assert.match(after.system, /一份短小完整的资料/);
   assert.match(JSON.stringify(after.messages), /AUTHOR_GOAL/);
@@ -2944,7 +2947,13 @@ test('length recovery reduces research payload and completes normal tools on the
     ({ event, fields }) => event === 'model.budget_dispatched' && fields.turn === 3,
   );
   assert.ok(Number(recovery.fields.estimatedInput) < Number(original.fields.estimatedInput));
+  assert.equal(recovery.fields.purpose, 'output-limit-recovery');
+  assert.equal(recovery.fields.maxTokens, 65_536);
   assert.equal(recovery.fields.dispatchedThinkingOption, 'max');
+  const recoveryEvent = trace.rows.find(
+    ({ event, fields }) => event === 'model.output_limit_recovery' && fields.recovery === 'dispatched',
+  );
+  assert.equal(recoveryEvent?.fields.maxTokens, 65_536);
   const nextDispatch = trace.rows.find(
     ({ event, fields }) => event === 'model.budget_dispatched' && fields.turn === 4,
   );

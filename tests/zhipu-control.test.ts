@@ -133,7 +133,7 @@ test('scoped recovery keeps its compact budget without changing the selected eff
   assert.deepEqual(
     sent.map((body) => [body.max_tokens, body.reasoning_effort, body.thinking?.type]),
     [
-      [8_192, 'max', 'enabled'],
+      [32_768, 'max', 'enabled'],
       [65_536, 'max', 'enabled'],
       [65_536, 'max', 'enabled'],
       [4_096, 'max', 'enabled'],
@@ -146,7 +146,7 @@ test('scoped recovery keeps its compact budget without changing the selected eff
       .filter(({ event }) => event === 'model.budget_dispatched')
       .map(({ fields }) => [fields.purpose, fields.maxTokens, fields.dispatchedThinkingOption]),
     [
-      ['standard', 8_192, 'max'],
+      ['standard', 32_768, 'max'],
       ['long-writing', 65_536, 'max'],
       ['long-writing', 65_536, 'max'],
       ['scoped-recovery', 4_096, 'max'],

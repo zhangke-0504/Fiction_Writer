@@ -4,10 +4,11 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { ActiveContext } from '../electron/agent/active-context.js';
+import { ActiveContext, recentCycleLimit } from '../electron/agent/active-context.js';
 import { ActiveBookEvidence, type ReadHandoff } from '../electron/agent/active-book-evidence.js';
 import { bookChapterTools } from '../electron/agent/book-chapter-tools.js';
 import { bookReadTools } from '../electron/agent/book-read-tools.js';
+import { indexChapterParagraphs } from '../electron/agent/chapter-patch.js';
 import { inputEstimate } from '../electron/agent/context-budget.js';
 import { genaiBody } from '../electron/agent/genai.js';
 import { runAgent } from '../electron/agent/loop.js';
@@ -16,7 +17,11 @@ import type { RunContext } from '../electron/agent/runs.js';
 import { ScriptedProvider } from '../electron/agent/scripted.js';
 import { SkillCatalog } from '../electron/agent/skills.js';
 import {
+  bookParagraphSpans,
+  bookReadBudget,
   bookSearchSources,
+  fitBookPage,
+  planBookReadBudget,
   projectReadResult,
   readResultBudget,
   type BookSearchPage,
@@ -283,7 +288,7 @@ const batch = (...calls: ToolCall[]): AssistantTurn => ({
   },
 });
 
-test('main Agent retains dispatch evidence beyond four cycles with signed pairs, Skill and commits', async (t) => {
+test('main Agent retains dispatch evidence beyond recent cycles with signed pairs, Skill and commits', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'fw-evidence-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const workspace = new WorkspaceService({ libraryRoot: root });
@@ -352,7 +357,9 @@ test('main Agent retains dispatch evidence beyond four cycles with signed pairs,
       }),
     ),
     batch(call('skill', 'skill_load', { name: 'generate-novel' }), ...latestBatch().calls),
-    ...Array.from({ length: 5 }, (_, index) => batch(page(`spacing-${index}`, third, 0, 10))),
+    ...Array.from({ length: recentCycleLimit - 1 }, (_, index) =>
+      batch(page(`spacing-${index}`, third, 0, 10)),
+    ),
     latestBatch(),
   ];
   const provider = Object.assign(
@@ -438,7 +445,7 @@ test('main Agent retains dispatch evidence beyond four cycles with signed pairs,
         revision === target.revision &&
         range[0] === 0 &&
         range[1] === source.length &&
-        text === source,
+        text === `[P1] ${source}`,
     ),
   );
   assert.ok(finalExcerpt.some(({ id, range }) => id === first.id && range[0] === otherEnd));
@@ -461,8 +468,8 @@ test('main Agent retains dispatch evidence beyond four cycles with signed pairs,
   assert.ok(
     projections.every(
       ({ fields }) =>
-        Number(fields.newReadEstimate) <= readResultBudget.batch &&
-        Number(fields.historicalReadEstimate) <= readResultBudget.history,
+        Number(fields.newReadEstimate) <= bookReadBudget.batch &&
+        Number(fields.historicalReadEstimate) <= bookReadBudget.history,
     ),
   );
   assert.deepEqual(
@@ -514,11 +521,272 @@ test('sizing a request without dispatch never seeds reusable evidence', () => {
   };
   const prepared = add('not-dispatched', unreported);
   assert.match(JSON.stringify(prepared.history), /甲乙/);
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < recentCycleLimit; i++) {
     const next = add(`summary-${i}`, { index: 'summary' });
     context.recordBookDispatch([{ tool: 'book_get_context', result: next.latest.get(`summary-${i}`)! }]);
+    if (i === 4) assert.match(JSON.stringify(next.history), /甲乙/);
   }
   const final = context.fit(30_000);
   assert.doesNotMatch(JSON.stringify(final.history), /甲乙/);
   assert.deepEqual(carried(final.system), []);
+});
+
+test('full chapter reads are not evicted by search excerpts or deprioritized by partial native search hits', () => {
+  const store = new ActiveBookEvidence();
+  const chapterBody = Array.from(
+    { length: 40 },
+    (_, i) => `第${i + 1}段：无限手套留在了地球的战场边缘。`,
+  ).join('\n\n');
+  const spans = indexChapterParagraphs(chapterBody).map(({ index, start, end }) => ({
+    index,
+    start,
+    end,
+  }));
+  const fullChapter: DocumentPage = {
+    document: {
+      ...first,
+      revision: oldRevision,
+      body: chapterBody,
+      bodyLength: chapterBody.length,
+      totalParagraphs: spans.length,
+      [bookParagraphSpans]: spans,
+    },
+    range: [0, chapterBody.length],
+    nextOffset: null,
+    pageState: 'complete',
+  };
+  store.observeRead('book_get_context', fullChapter);
+  store.recordDispatch([read(fullChapter)]);
+
+  const noisyMatches = Array.from({ length: 45 }, (_, i) => {
+    const id = i === 0 ? first.id : `other-${i}`;
+    const text = i === 0 ? chapterBody.slice(0, 20) : '无关远端章节的搜索摘录内容。'.repeat(18);
+    return {
+      type: 'chapter' as const,
+      id,
+      revision: oldRevision,
+      order: i + 66,
+      range: [0, 5] as [number, number],
+      preview: text.slice(0, 20),
+      excerpt: { range: [0, text.length] as [number, number], text },
+    };
+  });
+  const floodSearch: BookSearchPage = {
+    offset: 0,
+    nextOffset: 8,
+    pageState: 'partial',
+    matches: noisyMatches,
+  };
+  store.observeRead('book_search_text', floodSearch, 'flood');
+  const searchHandoff: ReadHandoff = {
+    id: 'flood',
+    tool: 'book_search_text',
+    result: result(floodSearch),
+  };
+  store.recordDispatch([searchHandoff]);
+
+  const projected = store.project([searchHandoff], 4_000);
+  const sources = carried(projected.text);
+  const retainedFirst = sources.find((item) => item.id === first.id);
+  assert.ok(retainedFirst?.text?.includes('[P2] 第2段：无限手套留在了地球的战场边缘。'));
+  assert.ok(retainedFirst?.text?.includes('[P40] 第40段：无限手套留在了地球的战场边缘。'));
+  assert.equal(retainedFirst?.range[1], chapterBody.length);
+});
+
+test('planBookReadBudget scales across small, medium, and 1M input windows', () => {
+  const legacy = { ...bookReadBudget, evidenceCap: Math.floor(bookReadBudget.history * 0.75) };
+  assert.deepEqual(planBookReadBudget(), legacy);
+  assert.deepEqual(planBookReadBudget(0), legacy);
+  assert.deepEqual(planBookReadBudget(32_000), legacy);
+  assert.deepEqual(planBookReadBudget(100_000), legacy);
+  assert.deepEqual(planBookReadBudget(256_000), {
+    single: 5_120,
+    batch: 38_400,
+    history: 76_800,
+    evidenceCap: 57_600,
+  });
+  assert.deepEqual(planBookReadBudget(512_000), {
+    single: 10_240,
+    batch: 76_800,
+    history: 153_600,
+    evidenceCap: 115_200,
+  });
+  const million = {
+    single: 16_384,
+    batch: 131_072,
+    history: 262_144,
+    evidenceCap: 196_608,
+  };
+  assert.deepEqual(planBookReadBudget(980_000), million);
+  assert.deepEqual(planBookReadBudget(2_000_000), million);
+});
+
+test('fitBookPage respects dynamic page limit for full 6,000-char Chinese chapters', () => {
+  const fullBody = '无限手套留在地球战场。'.repeat(545);
+  assert.ok(fullBody.length >= 5_900 && fullBody.length <= 6_000);
+  const page: DocumentPage = {
+    document: {
+      ...first,
+      revision: oldRevision,
+      body: fullBody,
+      bodyLength: fullBody.length,
+    },
+    range: [0, fullBody.length],
+    nextOffset: null,
+    pageState: 'complete',
+  };
+  const legacyFitted = fitBookPage('book_get_context', page);
+  assert.equal(legacyFitted.pageState, 'partial');
+  assert.ok((legacyFitted.document.body?.length ?? 0) < fullBody.length);
+
+  const dynamicLimit = planBookReadBudget(980_000).single;
+  const largeFitted = fitBookPage('book_get_context', page, dynamicLimit);
+  assert.equal(largeFitted.pageState, 'complete');
+  assert.equal(largeFitted.nextOffset, null);
+  assert.equal(largeFitted.document.body, fullBody);
+});
+
+test('ActiveContext preserves parallel read floor on 1M windows and retains more than 4 native cycles', () => {
+  const context = new ActiveContext('fixture', '', [], '修订跨章设定', [], false, true);
+  const longBody = '第六十六章战场原文。'.repeat(600);
+  const calls: ToolCall[] = Array.from({ length: 16 }, (_, i) => ({
+    id: `par-${i}`,
+    name: 'book_get_context',
+    args: JSON.stringify({ type: 'chapter', documentId: `ch-${i}` }),
+  }));
+  const results = calls.map(({ id }, i) => {
+    const page: DocumentPage = {
+      document: {
+        type: 'chapter',
+        id: `ch-${i}`,
+        revision: oldRevision,
+        body: longBody,
+        bodyLength: longBody.length,
+      },
+      range: [0, longBody.length],
+      nextOffset: null,
+      pageState: 'complete',
+    };
+    context.observeBookRead('book_get_context', page);
+    return { role: 'tool' as const, id, result: result(page) };
+  });
+  context.append({ role: 'assistant', text: '', calls }, results, []);
+  context.keepRecentCycles();
+  const fitted = context.fit(980_000);
+  const batchCap = planBookReadBudget(980_000).batch;
+  assert.ok(fitted.projection.newReadEstimate <= batchCap);
+  const delivered = calls.map(({ id }) => fitted.latest.get(id)!.value as DocumentPage);
+  const completeCount = delivered.filter(
+    (page) => page.pageState === 'complete' && page.document.body === longBody,
+  ).length;
+  assert.ok(
+    completeCount >= 12,
+    `expected at least 12 complete chapters under 131K batch cap, got ${completeCount}`,
+  );
+  assert.ok(delivered.some((page) => page.pageState !== 'complete'));
+
+  for (let i = 0; i < 8; i++) {
+    const id = `later-${i}`;
+    const tiny = documentPage({ type: 'chapter', id: `tiny-${i}` }, oldRevision, 0, `第${i}轮保留内容`);
+    context.observeBookRead('book_get_context', tiny);
+    context.append(
+      { role: 'assistant', text: '', calls: [{ id, name: 'book_get_context', args: '{}' }] },
+      [{ role: 'tool', id, result: result(tiny) }],
+      [],
+    );
+    context.keepRecentCycles();
+  }
+  const retained = context.fit(980_000);
+  assert.equal(context.stats.removed, 0);
+  assert.match(JSON.stringify(retained.history), /ch-0/);
+  assert.match(JSON.stringify(retained.history), /第7轮保留内容/);
+});
+
+test('ActiveBookEvidence scales history retention capacity dynamically for large windows', () => {
+  const budget = planBookReadBudget(980_000);
+  const store = new ActiveBookEvidence();
+  store.setBudget(budget.history);
+  const body = '正文证据段落内容。'.repeat(600);
+  for (let i = 0; i < 12; i++) {
+    const page: DocumentPage = {
+      document: {
+        type: 'chapter',
+        id: `cap-${i}`,
+        revision: oldRevision,
+        body,
+        bodyLength: body.length,
+      },
+      range: [0, body.length],
+      nextOffset: null,
+      pageState: 'complete',
+    };
+    store.observeRead('book_get_context', page);
+    store.recordDispatch([read(page)]);
+  }
+  const projected = store.project([], budget.evidenceCap);
+  const sources = carried(projected.text);
+  assert.equal(sources.length, 12);
+  assert.ok(projected.cost > bookReadBudget.history);
+  assert.ok(projected.cost <= budget.evidenceCap);
+});
+
+test('context.compacted is not emitted for routine read projection without cycle removal', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'fw-compact-diag-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const workspace = new WorkspaceService({ libraryRoot: root });
+  await workspace.init();
+  const book = await workspace.createBook({
+    title: '压缩诊断测试',
+    summary: '验证常规投影不误报压缩。',
+  });
+  const hugeBody = '超长章节正文。'.repeat(1_500);
+  assert.equal(
+    (
+      await workspace.writeChanges(book.id, [
+        { ...first, fields: { title: '第一章', order: 1 }, body: hugeBody, expect: null },
+      ])
+    ).error,
+    undefined,
+  );
+  const trace = collectDiagnostics();
+  const context: RunContext = {
+    id: randomUUID(),
+    session: { id: randomUUID(), label: 'fixture', bookId: book.id, cwd: root, updated: '' },
+    signal: AbortSignal.timeout(10_000),
+    diagnostic: trace.report,
+    text() {},
+    async line() {},
+    preview() {},
+    progress() {},
+    async saveNovelTask() {},
+    async recordTool() {},
+  };
+  const provider = Object.assign(
+    new ScriptedProvider([
+      () => ({
+        role: 'assistant',
+        text: '',
+        calls: Array.from({ length: 4 }, (_, i) => ({
+          id: `read-${i}`,
+          name: 'book_get_context',
+          args: JSON.stringify({
+            type: 'chapter',
+            documentId: first.id,
+            offset: i * 1_000,
+            length: 4_000,
+          }),
+        })),
+      }),
+      () => ({ role: 'assistant', text: '完成核对。', calls: [] }),
+    ]),
+    { inputTokenBudget: 32_000 },
+  );
+  const tools = bookReadTools(workspace, book.id);
+  await runAgent(context, provider, 'fixture', [], '核对第一章', tools, 20, {
+    bootstrap: ['book_get_context'],
+  });
+  const projections = trace.rows.filter(({ event }) => event === 'context.projected');
+  assert.ok(projections.some(({ fields }) => Number(fields.projectedResults) > 0));
+  const compacted = trace.rows.filter(({ event }) => event === 'context.compacted');
+  assert.equal(compacted.length, 0);
 });

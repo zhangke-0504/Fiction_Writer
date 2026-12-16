@@ -7,14 +7,12 @@ import test from 'node:test';
 import { ActiveContext } from '../electron/agent/active-context.js';
 import { tokens } from '../electron/agent/context-budget.js';
 import type { RunContext } from '../electron/agent/runs.js';
-import { createTaskTools } from '../electron/agent/task-tools.js';
-import type { TaskWaitResult } from '../electron/agent/task-result.js';
 import {
   projectReadResult,
   readResultBudget,
   type ArtifactPage,
 } from '../electron/agent/tool-context.js';
-import { WritingArtifacts, type WritingArtifactRef } from '../electron/agent/writing-artifacts.js';
+import { WritingArtifacts } from '../electron/agent/writing-artifacts.js';
 
 test('private artifacts remain pageable on reopen and are scoped to the book and Session', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'fw-writing-artifacts-'));
@@ -75,49 +73,4 @@ test('private artifacts remain pageable on reopen and are scoped to the book and
     });
   await store.removeSession(ctx.session.id);
   assert.deepEqual(await execute(ref, ctx), { artifactId: ref.artifactId, pageState: 'unavailable' });
-
-  const summary = '有效的候选摘要'.repeat(120);
-  const delegation = createTaskTools(
-    ctx,
-    {
-      effort: 'low',
-      async turn(req) {
-        req.onDispatch?.(req.spanId!);
-        return {
-          role: 'assistant',
-          text: '',
-          calls: [
-            {
-              id: 'report',
-              name: 'task_report',
-              args: JSON.stringify({ status: 'completed', summary, references: [], unresolved: [] }),
-            },
-          ],
-        };
-      },
-    },
-    [],
-    undefined,
-    (run, text) => store.save(run.session, text, run.signal),
-  );
-  t.after(delegation.close);
-  const [start, wait] = delegation.tools;
-  const taskIds = await Promise.all(
-    ['第一份', '第二份'].map(async (brief) => {
-      const result = (await start.execute({ brief, deliverable: '续写资料' }, ctx)) as {
-        taskId: string;
-      };
-      return result.taskId;
-    }),
-  );
-  const normal = (await wait.execute({ taskIds }, ctx)) as TaskWaitResult & {
-    artifact?: WritingArtifactRef;
-  };
-  assert.equal(normal.artifact, undefined);
-  let retained: typeof normal | undefined;
-  for (let count = 0; count < 3 && !retained?.artifact; count++)
-    retained = (await wait.execute({ taskIds, retainForWriting: true }, ctx)) as typeof normal;
-  assert.ok(retained?.artifact);
-  assert.match(retained.artifact.preview, /有效的候选摘要/u);
-  assert.ok(retained.tasks.every(({ report, delivery }) => !report && delivery === 'deferred'));
 });

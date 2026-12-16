@@ -81,48 +81,281 @@ test('task lanes keep separate requests, tool state, and parent callbacks', asyn
   assert.deepEqual([...all.values()], [3, 3]);
 });
 
-test('two task reservations share limits, wait can time out, and an earlier report survives another failure', async () => {
-  const gate = Promise.withResolvers<void>();
-  const controller = new AbortController();
-  const tasks = new RunTasks(
-    controller.signal,
-    async ({ brief: label }, task) => {
-      task.request();
-      await gate.promise;
-      task.read();
-      task.report(evidence(label), 'completed');
+test('child Agents use 200-round windows and novel windows continue only with new research progress', async () => {
+  const signal = new AbortController().signal;
+  let requests = 0;
+  let searches = 0;
+  let finished = false;
+  const novelSearch: LocalTool<ReadToolContext> = {
+    name: 'book_search_text',
+    description: 'Search book evidence.',
+    schema: { type: 'object' },
+    async execute() {
+      return { matches: [], page: ++searches };
     },
-    noLog,
-    { totalReads: 1 },
+  };
+  const report: LocalTool<ReadToolContext> = {
+    name: 'task_report',
+    description: 'Finish the task.',
+    schema: { type: 'object' },
+    async execute() {
+      finished = true;
+      return { accepted: true };
+    },
+  };
+  const bookProvider: ModelProvider = {
+    effort: 'default',
+    async turn(request) {
+      assert.equal(request.mainAgentTurn, true);
+      requests++;
+      return requests <= 201
+        ? reply(call(`search-${requests}`, 'book_search_text', {}))
+        : reply(call('final-report', 'task_report', {}));
+    },
+  };
+  await runTaskAgent(
+    { session: { cwd: '.', bookId: 'book' }, signal },
+    randomUUID(),
+    bookProvider,
+    '',
+    'search for evidence',
+    [novelSearch, report],
+    { beforeRequest() {}, finished: () => finished, continueWindows: true },
+    ['book_search_text', 'task_report'],
   );
+  assert.equal(requests, 202);
+  assert.equal(searches, 201);
+
+  let ordinaryRequests = 0;
+  const ordinaryProvider: ModelProvider = {
+    effort: 'default',
+    async turn(request) {
+      assert.equal(request.mainAgentTurn, false);
+      ordinaryRequests++;
+      return reply(call(`search-${ordinaryRequests}`, 'search_text', {}));
+    },
+  };
+  const ordinarySearch: LocalTool<ReadToolContext> = {
+    name: 'search_text',
+    description: 'Search current directory.',
+    schema: { type: 'object' },
+    async execute() {
+      return {};
+    },
+  };
+  await assert.rejects(
+    runTaskAgent(
+      { session: { cwd: '.', bookId: undefined }, signal },
+      randomUUID(),
+      ordinaryProvider,
+      '',
+      'search for files',
+      [ordinarySearch],
+      { beforeRequest() {}, finished: () => false },
+      ['search_text'],
+    ),
+    { diagnosticReason: 'iteration_limit' },
+  );
+  assert.equal(ordinaryRequests, 200);
+});
+test('bound-novel children use the main-Agent eligible same-round output recovery', async () => {
+  const signal = new AbortController().signal;
+  let calls = 0;
+  const provider: ModelProvider = {
+    effort: 'default',
+    async turn(request) {
+      calls++;
+      assert.equal(request.mainAgentTurn, true);
+      request.onDispatch?.(request.spanId!);
+      if (calls === 1) throw new MessagesOutputLimit();
+      assert.equal(request.compactRecovery, true);
+      return reply();
+    },
+  };
+  await runTaskAgent(
+    { session: { cwd: '.', bookId: 'book' }, signal },
+    randomUUID(),
+    provider,
+    '',
+    'audit the bound book',
+    [],
+    { beforeRequest() {}, finished: () => false, continueWindows: true },
+  );
+  assert.equal(calls, 2);
+});
+
+test('ordinary-directory children keep the ordinary main-Agent output-stop path', async () => {
+  const signal = new AbortController().signal;
+  let calls = 0;
+  const provider: ModelProvider = {
+    effort: 'default',
+    async turn(request) {
+      calls++;
+      assert.equal(request.mainAgentTurn, false);
+      request.onDispatch?.(request.spanId!);
+      throw new MessagesOutputLimit();
+    },
+  };
+  await assert.rejects(
+    runTaskAgent(
+      { session: { cwd: '.', bookId: undefined }, signal },
+      randomUUID(),
+      provider,
+      '',
+      'audit current files',
+      [],
+      { beforeRequest() {}, finished: () => false },
+    ),
+    { diagnosticReason: 'output_limit' },
+  );
+  assert.equal(calls, 1);
+});
+test('task manager leaves task-specific count, read, time, and concurrency quotas to the main loop', async () => {
+  const controller = new AbortController();
+  let active = 0;
+  let peak = 0;
+  const tasks = new RunTasks(controller.signal, async ({ brief: label }, task) => {
+    active++;
+    peak = Math.max(peak, active);
+    for (let i = 0; i < 8; i++) task.request();
+    for (let i = 0; i < 14; i++) task.read();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await task.report(evidence(label), 'completed', `detail:${label}`);
+    active--;
+  });
   try {
-    const a = tasks.start(brief('a')).taskId;
-    const b = tasks.start(brief('b')).taskId;
-    const missing = randomUUID();
-    assert.throws(() => tasks.start(brief('c')), { diagnosticReason: 'task_capacity' });
-    const first = await tasks.wait([a, b, missing], 5);
-    assert.equal(first.waitTimedOut, true);
-    assert.deepEqual(first.runningIds, [a, b]);
-    assert.equal(first.tasks[2].status, 'unknown');
-    gate.resolve();
-    await tasks.wait([a, b], 1000);
-    const result = await tasks.wait([a, b], 0);
-    assert.deepEqual(
-      result.tasks.map(({ status }) => status),
-      ['completed', 'failed'],
+    const ids = await Promise.all(
+      Array.from({ length: 6 }, async (_, index) => (await tasks.start(brief(`task-${index}`))).taskId),
     );
-    assert.equal(result.tasks[0].report?.summary, 'a');
-    assert.equal(result.tasks[1].reason, 'task_budget');
-    assert.throws(() => tasks.start(brief('c')), { diagnosticReason: 'task_budget' });
-    const anotherRun = new RunTasks(controller.signal, async () => {});
-    assert.equal((await anotherRun.wait([a], 0)).tasks[0].status, 'unknown');
+    assert.equal(peak, 6);
+    let result = await tasks.wait(ids, 1000);
+    while (result.tasks.some(({ status }) => status === 'running')) {
+      tasks.observeDispatch(result, noLog);
+      result = await tasks.wait(ids, 1000);
+    }
+    assert.ok(result.tasks.every(({ status }) => status === 'completed'));
+    assert.ok(result.tasks.every(({ reportRef }) => reportRef?.length === 13));
+    const page = await tasks.readReport(ids[0], 0, 100, controller.signal);
+    assert.equal(page?.text, 'detail:task-0');
+
+    const later = tasks.start(brief('task-after-six')).taskId;
+    assert.equal((await tasks.wait([later], 1000)).tasks[0].status, 'completed');
+    const unknown = new RunTasks(controller.signal, async () => {});
+    assert.equal((await unknown.wait([ids[0]], 0)).tasks[0].status, 'unknown');
+    await unknown.close();
   } finally {
-    gate.resolve();
+    await tasks.close();
+  }
+  assert.equal(
+    await tasks.readReport('00000000-0000-0000-0000-000000000000', 0, 10, controller.signal),
+    undefined,
+  );
+});
+
+test('task runs remain alive after the former per-task and per-Run deadlines', async () => {
+  const prototype = Object.getPrototypeOf(performance);
+  const originalNow = prototype.now;
+  let now = 1_000;
+  prototype.now = () => now;
+  const tasks = new RunTasks(new AbortController().signal, async (_brief, task) => {
+    task.request();
+    task.read();
+    now += 181_000;
+    task.request();
+    task.read();
+    now += 301_000;
+    await task.report(evidence('after former deadlines'), 'completed');
+  });
+  try {
+    const { taskId } = tasks.start(brief('long-lived task'));
+    const result = await tasks.wait([taskId], 1000);
+    assert.equal(result.tasks[0].status, 'completed');
+    assert.equal(result.tasks[0].report?.summary, 'after former deadlines');
+  } finally {
+    await tasks.close();
+    prototype.now = originalNow;
+  }
+});
+test('novel children exceed former request and read quotas without report-only turns', async () => {
+  const controller = new AbortController();
+  const parent = parentContext(controller.signal);
+  const bookContext: RunContext = {
+    ...parent,
+    session: { ...parent.session, bookId: 'fixture-book' },
+  };
+  const tools: string[][] = [];
+  let reads = 0;
+  const provider: ModelProvider = {
+    effort: 'default',
+    async turn(request) {
+      const names = request.tools.map(({ name }) => name);
+      tools.push(names);
+      assert.ok(names.includes('book_search_text'));
+      assert.ok(names.includes('task_report'));
+      assert.match(request.system, /每取得一项可核验发现/u);
+      assert.match(request.system, /立即提交 completed/u);
+      if (tools.length <= 7 || tools.length === 9)
+        return reply(
+          call(`search-${tools.length}-a`, 'book_search_text', { query: 'character' }),
+          call(`search-${tools.length}-b`, 'book_search_text', { query: 'clue' }),
+        );
+      if (tools.length === 8)
+        return reply(
+          call('progress-report', 'task_report', {
+            status: 'progress',
+            summary: 'Found one evidence group.',
+            references: [],
+            unresolved: ['Check the remaining target.'],
+            content: 'Detailed ',
+          }),
+        );
+      return reply(
+        call('final-report', 'task_report', {
+          status: 'partial',
+          summary: 'Found evidence.',
+          references: [],
+          unresolved: ['Additional chapters remain unchecked.'],
+          content: 'child report.',
+        }),
+      );
+    },
+  };
+  const search: LocalTool<ReadToolContext> = {
+    name: 'book_search_text',
+    description: 'Search the current book.',
+    schema: { type: 'object', properties: { query: { type: 'string' } } },
+    async execute() {
+      reads++;
+      return { matches: [] };
+    },
+  };
+  const tasks = createTaskTools(bookContext, provider, [search]);
+  try {
+    const started = (await tasks.tools[0].execute(
+      { brief: 'Search one bounded chapter range.', deliverable: 'Report the findings.' },
+      bookContext,
+    )) as { taskId: string };
+    const result = (await tasks.tools[1].execute(
+      { taskIds: [started.taskId], waitMs: 1000 },
+      bookContext,
+    )) as TaskWaitResult;
+
+    assert.equal(tools.length, 10);
+    assert.equal(reads, 16);
+    assert.equal(result.tasks[0].status, 'partial');
+    assert.equal(result.tasks[0].report?.summary, 'Found evidence.');
+    assert.equal(result.tasks[0].reportRef?.length, 'Detailed child report.'.length);
+    const detail = (await tasks.tools[2].execute(
+      { taskId: started.taskId, offset: 0, limit: 100 },
+      bookContext,
+    )) as { text: string };
+    assert.equal(detail.text, 'Detailed child report.');
+  } finally {
     await tasks.close();
   }
 });
 
-test('deadline is a task terminal, and close waits for abortion to settle', async () => {
+test('close waits for children to settle and parent abort cancels them', async () => {
   const ended = Promise.withResolvers<void>();
   const entered = Promise.withResolvers<void>();
   const controller = new AbortController();
@@ -131,9 +364,9 @@ test('deadline is a task terminal, and close waits for abortion to settle', asyn
     await once(task.signal, 'abort');
     await ended.promise;
   });
-  const a = tasks.start(brief('a')).taskId;
+  const taskId = tasks.start(brief('long-running')).taskId;
   await entered.promise;
-  const waiting = tasks.wait([a], 1000);
+  const waiting = tasks.wait([taskId], 1000);
   const cancelled = assert.rejects(waiting, { name: 'AbortError' });
   controller.abort();
   const closing = tasks.close();
@@ -146,28 +379,7 @@ test('deadline is a task terminal, and close waits for abortion to settle', asyn
   ended.resolve();
   await closing;
   assert.equal(done, true);
-
-  const deadlines = new RunTasks(
-    new AbortController().signal,
-    async (_brief, task) => {
-      task.report(evidence('partial'), 'progress');
-      await once(task.signal, 'abort');
-    },
-    noLog,
-    { taskMs: 15, windowMs: 10 },
-  );
-  try {
-    const b = deadlines.start(brief('b')).taskId;
-    const state = (await deadlines.wait([b], 1000)).tasks[0];
-    assert.equal(state.status, 'timed_out');
-    assert.equal(state.reason, 'task_deadline');
-    assert.equal(state.report?.summary, 'partial');
-    assert.throws(() => deadlines.start(brief('c')), { diagnosticReason: 'task_budget' });
-  } finally {
-    await deadlines.close();
-  }
 });
-
 for (const mode of ['completed', 'partial', 'failed', 'timed_out'] as const) {
   test(`delegation returns ${mode} from complete tool turns only`, async () => {
     const controller = new AbortController();
@@ -381,43 +593,81 @@ test('cancelling after assembling but before dispatching a report does not mark 
   assert.ok(events.includes('tool.result_omitted'));
 });
 
-test('unshipped or status-only reports stay retrievable, including after request replanning', async () => {
+test('pages read before terminal status complete delivery when the terminal summary arrives', async () => {
+  const gate = Promise.withResolvers<void>();
   const tasks = new RunTasks(new AbortController().signal, async (_brief, task) => {
-    task.report(evidence('R'.repeat(1700)), 'completed');
+    await task.report(evidence('progress'), 'progress', 'complete-before-terminal');
+    await gate.promise;
+    await task.report(evidence('finished'), 'completed');
   });
   try {
-    const { taskId } = tasks.start(brief('retain across projection'));
-    const first = await tasks.wait([taskId], 1000);
-    const context = new ActiveContext('parent', '', [], 'prompt', []);
-    const append = (id: string, value: TaskWaitResult) =>
+    const { taskId } = tasks.start(brief('append before finishing'));
+    await tasks.wait([taskId], 10);
+    const page = (await tasks.readReport(taskId, 0, 100, new AbortController().signal))!;
+    const events: string[] = [];
+    tasks.observeReportPageDispatch(page, (event, fields) =>
+      events.push(event + ':' + fields?.delivery),
+    );
+    assert.deepEqual(events, ['task.report_dispatch:projected']);
+    gate.resolve();
+    const result = await tasks.wait([taskId], 1000);
+    tasks.observeDispatch(result, (event, fields) => events.push(event + ':' + fields?.delivery));
+    assert.equal((await tasks.wait([taskId], 0)).tasks[0].delivery, 'sent');
+    assert.deepEqual(events, ['task.report_dispatch:projected', 'task.report_dispatch:full']);
+  } finally {
+    gate.resolve();
+    await tasks.close();
+  }
+});
+test('detailed task reports are paged and marked delivered only after all actual ranges are sent', async () => {
+  const controller = new AbortController();
+  const tasks = new RunTasks(controller.signal, async (_brief, task) => {
+    await task.report(evidence('compact summary'), 'completed', 'R'.repeat(6000));
+  });
+  const { taskId } = tasks.start(brief('retain a long report'));
+  const events: string[] = [];
+  try {
+    const waiting = await tasks.wait([taskId], 1000);
+    assert.equal(waiting.tasks[0].report?.summary, 'compact summary');
+    assert.equal(waiting.tasks[0].reportRef?.length, 6000);
+    tasks.observeDispatch(waiting, (event) => events.push(event));
+    assert.deepEqual(events, []);
+
+    let offset = 0;
+    for (let pageCount = 0; offset < 6000 && pageCount < 20; pageCount++) {
+      const page = (await tasks.readReport(taskId, offset, 4096, controller.signal))!;
+      const context = new ActiveContext('parent', '', [], 'read one report page', []);
       context.append(
-        reply(call(id, 'wait_tasks', {})),
-        [{ role: 'tool', id, result: { ok: true, value } }],
+        reply(call(`page-${pageCount}`, 'read_task_report', { taskId, offset, limit: 4096 })),
+        [{ role: 'tool', id: `page-${pageCount}`, result: { ok: true, value: page } }],
         [],
       );
-    append('first', first);
-    const planOnly = context.fit(4000);
-    assert.ok((planOnly.latest.get('first')!.value as TaskWaitResult).tasks[0].report);
-    const retryPlan = context.fit(550);
-    const deferred = retryPlan.latest.get('first')!.value as TaskWaitResult;
-    assert.equal(deferred.tasks[0].delivery, 'deferred');
-    assert.equal(deferred.tasks[0].report, undefined);
-    tasks.observeDispatch(deferred, noLog);
-    const second = await tasks.wait([taskId], 0);
-    assert.equal(second.tasks[0].report?.summary.length, 1700);
-    append('second', second);
-    const wire = context.fit(4000);
-    const trace: string[] = [];
-    const included = wire.latest.get('second')!.value as TaskWaitResult;
-    tasks.observeDispatch(included, (event) => trace.push(event));
-    tasks.observeDispatch(included, (event) => trace.push(event));
-    assert.deepEqual(trace, ['task.report_dispatch']);
+      const wire = context.fit(1200);
+      const sent = wire.latest.get(`page-${pageCount}`)!.value as {
+        range: [number, number];
+        text: string;
+        nextOffset: number | null;
+      };
+      assert.equal(sent.range[0], offset);
+      assert.ok(sent.range[1] > offset);
+      assert.ok(sent.text.length > 0);
+      tasks.observeReportPageDispatch(
+        wire.latest.get(`page-${pageCount}`)!
+          .value as import('../electron/agent/tool-context.js').ArtifactPage,
+        (event, fields) => events.push(event + ':' + fields?.delivery),
+      );
+      offset = sent.nextOffset ?? sent.range[1];
+    }
+    assert.equal(offset, 6000);
+    assert.ok(events.length > 1);
+    assert.ok(events.slice(0, -1).every((event) => event.endsWith(':projected')));
+    assert.equal(events.at(-1), 'task.report_dispatch:full');
     assert.equal((await tasks.wait([taskId], 0)).tasks[0].delivery, 'sent');
   } finally {
     await tasks.close();
   }
+  assert.equal(await tasks.readReport(taskId, 0, 10, controller.signal), undefined);
 });
-
 test('delegated report budget preserves whole reports and shares separate history and batch caps', () => {
   const context = new ActiveContext('parent', '', [], 'brief', []);
   const append = (id: string) => {

@@ -1,5 +1,6 @@
 import type { ModelRequest } from './model.js';
 import { requestModelId } from '../../shared/model-providers.js';
+import { wireToolResult } from './tool-context.js';
 
 type JsonObject = Record<string, unknown>;
 type GenaiContent = { role: 'user' | 'model'; parts: JsonObject[] };
@@ -115,7 +116,7 @@ export function genaiBody(
     const toolResults = new Map<string, JsonObject>();
     while (history[i + 1]?.role === 'tool') {
       const next = history[++i];
-      if (next.role === 'tool') toolResults.set(next.id, { ...next.result });
+      if (next.role === 'tool') toolResults.set(next.id, { ...wireToolResult(next.result) });
     }
     const results = turn.calls.flatMap(({ id, name }, index) => {
       const response = toolResults.get(id);

@@ -20,6 +20,7 @@ import { SkillCatalog } from '../electron/agent/skills.js';
 import { taskReadTools } from '../electron/agent/task-read-tools.js';
 import {
   projectReadResult,
+  wireToolResult,
   type BookSearchPage,
   type DocumentPage,
 } from '../electron/agent/tool-context.js';
@@ -259,15 +260,14 @@ test('delegated tool catalogs are scoped to pure queries from the bound session'
   const book = taskReadTools(ws, files, ctx.session);
   assert.deepEqual(
     book.map(({ name }) => name),
-    ['book_get_context', 'book_search_text'],
+    ['book_search_text'],
   );
   assert.ok(!Object.hasOwn(book[0].schema.properties as object, 'novelGoal'));
+  assert.ok(!book.some(({ name }) => name === 'book_get_context'));
   const before = await ws.readDocument(bookId, first);
-  const page = await book[0].execute(
-    { type: first.type, documentId: first.id, novelGoal: { action: 'register' } },
-    ctx,
-  );
-  assert.equal((page as DocumentPage).document.revision, before.revision);
+  const page = (await book[0].execute({ queries: [quote], scope: { from: 1, to: 1 } }, ctx)) as
+    BookSearchPage | undefined;
+  assert.equal(page?.matches[0]?.id, first.id);
   assert.equal((await ws.readDocument(bookId, first)).revision, before.revision);
   const session = { cwd: ctx.session.cwd };
   const ordinary = taskReadTools(ws, files, session);
@@ -437,4 +437,43 @@ test('projected memory counts and sources report only included evidence', async 
   );
   assert.doesNotMatch(JSON.stringify(trace.rows), /铜印|潮潮潮/);
   assert.deepEqual(trace.rejected, []);
+});
+
+test('wireToolResult preserves chapter-wide paragraph indices across trimmed paginated slices without duplicating body', async (t) => {
+  const { ws, bookId, execute } = await fixture(t);
+  const paragraphs = Array.from({ length: 12 }, (_, i) => `第${i + 1}段内容：` + '文'.repeat(120));
+  const chapterBody = paragraphs.join('\n\n');
+  const seed = await ws.writeChanges(bookId, [
+    {
+      type: 'chapter',
+      id: 'paged',
+      expect: null,
+      fields: { title: '分页章', order: 3 },
+      body: chapterBody,
+    },
+  ]);
+  assert.equal(seed.error, undefined);
+  const fifthStart = chapterBody.indexOf('第5段内容：');
+  const page = (
+    await execute<DocumentPage>('book_get_context', {
+      type: 'chapter',
+      documentId: 'paged',
+      offset: fifthStart + 3,
+    })
+  ).value;
+  const trimmed = projectReadResult('book_get_context', { ok: true, value: page }, 420)!
+    .value as DocumentPage;
+  assert.equal(trimmed.pageState, 'partial');
+  assert.equal(trimmed.document.body, chapterBody.slice(...trimmed.range));
+  assert.equal(trimmed.document.totalParagraphs, 12);
+  const wired = wireToolResult({ ok: true, value: trimmed });
+  assert.ok(wired.ok);
+  const wiredDoc = (
+    wired.value as { document: { body?: string; numberedBody?: string; totalParagraphs?: number } }
+  ).document;
+  assert.equal(wiredDoc.body, undefined);
+  assert.equal(wiredDoc.totalParagraphs, 12);
+  assert.match(wiredDoc.numberedBody ?? '', /^\[P5续\] /);
+  assert.match(wiredDoc.numberedBody ?? '', /\[P6\] 第6段内容：/);
+  assert.doesNotMatch(wiredDoc.numberedBody ?? '', /\[P1\]/);
 });

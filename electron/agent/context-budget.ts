@@ -32,7 +32,8 @@ export function readCheckpoint(value: unknown, lineCount: number): SessionCheckp
 /** A deliberately conservative UTF-8 proxy, including CJK and native protocol state. */
 export const tokens = (text: string) => Math.ceil(Buffer.byteLength(text, 'utf8') / 2);
 const outputTargets: Record<BudgetPurpose, number> = {
-  standard: 8_192,
+  standard: 32_768,
+  'output-limit-recovery': 65_536,
   'control-recovery': 2_048,
   'scoped-recovery': 4_096,
   'scope-verification': 2_048,

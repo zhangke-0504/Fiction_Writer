@@ -103,7 +103,8 @@ function decode(protocol: Protocol, raw: string) {
     names,
     results,
     step: [...results.keys()].at(-1),
-    child: system.includes('只读子任务'),
+    child: system.includes('你是当前 Fiction Writer Run 的只读子任务'),
+    system,
     initial,
   };
 }
@@ -112,7 +113,7 @@ const cases = [
   ['messages', 'parallel'],
   ['chat', 'parallel'],
   ['responses', 'parallel'],
-  ['messages', 'deadline'],
+  ['messages', 'long-runtime'],
   ['messages', 'stop'],
   ['messages', 'delete-session'],
   ['messages', 'delete-book'],
@@ -155,11 +156,18 @@ for (const [protocol, mode] of cases) {
             unresolved: [],
             status: 'completed',
             references: [{ path: 'notes.txt', line: 1 }],
+            content: `PRIVATE_DETAIL_${label}:` + 'x'.repeat(10_000),
           });
         if (wire.child) {
           expect(raw).not.toContain('PRIVATE_PARENT');
           expect(wire.names).not.toContain('start_task');
           expect(wire.names).not.toContain('write_file');
+          expect(wire.system).toContain('task_report');
+          if (bookSession) {
+            expect(wire.names).toContain('book_search_text');
+            expect(wire.names).not.toContain('book_get_context');
+            expect(wire.names).toContain('task_report');
+          }
           const label = JSON.parse(wire.initial).brief;
           expect(raw).not.toContain(label === 'PRIVATE_TASK_A' ? 'PRIVATE_TASK_B' : 'PRIVATE_TASK_A');
           if (!wire.step) {
@@ -186,12 +194,22 @@ for (const [protocol, mode] of cases) {
           publish.set(label, () => send(report(label)));
           return;
         }
+        if (bookSession)
+          expect(wire.system).toContain(
+            '较大的独立只读调查可用 tool_search 发现 start_task、wait_tasks',
+          );
         expect(raw).not.toContain('PRIVATE_CHILD_SOURCE');
         const start = (id: string, brief: string) =>
           call(id, 'start_task', { brief, deliverable: 'a finding' });
         if (!wire.step) {
           expect(wire.names).not.toContain('start_task');
-          return send(call('discover', 'tool_search', { query: 'start_task wait_tasks list_files' }));
+          expect(wire.names).not.toContain('wait_tasks');
+          expect(wire.names).not.toContain('read_task_report');
+          return send(
+            call('discover', 'tool_search', {
+              query: 'start_task wait_tasks read_task_report list_files',
+            }),
+          );
         }
         if (wire.step === 'discover') {
           if (mode === 'truncated-parent')
@@ -201,17 +219,17 @@ for (const [protocol, mode] of cases) {
             ...(mode === 'parallel' ? [start('launch-b', 'PRIVATE_TASK_B')] : []),
           );
         }
-        const taskIds = ['launch-a', 'launch-b'].flatMap(
+        const taskIds = ['launch-a', 'launch-b', 'too-many'].flatMap(
           (id) => wire.results.get(id)?.value.taskId ?? [],
         );
         const wait = (id: string, waitMs = 10_000) => call(id, 'wait_tasks', { taskIds, waitMs });
         if (wire.step === 'launch-b')
-          return send(start('too-many', 'third'), call('independent', 'list_files', {}));
+          return send(start('too-many', 'PRIVATE_TASK_C'), call('independent', 'list_files', {}));
         if (wire.step === 'independent') {
-          expect(wire.results.get('too-many').reason).toBe('task_capacity');
+          expect(wire.results.get('too-many').value.taskId).toBeTruthy();
           expect(wire.results.get('independent').value.files).toContain('notes.txt');
-          await expect.poll(() => publish.size).toBe(2);
-          expect(active.size).toBe(2);
+          await expect.poll(() => publish.size).toBe(3);
+          expect(active.size).toBe(3);
           independent = true;
           return send(wait('poll', 10));
         }
@@ -222,32 +240,63 @@ for (const [protocol, mode] of cases) {
             return text('本任务不用等待子结果。');
           }
           waiting = true;
-          return send(wait('wait'));
+          return send(wait('wait', mode === 'long-runtime' ? 25 : 10_000));
         }
         if (wire.step === 'poll') {
           expect(wire.results.get('poll').value.waitTimedOut).toBe(true);
           publish.get('PRIVATE_TASK_A')!();
           return send(wait('a'));
         }
+        const readPage = (label: string, taskId: string, offset: number, page: number) =>
+          call(`page-${label}-${page}`, 'read_task_report', { taskId, offset, limit: 4096 });
         if (wire.step === 'a') {
           const value: TaskWaitResult = wire.results.get('a').value;
-          expect(value.runningIds).toEqual([taskIds[1]]);
-          expect(value.tasks[0].report?.summary).toBe('PRIVATE_REPORT_PRIVATE_TASK_A');
-          publish.get('PRIVATE_TASK_B')!();
-          return send(wait('b'));
+          expect(value.runningIds).toEqual([taskIds[1], taskIds[2]]);
+          const task = value.tasks.find(({ taskId }) => taskId === taskIds[0]);
+          expect(task?.report?.summary).toBe('PRIVATE_REPORT_PRIVATE_TASK_A');
+          expect(task?.reportRef?.length).toBeGreaterThan(4096);
+          return send(readPage('PRIVATE_TASK_A', taskIds[0], 0, 0));
+        }
+        if (wire.step.startsWith('page-')) {
+          const [, label, pageNumber] = wire.step.split('-');
+          const value = wire.results.get(wire.step).value;
+          if (Number(pageNumber) === 0) expect(value.text).toContain(`PRIVATE_DETAIL_${label}:`);
+          expect(value.text.length).toBeGreaterThan(0);
+          const index = label === 'PRIVATE_TASK_A' ? 0 : label === 'PRIVATE_TASK_B' ? 1 : 2;
+          if (value.nextOffset !== null)
+            return send(readPage(label, taskIds[index], value.nextOffset, Number(pageNumber) + 1));
+          if (index === 0) {
+            publish.get('PRIVATE_TASK_B')!();
+            return send(wait('b'));
+          }
+          if (index === 1) {
+            publish.get('PRIVATE_TASK_C')!();
+            return send(wait('c'));
+          }
+          return text('All report pages were read.');
         }
         if (wire.step === 'b') {
           const value: TaskWaitResult = wire.results.get('b').value;
-          expect(value.tasks[0].delivery).toBe('sent');
-          expect(value.tasks[0].report).toBeUndefined();
-          expect(value.tasks[1].report?.summary).toBe('PRIVATE_REPORT_PRIVATE_TASK_B');
-          return text('两项已核对。');
+          expect(value.runningIds).toEqual([taskIds[2]]);
+          expect(value.tasks.find(({ taskId }) => taskId === taskIds[1])?.report?.summary).toBe(
+            'PRIVATE_REPORT_PRIVATE_TASK_B',
+          );
+          return send(readPage('PRIVATE_TASK_B', taskIds[1], 0, 0));
         }
-        if (wire.step === 'wait' && mode === 'deadline') {
+        if (wire.step === 'c') {
+          const value: TaskWaitResult = wire.results.get('c').value;
+          expect(value.runningIds).toEqual([]);
+          expect(value.tasks.find(({ taskId }) => taskId === taskIds[2])?.report?.summary).toBe(
+            'PRIVATE_REPORT_PRIVATE_TASK_C',
+          );
+          return send(readPage('PRIVATE_TASK_C', taskIds[2], 0, 0));
+        }
+        if (wire.step === 'wait' && mode === 'long-runtime') {
+          await new Promise((resolve) => setTimeout(resolve, 1800));
           const value: TaskWaitResult = wire.results.get('wait').value;
-          expect(value.waitTimedOut).toBe(false);
-          expect(value.tasks[0].status).toBe('timed_out');
-          return text('子任务超时。');
+          expect(value.waitTimedOut).toBe(true);
+          expect(value.tasks[0].status).toBe('running');
+          return text('Task remained active after the former short timeout.');
         }
         throw new Error(`Unexpected fixture step: ${wire.step}`);
       } catch (error) {
@@ -268,7 +317,6 @@ for (const [protocol, mode] of cases) {
         FW_TEST_ROOT: root,
         FW_E2E_SHOW_WINDOW: '0',
         FW_TEST_DISABLE_DELEGATION: '',
-        FW_TEST_TASK_TIMEOUT_MS: mode === 'deadline' ? '1500' : '',
       },
     });
     let exited = false;
@@ -317,18 +365,22 @@ for (const [protocol, mode] of cases) {
       const ends = rows.filter(({ event }) => event === 'task.finished');
       if (mode === 'parallel') {
         expect(independent).toBe(true);
-        expect(peak).toBe(2);
-        expect(attempts).toHaveLength(2);
-        expect(ends.map(({ fields }) => fields.taskStatus)).toEqual(['completed', 'completed']);
+        expect(peak).toBe(3);
+        expect(attempts).toHaveLength(3);
+        expect(ends.map(({ fields }) => fields.taskStatus)).toEqual([
+          'completed',
+          'completed',
+          'completed',
+        ]);
         expect(
           rows.filter(
             ({ event, fields }) => event === 'model.budget_dispatched' && fields.lane === 'task',
           ),
-        ).toHaveLength(6);
+        ).toHaveLength(9);
         const dispatch = rows.filter(
           ({ event, fields }) => event === 'task.report_dispatch' && fields.delivery === 'full',
         );
-        expect(new Set(dispatch.map(({ fields }) => fields.taskId)).size).toBe(2);
+        expect(new Set(dispatch.map(({ fields }) => fields.taskId)).size).toBe(3);
         for (const { fields } of dispatch)
           expect(
             rows.some(
@@ -341,9 +393,12 @@ for (const [protocol, mode] of cases) {
         const snapshot = await rpc<RuntimeView>(page, 'runtime.snapshot');
         expect(snapshot.sessions).toHaveLength(1);
         const saved = await readFile(join(root, 'state', 'sessions', `${session.id}.jsonl`), 'utf8');
-        expect(saved).not.toMatch(/PRIVATE_(?:TASK|CHILD|REPORT)|task_report/u);
+        expect(saved).not.toMatch(/PRIVATE_(?:TASK|CHILD|REPORT|DETAIL)_/u);
         expect(saved).toContain('start_task');
         expect(saved).toContain('wait_tasks');
+        expect(saved).toContain('read_task_report');
+        expect(saved).toContain('read_task_report');
+        expect(saved).toContain('read_task_report');
       } else if (mode === 'truncated-parent') {
         expect(attempts).toHaveLength(0);
         expect(started.size).toBe(0);
@@ -352,7 +407,7 @@ for (const [protocol, mode] of cases) {
         await expect.poll(() => cancelled.size).toBe(1);
         expect(attempts).toHaveLength(1);
         expect(ends).toHaveLength(1);
-        expect(ends[0].fields.taskStatus).toBe(mode === 'deadline' ? 'timed_out' : 'cancelled');
+        expect(ends[0].fields.taskStatus).toBe('cancelled');
         expect(ends[0].logSeq).toBeLessThan(finished.logSeq);
         if (mode === 'normal-end' || mode === 'parent-error')
           expect(finished.fields.outcome).toBe(mode === 'normal-end' ? 'ok' : 'failed');

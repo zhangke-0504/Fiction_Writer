@@ -29,6 +29,7 @@ export type TaskStatus = {
   reason?: string;
   report?: TaskReport;
   delivery?: 'sent' | 'deferred';
+  reportRef?: { taskId: string; length: number };
 };
 
 export type TaskWaitResult = {

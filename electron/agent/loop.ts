@@ -136,6 +136,7 @@ type Discovery = { bootstrap?: string[]; continueWindows?: boolean; savedResume?
 interface TaskLoopOptions {
   beforeRequest: () => void;
   finished: () => boolean;
+  continueWindows?: boolean;
 }
 
 export async function runAgent(
@@ -173,7 +174,7 @@ export async function runTaskAgent(
   } = ctx;
   await runLoop({ session: { cwd, bookId }, signal, diagnostic }, provider, system, [], prompt, tools, {
     runId,
-    budget: Infinity,
+    budget: defaultRoundLimit,
     task,
     discovery: { bootstrap },
   });
@@ -217,7 +218,10 @@ async function runLoop<Context extends ReadToolContext>(
     ctx.signal,
     diagnosticScope(trace, { lane: 'compaction' }),
   );
-  const traceWindows = !!parent?.session.bookId && discovery?.continueWindows === true;
+  const boundNovelTurn = !!ctx.session.bookId;
+  const traceWindows =
+    (!!parent?.session.bookId && discovery?.continueWindows === true) ||
+    (boundNovelTurn && task?.continueWindows === true);
   const context = new ActiveContext(
     system,
     session.prelude,
@@ -230,7 +234,7 @@ async function runLoop<Context extends ReadToolContext>(
   let history: Turn[] = [];
   let finalAnswer: AssistantTurn | undefined;
   let receiptFailure = false;
-  let previousCompaction = 0;
+  let previousRemoved = 0;
   const registered = new Map(registry.map((tool) => [tool.name, tool]));
   const outbound: {
     id: string;
@@ -425,46 +429,56 @@ async function runLoop<Context extends ReadToolContext>(
     void (async () => {
       try {
         ctx.signal.throwIfAborted();
-        const dispatchedTools = (catalog?.visible() ?? tools).map(toToolSpec);
-        const dispatchedNames = new Set(dispatchedTools.map(({ name }) => name));
+        let dispatchedTools: ToolSpec[] = [];
+        let dispatchedNames = new Set<string>();
         const budget = planModelBudget(provider);
         if (traceWindows) context.keepRecentCycles();
         const results = [...outbound];
-        const dispatchBudget = parent ? new ModelDispatchBudget() : undefined;
+        const dispatchBudget = parent || boundNovelTurn ? new ModelDispatchBudget() : undefined;
         let answeredSpanId: string = spanId;
         let transferred = false;
         let recovery:
           { originalSpanId: string; reason: 'output_limit' | 'timeout' | 'invalid_json' } | undefined;
-        const prepareWire = (compactRecovery: boolean) => {
+        const activeBudget = () =>
+          recovery?.reason === 'output_limit'
+            ? planModelBudget(provider, 'output-limit-recovery')
+            : budget;
+        const prepareWire = (compactRecovery: boolean, turnBudget = activeBudget()) => {
           const notice = compactRecovery
             ? '上次请求未完成，本轮调用没有执行。仍按作者原要求处理，只推进一个能独立完成的小步。若内容可以保存，优先提交一份短小完整的资料、一个大纲小节或几条目录，不复述整批取材、不在这一次写完整大纲或整批目录。若还缺必要资料，只核对当前小步所缺的一点。不要重做已提交项。'
             : undefined;
           const wire = context.fit(
-            budget.inputTokens,
+            turnBudget.inputTokens,
             undefined,
             notice,
             dispatchedTools,
             compactRecovery,
           );
           const stats = context.stats;
-          if (stats.removed + stats.reductions !== previousCompaction) {
-            previousCompaction = stats.removed + stats.reductions;
+          if (stats.removed !== previousRemoved) {
+            previousRemoved = stats.removed;
             report('context.compacted', { count: stats.removed, omittedCount: stats.reductions });
           }
           return wire;
         };
         let firstWire: ReturnType<ActiveContext['fit']> | undefined;
         const send = (attemptId: string, replayDeadline?: number, onReplayDispatch?: () => void) => {
+          task?.beforeRequest();
+          dispatchedTools = (catalog?.visible() ?? tools).map(toToolSpec);
+          dispatchedNames = new Set(dispatchedTools.map(({ name }) => name));
           const compactRecovery = !!recovery && recovery.reason !== 'invalid_json';
-          const wire = recovery ? prepareWire(compactRecovery) : (firstWire ??= prepareWire(false));
+          const turnBudget = activeBudget();
+          const wire = recovery
+            ? prepareWire(compactRecovery, turnBudget)
+            : (firstWire ??= prepareWire(false, turnBudget));
           history = wire.history;
           answeredSpanId = attemptId;
           let firstDispatch = true;
-          task?.beforeRequest();
           return provider.turn({
             system: wire.system,
             history,
             tools: dispatchedTools,
+            ...(recovery?.reason === 'output_limit' && { budgetPurpose: 'output-limit-recovery' }),
             signal: ctx.signal,
             onText: parent?.text ?? (() => {}),
             diagnostic: diagnosticScope(report, {
@@ -474,7 +488,7 @@ async function runLoop<Context extends ReadToolContext>(
             spanId: attemptId,
             dispatchBudget,
             replayDeadline,
-            mainAgentTurn: !!parent?.session.bookId,
+            mainAgentTurn: boundNovelTurn,
             ...(compactRecovery && { compactRecovery: true }),
             onDispatch(actualSpanId) {
               answeredSpanId = actualSpanId;
@@ -490,7 +504,7 @@ async function runLoop<Context extends ReadToolContext>(
                     {
                       ...recovery,
                       recovery: 'dispatched',
-                      maxTokens: budget.maxTokens,
+                      maxTokens: turnBudget.maxTokens,
                     },
                   );
               }
@@ -533,79 +547,82 @@ async function runLoop<Context extends ReadToolContext>(
             },
           });
         };
-        let answer: AssistantTurn;
-        try {
-          answer = await send(spanId);
-        } catch (error) {
-          parent?.resetText?.();
-          if (parent?.session.bookId && error instanceof EmptyGenaiStreamError && dispatchBudget) {
-            const originalSpanId = answeredSpanId;
-            const initialCount = dispatchBudget.count;
-            const traceReplay = (
-              phase: 'evaluated' | 'dispatched' | 'blocked' | 'failed' | 'completed',
-              reason: string,
-            ) =>
-              report('model.empty_stream_recovery', {
-                spanId: dispatchBudget.count > initialCount ? answeredSpanId : originalSpanId,
-                originalSpanId,
-                recovery: phase,
-                reason,
-                dispatchCount: dispatchBudget.count,
-              });
-            traceReplay('evaluated', 'incomplete_stream');
-            try {
-              ctx.signal.throwIfAborted();
-              if (!dispatchBudget.available) throw error;
-              await waitForEmptyStreamReplay(error.absoluteDeadline, ctx.signal);
-              answer = await send(randomUUID(), error.absoluteDeadline, () => {
-                traceReplay('dispatched', 'incomplete_stream');
-              });
-              ctx.signal.throwIfAborted();
-              traceReplay('completed', 'complete');
-            } catch (retryError) {
-              const dispatched = dispatchBudget.count > initialCount;
-              if (dispatched) parent.resetText?.();
-              const reason =
-                !dispatched && retryError === error && !ctx.signal.aborted
-                  ? 'iteration_limit'
-                  : classified(retryError, ctx.signal);
-              traceReplay(dispatched ? 'failed' : 'blocked', reason);
-              throw retryError;
-            }
-          } else {
-            const reason =
-              error instanceof MalformedMessagesArguments
-                ? 'invalid_json'
-                : parent?.session.bookId && error instanceof ProviderOutputLimit
-                  ? 'output_limit'
-                  : parent?.session.bookId &&
-                      error instanceof ProviderWholeBookDeadline &&
-                      error.successfulSse
-                    ? 'timeout'
-                    : undefined;
-            ctx.signal.throwIfAborted();
-            if (!reason || !dispatchBudget?.available) throw error;
-            recovery = { originalSpanId: answeredSpanId, reason };
-            const event =
-              reason === 'timeout' ? 'model.main_timeout_recovery' : 'model.output_limit_recovery';
-            if (reason !== 'invalid_json') {
-              context.keepRecentCycles();
-              report(event, { ...recovery, recovery: 'evaluated' });
-            }
-            try {
-              answer = await send(randomUUID());
-            } catch (retryError) {
-              parent?.resetText?.();
-              if (reason !== 'invalid_json')
-                diagnosticScope(report, { spanId: answeredSpanId })(event, {
-                  originalSpanId: recovery.originalSpanId,
-                  recovery: 'failed',
-                  reason: classified(retryError, ctx.signal),
+        const requestTurn = async (attemptId: string): Promise<AssistantTurn> => {
+          let answer: AssistantTurn;
+          try {
+            answer = await send(attemptId);
+          } catch (error) {
+            parent?.resetText?.();
+            if (boundNovelTurn && error instanceof EmptyGenaiStreamError && dispatchBudget) {
+              const originalSpanId = answeredSpanId;
+              const initialCount = dispatchBudget.count;
+              const traceReplay = (
+                phase: 'evaluated' | 'dispatched' | 'blocked' | 'failed' | 'completed',
+                reason: string,
+              ) =>
+                report('model.empty_stream_recovery', {
+                  spanId: dispatchBudget.count > initialCount ? answeredSpanId : originalSpanId,
+                  originalSpanId,
+                  recovery: phase,
+                  reason,
+                  dispatchCount: dispatchBudget.count,
                 });
-              throw retryError;
+              traceReplay('evaluated', 'incomplete_stream');
+              try {
+                ctx.signal.throwIfAborted();
+                if (!dispatchBudget.available) throw error;
+                await waitForEmptyStreamReplay(error.absoluteDeadline, ctx.signal);
+                answer = await send(randomUUID(), error.absoluteDeadline, () => {
+                  traceReplay('dispatched', 'incomplete_stream');
+                });
+                ctx.signal.throwIfAborted();
+                traceReplay('completed', 'complete');
+              } catch (retryError) {
+                const dispatched = dispatchBudget.count > initialCount;
+                if (dispatched) parent?.resetText?.();
+                const reason =
+                  !dispatched && retryError === error && !ctx.signal.aborted
+                    ? 'iteration_limit'
+                    : classified(retryError, ctx.signal);
+                traceReplay(dispatched ? 'failed' : 'blocked', reason);
+                throw retryError;
+              }
+            } else {
+              const reason =
+                error instanceof MalformedMessagesArguments
+                  ? 'invalid_json'
+                  : boundNovelTurn && error instanceof ProviderOutputLimit
+                    ? 'output_limit'
+                    : boundNovelTurn && error instanceof ProviderWholeBookDeadline && error.successfulSse
+                      ? 'timeout'
+                      : undefined;
+              ctx.signal.throwIfAborted();
+              if (!reason || !dispatchBudget?.available) throw error;
+              recovery = { originalSpanId: answeredSpanId, reason };
+              const event =
+                reason === 'timeout' ? 'model.main_timeout_recovery' : 'model.output_limit_recovery';
+              if (reason !== 'invalid_json') {
+                context.keepRecentCycles();
+                report(event, { ...recovery, recovery: 'evaluated' });
+              }
+              try {
+                answer = await send(randomUUID());
+              } catch (retryError) {
+                parent?.resetText?.();
+                if (reason !== 'invalid_json')
+                  diagnosticScope(report, { spanId: answeredSpanId })(event, {
+                    originalSpanId: recovery.originalSpanId,
+                    recovery: 'failed',
+                    reason: classified(retryError, ctx.signal),
+                  });
+                throw retryError;
+              }
             }
           }
-        }
+          ctx.signal.throwIfAborted();
+          return answer;
+        };
+        const answer = await requestTurn(spanId);
         ctx.signal.throwIfAborted();
         const badBatch = new Set(answer.calls.map((c) => c.id)).size !== answer.calls.length;
         if (badBatch && answer.calls.length > 32)

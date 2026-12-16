@@ -7,6 +7,11 @@ export function taskReadTools(
   workspace: WorkspaceService,
   files: FileTools,
   session: ReadToolContext['session'],
+  pageBudget?: number,
 ) {
-  return session.bookId ? bookReadTools(workspace, session.bookId) : files.readTools();
+  return session.bookId
+    ? bookReadTools(workspace, session.bookId, undefined, pageBudget).filter(
+        ({ name }) => name === 'book_search_text',
+      )
+    : files.readTools();
 }

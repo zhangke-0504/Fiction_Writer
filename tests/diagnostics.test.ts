@@ -115,6 +115,15 @@ test('dispatch diagnostics retain registered tool names without logging arbitrar
   assert.equal(validateDiagnostic('worker', dispatch, salt), undefined);
 });
 
+test('report paging appears as a registered tool in diagnostics', () => {
+  const salt = Buffer.from('unit-fixture');
+  assert.equal(diagnosticToolNames([{ name: 'read_task_report' }]), 'read_task_report');
+  assert.deepEqual(
+    validateDiagnostic('worker', { event: 'tool.started', fields: { tool: 'read_task_report' } }, salt)
+      ?.fields,
+    { tool: 'read_task_report' },
+  );
+});
 test('two boots append both streams without overwriting and a missing final newline is repaired', async (t) => {
   const root = await fixture(t),
     now = () => stamp(2026, 11, 23);

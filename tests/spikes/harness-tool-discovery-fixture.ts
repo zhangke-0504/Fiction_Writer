@@ -98,7 +98,7 @@ export async function discoveryCatalogs(): Promise<Record<CatalogName, Catalog>>
       child: {
         tools: [...reads, { ...toolSpec(report), execute: unexpected }],
         ctx: bookCtx,
-        bootstrap: ['task_report'],
+        bootstrap: ['book_search_text', 'task_report'],
       },
     };
   } finally {

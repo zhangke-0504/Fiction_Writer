@@ -1,11 +1,13 @@
 import type { DocRef, ToolResult } from '../../shared/contracts.js';
 import { docKey } from '../documents.js';
+import { formatNumberedSlice, type ParagraphSpanRef } from './chapter-patch.js';
 import { tokens } from './context-budget.js';
 import type { CommitReceipt } from './tool-receipts.js';
 import {
+  bookParagraphSpans,
+  bookReadBudget,
   bookSearchSources,
   charBoundary,
-  readResultBudget,
   type BookSearchPage,
   type BookSearchScan,
   type BookSearchSource,
@@ -15,7 +17,7 @@ import {
 
 export type ReadHandoff = { id?: string; tool: string; result: ToolResult };
 type Revision = DocRef & { revision: string };
-type Fragment = Revision & { range: [number, number]; text: string };
+type Fragment = Revision & { kind: 'read' | 'search'; range: [number, number]; text: string };
 type SearchSnapshot = { scan: BookSearchScan; sources: Map<string, BookSearchSource> };
 type ReturnedPage = {
   offset: number;
@@ -46,21 +48,22 @@ function fragments({ tool, result }: ReadHandoff): Fragment[] {
   if (!result.ok) return [];
   if (tool === 'book_search_text') {
     return (searchPage(result.value)?.matches ?? []).flatMap((hit) =>
-      fragment(hit, hit.excerpt?.range, hit.excerpt?.text),
+      fragment(hit, 'search', hit.excerpt?.range, hit.excerpt?.text),
     );
   }
   return pages(tool, result.value).flatMap(({ document, range }) =>
-    fragment(document, range, document.body),
+    fragment(document, 'read', range, document.body),
   );
 }
 
 function fragment(
   { type, id, revision }: Revision,
+  kind: Fragment['kind'],
   range: [number, number] | undefined,
   text: string | undefined,
 ): Fragment[] {
   return typeof text === 'string' && range && range[1] > range[0] && text.length === range[1] - range[0]
-    ? [{ type, id, revision, range, text }]
+    ? [{ type, id, revision, kind, range, text }]
     : [];
 }
 
@@ -122,21 +125,47 @@ function prefix(fragment: Fragment, length: number): Fragment {
 }
 
 const estimate = (value: unknown) => tokens(JSON.stringify(value));
-const note = '本轮已派发的作品资料。text 是逐字原文，可作同版修改锚点。仅定位可回读。';
-type Source = Omit<Fragment, 'text'> & { text?: string; rereadRange?: [number, number] };
+const note = '本轮已派发的作品资料。text 为逐字原文（章节含 [Pn] 段号）；仅定位可回读。';
+type Source = Omit<Fragment, 'text' | 'kind'> & {
+  text?: string;
+  rereadRange?: [number, number];
+};
 
 /** In-memory source excerpts scoped to one book Run. */
 export class ActiveBookEvidence {
   private readonly recent: Fragment[] = [];
   // Only the current sequential batch can contribute new excerpts, in fresh execution order.
   private readonly observed = new Map<string, string | null>();
+  private readonly chapterSpans = new Map<
+    string,
+    { revision: string; spans: readonly ParagraphSpanRef[] }
+  >();
   private readonly pendingSearches = new Map<string, SearchSnapshot>();
   private readonly searchCoverage = new Map<string, SearchCoverage>();
+  private historyBudget: number;
+
+  constructor(historyBudget: number = bookReadBudget.history) {
+    this.historyBudget = Math.max(bookReadBudget.history, Math.floor(historyBudget));
+  }
+
+  setBudget(historyBudget: number) {
+    if (typeof historyBudget !== 'number' || !Number.isFinite(historyBudget)) return;
+    this.historyBudget = Math.max(bookReadBudget.history, Math.floor(historyBudget));
+  }
+
+  private renderSource(row: Fragment): Source {
+    const { kind: _kind, ...source } = row;
+    if (source.type !== 'chapter') return source;
+    const cached = this.chapterSpans.get(docKey(source));
+    if (!cached || cached.revision !== source.revision) return source;
+    return { ...source, text: formatNumberedSlice(source.text, source.range[0], cached.spans) };
+  }
 
   private observe(document: DocRef, revision: string | null | undefined, order?: number) {
     const key = docKey(document);
     if (revision !== undefined) {
       this.observed.set(key, revision);
+      if (this.chapterSpans.get(key)?.revision !== revision) this.chapterSpans.delete(key);
       for (let i = this.recent.length - 1; i >= 0; i--) {
         const source = this.recent[i];
         if (docKey(source) === key && source.revision !== revision) this.recent.splice(i, 1);
@@ -157,6 +186,12 @@ export class ActiveBookEvidence {
   observeRead(tool: string, value: unknown, id?: string) {
     for (const { document } of pages(tool, value)) {
       this.observe(document, document.revision, document.fields?.order);
+      if (document.type === 'chapter' && document[bookParagraphSpans]?.length) {
+        this.chapterSpans.set(docKey(document), {
+          revision: document.revision,
+          spans: document[bookParagraphSpans],
+        });
+      }
     }
     if (tool === 'book_get_context') {
       const index = value as { index?: string; rows?: { id: string; order?: number }[] } | undefined;
@@ -237,37 +272,38 @@ export class ActiveBookEvidence {
         merged === incoming &&
         previous.range[0] <= incoming.range[0] &&
         previous.range[1] >= incoming.range[1]
-      )
+      ) {
+        if (previous.kind === 'search' && incoming.kind === 'read')
+          this.recent[i] = { ...previous, kind: 'read' };
         return;
+      }
       const start = Math.min(previous.range[0], merged.range[0]);
       const end = Math.max(previous.range[1], merged.range[1]);
       const before = part(previous, start, merged.range[0]).text;
       const after = part(previous, merged.range[1], end).text;
-      merged = { ...merged, range: [start, end], text: before + merged.text + after };
+      merged = {
+        ...merged,
+        kind: previous.kind === 'read' || merged.kind === 'read' ? 'read' : 'search',
+        range: [start, end],
+        text: before + merged.text + after,
+      };
       this.recent.splice(i, 1);
     }
     // A broad merged range may exceed the entire cache. Keep the newest exact page in that case.
-    this.recent.unshift(estimate(merged) <= readResultBudget.history ? merged : incoming);
-    const sizes = new Map<string, number>();
-    let cost = 0;
-    for (const fragment of this.recent) {
-      const key = docKey(fragment);
-      const size = estimate(fragment);
-      sizes.set(key, (sizes.get(key) ?? 0) + size);
-      cost += size;
-    }
-    // Broad rereading of one document should not exhaust the space for short excerpts from others.
-    while (cost > readResultBudget.history) {
-      let oldestLargest = this.recent.length - 1;
-      for (let i = oldestLargest - 1; i > 0; i--) {
-        if (sizes.get(docKey(this.recent[i]))! > sizes.get(docKey(this.recent[oldestLargest]))!)
-          oldestLargest = i;
+    this.recent.unshift(estimate(merged) <= this.historyBudget ? merged : incoming);
+    let cost = this.recent.reduce((total, fragment) => total + estimate(fragment), 0);
+    // Evict older search excerpts before evicting full chapter reads.
+    while (cost > this.historyBudget && this.recent.length > 1) {
+      let evictIndex = -1;
+      for (let i = this.recent.length - 1; i >= 1; i--) {
+        if (this.recent[i].kind === 'search') {
+          evictIndex = i;
+          break;
+        }
       }
-      const [removed] = this.recent.splice(oldestLargest, 1);
-      const size = estimate(removed);
-      const key = docKey(removed);
-      sizes.set(key, sizes.get(key)! - size);
-      cost -= size;
+      if (evictIndex < 0) evictIndex = this.recent.length - 1;
+      const [removed] = this.recent.splice(evictIndex, 1);
+      cost -= estimate(removed);
     }
   }
 
@@ -304,13 +340,9 @@ export class ActiveBookEvidence {
   private projectFragments(native: readonly ReadHandoff[], limit: number) {
     if (limit <= 0 || !this.recent.length) return { text: '', count: 0 };
     const covered = native.flatMap(fragments);
-    const nativeDocuments = new Set(covered.map(docKey));
     const candidates = this.recent
       .slice()
-      .sort(
-        (left, right) =>
-          Number(nativeDocuments.has(docKey(left))) - Number(nativeDocuments.has(docKey(right))),
-      );
+      .sort((left, right) => (left.kind === 'read' ? 0 : 1) - (right.kind === 'read' ? 0 : 1));
     const render = (sources: Source[]) => `${note}\n${JSON.stringify(sources)}`;
     const retained: Source[] = [];
     for (const fragment of candidates) {
@@ -320,11 +352,12 @@ export class ActiveBookEvidence {
       );
       for (const row of uncovered) {
         const fits = (source: Source) => tokens(render([...retained, source])) <= limit;
-        if (fits(row)) {
-          retained.push(row);
+        const rendered = this.renderSource(row);
+        if (fits(rendered)) {
+          retained.push(rendered);
           continue;
         }
-        const { text: _, ...locator } = row;
+        const { text: _, kind: _kind, ...locator } = row;
         if (!fits(locator)) continue;
         let low = 1;
         let high = row.text.length;
@@ -332,7 +365,10 @@ export class ActiveBookEvidence {
         while (low <= high) {
           const middle = Math.floor((low + high) / 2);
           const excerpt = prefix(row, middle);
-          const candidate: Source = { ...excerpt, rereadRange: [excerpt.range[1], row.range[1]] };
+          const candidate: Source = {
+            ...this.renderSource(excerpt),
+            rereadRange: [excerpt.range[1], row.range[1]],
+          };
           if (fits(candidate)) {
             if (excerpt.text) selected = candidate;
             low = middle + 1;

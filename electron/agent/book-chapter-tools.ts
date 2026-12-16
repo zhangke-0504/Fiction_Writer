@@ -7,8 +7,9 @@ import { isDraftMode } from './chapter-checkpoint.js';
 import {
   expandParagraphGap,
   patchBody,
-  patchEntryLimit,
+  patchBodyByBlocks,
   patchFragmentLimit,
+  type ParagraphBlockEdit,
   type ProseEdit,
 } from './chapter-patch.js';
 import { draftChapter, DraftCommitFailure } from './draft.js';
@@ -27,13 +28,27 @@ import {
 import type { SkillCatalog } from './skills.js';
 import { WritingContextFailure, writingIssueDetails, type ChapterAction } from './writing-request.js';
 
+const blocks = {
+  type: 'array',
+  minItems: 1,
+  description:
+    '按阅读视图中标注的段落号闭区间 [from, to] 替换连续段落，互不重叠，不限条数与篇幅，[1, N] 可整章替换',
+  items: object({
+    from: { type: 'integer', minimum: 1, description: '起始段落号（含，对应 [Pfrom]）' },
+    to: { type: 'integer', minimum: 1, description: '结束段落号（含，对应 [Pto]，须 >= from）' },
+    replacement: {
+      type: 'string',
+      description: '替换后的纯正文（不要带 [Pn] 编号前缀）；传空字符串可删除该区间段落',
+    },
+  }),
+};
 const edits = {
   type: 'array',
   minItems: 1,
-  maxItems: patchEntryLimit,
+  description: '兼容旧版按精确旧文替换（推荐优先使用 blocks 按段落号替换）',
   items: object({
-    quote: str('当前版中唯一的短原文', patchFragmentLimit),
-    replacement: { type: 'string', maxLength: patchFragmentLimit },
+    quote: { type: 'string', minLength: 1, description: '当前版中唯一的旧原文' },
+    replacement: { type: 'string', description: '替换后的正文' },
   }),
 };
 const gap = object({
@@ -109,16 +124,28 @@ export function bookChapterTools(
     {
       name: 'book_patch_chapter',
       description:
-        '按作者要求，用当前 revision 和唯一原文直接提交精确修改。拟替换文字时贴合原叙述视角、人物口吻和两侧文脉；只改词句、事实或格式时不顺带改稿。同章多处互不重叠可一起提交。paragraphGap 只收整相邻两段之间过长的纯 LF 分隔，不能和 edits 混用。',
+        '按作者要求直接修改已有章节正文，用当前 revision 一次原子提交。推荐传入 blocks: [{ from, to, replacement }]，按阅读时标注的段落号 [Pn] 指定闭区间替换（互不重叠，不限块数与篇幅；局部改写只传受影响的最小段区间，整章大改可传 [1, N]）。贴合原叙述视角、人物口吻和两侧文脉。兼容 edits（旧原文替换）与 paragraphGap（段间空白收整）；三者只能传其一。',
       discovery: {
-        purpose: '精确修改已有章节中的短文、移动片段或整理一处段间空白',
-        aliases: ['修订指定原句', '删除旧段', '缩短段间空白'],
+        purpose: '按段落号块或原文修改已有章节正文（支持局部微调、多段改动与整章替换）',
+        aliases: ['修订章节正文', '段落块替换', '改写章节剧情', '删除旧段', '缩短段间空白'],
       },
-      schema: object({ chapterId: id, revision, edits, paragraphGap: gap }, ['chapterId', 'revision']),
-      async execute({ chapterId, revision, edits: proposed, paragraphGap }, ctx) {
+      schema: object({ chapterId: id, revision, blocks, edits, paragraphGap: gap }, [
+        'chapterId',
+        'revision',
+      ]),
+      async execute({ chapterId, revision, blocks: blockEdits, edits: proposed, paragraphGap }, ctx) {
         const doc = await read({ type: 'chapter', id: chapterId }, revision, ctx);
-        if (Boolean(proposed) === Boolean(paragraphGap))
-          throw new ToolFailure('invalid_arguments', '提供 edits 或 paragraphGap，不能同时传。');
+        const modes = [Boolean(blockEdits), Boolean(proposed), Boolean(paragraphGap)].filter(
+          Boolean,
+        ).length;
+        if (modes !== 1)
+          throw new ToolFailure(
+            'invalid_arguments',
+            'blocks、edits 与 paragraphGap 须且只能提供其中一个。',
+          );
+        if (blockEdits) {
+          return save(doc, patchBodyByBlocks(doc.body, blockEdits as ParagraphBlockEdit[]), ctx);
+        }
         const selected: ProseEdit[] = paragraphGap
           ? [expandParagraphGap(doc.body, paragraphGap).edit]
           : proposed;

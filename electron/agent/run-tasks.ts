@@ -1,20 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { diagnosticScope, noDiagnostic, type ReportDiagnostic } from '../../shared/diagnostics.js';
 import { classified, DiagnosticFailure, elapsed, safeReporter } from '../diagnostics/trace.js';
+import type { ArtifactPage } from './tool-context.js';
 import type { TaskBrief, TaskOutcome, TaskReport, TaskStatus, TaskWaitResult } from './task-result.js';
+import { TaskReportStore } from './task-report-store.js';
 
-const defaults = {
-  total: 4,
-  concurrent: 2,
-  requests: 6,
-  totalRequests: 16,
-  reads: 12,
-  totalReads: 24,
-  taskMs: 180_000,
-  windowMs: 300_000,
-};
-export type TaskLimits = typeof defaults;
-type Counter = 'requests' | 'reads';
 type Terminal = { status: TaskOutcome; reason?: string; report?: TaskReport };
 type Entry = {
   controller: AbortController;
@@ -22,6 +12,8 @@ type Entry = {
   terminal?: Terminal;
   seen: boolean;
   delivered: boolean;
+  reportLength: number;
+  deliveredRanges: [number, number][];
   listeners: Set<() => void>;
 };
 
@@ -31,84 +23,62 @@ export interface TaskExecution {
   request(): void;
   read(): void;
   finished(): boolean;
-  report(value: TaskReport, state: 'progress' | 'completed' | 'partial'): void;
+  report(
+    value: TaskReport,
+    state: 'progress' | 'completed' | 'partial',
+    content?: string,
+  ): Promise<void>;
 }
 
 const stopped = () => new DOMException('本轮不再运行子任务', 'AbortError');
-const expired = () => new DOMException('子任务已到时', 'TimeoutError');
+
+function mergeRange(ranges: [number, number][], next: [number, number]) {
+  const sorted = [...ranges, next].sort(([a], [b]) => a - b);
+  const merged: [number, number][] = [];
+  for (const [start, end] of sorted) {
+    const last = merged.at(-1);
+    if (!last || start > last[1]) merged.push([start, end]);
+    else last[1] = Math.max(last[1], end);
+  }
+  return merged;
+}
 
 export class RunTasks {
   private readonly entries = new Map<string, Entry>();
-  private readonly limits: TaskLimits;
-  private readonly used = { requests: 0, reads: 0 };
-  private deadline?: number;
+  private readonly reports = new TaskReportStore();
   private closing?: Promise<void>;
 
   constructor(
     private readonly signal: AbortSignal,
     private readonly run: (brief: TaskBrief, task: TaskExecution) => Promise<void>,
     private readonly diagnostic: ReportDiagnostic = noDiagnostic,
-    limits: Partial<TaskLimits> = {},
-  ) {
-    this.limits = { ...defaults, ...limits };
-  }
+  ) {}
 
   start(brief: TaskBrief, origin = this.diagnostic) {
     this.signal.throwIfAborted();
     if (this.closing) throw stopped();
-    const started = performance.now();
-    if (
-      this.entries.size >= this.limits.total ||
-      this.used.requests >= this.limits.totalRequests ||
-      this.used.reads >= this.limits.totalReads ||
-      (this.deadline !== undefined && started >= this.deadline)
-    )
-      throw new DiagnosticFailure(
-        'task_budget',
-        '本轮子任务预算已用完；可用已有结果或由主 Agent 继续。',
-      );
-    if ([...this.entries.values()].filter((row) => !row.terminal).length >= this.limits.concurrent)
-      throw new DiagnosticFailure('task_capacity', '已有两个子任务占用容量；等待其中之一退出后再试。');
 
     const id = randomUUID();
+    const started = performance.now();
     const controller = new AbortController();
     const signal = AbortSignal.any([this.signal, controller.signal]);
-    this.deadline ??= started + this.limits.windowMs;
-    const deadline = Math.min(this.deadline, started + this.limits.taskMs);
-    const onDeadline = () => {
-      const remaining = deadline - performance.now();
-      // Timers can wake slightly before the monotonic deadline used for admission.
-      if (remaining > 0) timer = setTimeout(onDeadline, Math.ceil(remaining));
-      else controller.abort(expired());
-    };
-    let timer = setTimeout(onDeadline, Math.ceil(deadline - started));
     const entry: Entry = {
       controller,
       settled: Promise.resolve(),
       seen: false,
       delivered: false,
+      reportLength: 0,
+      deliveredRanges: [],
       listeners: new Set(),
     };
     this.entries.set(id, entry);
     const diagnostic = diagnosticScope(safeReporter(this.diagnostic), { taskId: id, lane: 'task' });
     const usage = { requests: 0, reads: 0 };
-    let quota: DiagnosticFailure | undefined;
+    const reports = this.reports;
     let report: TaskReport | undefined;
     let final: 'completed' | 'partial' | undefined;
-    const check = () => {
-      if (!signal.aborted && performance.now() >= deadline) controller.abort(expired());
-      signal.throwIfAborted();
-      if (quota) throw quota;
-    };
-    const reserve = (kind: Counter, total: 'totalRequests' | 'totalReads') => {
-      check();
-      if (usage[kind] >= this.limits[kind] || this.used[kind] >= this.limits[total]) {
-        quota = new DiagnosticFailure('task_budget', '子任务的模型请求或读取配额已用完。');
-        throw quota;
-      }
-      usage[kind]++;
-      this.used[kind]++;
-    };
+    const check = () => signal.throwIfAborted();
+
     entry.settled = Promise.resolve().then(async () => {
       let terminal: Terminal;
       try {
@@ -116,10 +86,18 @@ export class RunTasks {
         await this.run(brief, {
           signal,
           diagnostic,
-          request: () => reserve('requests', 'totalRequests'),
-          read: () => reserve('reads', 'totalReads'),
-          finished: () => !!(final || quota),
-          report(value, state) {
+          request() {
+            check();
+            usage.requests++;
+          },
+          read() {
+            check();
+            usage.reads++;
+          },
+          finished: () => !!final,
+          async report(value, state, content) {
+            check();
+            entry.reportLength = await reports.append(id, content ?? '');
             check();
             report = value;
             if (state !== 'progress') final = state;
@@ -135,10 +113,8 @@ export class RunTasks {
           this.signal.aborted || this.closing || reason === 'cancelled'
             ? { status: 'cancelled', reason: 'cancelled' }
             : reason === 'timeout'
-              ? { status: 'timed_out', report, reason: signal.aborted ? 'task_deadline' : 'timeout' }
+              ? { status: 'timed_out', report, reason: 'timeout' }
               : { status: report ? 'partial' : 'failed', report, reason };
-      } finally {
-        clearTimeout(timer);
       }
       entry.terminal = terminal;
       diagnostic('task.finished', {
@@ -162,9 +138,7 @@ export class RunTasks {
     const unique = [...new Set(ids)];
     const known = unique.flatMap((id) => this.entries.get(id) ?? []);
     const running = known.filter((row) => !row.terminal);
-    const ready = known.some(
-      (row) => row.terminal && (!row.seen || (row.terminal.report && !row.delivered)),
-    );
+    const ready = known.some((row) => row.terminal && !row.seen);
     const started = performance.now();
     let waitTimedOut = false;
     if (!ready && running.length && waitMs > 0) {
@@ -172,9 +146,9 @@ export class RunTasks {
         const clean = () => {
           this.signal.removeEventListener('abort', abort);
           clearTimeout(timer);
-          for (const row of running) row.listeners.delete(ready);
+          for (const row of running) row.listeners.delete(readyEvent);
         };
-        const ready = () => {
+        const readyEvent = () => {
           clean();
           resolve(false);
         };
@@ -187,16 +161,28 @@ export class RunTasks {
           resolve(true);
         }, waitMs);
         this.signal.addEventListener('abort', abort, { once: true });
-        for (const row of running) row.listeners.add(ready);
+        for (const row of running) row.listeners.add(readyEvent);
       });
       this.signal.throwIfAborted();
     }
     const tasks = unique.map((taskId): TaskStatus => {
       const row = this.entries.get(taskId);
       if (!row) return { taskId, status: 'unknown' };
-      if (!row.terminal) return { taskId, status: 'running' };
-      const { status, reason, report } = row.terminal;
-      return { taskId, status, reason, ...(row.delivered ? { delivery: 'sent' } : { report }) };
+      if (!row.terminal)
+        return {
+          taskId,
+          status: 'running',
+          ...(row.reportLength > 0 && { reportRef: { taskId, length: row.reportLength } }),
+        };
+      const { status, reason, report: summary } = row.terminal;
+      return {
+        taskId,
+        status,
+        reason,
+        ...(!row.seen && summary && { report: summary }),
+        ...(row.reportLength > 0 && { reportRef: { taskId, length: row.reportLength } }),
+        ...(summary && { delivery: row.delivered ? 'sent' : 'deferred' }),
+      };
     });
     const runningIds = tasks.filter(({ status }) => status === 'running').map(({ taskId }) => taskId);
     report('task.wait_finished', {
@@ -210,36 +196,68 @@ export class RunTasks {
         report('task.wait_status', {
           taskId: row.taskId,
           taskStatus: row.status,
-          hasReport: !!row.report,
+          hasReport: !!row.report || !!row.reportRef,
         });
     }
     return { tasks, runningIds, waitTimedOut };
   }
 
+  readReport(taskId: string, offset: number, limit: number, signal: AbortSignal) {
+    if (!this.entries.has(taskId)) return Promise.resolve(undefined);
+    return this.reports.read(taskId, offset, limit, signal);
+  }
+
   observeDispatch(value: TaskWaitResult, report: ReportDiagnostic) {
-    for (const { taskId, status, delivery, report: included } of value.tasks) {
+    for (const { taskId, status, report: included } of value.tasks) {
       const row = this.entries.get(taskId);
       if (!row?.terminal || row.terminal.status !== status) continue;
+      if (!included) continue;
       row.seen = true;
       if (row.delivered) continue;
-      const trace = diagnosticScope(report, { taskId });
-      if (
+      if (row.reportLength > 0) {
+        if (this.hasCompleteReport(row)) this.markDelivered(taskId, row, report);
+      } else if (
         included &&
         row.terminal.report &&
         JSON.stringify(included) === JSON.stringify(row.terminal.report)
-      ) {
-        row.delivered = true;
-        trace('task.report_dispatch', { delivery: 'full' });
-      } else if (delivery === 'deferred') trace('task.report_dispatch', { delivery: 'projected' });
+      )
+        this.markDelivered(taskId, row, report);
     }
+  }
+
+  observeReportPageDispatch(value: ArtifactPage, report: ReportDiagnostic) {
+    const row = this.entries.get(value.artifactId);
+    if (!row || row.delivered) return;
+    if (value.range[1] > value.range[0])
+      row.deliveredRanges = mergeRange(row.deliveredRanges, value.range);
+    if (this.hasCompleteReport(row)) this.markDelivered(value.artifactId, row, report);
+    else
+      diagnosticScope(report, { taskId: value.artifactId })('task.report_dispatch', {
+        delivery: 'projected',
+      });
+  }
+
+  private hasCompleteReport(row: Entry) {
+    return (
+      !!row.terminal &&
+      row.reportLength > 0 &&
+      row.deliveredRanges.length === 1 &&
+      row.deliveredRanges[0][0] === 0 &&
+      row.deliveredRanges[0][1] >= row.reportLength
+    );
+  }
+  private markDelivered(taskId: string, row: Entry, report: ReportDiagnostic) {
+    row.delivered = true;
+    diagnosticScope(report, { taskId })('task.report_dispatch', { delivery: 'full' });
   }
 
   close() {
     if (this.closing) return this.closing;
     const rows = [...this.entries.values()];
-    this.closing = Promise.allSettled(rows.map(({ settled }) => settled)).then(() =>
-      this.entries.clear(),
-    );
+    this.closing = Promise.allSettled(rows.map(({ settled }) => settled)).then(async () => {
+      this.entries.clear();
+      await this.reports.close();
+    });
     for (const row of rows) if (!row.terminal) row.controller.abort(stopped());
     return this.closing;
   }

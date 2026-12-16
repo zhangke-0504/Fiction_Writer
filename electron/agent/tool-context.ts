@@ -1,17 +1,38 @@
 import type { DocRef, Fields, Manuscript, ToolResult } from '../../shared/contracts.js';
 import type { BookRecall } from './book-memory.js';
+import { formatNumberedSlice, type ParagraphSpanRef } from './chapter-patch.js';
 import { excerpt, tokens } from './context-budget.js';
 
 export const readResultBudget = { single: 2_048, batch: 6_144, history: 8_192 } as const;
+export const bookReadBudget = { single: 5_120, batch: 16_384, history: 65_536 } as const;
+export type BookReadBudget = {
+  single: number;
+  batch: number;
+  history: number;
+  evidenceCap: number;
+};
+
+export function planBookReadBudget(inputTokens?: number): BookReadBudget {
+  const input =
+    typeof inputTokens === 'number' && Number.isFinite(inputTokens) && inputTokens > 0 ? inputTokens : 0;
+  const single = Math.min(16_384, Math.max(bookReadBudget.single, Math.floor(input * 0.02)));
+  const batch = Math.min(131_072, Math.max(bookReadBudget.batch, Math.floor(input * 0.15)));
+  const history = Math.min(262_144, Math.max(bookReadBudget.history, Math.floor(input * 0.3)));
+  const evidenceCap = Math.min(Math.floor(history * 0.75), history);
+  return { single, batch, history, evidenceCap };
+}
 const rereadHint = '此结果只保留可回读信息；需要原文时缩小查询或单独回读。';
 
 export const bookChapterOrder = Symbol('bookChapterOrder');
+export const bookParagraphSpans = Symbol('bookParagraphSpans');
 export type ReadDocument = DocRef & {
   revision: string;
   fields?: Fields;
   bodyLength: number;
+  totalParagraphs?: number;
   body?: string;
   [bookChapterOrder]?: number;
+  [bookParagraphSpans]?: readonly ParagraphSpanRef[];
 };
 export type DocumentPage = {
   document: ReadDocument;
@@ -43,11 +64,13 @@ export type BookSearchScan = {
   complete: boolean;
   matched: number;
 };
+export type BookChapterHitCount = { id: string; order?: number; count: number };
 export type BookSearchSource = DocRef & { revision: string; order?: number };
 // The main loop can observe revisions from the scan before serializing the public result.
 export const bookSearchSources = Symbol('bookSearchSources');
 export type BookSearchPage = ReadPage<BookHit, 'matches'> & {
   search?: BookSearchScan;
+  chapterHits?: BookChapterHitCount[];
   incomplete?: boolean;
   hint?: string;
   [bookSearchSources]?: BookSearchSource[];
@@ -95,8 +118,9 @@ function projectDocument(page: DocumentPage, limit: number, historical: boolean)
     range: [start, end],
     document,
   } = page;
-  const { body, fields } = document;
+  const { body, fields, totalParagraphs } = document;
   const order = document[bookChapterOrder] ?? fields?.order;
+  const spans = document[bookParagraphSpans];
   if (body === undefined && page.pageState !== 'changed') return { value: page, cost: 0 };
   const base: DocumentPage = {
     ...page,
@@ -112,12 +136,15 @@ function projectDocument(page: DocumentPage, limit: number, historical: boolean)
   if (limit < 1 || !body) return { value: base, cost: 0 };
   const candidate = (length: number, includeFields: boolean): DocumentPage => {
     const next = start + length;
+    const slice = body.slice(0, length);
     return {
       document: {
         ...documentRef(document),
+        ...(typeof totalParagraphs === 'number' && { totalParagraphs }),
         ...(includeFields && { fields }),
         ...(document.type === 'chapter' && typeof order === 'number' && { [bookChapterOrder]: order }),
-        body: body.slice(0, length),
+        ...(spans && { [bookParagraphSpans]: spans }),
+        body: slice,
       },
       range: [start, next],
       nextOffset: next < document.bodyLength ? next : null,
@@ -201,11 +228,11 @@ function searchHitChoices(hit: BookHit) {
 
 function projectSearchPage(page: Record<string, unknown>, limit: number): Result {
   if (!page.search) return projectRows(page, 'matches', limit);
-  const withoutScan = { ...page, search: undefined };
-  const scanCost = charge(page, withoutScan);
-  const retainedScan = scanCost <= limit ? scanCost : 0;
-  const source = retainedScan ? page : withoutScan;
-  const available = limit - retainedScan;
+  const withoutMeta = { ...page, search: undefined, chapterHits: undefined };
+  const metaCost = charge(page, withoutMeta);
+  const retainedMeta = metaCost <= limit ? metaCost : 0;
+  const source = retainedMeta ? page : withoutMeta;
+  const available = limit - retainedMeta;
   const matches = page.matches as BookHit[];
   // Spend space on exact text across the page before keeping duplicate preview text.
   const compact =
@@ -218,7 +245,7 @@ function projectSearchPage(page: Record<string, unknown>, limit: number): Result
         }
       : source;
   const result = projectRows(compact, 'matches', available);
-  return { value: result.value, cost: result.cost + retainedScan };
+  return { value: result.value, cost: result.cost + retainedMeta };
 }
 
 function projectMemory(value: BookRecall, limit: number): Result {
@@ -243,8 +270,29 @@ function projectMemory(value: BookRecall, limit: number): Result {
   return { value: { ...output, limited: true, hint: rereadHint }, cost: charge(output, base) };
 }
 
-export function fitBookPage<T>(name: 'book_get_context' | 'book_search_text', value: T): T {
-  return (projectReadResult(name, { ok: true, value }, readResultBudget.single)?.value ?? value) as T;
+export function fitBookPage<T>(
+  name: 'book_get_context' | 'book_search_text',
+  value: T,
+  limit: number = bookReadBudget.single,
+): T {
+  return (projectReadResult(name, { ok: true, value }, limit)?.value ?? value) as T;
+}
+
+export function wireToolResult(result: ToolResult): ToolResult {
+  if (!result.ok) return result;
+  const row = objectValue(result.value);
+  const doc = objectValue(row?.document) as ReadDocument | undefined;
+  if (
+    !row ||
+    !Array.isArray(row.range) ||
+    doc?.type !== 'chapter' ||
+    typeof doc.body !== 'string' ||
+    !doc[bookParagraphSpans]
+  )
+    return result;
+  const { body, ...rest } = doc;
+  const numberedBody = formatNumberedSlice(body, Number(row.range[0]) || 0, doc[bookParagraphSpans]);
+  return { ...result, value: { ...row, document: { ...rest, numberedBody } } };
 }
 
 function projectArtifact(page: ArtifactPage, limit: number): { value: ArtifactPage; cost: number } {
@@ -329,7 +377,11 @@ export function projectReadResult(
   }
   if (tool === 'web_search' && row && Array.isArray(row.results))
     return projectWebSearch(row, row.results, historical ? Math.min(768, limit) : limit);
-  if (tool === 'book_read_writing_artifact' && row && typeof row.text === 'string')
+  if (
+    (tool === 'book_read_writing_artifact' || tool === 'read_task_report') &&
+    row &&
+    typeof row.text === 'string'
+  )
     return projectArtifact(row as ArtifactPage, limit);
   if (tool === 'book_get_context' && row && typeof row.pageState === 'string') {
     if (row.document && Array.isArray(row.range))
@@ -375,7 +427,7 @@ export function projectReadResult(
 export function readIdentity(tool: string, value: unknown) {
   const row = objectValue(value);
   if (
-    tool === 'book_read_writing_artifact' &&
+    (tool === 'book_read_writing_artifact' || tool === 'read_task_report') &&
     typeof row?.artifactId === 'string' &&
     typeof row.text === 'string' &&
     row.text &&

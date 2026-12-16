@@ -1127,23 +1127,33 @@ Writer SHALL 在启动就绪后异步整理一次，并在上一轮结束 30 分
 
 ### Requirement: Bound rereadable tool results before model dispatch
 
-Harness SHALL 对主 Agent 实际出站的可重读工具资料分别应用单条结果、同一回复触发的整批新结果、历史各轮保留原文的预算，即使整次模型请求仍能装入硬输入窗口也要生效。结果预算 SHALL 以实际序列化的资料体积估算，并服从原有输入预算；不改变模型输出计划、原生往返结构、旧对话原文配额或主循环执行顺序。
+Harness SHALL 对主 Agent 实际出站的可重读工具资料分别应用单条结果、同一回复触发的整批新结果、历史各轮保留原文的预算，即使整次模型请求仍能装入硬输入窗口也要生效。对于绑定小说会话的可重读工具资料，单条、同批新结果、历史保留原文及短原文复用的预算上限 SHALL 根据当前模型请求的实际输入预算动态按比例缩放，并在小窗口下保持既有最低基线、在大窗口下受有界上限约束（不放任无界膨胀）；工具执行期对单页结果的软截断上限 SHALL 与当前模型可用的单条预算对齐，避免大窗口下完整章节在进入上下文装配前被过早截断。同一回复触发多条并发可重读结果时，Harness SHALL 在剩余单批预算允许的前提下为单条结果提供最低可读保底配额，避免并发均分把每条结果压成过短残片；超额尾部结果仍以有效分页或可回读引用承接。结果预算 SHALL 以实际序列化的资料体积估算，并服从原有输入预算；不改变模型输出计划、原生往返结构、旧对话原文配额或主循环执行顺序。
 
-新的结果不能完全装入时 SHALL 使用有效分页或明示未携带的可回读引用；旧的可重读资料 SHALL 能去重或退为可定位引用，不能把引用或预览当原文。保留的工具往返 SHALL 保持调用与结果成对、原调用身份与顺序以及协议要求的原生块；需要丢弃旧往返时 SHALL 按完整往返处理。Harness SHALL 优先保留当前作者输入、有效目标及范围、可续办待办、必要 Skill 和能核对已完成工作的提交回执；不能靠把必要控制状态截成不完整片段来装入请求。必要状态仍装不下时沿用原有上下文不足行为，不伪造已送达或重做旧写入。投影 MUST NOT 改写作品、会话原记录或持久回执。
+新的结果不能完全装入时 SHALL 使用有效分页或明示未携带的可回读引用；旧的可重读资料 SHALL 能去重或退为可定位引用，不能把引用或预览当原文。保留的工具往返 SHALL 保持调用与结果成对、原调用身份与顺序以及协议要求的原生块；需要丢弃旧往返时 SHALL 按完整往返处理。Harness SHALL 优先保留当前作者输入、有效目标及范围、可续办待办、必要 Skill 和能核对已完成工作的提交回执；不能靠把必要控制状态截成不完整片段来装入请求。必要状态仍装不下时沿用原有上下文不足行为，不伪造已送达或重做旧写入。投影 MUST NOT 改写作品、会话原记录或持久回执。常规读结果投影未实际移出旧工具往返时，诊断日志 MUST NOT 将其误报为轮次压缩事件。
 
 已保存的 Markdown SHALL 复用文档、修订和范围引用。只有无法从版本化来源重读、已完整产生并且确为授权内写作续跑所需的大工具产物，才可由 Harness 保存为书与会话范围内的私有产物，并在模型上下文中使用有界预览及可分页引用。每次回读 SHALL 服从既有输入预算；引用 SHALL 能区分已保留、未携带和已不可用的内容。私有引用不授予写权限、不替代当前证据或正式提交回执，普通读取及其他原始工具结果不因此新增持久留存。
 
-在同一小说 Run，Harness SHALL 能在旧工具往返被缩减后，向主 Agent 复用少量已实际派发的短原文及其文档、修订和精确范围。复用 SHALL 按原文的实际覆盖合并同文档同修订的重叠范围，排除仅有搜索预览、定位引用及未派发内容。短原文与仍通过原生往返携带的历史共用原有历史读取和整体输入预算，已在同一请求中携带的相同覆盖不重复附送。该资料只在 Run 内暂存，作为现稿资料提供。观察到文档修订变化或确定删除时，旧版本 SHALL 退出当前资料，保留中的旧原生往返不能重新引入其当前身份。此行为 MUST NOT 新增工具、运行时写入条件、修订检查请求或额外模型调用。
+在同一小说 Run，Harness SHALL 能在旧工具往返被缩减后，向主 Agent 复用已实际派发的原文及其文档、修订和精确范围，其复用与暂存容量随当前模型请求的动态历史读取预算缩放。复用 SHALL 按原文的实际覆盖合并同文档同修订的重叠范围，排除仅有搜索预览、定位引用及未派发内容。复用原文与仍通过原生往返携带的历史共用动态历史读取和整体输入预算，已在同一请求中携带的相同覆盖不重复附送。该资料只在 Run 内暂存，作为现稿资料提供。观察到文档修订变化或确定删除时，旧版本 SHALL 退出当前资料，保留中的旧原生往返不能重新引入其当前身份。此行为 MUST NOT 新增工具、运行时写入条件、修订检查请求、读取次数限制或额外模型调用。
 
 #### Scenario: Cap a large read batch well below the provider context limit
 
 - **WHEN** 大窗口主 Agent 在一个回复中请求多个长资料页，每条本可单独装入模型窗口，后续还要继续取材
-- **THEN** 实际出站的单条与同批可重读部分都在其配额之内；工具结果仍与原调用匹配并保持顺序，未携带的内容可定位回读而不是伪造完整数据，模型实发输出上限不因为投影改变
+- **THEN** 实际出站的单条与同批可重读部分都在随当前输入窗口规划的动态有界配额之内（高于小窗口静态基线且显著低于模型硬输入窗口）；工具结果仍与原调用匹配并保持顺序，未携带的内容可定位回读而不是伪造完整数据，模型实发输出上限不因为投影改变
+
+#### Scenario: Preserve readable per-call floor during parallel chapter reads
+
+- **WHEN** 大窗口绑定小说主 Agent 在同一回复中并发读取多章或多项设定资料，请求总量接近或超过当前单批预算
+- **THEN** 处于预算内的单条结果获得不低于单条保底配额的完整或高完整度正文，不会被机械均分压缩成碎片；超出单批预算的其余调用以带精确范围的可回读引用返回，且原调用配对与顺序保持不变
+
+#### Scenario: Scale book read retention with model input window without thrashing
+
+- **WHEN** 大窗口绑定小说主 Agent 在连续多轮（超过 4 轮且在近期往返保留窗口内）读取目标章、设定卡与下游章节
+- **THEN** 近期原生工具往返与 Run 内复用原文池按动态历史预算同时保留已读章节与设定资料，不因固定 4 轮上限或固定小容量提前淘汰刚读过的目标章；常规投影未移出旧往返时不触发伪压缩事件，小窗口模型仍受基线配额与硬溢出淘汰保护
 
 #### Scenario: Retain useful state without accumulating old rereadable text
 
 - **WHEN** 多轮取得大段原文并产生可核对的写入回执，同版同范围被重复读取，后续请求仍远小于模型硬输入窗口
-- **THEN** 历史保留的可重读原文合计受历史配额约束；旧正文可退为含文档、修订、范围的引用，近期原生往返和继续工作所需的任务状态仍有效；原稿、会话记录与真实回执未被投影改写，已完成的写入不重放
+- **THEN** 历史保留的可重读原文合计受当前动态历史配额约束；旧正文可退为含文档、修订、范围的引用，近期原生往返和继续工作所需的任务状态仍有效；原稿、会话记录与真实回执未被投影改写，已完成的写入不重放
 
 #### Scenario: Preserve first whole-book skill dispatch under read pressure
 
@@ -1158,18 +1168,18 @@ Harness SHALL 对主 Agent 实际出站的可重读工具资料分别应用单�
 #### Scenario: Reuse dispatched excerpts after their tool cycles are compacted
 
 - **WHEN** 局部修订的主 Agent 已收到同文档同修订的重叠与不相连正文范围，其间还有被截短的结果和搜索预览，之后经过足够多次往返使旧原生工具往返移出上下文
-- **THEN** 在现有预算内，后续请求仍可携带已派发的短原文与准确定位，重叠覆盖只复用一次，不相连范围的缺口维持可辨，未派发的后缀和搜索预览不作为原文。现有最新结果及原生配对维持有效
+- **THEN** 在当前动态预算内，后续请求仍可携带已派发的原文与准确定位，重叠覆盖只复用一次，不相连范围的缺口维持可辨，未派发的后缀和搜索预览不作为原文。现有最新结果及原生配对维持有效
 
 #### Scenario: Replace a retained excerpt when a revised document is observed
 
 - **WHEN** 同一 Run 中已有多个文档的原文被保留，然后现有工具结果或提交回执显示其中一份文档出现新修订或被删除
-- **THEN** 受影响文档的旧片段退出当前资料，其他文档短原文仍可复用，重派发旧工具结果不恢复其当前身份；原有工具调用与写入行为继续适用。新 Run 或另一会话从其自己的读取开始
+- **THEN** 受影响文档的旧片段退出当前资料，其他文档原文仍可复用，重派发旧工具结果不恢复其当前身份；原有工具调用与写入行为继续适用。新 Run 或另一会话从其自己的读取开始
 
 ### Requirement: Explicitly delegate read-only tasks within one Run
 
 绑定小说与普通目录会话 SHALL 共用通用任务委派。主 Agent SHALL 能通过现有工具发现查看委派与等待能力，按需显式调用启动工具，传入有界任务说明、预期产物及可选来源引用。启动工具 SHALL 返回本 Run 的任务 ID 而不等待子模型；主 Agent 可继续执行独立工作或再启动任务。主工具执行顺序不变。后台 MUST NOT 根据作者措辞、书名、Skill、读取结果或模型触限自动委派，不要求作者另行选择委派模式或再审批。
 
-子任务 SHALL 继承当前 Run 的作品或目录绑定与模型配置，维护独立模型上下文、工具往返和工具目录，不继承父或兄弟任务的历史、原生状态或未显式传入的附件内容。子工具目录 SHALL 只提供适用当前会话的纯查询和任务本地报告能力，不提供业务写入、记忆持久化、命令执行、范围登记、整书激活、递归委派或创建会话；子任务 MUST NOT 改动作品、工作区文件、父会话或进度。允许以有界报告返回查证、审阅、比较结果或候选文字，不视为保存。子任务 MUST NOT 使用仅适用于主 Agent 的同轮应用层恢复。
+子任务 SHALL 继承当前 Run 的作品或目录绑定与模型配置，维护独立模型上下文、工具往返和工具目录，不继承父或兄弟任务的历史、原生状态或未显式传入的附件内容。子工具目录 SHALL 只提供适用当前会话的纯查询和任务本地报告能力，不提供业务写入、记忆持久化、命令执行、范围登记、整书激活、递归委派或创建会话；子任务 MUST NOT 改动作品、工作区文件、父会话或进度。允许以 Run-scoped 报告返回查证、审阅、比较结果或候选文字，不视为保存。绑定小说子任务 SHALL 使用主 Agent 已有的符合条件的同轮恢复，并保持独立任务历史、工具和已接受结果；MUST NOT 增加子任务专用的应用层 Provider 流重试或整项任务重启。
 
 #### Scenario: Start independent tasks and make parent progress before waiting
 
@@ -1188,33 +1198,76 @@ Harness SHALL 对主 Agent 实际出站的可重读工具资料分别应用单�
 
 ### Requirement: Bound delegated task resources and finish them with the parent Run
 
-Harness SHALL 至多同时运行两个子任务，并设置每任务及本 Run 子任务合计的模型请求、读取、结果体积和耗时上限，以及本 Run 接受任务总数上限。启动容量不足或累计预算耗尽 SHALL 返回可区分结果，不排队、不启动超额工作。失败、截止和取消保持可区分；一项失败 MUST NOT 清除其他任务的结果，也不自动重试整项任务。父 Run 取消、失败或正常结束时 SHALL 停止新子工作、取消未完成子任务并等待其退出，然后才完成 Run 的收口。任务 ID、子状态和报告 MUST NOT 跨 Run 可用或在重启后自动恢复；不会产生额外活跃 Run，也不占用额外会话。
+Delegated child tasks SHALL use the parent Run's selected model configuration and the same Provider-enforced per-request model context, output budget, connection handling, and request timeout as the parent Agent. The task manager MUST NOT add per-task or per-Run model-request, tool-read, elapsed-time, concurrent-task, accepted-task-count, or cumulative-report-size ceilings. Request and read counts MAY be retained for diagnostics but MUST NOT reject or stop a task. Shared per-request Provider limits remain in force.
 
-#### Scenario: Refuse capacity and stop an exhausted child without discarding another result
+Each child Agent SHALL use the same 200-round model-loop window as the main Agent. Ordinary-directory children SHALL end at that window limit with the same iteration-limit outcome as an ordinary-directory main Agent. A bound-novel child MAY continue into another 200-round window only when it made new book-research progress in the previous window; duplicate results without new progress SHALL NOT extend the task. Bound-novel children SHALL retain the main Agent's eligible same-round recovery while keeping their own history, tools, and accepted results. No child-specific task timer, cross-Run continuation, application-level Provider stream retry, or whole-task retry is added.
 
-- **WHEN** 两个子任务在途时尝试启动第三个，且随后一项达到自己的资源上限而另一项正常提交报告
-- **THEN** 第三个明确未启动；超额任务停止新增派发或读取，另一项的结果仍可独立交付。已取得完整的阶段报告可标为部分结果，没有可用报告则明确终止原因，不猜补截断数据
+The parent Run SHALL own each task's lifetime. When the parent Run is stopped, fails, or completes, the Harness SHALL stop new child work, cancel unfinished children, and join them before Run cleanup. Task IDs, child status, and report artifacts MUST NOT become available to another Run or resume automatically after restart. Failure, timeout, and cancellation SHALL remain distinguishable; one task's failure MUST NOT erase another task's result.
+
+#### Scenario: Continue beyond former per-task and per-Run quotas
+
+- **WHEN** a child exceeds the former request, read, or elapsed-time allowance, or a Run starts more than four tasks and runs more than two concurrently
+- **THEN** the task manager does not reject or stop the child because of those former task-level or Run-level quotas, while shared per-request Provider limits still apply
+
+#### Scenario: Use the shared model-round window
+
+- **WHEN** an ordinary-directory child reaches the shared 200-round window limit without a completed deliverable
+- **THEN** it ends with the ordinary Agent's iteration-limit outcome rather than a child-specific request or elapsed-time quota
+
+#### Scenario: Continue bound-novel research only after new progress
+
+- **WHEN** a bound-novel child reaches the shared window limit after a new successful book-research result
+- **THEN** it may enter another shared window; duplicate results without new progress do not extend the task
+
+#### Scenario: Allow successive and concurrent explicit tasks without manager ceilings
+
+- **WHEN** the parent explicitly starts more than two overlapping tasks or more than four tasks in one Run
+- **THEN** each start launches without a task-capacity or accepted-count rejection
 
 #### Scenario: Join children before stopping or releasing the Run
 
-- **WHEN** 父 Run 被停止、因错误或正常结束，尚有子模型或受管理的读取在途
-- **THEN** 父停止或结束前取消并等待子任务退出，受管理的停止、删除工作区或会话操作不留下子任务；下一 Run 不能查询前一 Run 的 ID，重启也不恢复它
+- **WHEN** the parent Run is stopped, fails, or completes while child model requests or managed reads are in flight
+- **THEN** the Harness cancels and joins every unfinished child before Run cleanup, and the next Run cannot query prior task IDs or report artifacts
 
 ### Requirement: Deliver bounded delegated reports on demand
 
-等待工具 SHALL 只查询指定的本 Run 任务，有新终态时返回，不启动或重跑任务。SHALL 区分完成、部分结果、失败、任务超时和取消，及本次等待到时仍在运行的 ID；等待到时 MUST NOT 取消任务。单个未知 ID 不丢弃其他已知任务的状态、报告或终止原因。阶段报告必须来自此前完整接受的内容，不使用截断工具参数、半截文字或原生流。
+The wait tool SHALL query only task IDs from the current Run and SHALL distinguish completed, partial, failed, timed-out, and cancelled tasks from tasks that are still running. A wait timeout MUST NOT cancel a task. An unknown task ID MUST NOT discard the state, compact summary, or terminal reason of other known tasks. Progress reports MUST be based on fully accepted content, never truncated tool arguments, partial text, or native streaming fragments.
 
-报告 SHALL 有界，包含可用发现、可回读出处和未查项；未知不得写成不存在。父请求只携带实际选中的报告和状态，不继承子提示、逐轮内容、调用或原生状态。Harness SHALL 仅在向父请求传输层交付完整报告时标记该报告送达；同一请求去重，限额所致的延期只返回明确状态并保持可再次获取。后续历史可在配额内保留近期报告或退为短引用；重复等待已派发报告只返回状态，不新增正文副本。配对和必要控制状态维持现有规则；一次合法的同轮请求重发不算再次交付或执行。
+Each task report SHALL include a compact status summary, available references, and unresolved questions. `task_report` SHALL accept optional detailed content appended across multiple progress calls. Detailed report content MUST NOT have a per-task or per-Run cumulative token/byte ceiling; each individual model response remains subject to the shared Provider output budget. A child SHOULD save verifiable findings as progress, submit completed when the deliverable has sufficient evidence, or submit partial with unresolved items when evidence is insufficient.
 
-#### Scenario: Poll and wait without conflating wait timeout and task timeout
+`wait_tasks` SHALL return task state, compact summary, and a Run-scoped report reference without embedding the full detailed report. The parent SHALL be able to request report pages by task ID and offset/limit using `read_task_report`. Pages SHALL return the actual range, current report length, and continuation offset. Text reduced or omitted to fit the parent context MUST remain retrievable. Reports remain readable until the parent Run closes and are then cleared without becoming book, workspace, or persistent-session writes.
 
-- **WHEN** A、B 都在运行，一次等待先到时，之后 A 完成而 B 仍运行；对照中 B 后来达到自己的截止
-- **THEN** 首次等待不结束 A 或 B；后续等待可先交付 A 而不等 B，B 的任务超时单独报告；重复等待不启动 A 或 B 也不重复注入已派发报告
+The Harness MUST distinguish summary/reference delivery from detailed page delivery and MUST NOT mark the detailed report fully delivered until the union of page ranges actually sent to parent model requests covers the complete terminal report. Repeated reads MUST NOT start or rerun a task. Task report text MUST NOT be duplicated into later parent history automatically.
+
+#### Scenario: Poll and wait without conflating wait timeout and child outcome
+
+- **WHEN** A and B are running, a wait call times out, and later A completes while B remains active or fails on a Provider request
+- **THEN** the wait timeout does not cancel either child; a later wait can return A's report and B's distinct status, and repeated waits do not restart tasks or duplicate delivered reports
+
+#### Scenario: Save useful findings before continuing investigation
+
+- **WHEN** a child obtains a verifiable finding but still has follow-up searches
+- **THEN** it can append a progress report with the finding and source, then submit completed when the deliverable has sufficient evidence or partial with unresolved items when evidence is insufficient
+
+#### Scenario: Retrieve every page of a detailed report
+
+- **WHEN** a child appends detailed content larger than the former cumulative report limit and the parent requests successive pages
+- **THEN** every page returns its actual offset range and continuation information, content remains available until Run cleanup, and full delivery is recorded only after all report ranges reach parent requests
+
+#### Scenario: Retry a page omitted by parent-context projection
+
+- **WHEN** a requested report page is shortened or omitted because the current parent request cannot fit it
+- **THEN** only the text range actually transmitted is counted as delivered, and the remaining range can be requested later
+
+#### Scenario: Keep report delivery within the parent model context
+
+- **WHEN** a parent requests multiple report pages while retaining other current tool results
+- **THEN** normal active-context planning fits or projects each page using the same read-result context budget as other paged reads, without discarding stored report content
 
 #### Scenario: Redeliver a report whose earlier wait only dispatched a reference
 
-- **WHEN** 任务已有终态报告，但父模型请求预算只允许携带状态或未派发；随后父 Agent 在同 Run 再次等待该 ID
-- **THEN** 第一次不记为报告送达，仍可在下一次装得下的派发中交付；同一父请求中多个等待结果指向同一报告时只携带一份，保持每个工具调用和结果配对
+- **WHEN** a task has a terminal report but the parent model request only carried status, a report reference, or no report content, and the parent waits again in the same Run
+- **THEN** the earlier reference is not counted as full report delivery and the report remains available for a later page request
 
 ### Requirement: Compact tool activity in Harness conversations
 
@@ -1294,19 +1347,19 @@ The AI sidebar SHALL retain reachable header controls and, when a conversation i
 
 ### Requirement: Proactively reduce settled history in regular whole-book requests
 
-长篇运行中的常规主 Agent 请求 SHALL 在宽窗口内仍主动缩减已经结算的大型或重复往返，不依赖整书范围登记或指南送达才减少输入。处理已结算的旧工具往返时保留完整协议配对、必要近期结果和可回读引用。网页读取与搜索结果计入现有读工具预算；裁减后 SHALL 区分网页原文、摘录和仅来源引用。当前作者要求、完整目标及其出处、所用指引、必要稿件、最新未派发结果和实际回执仍按需要可用。投影不重写持久历史或回执，不引入单独摘要请求，不把投影省略部分冒充实际派发。必要输入仍装不下时报真实预算原因。
+长篇运行中的常规主 Agent 请求 SHALL 在宽窗口内仍主动缩减已经结算的大型或重复往返，不依赖整书范围登记或指南送达才减少输入；同时近期工具往返保留深度与已结算历史读取配额 SHALL 适配当前模型输入窗口，避免在跨章取材阶段过早淘汰仍在使用中的近期读取往返。处理已结算的旧工具往返时保留完整协议配对、必要近期结果和可回读引用。网页读取与搜索结果计入现有读工具预算；裁减后 SHALL 区分网页原文、摘录和仅来源引用。当前作者要求、完整目标及其出处、所用指引、必要稿件、最新未派发结果和实际回执仍按需要可用。投影不重写持久历史或回执，不引入单独摘要请求，不把投影省略部分冒充实际派发。必要输入仍装不下时报真实预算原因。
 
-跨阶段复用近期已派发的小说片段 SHALL 服从现有历史读取配额及当前阶段的必要输入。新阶段需要的大纲、主体、伏笔、目录、正文或适用指南应按现有流程取得。较早片段可按需退为可回读定位。此复用遵循作者指定的交付范围和现有写作入口，包括分阶段准备并继续写章，以及从空白作品直接推进整书生成。
+跨阶段复用近期已派发的小说片段 SHALL 服从当前动态历史读取配额及当前阶段的必要输入。新阶段需要的大纲、主体、伏笔、目录、正文或适用指南应按现有流程取得。较早片段可按需退为可回读定位。此复用遵循作者指定的交付范围和现有写作入口，包括分阶段准备并继续写章，以及从空白作品直接推进整书生成。
 
 #### Scenario: Reduce settled work without losing context for the next artifact
 
 - **WHEN** 主 Agent 在宽窗口的长 Run 中已经完成多批读稿与工具往返，准备处理下一份产物
-- **THEN** 出站上下文不重复携带已结算的大结果，保留可回读定位和完整原生配对；当前指令、需要的正文与回执仍可定位，工作不重新开始
+- **THEN** 出站上下文在动态历史配额内保留必要近期往返与可回读定位，不重复携带已结算的大结果且保持完整原生配对；当前指令、需要的正文与回执仍可定位，工作不重新开始
 
 #### Scenario: Preserve current-stage context while progressing through a book
 
 - **WHEN** 作者分阶段要求大纲、主体、伏笔和目录，随后继续生成正文，或在空白书里直接要求整书生成，期间有已派发旧原文和当前阶段的新读取
-- **THEN** 当前作者要求、适用 Skill、新结果、所需原文和真实回执依旧可用，较早片段按现有预算让位；已提交资料、目录和正文沿用稳定 ID 和现有写入路径，准备阶段按作者范围完成，直接整书生成仍可交付实际正文
+- **THEN** 当前作者要求、适用 Skill、新结果、所需原文和真实回执依旧可用，较早片段按当前动态预算让位；已提交资料、目录和正文沿用稳定 ID 和现有写入路径，准备阶段按作者范围完成，直接整书生成仍可交付实际正文
 
 ### Requirement: Search multiple literals across chapters and return exact excerpts
 
@@ -1485,3 +1538,26 @@ Run SHALL 固定接受时的思考选项及映射，并将其用于主请求、�
 
 - **WHEN** 自定义网关拒绝所选档位，或所选档位下的请求进入符合既有条件的恢复路径
 - **THEN** 网关拒绝时 Writer 报告实际错误；只有符合现有规则时才补派。实际补派保持同一个档位和协议，不切换到模型默认值或较低档位
+
+### Requirement: Expose chapter prose editing in novel session bootstrap without runtime loop gating
+
+绑定小说的会话启动时，初始可见工具集（`bootstrap`）SHALL 直接包含章节正文修订工具 `book_patch_chapter`（与 `book_get_context`、`book_apply_changes`、`book_generate_chapter`、`web_fetch` 同级），使 Agent 读完目标章节后无需额外执行 `tool_search` 即可直接提交正文修订。同时，`ActiveBookEvidence` SHALL 优先保留已通过 `book_get_context` 读取的完整章节正文（不被 `book_search_text` 零散搜索摘录淘汰，也不因单条搜索预览命中而降权），不在主循环中注入只读轮次计数门控或短路拦截。
+
+#### Scenario: Edit a chapter immediately after reading without tool discovery round-trip
+
+- **WHEN** 作者在绑定小说的会话中要求修改已有章节剧情，Agent 在首轮读取目标章节后准备动笔
+- **THEN** `book_patch_chapter` 已在初始工具列表中直接可用，Agent 可在紧接着的下一轮直接调用该工具提交修改，无需先调用 `tool_search`
+
+#### Scenario: Retain full chapter reads across subsequent scoped searches
+
+- **WHEN** Agent 已通过 `book_get_context` 读完目标章节全文，随后调用 `book_search_text` 检索邻近章节关联线索
+- **THEN** `ActiveBookEvidence` 优先保留完整章节段落编号正文，不被零散搜索摘录驱逐或反向降权，且不施加阻塞式阶段锁定
+
+### Requirement: Scale main-agent output budget for high-effort paragraph-block edits without mutating thinking level
+
+主 Agent 常规轮次（`standard`）的输出预算目标 SHALL 提升至 `32,768`（仍受模型实际 `maxOutputTokens` 与配置上限取较小值约束）；当绑定小说主循环触发 `output_limit` 恢复重放时，恢复轮 SHALL 使用 `output-limit-recovery` 预算目标（`65,536`，同样受模型上限约束）并严格保持启动时固定的思考档位，不静默降档或关闭思考。
+
+#### Scenario: Main-agent turn and output-limit recovery expand output allowance while preserving thinking effort
+
+- **WHEN** 绑定小说会话使用高思考档位（如 `high` 或 `max`）在支持 `maxOutputTokens >= 65,536` 的模型上执行多段落改稿，若常规轮次仍触发 `output_limit`
+- **THEN** 常规轮次按 `32,768` 分配输出上限，`model.output_limit_recovery` 恢复轮按 `65,536` 分配输出上限，且两次请求的思考档位与映射保持不变

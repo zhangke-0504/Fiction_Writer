@@ -3,16 +3,20 @@ import type { DocRef, Manuscript, ToolResult } from '../../shared/contracts.js';
 import type { ReportDiagnostic } from '../../shared/diagnostics.js';
 import { digest, docKey, storyBeats } from '../documents.js';
 import type { WorkspaceService } from '../workspace.js';
+import { indexChapterParagraphs } from './chapter-patch.js';
 import type { RunContext } from './runs.js';
 import type { HumanizationStamp } from './tool-receipts.js';
 import { object, str, ToolFailure, type LocalTool, type ReadToolContext } from './local-tool.js';
 import {
   bookChapterOrder,
+  bookParagraphSpans,
+  bookReadBudget,
   bookSearchSources,
   charBoundary,
   documentRef,
   documentRow,
   fitBookPage,
+  type BookChapterHitCount,
   type BookHit,
   type BookSearchPage,
   type BookSearchScan,
@@ -53,7 +57,7 @@ export const bookContextProperties = {
   },
 };
 export const bookContextDescription =
-  '读取当前作品。index=summary 一次核对全部已保存的大纲、主体、伏笔、目录和正文数量，不需翻页；按 type/documentId 定向读取；index=chapters/subjects/beats 查真实 ID；offset/length 只读有界原文；按实际 nextOffset 和 revision 续页。目录默认仅元数据，includeBodies 可请求完整短资料，长资料按 ID 翻页。';
+  '读取当前作品。index=summary 一次核对全部已保存的大纲、主体、伏笔、目录和正文数量，不需翻页；按 type/documentId 定向读取（章节正文返回带全章稳定段落号 [P1]..[Pn] 与 totalParagraphs 的 numberedBody，跨分页延续段标 [Pn续]，供 book_patch_chapter 按 blocks 修订）；index=chapters/subjects/beats 查真实 ID；offset/length 只读有界原文；按实际 nextOffset 和 revision 续页。目录默认仅元数据，includeBodies 可请求完整短资料，长资料按 ID 翻页。';
 export const bookContextDiscovery = {
   purpose: '按章节编号或文档 ID 读取指定范围原文和修订，查看作品目录',
   aliases: ['查章节顺序', '核对章节原文', '回读资料', '读取当前版本'],
@@ -119,6 +123,7 @@ function documentPage(
   doc: Manuscript,
   args: BookContextArgs,
   offset: number,
+  pageBudget: number = bookReadBudget.single,
 ): DocumentPage & { hint?: string } {
   const row = documentRow(doc, false);
   if (args.revision && args.revision !== doc.revision)
@@ -132,12 +137,25 @@ function documentPage(
   const start = charBoundary(doc.body, Math.min(offset, doc.body.length));
   let end = charBoundary(doc.body, Math.min(doc.body.length, start + (args.length ?? documentPageSize)));
   if (end === start && start < doc.body.length) end += doc.body.codePointAt(start)! > 0xffff ? 2 : 1;
-  return fitBookPage('book_get_context', {
-    document: { ...row, body: doc.body.slice(start, end) },
-    range: [start, end],
-    nextOffset: end < doc.body.length ? end : null,
-    pageState: end < doc.body.length ? 'partial' : 'complete',
-  } satisfies DocumentPage);
+  const slice = doc.body.slice(start, end);
+  const spans =
+    doc.type === 'chapter' && doc.body
+      ? indexChapterParagraphs(doc.body).map(({ index, start, end }) => ({ index, start, end }))
+      : undefined;
+  return fitBookPage(
+    'book_get_context',
+    {
+      document: {
+        ...row,
+        body: slice,
+        ...(spans?.length && { totalParagraphs: spans.length, [bookParagraphSpans]: spans }),
+      },
+      range: [start, end],
+      nextOffset: end < doc.body.length ? end : null,
+      pageState: end < doc.body.length ? 'partial' : 'complete',
+    } satisfies DocumentPage,
+    pageBudget,
+  );
 }
 
 export async function readBookContext(
@@ -146,6 +164,7 @@ export async function readBookContext(
   args: BookContextArgs,
   signal: AbortSignal,
   humanization?: HumanizationLookup,
+  pageBudget: number = bookReadBudget.single,
 ) {
   signal.throwIfAborted();
   const offset = Math.min(Number.MAX_SAFE_INTEGER, args.offset ?? 0);
@@ -157,7 +176,7 @@ export async function readBookContext(
         throw new Error('文档不存在或无法读取，请核对 type 和 ID', { cause: e });
       });
     signal.throwIfAborted();
-    return { value: documentPage(doc, args, offset), requestedOffset: offset };
+    return { value: documentPage(doc, args, offset, pageBudget), requestedOffset: offset };
   }
   const { documents, diagnostics } = await workspace.readIndexed(bookId, signal);
   signal.throwIfAborted();
@@ -185,12 +204,12 @@ export async function readBookContext(
   }
   if (args.index) {
     const value = referenceIndex(documents, args.index, offset, humanization);
-    return { value: fitBookPage('book_get_context', value), indexKey: indexKey(value) };
+    return { value: fitBookPage('book_get_context', value, pageBudget), indexKey: indexKey(value) };
   }
   if (args.documentId) {
     const matches = documents.filter((doc) => doc.id === args.documentId);
     if (matches.length !== 1) throw new Error('文档不存在或 ID 不唯一，请同时指定 type');
-    return { value: documentPage(matches[0], args, offset), requestedOffset: offset };
+    return { value: documentPage(matches[0], args, offset, pageBudget), requestedOffset: offset };
   }
   const sorted = documents
     .filter((doc) => !args.type || doc.type === args.type)
@@ -211,13 +230,15 @@ export async function readBookContext(
     pageState: nextOffset === null ? 'complete' : 'partial',
     hint: '按 type/documentId 定向读取缺少正文的文档。目录默认仅元数据；需要成批读取短资料时使用 includeBodies。',
   };
-  return { value: fitBookPage('book_get_context', value) };
+  return { value: fitBookPage('book_get_context', value, pageBudget) };
 }
 
-const searchPageSize = 20;
+const searchPageSize = 8;
 const excerptContext = 72;
 const excerptLimit = 360;
 const groupHitLimit = 12;
+const chapterHitDistributionLimit = 60;
+
 type Range = [number, number];
 type LiteralHit = NonNullable<BookHit['hits']>[number];
 type HitGroup = { range: Range; hits: LiteralHit[] };
@@ -335,6 +356,7 @@ async function searchBookExcerpts(
   { query, queries: terms, scope: rawScope, type, documentId }: BookSearchArgs,
   offset: number,
   { signal, onToolResultDispatch }: BookSearchContext,
+  pageBudget: number = bookReadBudget.single,
 ): Promise<BookSearchPage> {
   const queries = searchTerms(query, terms);
   const scope = checkChapterScope(rawScope);
@@ -355,7 +377,11 @@ async function searchBookExcerpts(
         state === 'unreadable' && (!scope || name === 'chapter') && (!type || name === type),
     );
   const sources: BookSearchSource[] = [];
-  let streams: { document: Manuscript; groups: Generator<HitGroup> }[] = [];
+  let streams: {
+    document: Manuscript;
+    groups: Generator<HitGroup>;
+    stat?: BookChapterHitCount;
+  }[] = [];
   for (const candidate of candidates) {
     let document: Manuscript;
     try {
@@ -371,9 +397,16 @@ async function searchBookExcerpts(
     }
     const { id, type, revision, fields } = document;
     sources.push({ id, type, revision, ...(type === 'chapter' && { order: fields.order }) });
-    streams.push({ document, groups: literalGroups(document.body, queries) });
+    streams.push({
+      document,
+      groups: literalGroups(document.body, queries),
+      ...(type === 'chapter' && {
+        stat: { id, ...(fields.order !== undefined && { order: fields.order }), count: 0 },
+      }),
+    });
   }
 
+  const chapterStats: BookChapterHitCount[] = [];
   const matches: BookHit[] = [];
   let matched = 0;
   // Page in catalog order across documents before returning secondary passages from any one document.
@@ -382,6 +415,10 @@ async function searchBookExcerpts(
     for (const stream of streams) {
       const group = stream.groups.next();
       if (group.done) continue;
+      if (stream.stat) {
+        if (stream.stat.count === 0) chapterStats.push(stream.stat);
+        stream.stat.count += group.value.hits.length;
+      }
       if (matched >= offset && matches.length < searchPageSize)
         matches.push(searchRow(stream.document, group.value));
       remaining.push(stream);
@@ -393,6 +430,9 @@ async function searchBookExcerpts(
     streams = remaining;
   }
   signal.throwIfAborted();
+  const chapterHits = chapterStats
+    .sort((a, b) => (a.order ?? Number.MAX_SAFE_INTEGER) - (b.order ?? Number.MAX_SAFE_INTEGER))
+    .slice(0, chapterHitDistributionLimit);
   const nextOffset = offset + matches.length < matched ? offset + matches.length : null;
   const search: BookSearchScan = {
     queries,
@@ -415,17 +455,22 @@ async function searchBookExcerpts(
     docType: scope ? 'chapter' : type,
     documentScoped: !!documentId,
   });
-  const value = fitBookPage('book_search_text', {
-    offset,
-    matches,
-    nextOffset,
-    pageState: nextOffset === null ? 'complete' : 'partial',
-    search,
-    ...(!complete && { incomplete: true }),
-    hint: complete
-      ? 'excerpt.text 是当前修订的逐字原文。只有定位时可按 excerpt.range 回读。'
-      : '范围未完整扫描。已返 excerpt.text 为对应修订的原文；未读取部分可另行核对。',
-  } satisfies BookSearchPage);
+  const value = fitBookPage(
+    'book_search_text',
+    {
+      offset,
+      matches,
+      nextOffset,
+      pageState: nextOffset === null ? 'complete' : 'partial',
+      search,
+      ...(chapterHits.length && { chapterHits }),
+      ...(!complete && { incomplete: true }),
+      hint: complete
+        ? 'excerpt.text 是当前修订的逐字原文；chapterHits 展示全扫描范围内各章命中分布，可用于锁定核心章区间。'
+        : '范围未完整扫描。已返 excerpt.text 为对应修订的原文；未读取部分可另行核对。',
+    } satisfies BookSearchPage,
+    pageBudget,
+  );
   return { ...value, [bookSearchSources]: sources };
 }
 
@@ -490,11 +535,12 @@ function observeSearchDispatch(
 export function bookSearchTool(
   workspace: WorkspaceService,
   bookId: string,
+  pageBudget: number = bookReadBudget.single,
 ): LocalTool<BookSearchContext> {
   return {
     name: 'book_search_text',
     description:
-      '在当前作品搜索字面词。用 queries 一次查多个词（任一命中），scope.from/to 指定含首尾章号的范围，可再按 type 或 documentId 筛选。扩展查询返回分组定位、修订及 excerpt.text 逐字原文；旧 query 单词查询仅给预览。按 nextOffset 翻页。',
+      '在当前作品搜索字面词。用 queries 一次查多个词（任一命中），scope.from/to 指定含首尾章号的范围，可再按 type 或 documentId 筛选。扩展查询返回分组定位、修订、excerpt.text 逐字原文以及按章聚合命中分布 chapterHits；旧 query 单词查询仅给预览。按 nextOffset 翻页。',
     discovery: {
       purpose: '在按章号选定的范围内同时搜索多个字面词，查找修订所需的精确原文',
       aliases: ['全文搜索', '章内关键词', '查找原文片段', '多词范围检索', '只读查找'],
@@ -526,7 +572,7 @@ export function bookSearchTool(
       signal.throwIfAborted();
       const offset = Math.min(Number.MAX_SAFE_INTEGER, start ?? 0);
       if (args.queries !== undefined || args.scope !== undefined)
-        return searchBookExcerpts(workspace, bookId, args, offset, ctx);
+        return searchBookExcerpts(workspace, bookId, args, offset, ctx, pageBudget);
       if (typeof query !== 'string' || !query.length)
         throw new ToolFailure('invalid_arguments', '请提供要搜索的非空文字。');
       const { documents, diagnostics } = await workspace.readAll(bookId, signal);
@@ -583,14 +629,18 @@ export function bookSearchTool(
         docType: type,
         documentScoped: !!documentId,
       });
-      return fitBookPage('book_search_text', {
-        offset,
-        matches,
-        nextOffset: more ? offset + matches.length : null,
-        pageState: more ? 'partial' : 'complete',
-        ...(diagnostics.length && { incomplete: true }),
-        hint: '命中仅用于定位；需精确依据时在同一修订按范围回读。',
-      });
+      return fitBookPage(
+        'book_search_text',
+        {
+          offset,
+          matches,
+          nextOffset: more ? offset + matches.length : null,
+          pageState: more ? 'partial' : 'complete',
+          ...(diagnostics.length && { incomplete: true }),
+          hint: '命中仅用于定位；需精确依据时在同一修订按范围回读。',
+        },
+        pageBudget,
+      );
     },
     onResultDispatched(result, report) {
       if (!result.ok || !result.value) return;
@@ -606,6 +656,7 @@ export function bookReadTools(
   workspace: WorkspaceService,
   bookId: string,
   humanization?: HumanizationLookup,
+  pageBudget: number = bookReadBudget.single,
 ): LocalTool<ReadToolContext>[] {
   return [
     {
@@ -614,7 +665,7 @@ export function bookReadTools(
       discovery: bookContextDiscovery,
       schema: object(bookContextProperties, []),
       async execute(args, { signal }) {
-        return (await readBookContext(workspace, bookId, args, signal, humanization)).value;
+        return (await readBookContext(workspace, bookId, args, signal, humanization, pageBudget)).value;
       },
       onResultDispatched(result: ToolResult, report) {
         if (!result.ok || !result.value) return;
@@ -627,6 +678,6 @@ export function bookReadTools(
         for (const doc of page.documents ?? []) source(doc, [0, doc.bodyLength]);
       },
     },
-    bookSearchTool(workspace, bookId),
+    bookSearchTool(workspace, bookId, pageBudget),
   ];
 }

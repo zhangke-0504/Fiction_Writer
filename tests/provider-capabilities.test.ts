@@ -331,7 +331,7 @@ test('documented official Zhipu Chat model limits require no credentials lookup'
   const model = createProvider(zhipuChat, undefined);
   const ordinary = planModelBudget(model, 'standard');
   const whole = planModelBudget(model, 'long-writing');
-  assert.deepEqual([ordinary.maxTokens, ordinary.inputTokens], [8_192, 990_608]);
+  assert.deepEqual([ordinary.maxTokens, ordinary.inputTokens], [32_768, 966_032]);
   assert.deepEqual([whole.maxTokens, whole.inputTokens], [65_536, 933_264]);
 });
 
@@ -436,8 +436,8 @@ test('custom limits save independently, survive reload and feed the existing req
   const provider = createProvider(resolved.profile, resolved.key);
   const standard = planModelBudget(provider);
   assert.equal(standard.capabilities.source, 'manual');
-  assert.equal(standard.maxTokens, 8_192);
-  assert.equal(standard.inputTokens, 110_608);
+  assert.equal(standard.maxTokens, 20_000);
+  assert.equal(standard.inputTokens, 98_800);
   const writing = planModelBudget(provider, 'long-writing');
   assert.equal(writing.maxTokens, 20_000);
   assert.equal(writing.inputTokens, 98_800);
