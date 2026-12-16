@@ -1,6 +1,14 @@
-import type { DesktopBridge, InterfaceTheme } from '../shared/rpc';
-import { attachmentRevealMethod, displayThemeMethod, type AttachmentRevealArgs } from '../shared/rpc';
+import {
+  attachmentRevealMethod,
+  displayThemeMethod,
+  duplicateBookMethod,
+  type AttachmentRevealArgs,
+  type DesktopBridge,
+  type DuplicateBookArgs,
+  type InterfaceTheme,
+} from '../shared/rpc';
 import type { FeedbackMessage } from '../shared/feedback';
+import type { PendingCopy } from '../shared/contracts';
 declare global {
   interface Window {
     fw: DesktopBridge;
@@ -25,6 +33,9 @@ export const api = {
   subscribe: window.fw.subscribe,
   diagnostic: window.fw.diagnostic,
 };
+export function duplicateBook(args: DuplicateBookArgs) {
+  return api.request<PendingCopy>(duplicateBookMethod, args);
+}
 export function revealAttachment(args: AttachmentRevealArgs) {
   return api.request<void>(attachmentRevealMethod, args);
 }

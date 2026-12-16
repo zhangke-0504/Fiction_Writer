@@ -33,6 +33,8 @@ test('the book menu opens the same Markdown directory after a rename and reports
     }, title);
     const bookPath = await realpath(join(root, 'library', id));
     await page.reload();
+    const row = page.locator(`[data-book-id="${id}"]`);
+    await expect(row.locator('time')).toContainText('创建于');
     await button(page, `${title} 的操作`).click();
     await page.getByRole('menuitem', { name: '编辑', exact: true }).click();
     await button(page, '编辑基本信息').click();
@@ -41,9 +43,15 @@ test('the book menu opens the same Markdown directory after a rename and reports
     await properties.getByRole('button', { name: '保存', exact: true }).click();
     await expect(page.locator('.workspace-brand')).toContainText(renamed);
     await button(page, '返回书库').click();
+    await expect(row.locator('time')).toContainText('最近编辑于');
 
     const openDirectory = async (english = false) => {
       await button(page, english ? `Actions for ${renamed}` : `${renamed} 的操作`).click();
+      await expect(page.getByRole('menuitem')).toHaveText(
+        english
+          ? ['Edit', 'Duplicate', 'Delete', 'Open Local Folder']
+          : ['编辑', '复制', '删除', '打开本地目录'],
+      );
       await page
         .getByRole('menuitem', { name: english ? 'Open Local Folder' : '打开本地目录', exact: true })
         .click();

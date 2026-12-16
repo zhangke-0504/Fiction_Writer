@@ -1,7 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
-import type { BookSummary, LibraryView, TrashedBook } from '../shared/contracts';
+import { compareBooks, type BookSummary, type LibraryView, type TrashedBook } from '../shared/contracts';
 import { useLanguage } from './i18n';
-import { api } from './bridge';
+import { api, duplicateBook } from './bridge';
 import type { UiRefreshContext } from '../shared/diagnostics';
 import { startReload } from './diagnostics';
 import { forgetBookReadingPosition } from './book-reading-position';
@@ -18,11 +18,13 @@ function isTrashedBook(book: BookSummary): book is TrashedBook {
 function BookActions({
   title,
   edit,
+  duplicate,
   remove,
   openDirectory,
 }: {
   title: string;
   edit: () => void;
+  duplicate: () => void;
   remove: () => void;
   openDirectory: () => void;
 }) {
@@ -32,6 +34,7 @@ function BookActions({
   const name = actions.bookActions(title);
   const entries = [
     { label: actions.edit, icon: 'edit', run: edit },
+    { label: actions.duplicateBook, icon: 'copy', run: duplicate },
     { label: actions.delete, icon: 'trash', run: remove },
     { label: actions.openLocalDirectory, icon: 'folder', run: openDirectory },
   ] as const;
@@ -128,6 +131,7 @@ export function Library({
   const [inProgress, setInProgress] = useState<string>();
   const [notice, setNotice] = useState('');
   const requestSequence = useRef(0);
+  const copySequence = useRef(0);
   const tabId = useId();
   const position = tab === 'trash' ? trashPosition : personalPosition;
   const setPosition = tab === 'trash' ? setTrashPosition : setPersonalPosition;
@@ -166,7 +170,7 @@ export function Library({
     observer.observe(area);
     measure();
     return () => observer.disconnect();
-  }, []);
+  }, [tab]);
 
   const sync = async () => {
     const sequence = ++requestSequence.current;
@@ -192,25 +196,29 @@ export function Library({
     const sequence = ++requestSequence.current;
     const current = () => active && sequence === requestSequence.current;
     const reload = startReload('library', refresh);
-    void api.request<LibraryView>('library.list').then(
-      (v) => {
-        if (current()) {
-          v.completedBookDeletions?.forEach((id) => {
-            forgetBookModelPreferences(id);
-            forgetBookReadingPosition(id);
+    void api
+      .request<LibraryView>('library.list', {
+        reconcile: ['focus', 'sequence_gap', 'backend_reset'].includes(refresh.reason ?? ''),
+      })
+      .then(
+        (v) => {
+          if (current()) {
+            v.completedBookDeletions?.forEach((id) => {
+              forgetBookModelPreferences(id);
+              forgetBookReadingPosition(id);
+            });
+            setView(v);
+          }
+          reload.finish(current() ? 'ok' : 'superseded', {
+            count: v.books.length,
+            issueCount: v.diagnostics.length,
           });
-          setView(v);
-        }
-        reload.finish(current() ? 'ok' : 'superseded', {
-          count: v.books.length,
-          issueCount: v.diagnostics.length,
-        });
-      },
-      (e) => {
-        if (current()) setError(errorDetails(e));
-        reload.finish(current() ? 'failed' : 'superseded');
-      },
-    );
+        },
+        (e) => {
+          if (current()) setError(errorDetails(e));
+          reload.finish(current() ? 'failed' : 'superseded');
+        },
+      );
     return () => {
       active = false;
     };
@@ -241,6 +249,33 @@ export function Library({
       setBusy(false);
     }
   }
+  async function copy(bookId: string) {
+    setError(undefined);
+    setNotice('');
+    const sequence = ++copySequence.current;
+    try {
+      const pending = await duplicateBook({ bookId });
+      if (copySequence.current !== sequence) return;
+      setView((prev) => {
+        if (
+          !prev ||
+          prev.books.some((book) => book.id === pending.id) ||
+          prev.pendingCopies?.some((book) => book.id === pending.id) ||
+          prev.copyFailure?.id === pending.id
+        )
+          return prev;
+        return {
+          ...prev,
+          pendingCopies: [...(prev.pendingCopies ?? []), pending],
+          copyFailure: undefined,
+        };
+      });
+      setCreatedId(pending.id);
+      await sync();
+    } catch (e) {
+      if (copySequence.current === sequence) setError(errorDetails(e));
+    }
+  }
   async function mutate(method: 'book.delete' | 'book.restore' | 'book.purge', id: string) {
     if (inProgress) return;
     setError(undefined);
@@ -269,6 +304,7 @@ export function Library({
   }
   function selectTab(next: 'personal' | 'trash') {
     if (next === tab) return;
+    copySequence.current++;
     setError(undefined);
     setNotice('');
     setTab(next);
@@ -282,8 +318,17 @@ export function Library({
     }
   }
   const normalizedQuery = norm(query);
+  const failedCopy = tab === 'personal' && view?.copyFailure;
+  const copyError = failedCopy
+    ? failedCopy.reason === 'sourceChanged'
+      ? shell.bookCopyConflict(failedCopy.title)
+      : shell.bookCopyFailed(failedCopy.title)
+    : undefined;
+  const personal = view?.pendingCopies?.length
+    ? [...view.books, ...view.pendingCopies].sort(compareBooks)
+    : (view?.books ?? []);
   const books =
-    (tab === 'trash' ? view?.trash : view?.books)?.filter((book) =>
+    (tab === 'trash' ? view?.trash : personal)?.filter((book) =>
       [book.title, book.author ?? ''].some((value) => norm(value).includes(normalizedQuery)),
     ) ?? [];
   const diagnosticCount = view?.diagnostics.length ?? 0;
@@ -311,6 +356,7 @@ export function Library({
   }, [createdId, firstBookId, pageSize, position, query, setPosition, start, view]);
 
   function showPage(next: number) {
+    copySequence.current++;
     const start = next * pageSize;
     setPosition({ query, start, pageSize, firstBookId: books[start]?.id });
   }
@@ -364,7 +410,7 @@ export function Library({
           >
             {name === 'trash' ? shell.libraryTrash : shell.personal}
             <small>
-              {shell.librarySize((name === 'trash' ? view?.trash.length : view?.books.length) ?? 0)}
+              {shell.librarySize((name === 'trash' ? view?.trash.length : personal.length) ?? 0)}
             </small>
           </button>
         ))}
@@ -375,10 +421,13 @@ export function Library({
           aria-label={shell.searchLibrary}
           placeholder={shell.searchLibraryPlaceholder}
           value={query}
-          onChange={(e) => setPosition({ query: e.target.value, start: 0, pageSize })}
+          onChange={(e) => {
+            copySequence.current++;
+            setPosition({ query: e.target.value, start: 0, pageSize });
+          }}
         />
       </label>
-      {!create && <ErrorText text={error} />}
+      {!create && <ErrorText text={error ?? copyError} />}
       <span className="library-announcement" role="status">
         {notice}
       </span>
@@ -390,14 +439,14 @@ export function Library({
         aria-labelledby={`${tabId}-${tab}`}
       >
         <section
-          className="library-list surface"
+          className={`library-list surface ${tab === 'trash' ? 'trash-list' : 'personal-list'}`}
           aria-label={tab === 'trash' ? shell.libraryTrash : shell.personalLibrary}
           ref={list}
         >
           {books.slice(start, start + pageSize).map((b) => (
-            <article key={b.id} className="book-row">
+            <article key={b.id} data-book-id={b.id} className="book-row">
               <div className="book-info">
-                {isTrashedBook(b) ? (
+                {isTrashedBook(b) || 'copying' in b ? (
                   <span className="book-title" title={b.title}>
                     {b.title}
                   </span>
@@ -417,11 +466,24 @@ export function Library({
                     {b.pendingPurge && <span className="trash-pending"> · {shell.trashPending}</span>}
                   </small>
                 ) : (
-                  (b.author || b.genre) && (
-                    <small className="muted book-meta">
-                      {[b.author, b.genre].filter(Boolean).join(' · ')}
-                    </small>
-                  )
+                  <>
+                    {(b.author || b.genre) && (
+                      <small className="muted book-meta">
+                        {[b.author, b.genre].filter(Boolean).join(' · ')}
+                      </small>
+                    )}
+                    {'copying' in b ? (
+                      <small className="muted book-meta" role="status">
+                        {shell.bookCopying}
+                      </small>
+                    ) : (
+                      <time className="muted book-meta" dateTime={b.lastEditedAt ?? b.createdAt}>
+                        {b.lastEditedAt
+                          ? shell.bookEditedAt(b.lastEditedAt)
+                          : shell.bookCreatedAt(b.createdAt)}
+                      </time>
+                    )}
+                  </>
                 )}
               </div>
               {isTrashedBook(b) ? (
@@ -444,10 +506,13 @@ export function Library({
                     {b.pendingPurge ? shell.trashRetry : shell.trashClean}
                   </button>
                 </div>
+              ) : 'copying' in b ? (
+                <span className="book-copy-spinner" aria-hidden="true" />
               ) : (
                 <BookActions
                   title={b.title}
                   edit={() => open(b)}
+                  duplicate={() => void copy(b.id)}
                   remove={() => void mutate('book.delete', b.id)}
                   openDirectory={() => void openDirectory(b.id)}
                 />

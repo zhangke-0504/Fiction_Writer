@@ -164,7 +164,7 @@ test('cache read, format and write failures degrade without changing recall or c
   const { directory, filename, recall, latest, diag } = await fixture(t, async (path) => {
     if (denyWrite && path.endsWith('memory.json')) throw new Error('PRIVATE_FILESYSTEM_ERROR');
   });
-  await mkdir(directory);
+  await mkdir(directory, { recursive: true });
   // A directory at the sidecar path is not a readable cache (including on Windows).
   await mkdir(filename);
   assert.equal((await recall()).earlierStory[0]?.excerpt, uniqueClue);
@@ -243,7 +243,7 @@ test('index capacity is not evidence of staleness and dispatch details are dedup
     fields: { order: n + 1, title: 'PRIVATE_CAP_TITLE' },
     body: n < 10 ? `${uniqueClue} `.repeat(40) : 'fixture only',
   }));
-  await mkdir(directory);
+  await mkdir(directory, { recursive: true });
   const last = documents.at(-1)!;
   await writeFile(
     filename,

@@ -44,7 +44,7 @@ test('library pages fit the window and preserve search and navigation through da
       { length: 13 },
       (_, index) => `Paged ${String(index + 1).padStart(2, '0')}`,
     );
-    seededTitles.push(longTitle);
+    seededTitles.unshift(longTitle);
     const library = await page.evaluate(async (titles) => {
       for (const title of titles) {
         await window.fw.request('book.create', {
@@ -56,6 +56,7 @@ test('library pages fit the window and preserve search and navigation through da
       return window.fw.request<LibraryView>('library.list');
     }, seededTitles);
     const expected = library.books.map((book) => book.title);
+    expect(expected).toEqual([...seededTitles].reverse());
     await mkdir(join(root, 'library', 'broken-pagination-book'));
     await page.reload();
 
@@ -101,7 +102,7 @@ test('library pages fit the window and preserve search and navigation through da
     await expect(lastActions).toBeInViewport({ ratio: 1 });
     await lastActions.press('Enter');
     await expect(menu).toBeInViewport({ ratio: 1 });
-    await expect(items).toHaveText(['编辑', '删除', '打开本地目录']);
+    await expect(items).toHaveText(['编辑', '复制', '删除', '打开本地目录']);
     await expect(items.first()).toBeFocused();
     await page.keyboard.press('ArrowUp');
     await expect(items.last()).toBeFocused();
@@ -140,9 +141,17 @@ test('library pages fit the window and preserve search and navigation through da
     await expect(query).toHaveValue('');
     await expect(button(page, `${createdTitle} 的操作`)).toBeInViewport({ ratio: 1 });
 
+    await expect(titles.first()).toHaveText(createdTitle);
+    await expect(previous).toBeDisabled();
+    while (await next.isEnabled()) {
+      const first = await titles.first().innerText();
+      await next.click();
+      await expect(titles.first()).not.toHaveText(first);
+    }
     await expect(next).toBeDisabled();
     const lastPageTitles = await currentTitles();
-    const previousFirstTitle = expected[expected.length + 1 - lastPageTitles.length - pages[0].length];
+    const allTitles = [createdTitle, ...expected];
+    const previousFirstTitle = allTitles[allTitles.length - lastPageTitles.length - pages[0].length];
     for (const title of lastPageTitles) {
       const actions = button(page, `${title} 的操作`);
       await actions.click();

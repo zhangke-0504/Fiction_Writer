@@ -41,6 +41,29 @@ export interface BookSummary {
   author?: string;
   summary: string;
 }
+export interface BookTimes {
+  createdAt: string;
+  lastEditedAt: string | null;
+}
+export interface PersonalBook extends BookSummary, BookTimes {}
+export interface PendingCopy extends PersonalBook {
+  copying: true;
+}
+export interface CopyFailure {
+  id: string;
+  title: string;
+  reason: 'sourceChanged' | 'copyFailed';
+}
+
+/** The same UTC ISO timestamps order published books and in-progress copies. */
+export function compareBooks(a: PersonalBook, b: PersonalBook) {
+  return (
+    (b.lastEditedAt ?? b.createdAt).localeCompare(a.lastEditedAt ?? a.createdAt) ||
+    b.createdAt.localeCompare(a.createdAt) ||
+    a.id.localeCompare(b.id)
+  );
+}
+
 export interface TrashedBook extends BookSummary {
   trashedAt?: string;
   pendingPurge: boolean;
@@ -59,7 +82,9 @@ export interface BookNavigationView extends FileDiagnostics {
   directories: Record<'chapter' | 'subject' | 'clue', 'complete' | 'unreadable'>;
 }
 export interface LibraryView {
-  books: BookSummary[];
+  books: PersonalBook[];
+  pendingCopies?: PendingCopy[];
+  copyFailure?: CopyFailure;
   trash: TrashedBook[];
   diagnostics: string[];
   diagnosticFeedback?: (DiagnosticFeedback | null)[];

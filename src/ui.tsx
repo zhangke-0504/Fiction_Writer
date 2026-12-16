@@ -16,6 +16,7 @@ const icons = {
   back: 'm12 6-6 6 6 6m-6-6h14',
   right: 'm9 6 6 6-6 6',
   edit: 'M14 5l5 5M4 20l4.5-1 11-11a2.1 2.1 0 0 0-3-3l-11 11L4 20Z',
+  copy: 'M8 8h12v13H8zM4 16H3V3h12v1',
   trash: 'M5 7h14M9 7V4h6v3m2 0-.8 13H7.8L7 7m3 4v5m4-5v5',
   page: 'M6 3h8l4 4v14H6V3Zm8 0v5h4M9 12h6m-6 4h6',
   people: 'M15 7a3 3 0 1 1-6 0 3 3 0 0 1 6 0ZM5 20v-2c0-3 2.7-4 7-4s7 1 7 4v2',

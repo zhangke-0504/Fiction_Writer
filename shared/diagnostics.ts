@@ -13,6 +13,7 @@ export function diagnosticScope(report: ReportDiagnostic, context: DiagnosticFie
 export const diagnosticMethods = [
   'library.list',
   'book.create',
+  'book.duplicate',
   'book.read',
   'book.navigation.read',
   'book.diagnostics.read',

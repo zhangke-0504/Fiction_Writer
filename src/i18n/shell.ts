@@ -4,6 +4,12 @@ const zh = formatMessages('zh-CN');
 const en = formatMessages('en');
 const zhTrashDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
 const enTrashDate = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short' });
+const zhBookDate = new Intl.DateTimeFormat('zh-CN', {
+  dateStyle: 'medium',
+  timeStyle: 'medium',
+  hour12: false,
+});
+const enBookDate = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'medium' });
 
 export const shellZh = {
   mainNavigation: '主导航',
@@ -12,6 +18,11 @@ export const shellZh = {
   pixels: (width: number) => `${zh.number(width)} 像素`,
   personal: '个人',
   libraryTrash: '回收站',
+  bookCreatedAt: (date: string) => `创建于 ${zhBookDate.format(new Date(date))}`,
+  bookEditedAt: (date: string) => `最近编辑于 ${zhBookDate.format(new Date(date))}`,
+  bookCopying: '正在复制…',
+  bookCopyFailed: (title: string) => `复制《${title}》失败，请检查源文件和磁盘空间后重试。`,
+  bookCopyConflict: (title: string) => `复制期间《${title}》的稿件发生了变化，请重新复制。`,
   trashEmpty: '回收站为空',
   trashEmptyHelp: '从个人书库删除的作品会显示在这里。',
   trashRestore: '恢复',
@@ -150,6 +161,12 @@ export const shellEn: typeof shellZh = {
     en.plural(width, { one: `${en.number(width)} pixel`, other: `${en.number(width)} pixels` }),
   personal: 'Personal',
   libraryTrash: 'Trash',
+  bookCreatedAt: (date) => `Created ${enBookDate.format(new Date(date))}`,
+  bookEditedAt: (date) => `Last edited ${enBookDate.format(new Date(date))}`,
+  bookCopying: 'Copying…',
+  bookCopyFailed: (title) =>
+    `Could not duplicate “${title}”. Check the source files and free disk space, then try again.`,
+  bookCopyConflict: (title) => `“${title}” changed during copying. Please duplicate it again.`,
   trashEmpty: 'Trash is empty',
   trashEmptyHelp: 'Novels removed from your personal library appear here.',
   trashRestore: 'Restore',

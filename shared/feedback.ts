@@ -173,6 +173,7 @@ type TextFeedbackId =
   | 'assetDirectoryUnreadable'
   | 'markdownUnreadable'
   | 'bookUnreadable'
+  | 'bookTimeUnavailable'
   | 'outlineDuplicateBeatIds'
   | 'writeDuplicateDocument'
   | 'writeChapterOrderChanged'
