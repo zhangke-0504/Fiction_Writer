@@ -20,6 +20,7 @@ export type Turn =
   { role: 'user'; text: string } | AssistantTurn | { role: 'tool'; id: string; result: ToolResult };
 export type BudgetPurpose =
   | 'standard'
+  | 'output-limit-recovery'
   | 'control-recovery'
   | 'scoped-recovery'
   | 'scope-verification'

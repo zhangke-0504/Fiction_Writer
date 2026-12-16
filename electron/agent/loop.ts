@@ -439,12 +439,16 @@ async function runLoop<Context extends ReadToolContext>(
         let transferred = false;
         let recovery:
           { originalSpanId: string; reason: 'output_limit' | 'timeout' | 'invalid_json' } | undefined;
-        const prepareWire = (compactRecovery: boolean) => {
+        const activeBudget = () =>
+          recovery?.reason === 'output_limit'
+            ? planModelBudget(provider, 'output-limit-recovery')
+            : budget;
+        const prepareWire = (compactRecovery: boolean, turnBudget = activeBudget()) => {
           const notice = compactRecovery
             ? '上次请求未完成，本轮调用没有执行。仍按作者原要求处理，只推进一个能独立完成的小步。若内容可以保存，优先提交一份短小完整的资料、一个大纲小节或几条目录，不复述整批取材、不在这一次写完整大纲或整批目录。若还缺必要资料，只核对当前小步所缺的一点。不要重做已提交项。'
             : undefined;
           const wire = context.fit(
-            budget.inputTokens,
+            turnBudget.inputTokens,
             undefined,
             notice,
             dispatchedTools,
@@ -463,7 +467,10 @@ async function runLoop<Context extends ReadToolContext>(
           dispatchedTools = (catalog?.visible() ?? tools).map(toToolSpec);
           dispatchedNames = new Set(dispatchedTools.map(({ name }) => name));
           const compactRecovery = !!recovery && recovery.reason !== 'invalid_json';
-          const wire = recovery ? prepareWire(compactRecovery) : (firstWire ??= prepareWire(false));
+          const turnBudget = activeBudget();
+          const wire = recovery
+            ? prepareWire(compactRecovery, turnBudget)
+            : (firstWire ??= prepareWire(false, turnBudget));
           history = wire.history;
           answeredSpanId = attemptId;
           let firstDispatch = true;
@@ -471,6 +478,7 @@ async function runLoop<Context extends ReadToolContext>(
             system: wire.system,
             history,
             tools: dispatchedTools,
+            ...(recovery?.reason === 'output_limit' && { budgetPurpose: 'output-limit-recovery' }),
             signal: ctx.signal,
             onText: parent?.text ?? (() => {}),
             diagnostic: diagnosticScope(report, {
@@ -496,7 +504,7 @@ async function runLoop<Context extends ReadToolContext>(
                     {
                       ...recovery,
                       recovery: 'dispatched',
-                      maxTokens: budget.maxTokens,
+                      maxTokens: turnBudget.maxTokens,
                     },
                   );
               }

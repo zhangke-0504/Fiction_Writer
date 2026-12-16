@@ -8,6 +8,7 @@ import { ActiveContext } from '../electron/agent/active-context.js';
 import { ActiveBookEvidence, type ReadHandoff } from '../electron/agent/active-book-evidence.js';
 import { bookChapterTools } from '../electron/agent/book-chapter-tools.js';
 import { bookReadTools } from '../electron/agent/book-read-tools.js';
+import { indexChapterParagraphs } from '../electron/agent/chapter-patch.js';
 import { inputEstimate } from '../electron/agent/context-budget.js';
 import { genaiBody } from '../electron/agent/genai.js';
 import { runAgent } from '../electron/agent/loop.js';
@@ -16,6 +17,8 @@ import type { RunContext } from '../electron/agent/runs.js';
 import { ScriptedProvider } from '../electron/agent/scripted.js';
 import { SkillCatalog } from '../electron/agent/skills.js';
 import {
+  bookParagraphSpans,
+  bookReadBudget,
   bookSearchSources,
   projectReadResult,
   readResultBudget,
@@ -438,7 +441,7 @@ test('main Agent retains dispatch evidence beyond four cycles with signed pairs,
         revision === target.revision &&
         range[0] === 0 &&
         range[1] === source.length &&
-        text === source,
+        text === `[P1] ${source}`,
     ),
   );
   assert.ok(finalExcerpt.some(({ id, range }) => id === first.id && range[0] === otherEnd));
@@ -461,8 +464,8 @@ test('main Agent retains dispatch evidence beyond four cycles with signed pairs,
   assert.ok(
     projections.every(
       ({ fields }) =>
-        Number(fields.newReadEstimate) <= readResultBudget.batch &&
-        Number(fields.historicalReadEstimate) <= readResultBudget.history,
+        Number(fields.newReadEstimate) <= bookReadBudget.batch &&
+        Number(fields.historicalReadEstimate) <= bookReadBudget.history,
     ),
   );
   assert.deepEqual(
@@ -521,4 +524,66 @@ test('sizing a request without dispatch never seeds reusable evidence', () => {
   const final = context.fit(30_000);
   assert.doesNotMatch(JSON.stringify(final.history), /甲乙/);
   assert.deepEqual(carried(final.system), []);
+});
+
+test('full chapter reads are not evicted by search excerpts or deprioritized by partial native search hits', () => {
+  const store = new ActiveBookEvidence();
+  const chapterBody = Array.from(
+    { length: 40 },
+    (_, i) => `第${i + 1}段：无限手套留在了地球的战场边缘。`,
+  ).join('\n\n');
+  const spans = indexChapterParagraphs(chapterBody).map(({ index, start, end }) => ({
+    index,
+    start,
+    end,
+  }));
+  const fullChapter: DocumentPage = {
+    document: {
+      ...first,
+      revision: oldRevision,
+      body: chapterBody,
+      bodyLength: chapterBody.length,
+      totalParagraphs: spans.length,
+      [bookParagraphSpans]: spans,
+    },
+    range: [0, chapterBody.length],
+    nextOffset: null,
+    pageState: 'complete',
+  };
+  store.observeRead('book_get_context', fullChapter);
+  store.recordDispatch([read(fullChapter)]);
+
+  const noisyMatches = Array.from({ length: 45 }, (_, i) => {
+    const id = i === 0 ? first.id : `other-${i}`;
+    const text = i === 0 ? chapterBody.slice(0, 20) : '无关远端章节的搜索摘录内容。'.repeat(18);
+    return {
+      type: 'chapter' as const,
+      id,
+      revision: oldRevision,
+      order: i + 66,
+      range: [0, 5] as [number, number],
+      preview: text.slice(0, 20),
+      excerpt: { range: [0, text.length] as [number, number], text },
+    };
+  });
+  const floodSearch: BookSearchPage = {
+    offset: 0,
+    nextOffset: 8,
+    pageState: 'partial',
+    matches: noisyMatches,
+  };
+  store.observeRead('book_search_text', floodSearch, 'flood');
+  const searchHandoff: ReadHandoff = {
+    id: 'flood',
+    tool: 'book_search_text',
+    result: result(floodSearch),
+  };
+  store.recordDispatch([searchHandoff]);
+
+  const projected = store.project([searchHandoff], 4_000);
+  const sources = carried(projected.text);
+  const retainedFirst = sources.find((item) => item.id === first.id);
+  assert.ok(retainedFirst?.text?.includes('[P2] 第2段：无限手套留在了地球的战场边缘。'));
+  assert.ok(retainedFirst?.text?.includes('[P40] 第40段：无限手套留在了地球的战场边缘。'));
+  assert.equal(retainedFirst?.range[1], chapterBody.length);
 });

@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   expandParagraphGap,
+  formatNumberedChapter,
+  indexChapterParagraphs,
   patchBody,
+  patchBodyByBlocks,
   type ParagraphGapEdit,
   type ProseEdit,
 } from '../electron/agent/chapter-patch.js';
@@ -10,7 +13,97 @@ import {
 const padding = '这是保留的段落。'.repeat(30);
 const raw = '保留开场。\r\n\r\n坏日期是星期三，预留短句。\r\n\r\n保留结尾。' + padding;
 
-test('composes several exact local replacements against one snapshot, including deletion', () => {
+test('indexes top-level paragraphs and preserves consistent numbering across slice ranges', () => {
+  const text = '第一段开场。\n\n第二段交锋。\n\n第三段转折。\n\n第四段收尾。';
+  const paragraphs = indexChapterParagraphs(text);
+  assert.deepEqual(
+    paragraphs.map(({ index, text }) => [index, text]),
+    [
+      [1, '第一段开场。'],
+      [2, '第二段交锋。'],
+      [3, '第三段转折。'],
+      [4, '第四段收尾。'],
+    ],
+  );
+  assert.equal(
+    formatNumberedChapter(text),
+    '[P1] 第一段开场。\n\n[P2] 第二段交锋。\n\n[P3] 第三段转折。\n\n[P4] 第四段收尾。',
+  );
+  const offset = text.indexOf('第三段');
+  assert.equal(
+    formatNumberedChapter(text, offset, text.length),
+    '[P3] 第三段转折。\n\n[P4] 第四段收尾。',
+  );
+});
+
+test('patchBodyByBlocks supports multi-block edits, full-chapter replacement, deletion, and prefix stripping', () => {
+  const fiveParagraphs = [
+    '第一段：瓦坎达防线摇摇欲坠。',
+    '第二段：灭霸正准备带着手套撤离。',
+    '第三段：雷神一斧劈落。',
+    '第四段：手套连同断臂留在了地上。',
+    '第五段：灭霸借空间裂缝逃向花园。',
+  ].join('\n\n');
+
+  // 1. Multiple non-contiguous blocks exceeding old 3-entry / 1200-char limits, plus multi-paragraph prefix stripping
+  const longReplacement = '扩展后的新段落。'.repeat(160); // > 1280 chars
+  const multiPatched = patchBodyByBlocks(fiveParagraphs, [
+    { from: 1, to: 1, replacement: '[P1] 第一段：瓦坎达战场烟尘弥漫。' },
+    { from: 2, to: 3, replacement: `[P2续] ${longReplacement}\n\n[P3] 补充衔接段。` },
+    { from: 4, to: 4, replacement: '第四段：无限手套被众人在地球当场截留。' },
+    { from: 5, to: 5, replacement: '第五段：赤手的灭霸侥幸逃向花园，众人随即展开追杀。' },
+  ]);
+  assert.equal(
+    multiPatched,
+    [
+      '第一段：瓦坎达战场烟尘弥漫。',
+      longReplacement,
+      '补充衔接段。',
+      '第四段：无限手套被众人在地球当场截留。',
+      '第五段：赤手的灭霸侥幸逃向花园，众人随即展开追杀。',
+    ].join('\n\n'),
+  );
+
+  // 2. Deleting paragraphs collapses adjacent separator cleanly
+  const deletedMiddle = patchBodyByBlocks(fiveParagraphs, [{ from: 2, to: 3, replacement: '' }]);
+  assert.equal(
+    deletedMiddle,
+    [
+      '第一段：瓦坎达防线摇摇欲坠。',
+      '第四段：手套连同断臂留在了地上。',
+      '第五段：灭霸借空间裂缝逃向花园。',
+    ].join('\n\n'),
+  );
+
+  // 3. Full chapter replacement [1, N] without 1/3 body cap
+  const rewritten = patchBodyByBlocks(fiveParagraphs, [
+    { from: 1, to: 5, replacement: '整章重写后的新开场。\n\n整章重写后的新收束。' },
+  ]);
+  assert.equal(rewritten, '整章重写后的新开场。\n\n整章重写后的新收束。');
+});
+
+test('patchBodyByBlocks rejects invalid, overlapping, empty-body, or no-op ranges atomically', () => {
+  const body = '段落一。\n\n段落二。\n\n段落三。';
+  for (const [reason, blocks] of [
+    ['patch_scope', []],
+    ['patch_anchor', [{ from: 0, to: 1, replacement: '改' }]],
+    ['patch_anchor', [{ from: 3, to: 2, replacement: '改' }]],
+    ['patch_anchor', [{ from: 1, to: 4, replacement: '改' }]],
+    [
+      'patch_anchor',
+      [
+        { from: 1, to: 2, replacement: '甲' },
+        { from: 2, to: 3, replacement: '乙' },
+      ],
+    ],
+    ['patch_scope', [{ from: 1, to: 3, replacement: '   ' }]],
+    ['patch_scope', [{ from: 2, to: 2, replacement: '段落二。' }]],
+  ] as const) {
+    assert.throws(() => patchBodyByBlocks(body, blocks), { diagnosticReason: reason });
+  }
+});
+
+test('composes several exact local replacements against one snapshot, including deletion and large edits', () => {
   assert.equal(
     patchBody(raw, [
       { quote: '，预留短句', replacement: '' },
@@ -18,6 +111,7 @@ test('composes several exact local replacements against one snapshot, including 
     ]),
     raw.replace('，预留短句', '').replace('星期三', '星期五'),
   );
+  assert.equal(patchBody(raw, [{ quote: raw, replacement: '整章重写' }]), '整章重写');
 });
 
 for (const [reason, edits] of [
@@ -30,7 +124,6 @@ for (const [reason, edits] of [
       { quote: '星期三', replacement: '星期五' },
     ],
   ],
-  ['patch_scope', [{ quote: raw, replacement: '整章重写' }]],
   ['patch_scope', [{ quote: '星期三', replacement: '星期三' }]],
   ['patch_scope', [{ quote: '', replacement: '新段落' }]],
 ] as [string, ProseEdit[]][]) {
@@ -103,8 +196,4 @@ test('the expanded quote still obeys the ordinary global uniqueness and local si
   const repeatedQuote = `${adjacent}\n\n\`\`\`\n${adjacent}\n\`\`\`\n\n${padding}`;
   const { edit } = expandParagraphGap(repeatedQuote, gapEdit);
   assert.throws(() => patchBody(repeatedQuote, [edit]), { diagnosticReason: 'patch_anchor' });
-  const tooLong = left + '\n'.repeat(601) + right + '\n\n' + padding.repeat(10);
-  assert.throws(() => patchBody(tooLong, [expandParagraphGap(tooLong, gapEdit).edit]), {
-    diagnosticReason: 'patch_scope',
-  });
 });

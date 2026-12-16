@@ -534,6 +534,7 @@ const diag = new Map<string, Definition>(
       dispatchCount: connectionCount,
       purpose: one(
         'standard',
+        'output-limit-recovery',
         'control-recovery',
         'scoped-recovery',
         'scope-verification',

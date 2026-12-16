@@ -132,11 +132,16 @@ test('scoped pages interleave matching chapters and resume after the last expose
     assert.equal(page.search?.complete, true);
     assert.equal(page.search?.matched, 24);
     assert.ok(page.matches.length > 0);
-    if (offset === 0)
+    if (offset === 0) {
       assert.deepEqual(
         page.matches.slice(0, 2).map(({ id }) => id),
         ['early', 'later'],
       );
+      assert.deepEqual(page.chapterHits, [
+        { id: 'early', order: 66, count: 13 },
+        { id: 'later', order: 68, count: 11 },
+      ]);
+    }
     seen.push(...page.matches.map(({ id, range }) => `${id}:${range.join('-')}`));
     assert.equal(page.nextOffset ?? offset + page.matches.length, offset + page.matches.length);
     offset = page.nextOffset;
@@ -232,6 +237,26 @@ test('exact search excerpts use UTF-16 boundaries and only actual text counts as
     chapterOrder: 66,
   });
   assert.deepEqual(trace.rows, expected.rows);
+});
+
+test('full-book search exposes complete chapterHits distribution even when matches exceed page size', async (t) => {
+  const ch1 = chapter('c-1', 1, '开头提到一次手套。');
+  const sep = '\n\n' + '隔'.repeat(400) + '\n\n';
+  const ch66 = chapter('c-66', 66, Array.from({ length: 15 }, (_, i) => `手套第${i}次出现`).join(sep));
+  const ch68 = chapter(
+    'c-68',
+    68,
+    Array.from({ length: 12 }, (_, i) => `无限手套第${i}次出现`).join(sep),
+  );
+  const { search } = await fixture(t, ch68, ch1, ch66);
+  const page = await search({ queries: ['手套'] });
+  assert.equal(page.matches.length, 8);
+  assert.equal(page.search?.matched, 28);
+  assert.deepEqual(page.chapterHits, [
+    { id: 'c-1', order: 1, count: 1 },
+    { id: 'c-66', order: 66, count: 15 },
+    { id: 'c-68', order: 68, count: 12 },
+  ]);
 });
 
 test('search diagnostics distinguish the executed scan from the projected wire page', async (t) => {

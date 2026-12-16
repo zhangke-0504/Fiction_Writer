@@ -19,6 +19,7 @@ import {
   usesLegacyThinking,
 } from '../../shared/thinking-capabilities.js';
 import { ModelStreamReadError, sse } from './sse.js';
+import { wireToolResult } from './tool-context.js';
 import {
   genaiBody,
   genaiCandidate,
@@ -594,7 +595,11 @@ function chatBody(
       });
     }
     if (turn.role === 'tool')
-      messages.push({ role: 'tool', tool_call_id: turn.id, content: JSON.stringify(turn.result) });
+      messages.push({
+        role: 'tool',
+        tool_call_id: turn.id,
+        content: JSON.stringify(wireToolResult(turn.result)),
+      });
   }
   const tokenField =
     /^(o[134](?:-|$)|gpt-5)/.test(profile.model) ||
@@ -613,7 +618,7 @@ function responsesBody(request: ModelRequest, maxTokens: number) {
       input.push({
         type: 'function_call_output',
         call_id: turn.id,
-        output: JSON.stringify(turn.result),
+        output: JSON.stringify(wireToolResult(turn.result)),
       });
     if (turn.role === 'assistant') {
       if (Array.isArray(turn.native)) input.push(...turn.native);
@@ -644,7 +649,7 @@ function messagesBody(request: ModelRequest, maxTokens: number) {
       add('user', {
         type: 'tool_result',
         tool_use_id: turn.id,
-        content: JSON.stringify(turn.result),
+        content: JSON.stringify(wireToolResult(turn.result)),
         is_error: !turn.result.ok,
       });
     if (turn.role === 'assistant') {

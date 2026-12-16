@@ -4,7 +4,7 @@ import { ActiveBookEvidence, type ReadHandoff } from './active-book-evidence.js'
 import { contextOverflow, excerpt, inputEstimate, tokens } from './context-budget.js';
 import type { AssistantTurn, ToolSpec, Turn } from './model.js';
 import { callRef, recentReceiptLimit, type CommitReceipt, type ToolReceipt } from './tool-receipts.js';
-import { projectReadResult, readIdentity, readResultBudget } from './tool-context.js';
+import { bookReadBudget, projectReadResult, readIdentity, readResultBudget } from './tool-context.js';
 import { projectTaskReports, taskReportBudget, type TaskWaitResult } from './task-result.js';
 
 type ResultTurn = Extract<Turn, { role: 'tool' }>;
@@ -159,6 +159,7 @@ export class ActiveContext {
     const selections: ResultTurn[][] = [];
     const seen = new Set<string>();
     const seenTasks = new Set<string>();
+    const readBudget = this.bookEvidence ? bookReadBudget : readResultBudget;
     const latest = this.cycles.length - 1;
     for (let c = latest; c >= 0; c--) {
       const cycle = this.cycles[c];
@@ -186,14 +187,14 @@ export class ActiveContext {
           return { ...row, result: { ...row.result, value: reports.value } };
         }
         const lane = historical
-          ? readResultBudget.history - historicalReadEstimate
-          : readResultBudget.batch - newReadEstimate;
+          ? readBudget.history - historicalReadEstimate
+          : readBudget.batch - newReadEstimate;
         const reserved = historical ? historicalReservation : 0;
         const available = Math.max(0, Math.min(allowance, lane) - reserved);
         const share = historical ? available : Math.floor(available / Math.max(1, remainingRows));
         const identity = readIdentity(tool, row.result.value);
         const web = tool === 'web_fetch' || tool === 'web_search';
-        const cap = compactWeb && web ? (historical ? 0 : 768) : readResultBudget.single;
+        const cap = compactWeb && web ? (historical ? 0 : 768) : readBudget.single;
         const budget = historical && identity && seen.has(identity) ? 0 : Math.min(cap, share);
         const projected = projectReadResult(tool, row.result, budget, historical);
         if (!projected) return row;
@@ -234,15 +235,16 @@ export class ActiveContext {
       let selection = this.select(allowance, compactWeb);
       let evidence: ReturnType<ActiveBookEvidence['project']> | undefined;
       if (this.bookEvidence && allowance > 0) {
+        const evidenceCap = Math.min(49_152, bookReadBudget.history);
         const capacity = () =>
           Math.min(
-            readResultBudget.single,
-            readResultBudget.history - selection.historicalReadEstimate,
+            evidenceCap,
+            bookReadBudget.history - selection.historicalReadEstimate,
             selection.allowance,
           );
         const wanted = this.bookEvidence.project(
           this.nativeReads(selection.selections),
-          Math.min(readResultBudget.single, allowance),
+          Math.min(evidenceCap, allowance),
         );
         if (wanted.cost > capacity()) {
           // Share the historical lane with excerpts and search coverage after earlier cycles leave it.
