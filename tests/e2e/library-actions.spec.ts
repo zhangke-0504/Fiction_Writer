@@ -49,8 +49,8 @@ test('the book menu opens the same Markdown directory after a rename and reports
       await button(page, english ? `Actions for ${renamed}` : `${renamed} 的操作`).click();
       await expect(page.getByRole('menuitem')).toHaveText(
         english
-          ? ['Edit', 'Duplicate', 'Delete', 'Open Local Folder']
-          : ['编辑', '复制', '删除', '打开本地目录'],
+          ? ['Edit', 'Duplicate', 'Delete', 'Open Local Folder', 'Export']
+          : ['编辑', '复制', '删除', '打开本地目录', '导出'],
       );
       await page
         .getByRole('menuitem', { name: english ? 'Open Local Folder' : '打开本地目录', exact: true })

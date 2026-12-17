@@ -5,9 +5,12 @@ import { net } from 'electron';
 import {
   bookDreamsStartMethod,
   duplicateBookMethod,
+  transferMethods,
+  type TransferEvent,
   type BookDreamProfileChoices,
   type RpcRequest,
 } from '../shared/rpc.js';
+import { BookTransferManager } from './book-transfers.js';
 import { BookCopies } from './book-copies.js';
 import { aigcSettingsMethods } from '../shared/aigc.js';
 import { inlineCompletionMethods, type InlineCompletionRequest } from '../shared/inline-completion.js';
@@ -212,6 +215,22 @@ const files = new FileTools(
   userData,
 );
 const bookCopies = new BookCopies(workspace, (id) => invalidate('command', id));
+let heldTransfers: Set<Gate> | undefined;
+const transfers = new BookTransferManager(
+  workspace,
+  (snapshot) => post({ event: { type: transferMethods.changed, snapshot } satisfies TransferEvent }),
+  (bookId) => invalidate('command', bookId),
+  async (signal) => {
+    if (!heldTransfers) return;
+    const gate = new Gate();
+    heldTransfers.add(gate);
+    try {
+      await gate.wait(signal);
+    } finally {
+      heldTransfers?.delete(gate);
+    }
+  },
+);
 let testCopyGate: { gate: Gate; ready: Promise<void> } | undefined;
 const bookDeletions = new BookDeletions(
   stateRoot,
@@ -239,6 +258,7 @@ const ready = workspace
       reviewAvailable = false;
     }
   })
+  .then(() => transfers.init())
   .then(() => bookDeletions.resume())
   .then(() => {
     closeWatcher = workspace.watchExternal((bookId) => invalidate('watcher', bookId));
@@ -577,6 +597,20 @@ async function handle(
   switch (method) {
     case 'ping':
       return { pid: process.pid, libraryRoot };
+    case 'internal.exportTitle':
+      return (await workspace.readDocument(args.bookId, { type: 'book', id: args.bookId })).fields.title;
+    case 'internal.transferStart':
+      return transfers.start(args.input, args.file, args.selectedStamp);
+    case transferMethods.list:
+      return transfers.snapshot();
+    case transferMethods.cancel:
+      return transfers.cancel(args?.taskId);
+    case 'test.holdTransfer': {
+      if (!test) throw new Error('仅在 E2E 模式可用');
+      heldTransfers?.forEach((gate) => gate.release());
+      heldTransfers = args.hold ? new Set() : undefined;
+      return;
+    }
     case 'library.list': {
       const view = await bookCopies.libraryView(() => bookDeletions.libraryView());
       if (args?.reconcile) void workspace.checkLibraryTimes(view.books.map((b) => b.id));
@@ -750,6 +784,7 @@ async function handle(
       inlineCompletion.cancel();
       for (const { controller } of reviewDecisions.values()) controller.abort();
       await Promise.all([
+        transfers.shutdown(),
         runs.stopAll(),
         aigcSettings.stop(),
         Promise.allSettled([...reviewDecisions.values()].map((entry) => entry.result)),

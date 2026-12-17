@@ -3,6 +3,7 @@ import type { FeedbackMessage, FeedbackResource } from '../shared/feedback';
 import { actionsEn, actionsZh } from './i18n/actions';
 import { feedbackEn, feedbackZh } from './i18n/feedback';
 import { harnessEn, harnessZh } from './i18n/harness';
+import { transfersZh, transfersEn } from './i18n/transfers';
 import { shellEn, shellZh } from './i18n/shell';
 import { workspaceEn, workspaceZh } from './i18n/workspace';
 
@@ -11,6 +12,7 @@ type LanguageResource = {
   dir: 'ltr' | 'rtl';
   actions: typeof actionsZh;
   shell: typeof shellZh;
+  transfers: typeof transfersZh;
   workspace: typeof workspaceZh;
   harness: typeof harnessZh;
   feedback: typeof feedbackZh;
@@ -22,6 +24,7 @@ export const languageResources = {
     dir: 'ltr',
     actions: actionsZh,
     shell: shellZh,
+    transfers: transfersZh,
     workspace: workspaceZh,
     harness: harnessZh,
     feedback: feedbackZh,
@@ -31,6 +34,7 @@ export const languageResources = {
     dir: 'ltr',
     actions: actionsEn,
     shell: shellEn,
+    transfers: transfersEn,
     workspace: workspaceEn,
     harness: harnessEn,
     feedback: feedbackEn,

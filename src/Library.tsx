@@ -1,7 +1,19 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
-import { compareBooks, type BookSummary, type LibraryView, type TrashedBook } from '../shared/contracts';
 import { useLanguage } from './i18n';
-import { api, duplicateBook } from './bridge';
+import { api, duplicateBook, transferApi } from './bridge';
+import { useTransfer } from './TransferProvider';
+import {
+  compareBooks,
+  type BookSummary,
+  type LibraryView,
+  type TrashedBook,
+  importTarget,
+  canCancelTransfer,
+  transferActive,
+  type TransferProblem,
+  type PersonalBook,
+  bookFormats,
+} from '../shared/contracts';
 import type { UiRefreshContext } from '../shared/diagnostics';
 import { startReload } from './diagnostics';
 import { forgetBookReadingPosition } from './book-reading-position';
@@ -21,14 +33,21 @@ function BookActions({
   duplicate,
   remove,
   openDirectory,
+  exportBook,
+  exporting,
 }: {
   title: string;
   edit: () => void;
   duplicate: () => void;
   remove: () => void;
   openDirectory: () => void;
+  exportBook: () => void;
+  exporting: boolean;
 }) {
-  const { actions } = useLanguage();
+  const { actions, transfers } = useLanguage();
+  const formats = useId();
+  const submenu = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
   const id = useId();
   const menu = useRef<HTMLDivElement>(null);
   const name = actions.bookActions(title);
@@ -65,7 +84,9 @@ function BookActions({
             e.currentTarget.hidePopover();
             return;
           }
-          const items = Array.from(e.currentTarget.querySelectorAll('button'));
+          const items = Array.from(
+            e.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'),
+          );
           const index = items.findIndex((item) => item === e.target);
           switch (e.key) {
             case 'ArrowDown':
@@ -102,6 +123,62 @@ function BookActions({
             {label}
           </button>
         ))}
+        <button
+          type="button"
+          role="menuitem"
+          tabIndex={-1}
+          popoverTarget={formats}
+          aria-haspopup="menu"
+          ref={trigger}
+          disabled={exporting}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowRight') {
+              e.preventDefault();
+              trigger.current?.click();
+            }
+          }}
+        >
+          <Icon name="export" size={15} />
+          {transfers.export}
+        </button>
+      </div>
+      <div
+        ref={submenu}
+        id={formats}
+        popover="auto"
+        role="menu"
+        aria-label={transfers.export}
+        className="book-actions-menu book-formats"
+        onToggle={(e) => {
+          if (e.newState === 'open') e.currentTarget.querySelector('button')?.focus();
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowLeft' || e.key === 'Escape') {
+            e.preventDefault();
+            e.currentTarget.hidePopover();
+            trigger.current?.focus();
+          }
+          if (e.key === 'Tab') {
+            e.currentTarget.hidePopover();
+            menu.current?.hidePopover();
+          }
+        }}
+      >
+        {bookFormats.map((format) => (
+          <button
+            key={format}
+            type="button"
+            role="menuitem"
+            tabIndex={-1}
+            onClick={() => {
+              submenu.current?.hidePopover();
+              menu.current?.hidePopover();
+              exportBook();
+            }}
+          >
+            {format.toUpperCase()}
+          </button>
+        ))}
       </div>
     </>
   );
@@ -122,7 +199,18 @@ export function Library({
   setPosition: (position: LibraryPosition) => void;
   onLoaded: (view: LibraryView) => void;
 }) {
-  const { actions, shell, feedback } = useLanguage();
+  const { actions, shell, feedback, transfers } = useLanguage();
+  const { snapshot } = useTransfer();
+  const active = snapshot.tasks.filter(transferActive);
+  const [problem, setProblem] = useState<TransferProblem>();
+  const [dismissed, setDismissed] = useState<string[]>([]);
+  const failed = snapshot.tasks.find((t) => t.problem && !dismissed.includes(t.taskId));
+  const transferError = problem
+    ? transfers.problem[problem]
+    : failed?.problem
+      ? failed.title + ' · ' + transfers.problem[failed.problem]
+      : undefined;
+  const tooltip = useId();
   const [tab, setTab] = useState<'personal' | 'trash'>('personal');
   const [trashPosition, setTrashPosition] = useState<LibraryPosition>({
     query: '',
@@ -323,6 +411,22 @@ export function Library({
       setError(errorDetails(e));
     }
   }
+  const target = importTarget(tab);
+  async function startTransfer(bookId?: string) {
+    if (!target) return;
+    setProblem(undefined);
+    const requestKey = crypto.randomUUID();
+    try {
+      const result = await transferApi.start(
+        bookId
+          ? { direction: 'export', bookId, format: 'txt', requestKey }
+          : { direction: 'import', target, format: 'txt', requestKey },
+      );
+      if (result && 'problem' in result) setProblem(result.problem);
+    } catch {
+      setProblem('io');
+    }
+  }
   const normalizedQuery = norm(query);
   const failedCopy = tab === 'personal' && view?.copyFailure;
   const copyError = failedCopy
@@ -330,9 +434,19 @@ export function Library({
       ? shell.bookCopyConflict(failedCopy.title)
       : shell.bookCopyFailed(failedCopy.title)
     : undefined;
-  const personal = view?.pendingCopies?.length
-    ? [...view.books, ...view.pendingCopies].sort(compareBooks)
-    : (view?.books ?? []);
+  const imports: PersonalBook[] = active
+    .filter((t) => t.direction === 'import' && !view?.books.some((b) => b.id === t.bookId))
+    .map((t) => ({
+      id: t.bookId,
+      title: t.title,
+      author: t.author,
+      summary: '',
+      createdAt: t.createdAt,
+      lastEditedAt: null,
+    }));
+  const personal = [...(view?.books ?? []), ...(view?.pendingCopies ?? []), ...imports].sort(
+    compareBooks,
+  );
   const books =
     (tab === 'trash' ? view?.trash : personal)?.filter((book) =>
       [book.title, book.author ?? ''].some((value) => norm(value).includes(normalizedQuery)),
@@ -374,16 +488,29 @@ export function Library({
           <h1>{actions.library}</h1>
           <p className="muted">{shell.libraryDescription}</p>
         </div>
-        <button
-          className="primary"
-          onClick={() => {
-            setError(undefined);
-            setCreate(true);
-          }}
-        >
-          <Icon name="plus" />
-          {actions.createBook}
-        </button>
+        <div className="library-heading-actions">
+          {target && (
+            <span className="import-trigger">
+              <button type="button" aria-describedby={tooltip} onClick={() => void startTransfer()}>
+                <Icon name="import" />
+                {transfers.import}
+              </button>
+              <span role="tooltip" id={tooltip}>
+                {transfers.formats}
+              </span>
+            </span>
+          )}
+          <button
+            className="primary"
+            onClick={() => {
+              setError(undefined);
+              setCreate(true);
+            }}
+          >
+            <Icon name="plus" />
+            {actions.createBook}
+          </button>
+        </div>
       </div>
       <div className="tabline" role="tablist" aria-label={actions.library}>
         {(['personal', 'trash'] as const).map((name) => (
@@ -434,6 +561,22 @@ export function Library({
         />
       </label>
       {!create && <ErrorText text={error ?? copyError} />}
+      {!create && transferError && (
+        <div className="error transfer-error" role="alert">
+          <span>{transferError}</span>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label={actions.close}
+            onClick={() => {
+              if (problem) setProblem(undefined);
+              else if (failed) setDismissed([...dismissed, failed.taskId]);
+            }}
+          >
+            <Icon name="close" />
+          </button>
+        </div>
+      )}
       <span className="library-announcement" role="status">
         {notice}
       </span>
@@ -449,82 +592,106 @@ export function Library({
           aria-label={tab === 'trash' ? shell.libraryTrash : shell.personalLibrary}
           ref={list}
         >
-          {books.slice(start, start + pageSize).map((b) => (
-            <article key={b.id} data-book-id={b.id} className="book-row">
-              <div className="book-info">
-                {isTrashedBook(b) || 'copying' in b ? (
-                  <span className="book-title" title={b.title}>
-                    {b.title}
-                  </span>
-                ) : (
-                  <button className="text-button book-title" title={b.title} onClick={() => open(b)}>
-                    {b.title}
-                  </button>
-                )}
-                <p className="book-summary">{b.summary}</p>
-                {isTrashedBook(b) ? (
-                  <small className="muted book-meta">
-                    {b.trashedAt ? (
-                      <time dateTime={b.trashedAt}>{shell.trashMovedAt(b.trashedAt)}</time>
-                    ) : (
-                      shell.trashUnknownDate
-                    )}
-                    {b.pendingPurge && <span className="trash-pending"> · {shell.trashPending}</span>}
-                  </small>
-                ) : (
-                  <>
-                    {(b.author || b.genre) && (
-                      <small className="muted book-meta">
-                        {[b.author, b.genre].filter(Boolean).join(' · ')}
-                      </small>
-                    )}
-                    {'copying' in b ? (
-                      <small className="muted book-meta" role="status">
-                        {shell.bookCopying}
-                      </small>
-                    ) : (
-                      <time className="muted book-meta" dateTime={b.lastEditedAt ?? b.createdAt}>
-                        {b.lastEditedAt
-                          ? shell.bookEditedAt(b.lastEditedAt)
-                          : shell.bookCreatedAt(b.createdAt)}
-                      </time>
-                    )}
-                  </>
-                )}
-              </div>
-              {isTrashedBook(b) ? (
-                <div className="trash-actions">
-                  {!b.pendingPurge && (
-                    <button
-                      type="button"
-                      disabled={!!inProgress}
-                      onClick={() => void mutate('book.restore', b.id)}
-                    >
-                      {shell.trashRestore}
+          {books.slice(start, start + pageSize).map((b) => {
+            const task = active.find((t) => t.bookId === b.id);
+            const importing = task?.direction === 'import';
+            return (
+              <article key={b.id} data-book-id={b.id} className="book-row">
+                <div className="book-info">
+                  {isTrashedBook(b) || importing || 'copying' in b ? (
+                    <span className="book-title" title={b.title}>
+                      {b.title}
+                    </span>
+                  ) : (
+                    <button className="text-button book-title" title={b.title} onClick={() => open(b)}>
+                      {b.title}
                     </button>
                   )}
+                  {task ? (
+                    <p className="book-summary" role="status">
+                      {transfers[task.direction]} · {transfers.phase[task.phase]}
+                      {task.total !== undefined && task.total > 0
+                        ? ' ' + task.done + ' / ' + task.total
+                        : ''}
+                    </p>
+                  ) : (
+                    <p className="book-summary">{b.summary}</p>
+                  )}
+                  {isTrashedBook(b) ? (
+                    <small className="muted book-meta">
+                      {b.trashedAt ? (
+                        <time dateTime={b.trashedAt}>{shell.trashMovedAt(b.trashedAt)}</time>
+                      ) : (
+                        shell.trashUnknownDate
+                      )}
+                      {b.pendingPurge && <span className="trash-pending"> · {shell.trashPending}</span>}
+                    </small>
+                  ) : (
+                    <>
+                      {(b.author || b.genre) && (
+                        <small className="muted book-meta">
+                          {[b.author, b.genre].filter(Boolean).join(' · ')}
+                        </small>
+                      )}
+                      {'copying' in b ? (
+                        <small className="muted book-meta" role="status">
+                          {shell.bookCopying}
+                        </small>
+                      ) : (
+                        <time className="muted book-meta" dateTime={b.lastEditedAt ?? b.createdAt}>
+                          {b.lastEditedAt
+                            ? shell.bookEditedAt(b.lastEditedAt)
+                            : shell.bookCreatedAt(b.createdAt)}
+                        </time>
+                      )}
+                    </>
+                  )}
+                </div>
+                {task && canCancelTransfer(task) && (
                   <button
                     type="button"
-                    className="destructive"
-                    disabled={!!inProgress}
-                    onClick={() => setConfirmPurge(b)}
+                    className="text-button"
+                    onClick={() => void transferApi.cancel(task.taskId).catch(() => setProblem('io'))}
                   >
-                    {b.pendingPurge ? shell.trashRetry : shell.trashClean}
+                    {transfers.cancel}
                   </button>
-                </div>
-              ) : 'copying' in b ? (
-                <span className="book-copy-spinner" aria-hidden="true" />
-              ) : (
-                <BookActions
-                  title={b.title}
-                  edit={() => open(b)}
-                  duplicate={() => void copy(b.id)}
-                  remove={() => void mutate('book.delete', b.id)}
-                  openDirectory={() => void openDirectory(b.id)}
-                />
-              )}
-            </article>
-          ))}
+                )}
+                {isTrashedBook(b) ? (
+                  <div className="trash-actions">
+                    {!b.pendingPurge && (
+                      <button
+                        type="button"
+                        disabled={!!inProgress}
+                        onClick={() => void mutate('book.restore', b.id)}
+                      >
+                        {shell.trashRestore}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="destructive"
+                      disabled={!!inProgress}
+                      onClick={() => setConfirmPurge(b)}
+                    >
+                      {b.pendingPurge ? shell.trashRetry : shell.trashClean}
+                    </button>
+                  </div>
+                ) : importing || 'copying' in b ? (
+                  <span className="book-copy-spinner" aria-hidden="true" />
+                ) : (
+                  <BookActions
+                    title={b.title}
+                    edit={() => open(b)}
+                    duplicate={() => void copy(b.id)}
+                    remove={() => void mutate('book.delete', b.id)}
+                    openDirectory={() => void openDirectory(b.id)}
+                    exporting={!!task}
+                    exportBook={() => void startTransfer(b.id)}
+                  />
+                )}
+              </article>
+            );
+          })}
           {!books.length && (
             <div className="empty">
               <span className="book-mark">

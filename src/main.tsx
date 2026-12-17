@@ -27,6 +27,8 @@ import {
 } from './interface-preferences';
 import { Library, type LibraryPosition } from './Library';
 import { SaveBeforeClose } from './SaveBeforeClose';
+import { TransferProvider, useTransfer } from './TransferProvider';
+import { transferActive } from '../shared/contracts';
 import { SaveIssues } from './SaveIssues';
 import { Workspace, type ActiveChapter, type ActiveDocument } from './Workspace';
 import { Harness } from './Harness';
@@ -62,6 +64,16 @@ function usable(active: ModelCatalogConnection | undefined, model: ModelReferenc
   );
 }
 
+function TransferCount() {
+  const { snapshot } = useTransfer();
+  const count = snapshot.tasks.filter(transferActive).length;
+  const { transfers } = useLanguage();
+  return count ? (
+    <small className="transfer-count" role="status">
+      {transfers.active} · {count}
+    </small>
+  ) : null;
+}
 function startBookDreams(library: LibraryView) {
   const choices: BookDreamProfileChoices = {};
   for (const { id } of [...library.books, ...library.trash]) {
@@ -322,6 +334,7 @@ function App({
           </button>
         </nav>
         <div className="topbar-end">
+          <TransferCount />
           <SaveIssues saves={saves} open={(id, title, doc) => openBook({ id, title }, doc)} />
           {settings && openedBook && (
             <button type="button" onClick={() => setSettings(undefined)}>
@@ -483,7 +496,9 @@ function Desktop() {
   return (
     <ThemeContext.Provider value={display.theme}>
       <InterfaceLanguageContext.Provider value={display.language}>
-        <App display={display} setDisplay={setDisplay} />
+        <TransferProvider>
+          <App display={display} setDisplay={setDisplay} />
+        </TransferProvider>
       </InterfaceLanguageContext.Provider>
     </ThemeContext.Provider>
   );

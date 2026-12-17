@@ -11,11 +11,14 @@ import {
 import type { IpcMainEvent, IpcMainInvokeEvent, UtilityProcess } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join } from 'node:path';
+import { selectTransfer } from './transfer-dialog.js';
+import type { TransferRequest } from '../shared/contracts.js';
 import { stat } from 'node:fs/promises';
 import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   attachmentRevealMethod,
+  transferMethods,
   displayThemeMethod,
   type AttachmentRevealArgs,
   type DesktopReply,
@@ -56,6 +59,12 @@ const migrating = migrateData || migrateProfiles;
 const testRoot = isTest ? process.env.FW_TEST_ROOT : undefined;
 if (isTest && !testRoot) throw new Error('FW_E2E requires FW_TEST_ROOT');
 const hiddenTestWindow = !!testRoot && process.env.FW_E2E_SHOW_WINDOW !== '1';
+// Some Windows desktops throttle occluded test windows to one frame per second.
+// Keep the opt-in local test override away from normal and visible windows.
+if (hiddenTestWindow && process.env.FW_E2E_UNTHROTTLED === '1') {
+  app.commandLine.appendSwitch('disable-frame-rate-limit');
+  app.commandLine.appendSwitch('disable-gpu-vsync');
+}
 // Only Windows draws the system window controls as an overlay on our own top bar.
 const customTitleBar = process.platform === 'win32';
 if (testRoot) {
@@ -383,6 +392,19 @@ function createWindow() {
   void win.loadFile(join(here, '../../dist', page)).catch(() => reportLoad());
 }
 async function invoke(method: string, args: unknown, requestId?: string) {
+  if (method === transferMethods.start) {
+    if (closeId || quitting) return { problem: 'busy' };
+    return selectTransfer(
+      window,
+      dialog,
+      args as TransferRequest,
+      (name, data) => {
+        if (closeId || quitting) return Promise.resolve({ problem: 'busy' });
+        return request(name, data, requestId);
+      },
+      closeLanguage === 'zh-CN',
+    );
+  }
   if (method === 'picker.directory' || method === 'picker.files') {
     if (!window) return [];
     return dialog

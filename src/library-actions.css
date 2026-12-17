@@ -125,3 +125,69 @@
   clip-path: inset(50%);
   white-space: nowrap;
 }
+
+.library-heading-actions,
+.transfer-error {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.library-heading-actions {
+  flex: none;
+}
+.library-heading-actions button {
+  min-height: 38px;
+}
+.import-trigger {
+  position: relative;
+}
+.import-trigger [role='tooltip'],
+.transfer-toast {
+  background: var(--raise);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-overlay);
+  box-shadow: var(--menu-shadow);
+  padding: 8px 12px;
+  font-size: var(--text-sm);
+}
+.import-trigger [role='tooltip'] {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  white-space: nowrap;
+  z-index: 2;
+  visibility: hidden;
+  pointer-events: none;
+}
+.import-trigger:is(:hover, :focus-within) [role='tooltip'] {
+  visibility: visible;
+}
+.book-actions-menu.book-formats {
+  position-area: left center;
+  position-try-fallbacks: flip-inline;
+  margin: 0 6px;
+  min-width: 105px;
+}
+.book-formats button {
+  width: 100%;
+}
+.transfer-count {
+  color: var(--muted);
+  font-size: var(--text-xs);
+  margin-inline-end: 10px;
+}
+.transfer-toast {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  max-width: min(460px, 90vw);
+  z-index: 8;
+  pointer-events: none;
+}
+.transfer-toast,
+.transfer-error span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

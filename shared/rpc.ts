@@ -48,3 +48,14 @@ export interface DesktopBridge {
   subscribe(listener: (event: Push) => void): () => void;
   diagnostic<E extends UiEventName>(event: E, fields: ReportableUiEvents[E]): void;
 }
+
+export const transferMethods = {
+  start: 'book.transfer.start',
+  list: 'book.transfer.list',
+  cancel: 'book.transfer.cancel',
+  changed: 'book.transfer.changed',
+} as const;
+export interface TransferEvent extends Push {
+  type: typeof transferMethods.changed;
+  snapshot: import('./contracts.js').TransferSnapshot;
+}
