@@ -1,3 +1,4 @@
+import { manualSaves } from './workspace-ipc';
 import {
   _electron as electron,
   expect,
@@ -137,6 +138,7 @@ test('finds chapters before the synopsis and keeps the latest selection while di
   const app = await launch(root);
   try {
     const page = await firstWindowInChinese(app);
+    await manualSaves(page);
     const reads = await pauseReads(app, [
       { key: 'synopsis', method: 'book.doc.read', bookId: 'long', docId: 'long' },
       { key: 'first', method: 'book.doc.read', bookId: 'long', docId: 'first' },
@@ -194,6 +196,7 @@ test('body-only changes recheck the real revision and an unreadable directory do
   const app = await launch(root);
   try {
     const page = await firstWindowInChinese(app);
+    await manualSaves(page);
     await button(page, '改稿的书').click();
     await button(page, '修改中的章节').click();
     await expect(editor(page)).toContainText('初始正文。');

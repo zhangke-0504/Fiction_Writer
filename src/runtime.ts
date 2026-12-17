@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { RuntimeView } from '../shared/contracts';
 import { isId } from '../shared/workspace-id';
+import type { ManuscriptSaves } from './manuscript-saves';
 import { api } from './bridge';
 import type { UiRefreshContext } from '../shared/diagnostics';
 import { startReload } from './diagnostics';
@@ -10,7 +11,7 @@ import { errorDetails, type DisplayFeedback } from './ui';
 const emptyView: RuntimeView = { cursor: 0, sessions: [] };
 const knownWorker = (value: unknown) => (typeof value === 'string' && value.trim() ? value : undefined);
 
-export function useRuntime(bookId: string | undefined) {
+export function useRuntime(bookId: string | undefined, saves: ManuscriptSaves) {
   const [loaded, setLoaded] = useState<{ bookId: string | undefined; view: RuntimeView }>();
   const [refresh, setRefresh] = useState<UiRefreshContext>({ reason: 'load' });
   const [failure, setFailure] = useState<{ bookId: string | undefined; error: DisplayFeedback }>();
@@ -93,7 +94,7 @@ export function useRuntime(bookId: string | undefined) {
         epoch++;
       }
       let gap = false;
-      let unrelatedBookChange = false;
+      let skipWorkspaceReload = false;
       const seq = typeof event.seq === 'number' ? event.seq : undefined;
       if (seq !== undefined) {
         // Receipt and application are distinct: an already-reconciled push may be ignored below.
@@ -118,20 +119,22 @@ export function useRuntime(bookId: string | undefined) {
             via: 'push',
           });
         const source = Number.isSafeInteger(seq) ? knownWorker(event.workerId) : undefined;
-        unrelatedBookChange =
+        skipWorkspaceReload =
           event.type === 'book-change' &&
           source !== undefined &&
           source === cursorWorker &&
           seq === seen + 1 &&
           isId(bookId) &&
           isId(event.bookId) &&
-          bookId.toLowerCase() !== event.bookId.toLowerCase();
+          // The coordinator already reads this exact single-file write back. Consume the
+          // sequence and snapshot normally; independent watcher events still refresh.
+          (bookId.toLowerCase() !== event.bookId.toLowerCase() || saves.owns(event.autosaveId));
         seen = seq;
         cursorWorker = source;
       }
       if (
         gap ||
-        (!unrelatedBookChange && event.type !== 'runtime-change' && event.type !== 'review-change')
+        (!skipWorkspaceReload && event.type !== 'runtime-change' && event.type !== 'review-change')
       ) {
         const reason = gap
           ? 'sequence_gap'
@@ -155,7 +158,7 @@ export function useRuntime(bookId: string | undefined) {
       off();
       clearTimeout(timer);
     };
-  }, [bookId]);
+  }, [bookId, saves]);
   const snapshot = loaded?.bookId === bookId ? loaded : undefined;
   return {
     view: snapshot?.view ?? emptyView,

@@ -68,6 +68,8 @@ export const shellZh = {
     '2026年已经是全员vibe coding时代了，我经常在思考如果我以后不再以敲代码作为主业，我可以选择一个什么样的赛道来挣点小钱。',
     '我非常喜欢看网络小说，所以小说是我考虑的副业方向之一。我调研过几个写小说的小伙伴，他们一致认为，AI可以作为提供灵感的工具，但是完全由ai来创作的小说读起来很平很乏味（至少2026年是这样的），所以Fiction_Writer的基调至此定下，它先是一个写小说用的markdown编辑器，然后才是一个ai harness工具。',
   ],
+  autosave: '自动保存',
+  autosaveHelp: '停笔 2 秒、连续输入 15 秒或离开编辑页面时，将修改保存到原 Markdown 文件。',
   inlineCompletion: '自动续写',
   inlineCompletionHelp:
     '续写沿用此小说上次使用的 AI 会话模型。暂停输入时发送光标附近的正文，按 Tab 接受建议。',
@@ -213,6 +215,9 @@ export const shellEn: typeof shellZh = {
     'It’s 2026, and everyone is vibe coding. I often wonder what line of work I could go into to make a little money if coding ever stops being my main job.',
     'I love reading web novels, so writing novels is one of the side gigs I’m considering. I asked a few friends who write novels for their take, and they all agreed that AI can be a tool for finding inspiration. Novels written entirely by AI are flat and dull to read (at least in 2026). That’s what set the direction for Fiction_Writer. It’s a Markdown editor for writing novels first and an AI harness tool second.',
   ],
+  autosave: 'Auto-save',
+  autosaveHelp:
+    'Save changes to the original Markdown file after a 2-second pause, every 15 seconds as you type, or when leaving the editor.',
   inlineCompletion: 'Inline writing suggestions',
   inlineCompletionHelp:
     'When you pause, send nearby text to the model from this novel’s last AI session. Press Tab to accept a suggestion.',

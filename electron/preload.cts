@@ -5,6 +5,16 @@ async function requestReply<T>(method: string, args?: unknown): Promise<DesktopR
 }
 const bridge: DesktopBridge = {
   requestReply,
+  onCloseRequest(listener) {
+    const handle = (_event: Electron.IpcRendererEvent, id: string) => listener(id);
+    ipcRenderer.on('fw:prepare-close', handle);
+    return () => {
+      ipcRenderer.removeListener('fw:prepare-close', handle);
+    };
+  },
+  closeState(state) {
+    ipcRenderer.send('fw:close-state', state);
+  },
   async request<T>(method: string, args?: unknown) {
     const reply = await requestReply<T>(method, args);
     if ('error' in reply)

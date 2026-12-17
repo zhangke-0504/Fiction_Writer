@@ -122,6 +122,8 @@ export interface WriteReport {
   errorFeedback?: FeedbackMessage;
 }
 export interface DesktopDocumentWrite {
+  /** Identifies a single-body automatic save and its change notification. */
+  autosaveId?: string;
   bookId: string;
   doc: Manuscript;
   review?: import('./edit-review.js').ReviewMapping;

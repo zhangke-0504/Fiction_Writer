@@ -8,9 +8,13 @@ import { ErrorText, errorDetails, type DisplayFeedback } from './ui';
 export function GeneralSettings({
   completion,
   setCompletion,
+  autosave,
+  setAutosave,
 }: {
   completion: CompletionPreferences;
   setCompletion: (preferences: CompletionPreferences) => void;
+  autosave: boolean;
+  setAutosave: (value: boolean) => void;
 }) {
   const { actions, shell, feedback } = useLanguage();
   const [detector, setDetector] = useState<AigcSettingsView>();
@@ -57,6 +61,13 @@ export function GeneralSettings({
     <div className="settings-page page-container">
       <div className="page-heading">
         <h1>{actions.general}</h1>
+      </div>
+      <div className="general-settings-group surface">
+        <label>
+          <input type="checkbox" checked={autosave} onChange={(e) => setAutosave(e.target.checked)} />
+          {shell.autosave}
+        </label>
+        <small>{shell.autosaveHelp}</small>
       </div>
       <div className="general-settings-group surface">
         <label>

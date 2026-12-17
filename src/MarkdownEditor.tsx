@@ -110,6 +110,7 @@ function reviewChanges(before: string, after: string) {
 export function MarkdownEditor({
   value,
   onChange,
+  onComposition,
   readOnly = false,
   onApplied,
   hidden = false,
@@ -119,6 +120,7 @@ export function MarkdownEditor({
   preserveReadingPosition,
 }: {
   value: string;
+  onComposition?: (active: boolean) => void;
   onChange: (s: string, ranges?: ReviewRange[]) => void;
   readOnly?: boolean;
   onApplied?: () => void;
@@ -134,10 +136,22 @@ export function MarkdownEditor({
   const container = useRef<HTMLDivElement>(null);
   const ownView = useRef<EditorView | null>(null);
   const view = viewRef ?? ownView;
-  const callbacks = useRef({ value, onChange });
-  callbacks.current = { value, onChange };
+  const callbacks = useRef({ value, onChange, onComposition });
+  callbacks.current = { value, onChange, onComposition };
   const mode = useRef(new Compartment());
   useLayoutEffect(() => {
+    // Wait for the DOM transaction carrying the final candidate before unblocking a blur save.
+    let composing = false,
+      end: number | undefined;
+    let before: EditorState | undefined;
+    const finish = () => {
+      before = undefined;
+      end = undefined;
+      if (composing) {
+        composing = false;
+        callbacks.current.onComposition?.(false);
+      }
+    };
     const editor = new EditorView({
       parent: container.current!,
       doc: callbacks.current.value,
@@ -152,6 +166,18 @@ export function MarkdownEditor({
         mode.current.of([]),
         language.of([]),
         completion.of([]),
+        EditorView.domEventObservers({
+          compositionstart(_event, view) {
+            window.clearTimeout(end);
+            end = undefined;
+            before = view.state;
+            composing = true;
+            callbacks.current.onComposition?.(true);
+          },
+          compositionend() {
+            end = window.setTimeout(finish, 0);
+          },
+        }),
         EditorView.updateListener.of((update) => {
           if (update.docChanged && !update.transactions.some((t) => t.annotation(external)))
             callbacks.current.onChange(update.state.doc.toString(), update.state.field(trackedRanges));
@@ -160,6 +186,11 @@ export function MarkdownEditor({
     });
     view.current = editor;
     return () => {
+      window.clearTimeout(end);
+      // An editor detached before compositionend has no confirmed candidate to persist.
+      if (composing && end === undefined && before && !before.doc.eq(editor.state.doc))
+        callbacks.current.onChange(before.doc.toString(), before.field(trackedRanges));
+      finish();
       editor.destroy();
       view.current = null;
     };

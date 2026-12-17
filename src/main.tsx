@@ -2,6 +2,7 @@ import { createRoot } from 'react-dom/client';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type {
   BookSummary,
+  DocRef,
   LibraryView,
   ModelCatalog,
   ModelCatalogConnection,
@@ -25,6 +26,8 @@ import {
   type InterfacePreferences,
 } from './interface-preferences';
 import { Library, type LibraryPosition } from './Library';
+import { SaveBeforeClose } from './SaveBeforeClose';
+import { SaveIssues } from './SaveIssues';
 import { Workspace, type ActiveChapter, type ActiveDocument } from './Workspace';
 import { Harness } from './Harness';
 import { PaneSeparator } from './PaneSeparator';
@@ -33,6 +36,7 @@ import darkBrand from './assets/brand/fiction-writer-brand-dark.svg?no-inline';
 import lightBrand from './assets/brand/fiction-writer-brand-light.svg?no-inline';
 import { useEditReview } from './use-edit-review';
 import { Drafts } from './workspace-drafts';
+import { ManuscriptSaves, readAutosave, saveAutosave, documentKey } from './manuscript-saves';
 import { confirmBookModel, readModelPreferences } from './session-model-preferences';
 import {
   nextScale,
@@ -126,8 +130,9 @@ function App({
   const bounds = workspaceSidebarBounds(desktopWidth, aiOpen);
   const navWidth = Math.min(bounds.nav.max, sizing?.side === 'nav' ? sizing.width : preferences.nav);
   const aiWidth = Math.min(bounds.ai.max, sizing?.side === 'ai' ? sizing.width : preferences.ai);
-  const { view, ready, refresh, error } = useRuntime(editorBook);
-  const [drafts] = useState(() => new Drafts());
+  const [autosave, setAutosave] = useState(readAutosave);
+  const [saves] = useState(() => new ManuscriptSaves(new Drafts(), api, autosave));
+  const { view, ready, refresh, error } = useRuntime(editorBook, saves);
   const [reviewSession, setReviewSession] = useState<EditReviewScope>();
   const [reviewDocument, setReviewDocument] = useState<ActiveDocument>();
   const panelSessionId =
@@ -142,7 +147,7 @@ function App({
     document: reviewDocument?.bookId === editorBook ? reviewDocument?.doc : undefined,
     previewOnly: reviewDocument?.bookId === editorBook && !!reviewDocument?.previewOnly,
     refresh,
-    drafts,
+    saves,
   });
   const settingsOpen = settings !== undefined;
   useLayoutEffect(() => {
@@ -229,6 +234,7 @@ function App({
     loadProfiles();
     return api.subscribe((e) => {
       if (e.type === 'backend-reset') {
+        saves.backendReset();
         setCatalog(undefined);
         setCatalogError(undefined);
         if (dreamLibrary.current) startBookDreams(dreamLibrary.current);
@@ -236,13 +242,39 @@ function App({
       if (e.type === 'profiles-change' || e.type === 'backend-reset') loadProfiles();
     });
   }, [loadProfiles]);
+  const leaveEditor = () => {
+    if (reviewDocument) saves.leave(documentKey(reviewDocument.bookId, reviewDocument.doc));
+  };
+  useEffect(() => {
+    window.addEventListener('blur', leaveEditor);
+    return () => window.removeEventListener('blur', leaveEditor);
+  }, [reviewDocument, saves]);
+  const [recovery, setRecovery] = useState<DocRef>();
+  function openBook({ id, title }: Pick<BookSummary, 'id' | 'title'>, target?: DocRef) {
+    leaveEditor();
+    setSettings(undefined);
+    setRecovery(target);
+    if (bookId === id) return;
+    const remembered = readModelPreferences(id).confirmedModel;
+    setCompletionVisit({
+      bookId: id,
+      model: remembered,
+      initialized: usable(activeConnection, remembered),
+    });
+    setOpen(false);
+    setBook({ id, title });
+  }
   const back = () => {
+    setRecovery(undefined);
+    leaveEditor();
     setCompletionVisit(undefined);
     setOpen(false);
     setBook(undefined);
     setSettings(undefined);
   };
   const showSettings = (category: SettingsCategory = defaultSettingsCategory) => {
+    leaveEditor();
+    setRecovery(undefined);
     setSettings(category);
   };
   useEffect(() => {
@@ -258,6 +290,7 @@ function App({
   }, [editorBook]);
   return (
     <div className="app">
+      <SaveBeforeClose language={display.language} saves={saves} />
       <header className="topbar">
         <button className="brand text-button" onClick={back}>
           <img
@@ -289,6 +322,7 @@ function App({
           </button>
         </nav>
         <div className="topbar-end">
+          <SaveIssues saves={saves} open={(id, title, doc) => openBook({ id, title }, doc)} />
           {settings && openedBook && (
             <button type="button" onClick={() => setSettings(undefined)}>
               <Icon name="back" /> {shell.backToNovel}
@@ -324,6 +358,12 @@ function App({
               setDisplay={setDisplay}
               completion={completion}
               setCompletion={setCompletion}
+              autosave={autosave}
+              setAutosave={(value) => {
+                saves.setEnabled(value);
+                setAutosave(value);
+                saveAutosave(value);
+              }}
             />
           ) : openedBook ? (
             <CompletionProfileContext.Provider value={completionModel}>
@@ -334,7 +374,8 @@ function App({
                 refresh={refresh}
                 previews={previews}
                 back={back}
-                drafts={drafts}
+                saves={saves}
+                recovery={recovery}
                 onChapter={setChapter}
                 onDocument={setReviewDocument}
                 editReview={editorReview}
@@ -352,20 +393,12 @@ function App({
             </CompletionProfileContext.Provider>
           ) : (
             <Library
+              saves={saves}
               refresh={refresh}
               position={libraryPosition}
               setPosition={setLibraryPosition}
               onLoaded={onLibraryLoaded}
-              open={({ id, title }) => {
-                const remembered = readModelPreferences(id).confirmedModel;
-                setCompletionVisit({
-                  bookId: id,
-                  model: remembered,
-                  initialized: usable(activeConnection, remembered),
-                });
-                setOpen(false);
-                setBook({ id, title });
-              }}
+              open={openBook}
             />
           )}
         </main>

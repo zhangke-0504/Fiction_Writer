@@ -38,7 +38,11 @@ export interface WindowMaterial {
   backgroundColor: string;
   overlay: { color: string; symbolColor: string; height: number };
 }
+export type CloseState =
+  { state: 'ready'; language: string } | { id: string; state: 'prompt' | 'cancel' | 'proceed' };
 export interface DesktopBridge {
+  onCloseRequest(listener: (id: string) => void): () => void;
+  closeState(state: CloseState): void;
   request<T>(method: string, args?: unknown): Promise<T>;
   requestReply<T>(method: string, args?: unknown): Promise<DesktopReply<T>>;
   subscribe(listener: (event: Push) => void): () => void;

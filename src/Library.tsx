@@ -108,6 +108,7 @@ function BookActions({
 }
 
 export function Library({
+  saves,
   refresh,
   open,
   position: personalPosition,
@@ -115,6 +116,7 @@ export function Library({
   onLoaded,
 }: {
   refresh: UiRefreshContext;
+  saves: import('./manuscript-saves').ManuscriptSaves;
   open: (book: BookSummary) => void;
   position: LibraryPosition;
   setPosition: (position: LibraryPosition) => void;
@@ -281,8 +283,11 @@ export function Library({
     setError(undefined);
     setNotice('');
     setInProgress(id);
+    const pause = saves.pause(saves.forBook(id));
     try {
+      await pause.ready;
       await api.request(method, { bookId: id });
+      saves.invalidate(id);
       if (method === 'book.purge') {
         forgetBookModelPreferences(id);
         forgetBookReadingPosition(id);
@@ -299,6 +304,7 @@ export function Library({
       setError(errorDetails(e));
       await sync().catch(() => {});
     } finally {
+      pause.resume();
       setInProgress(undefined);
     }
   }

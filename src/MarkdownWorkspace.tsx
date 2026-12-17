@@ -78,6 +78,7 @@ export function MarkdownWorkspace({
   setScale,
   value,
   onChange,
+  onComposition,
   isOutline = false,
   readOnly,
   onApplied,
@@ -91,6 +92,7 @@ export function MarkdownWorkspace({
   scale: number;
   setScale: WorkspaceLayout['setScale'];
   value: string;
+  onComposition?: (active: boolean) => void;
   onChange: (value: string, ranges?: ReviewRange[]) => void;
   isOutline?: boolean;
   readOnly?: boolean;
@@ -169,6 +171,7 @@ export function MarkdownWorkspace({
       <MarkdownEditor
         value={value}
         onChange={onChange}
+        onComposition={onComposition}
         readOnly={readOnly}
         onApplied={onApplied}
         hidden={mode === 'preview'}
