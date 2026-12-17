@@ -1,5 +1,7 @@
 import { manualSaves } from './workspace-ipc';
 import { _electron as electron, expect, test, type Page } from '@playwright/test';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import type {
   BookNavigationView,
   BookSummary,
@@ -111,6 +113,30 @@ test('chapter search keeps original numbering, keyboard selection and unsaved dr
 
     await search.fill(query);
     await expect(rows).toHaveCount(1);
+    // A bad file changes directory status without changing any visible metadata.
+    const matches = await page.evaluateHandle(() => {
+      const state = { titles: 0 };
+      const normalize = String.prototype.normalize;
+      String.prototype.normalize = function (form) {
+        if (/^Probe \d+/.test(String(this))) state.titles++;
+        return normalize.call(this, form);
+      };
+      return state;
+    });
+    const extra = join(info.outputPath('app'), 'library', bookId, 'chapters', 'extra.md');
+    await writeFile(extra, '---\ntitle: [\n---\n');
+    await expect(list.getByText('部分章节无法读取。')).toBeVisible();
+    await expect(button(page, '新建章节')).toBeDisabled();
+    await expect(rows).toHaveCount(1);
+    await expect(rows.locator('.chapter-number')).toHaveText('3');
+    expect((await matches.jsonValue()).titles).toBe(0);
+    await writeFile(extra, '---\ntitle: Probe 61 Find\norder: 61\n---\n新章');
+    await expect(rows.locator('.chapter-number')).toHaveText(['3', '61']);
+    await expect(count).toHaveText('61');
+    await expect(button(page, '新建章节')).toBeEnabled();
+    await expect(list.getByText('部分章节无法读取。')).toHaveCount(0);
+    expect((await matches.jsonValue()).titles).toBeGreaterThan(0);
+    await expect(editor).toHaveText(body + suffix);
     await button(page, '返回书库').click();
     await button(page, otherTitle).click();
     await expect(rows).toHaveCount(1);

@@ -1,5 +1,11 @@
 import {
   attachmentRevealMethod,
+  cancelReadMethod,
+  extendReadMethod,
+  type CancelViewRead,
+  type ViewRead,
+  type ViewReadMethod,
+  type ReadCoverage,
   displayThemeMethod,
   duplicateBookMethod,
   transferMethods,
@@ -52,4 +58,15 @@ export const transferApi = {
   start: (args: TransferRequest) => api.request<TransferReply>(transferMethods.start, args),
   list: () => api.request<TransferSnapshot>(transferMethods.list),
   cancel: (taskId: string) => api.request<boolean>(transferMethods.cancel, { taskId }),
+};
+
+export const viewReadApi = {
+  start(method: ViewReadMethod, args: object, read: ViewRead) {
+    return api.request<{ coverage: ReadCoverage }>(method, { ...args, read });
+  },
+  extend: (read: ViewRead) => api.request<ReadCoverage | boolean>(extendReadMethod, read),
+  cancel: (args: CancelViewRead) => api.request<void>(cancelReadMethod, args),
+  metric(event: 'demand' | 'shared' | 'followUp' | 'cancel') {
+    window.fw.readMetric?.(event);
+  },
 };

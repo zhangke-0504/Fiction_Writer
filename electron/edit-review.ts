@@ -194,10 +194,16 @@ function isSavedRun(value: unknown, runId: string): value is SavedRun {
   );
 }
 
-async function currentDocument(workspace: WorkspaceService, bookId: string, ref: DocRef) {
+async function currentDocument(
+  workspace: WorkspaceService,
+  bookId: string,
+  ref: DocRef,
+  signal?: AbortSignal,
+) {
   try {
-    return await workspace.readDocument(bookId, ref);
+    return await workspace.readDocument(bookId, ref, signal);
   } catch {
+    signal?.throwIfAborted();
     return undefined;
   }
 }
@@ -571,7 +577,12 @@ export class EditReviewStore {
     return { runs, ...(unavailable && { unavailable }) };
   }
 
-  async detail(run: EditReviewRun, workspace: WorkspaceService): Promise<EditReviewDetail> {
+  async detail(
+    run: EditReviewRun,
+    workspace: WorkspaceService,
+    signal?: AbortSignal,
+  ): Promise<EditReviewDetail> {
+    signal?.throwIfAborted();
     const state = this.find(run);
     const documents: EditReviewDocument[] = [];
     if (!state)
@@ -596,10 +607,11 @@ export class EditReviewStore {
       await Promise.all(
         [...grouped].map(
           async ([key, parts]) =>
-            [key, await currentDocument(workspace, run.bookId, parts[0].after)] as const,
+            [key, await currentDocument(workspace, run.bookId, parts[0].after, signal)] as const,
         ),
       ),
     );
+    signal?.throwIfAborted();
     const locations = new Map(
       [...grouped].flatMap(([key, parts]) => [
         ...locateParts(parts, current.get(key), state.mappings?.[key]),

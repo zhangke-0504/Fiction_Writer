@@ -297,12 +297,17 @@ test('basic information commits properties and Markdown independently without a 
     expect((await read()).revision).toBe(renamed.revision);
 
     await button(page, '源码').click();
+    // Make the replacement a separate selection transaction even when the
+    // property dialog finishes within CodeMirror's typing history group.
+    await expect(editor.locator('.cm-line').first()).toHaveText('');
+    await editor.press('Control+a');
     await editor.fill('   ');
     await save.click();
     await expect(page.getByRole('alert')).toHaveText('简介不能为空');
     expect((await read()).revision).toBe(renamed.revision);
     await editor.press('Control+z');
     await expect(editor).toContainText('新简介');
+    await expect(editor.locator('.cm-line').first()).toHaveText('');
     await editor.press('Control+s');
     await expect.poll(async () => (await read()).body).toBe(synopsis);
     await expect(page.getByText('已保存', { exact: true })).toBeVisible();

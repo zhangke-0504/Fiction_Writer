@@ -1,6 +1,35 @@
 import type { ReportableUiEvents, UiEventName } from './diagnostics.js';
 import type { FeedbackMessage } from './feedback.js';
 import type { ModelReference } from './contracts.js';
+
+/** Opt-in for ordinary renderer reads. Commit verification uses the original RPCs unmodified. */
+export interface ViewRead {
+  id: string;
+  generation: number;
+  reconcile?: boolean;
+}
+export interface ReadCoverage extends ViewRead {
+  workerId: string;
+  startSeq: number;
+}
+export const extendReadMethod = 'view.read.extend';
+export const cancelReadMethod = 'view.read.cancel';
+export interface CancelViewRead {
+  id: string;
+}
+const viewMethods = [
+  'library.list',
+  'book.navigation.read',
+  'book.doc.read',
+  'book.diagnostics.read',
+  'review.bookSnapshot',
+  'review.detail',
+] as const;
+export type ViewReadMethod = (typeof viewMethods)[number];
+export function isViewReadMethod(method: string): method is ViewReadMethod {
+  return viewMethods.some((candidate) => candidate === method);
+}
+
 export interface RpcRequest {
   id: number;
   method: string;
@@ -41,6 +70,17 @@ export interface WindowMaterial {
 export type CloseState =
   { state: 'ready'; language: string } | { id: string; state: 'prompt' | 'cancel' | 'proceed' };
 export interface DesktopBridge {
+  readMetric?(
+    event:
+      | 'demand'
+      | 'shared'
+      | 'followUp'
+      | 'cancel'
+      | 'libraryReady'
+      | 'moduleRequest'
+      | 'moduleReady'
+      | 'editorMounted',
+  ): void;
   onCloseRequest(listener: (id: string) => void): () => void;
   closeState(state: CloseState): void;
   request<T>(method: string, args?: unknown): Promise<T>;

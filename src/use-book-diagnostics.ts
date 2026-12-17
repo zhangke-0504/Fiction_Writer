@@ -1,48 +1,52 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FileDiagnostics } from '../shared/contracts';
-import type { UiReloadContext } from '../shared/diagnostics';
 import type { DiagnosticFeedback } from '../shared/feedback';
-import { api } from './bridge';
 import { errorDetails, type DisplayFeedback } from './ui';
+import { isReadCancelled, type useViewReads, type ViewRefresh } from './view-reads';
 
-export function useBookDiagnostics(bookId: string, generation: UiReloadContext, ready: boolean) {
-  const [queued, setQueued] = useState<UiReloadContext>();
+export function useBookDiagnostics(
+  reads: ReturnType<typeof useViewReads>,
+  bookId: string,
+  generation: ViewRefresh,
+  tick: number,
+  ready: boolean,
+) {
+  const scan = useRef<{ resume(): void } | undefined>(undefined);
   const [result, setResult] = useState<{
-    generation: UiReloadContext;
+    generation: ViewRefresh;
     view?: FileDiagnostics;
     error?: DisplayFeedback;
   }>();
 
+  // Transfer ownership immediately so a late snapshot covered by the same scan
+  // doesn't discard its work. Only a genuinely new scan waits for idle time.
   useEffect(() => {
-    if (!ready || queued === generation) return;
-    const idle = window.requestIdleCallback(() => setQueued(generation), { timeout: 750 });
-    return () => window.cancelIdleCallback(idle);
-  }, [generation, queued, ready]);
-
-  useEffect(() => {
-    if (queued !== generation) return;
-    const scanId = crypto.randomUUID();
-    const cancel = () => void api.request('book.diagnostics.cancel', { scanId }).catch(() => {});
-    let active = true,
-      finished = false;
-    void api.request<FileDiagnostics>('book.diagnostics.read', { bookId, scanId }).then(
+    const ticket = reads.read<FileDiagnostics>('book.diagnostics.read', { bookId }, generation, {
+      cause: tick,
+      deferred: true,
+    });
+    scan.current = ticket;
+    let active = true;
+    void ticket.result.then(
       (view) => {
-        finished = true;
         if (active) setResult({ generation, view });
       },
       (error) => {
-        finished = true;
-        if (active) {
-          cancel(); // An IPC deadline does not itself stop a worker-side read.
-          setResult({ generation, error: errorDetails(error) });
-        }
+        if (active && !isReadCancelled(error)) setResult({ generation, error: errorDetails(error) });
       },
     );
     return () => {
       active = false;
-      if (!finished) cancel();
+      scan.current = undefined;
+      ticket.release();
     };
-  }, [bookId, generation, queued]);
+  }, [bookId, generation, reads, tick]);
+
+  useEffect(() => {
+    if (!ready || !scan.current) return;
+    const idle = window.requestIdleCallback(scan.current.resume, { timeout: 750 });
+    return () => window.cancelIdleCallback(idle);
+  }, [bookId, generation, reads, tick, ready]);
 
   return result?.generation === generation ? result : undefined;
 }

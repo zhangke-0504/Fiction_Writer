@@ -185,6 +185,7 @@ export function MarkdownEditor({
       ],
     });
     view.current = editor;
+    window.fw.readMetric?.('editorMounted');
     return () => {
       window.clearTimeout(end);
       // An editor detached before compositionend has no confirmed candidate to persist.

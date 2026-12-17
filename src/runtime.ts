@@ -1,5 +1,6 @@
 import { transferMethods } from '../shared/rpc';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
+import type { ViewRefresh } from './view-reads';
 import type { RuntimeView } from '../shared/contracts';
 import { isId } from '../shared/workspace-id';
 import type { ManuscriptSaves } from './manuscript-saves';
@@ -14,7 +15,9 @@ const knownWorker = (value: unknown) => (typeof value === 'string' && value.trim
 
 export function useRuntime(bookId: string | undefined, saves: ManuscriptSaves) {
   const [loaded, setLoaded] = useState<{ bookId: string | undefined; view: RuntimeView }>();
-  const [refresh, setRefresh] = useState<UiRefreshContext>({ reason: 'load' });
+  const [checks] = useState(() => ({ requested: 0, accepted: 0 }));
+  const initial = useMemo<ViewRefresh>(() => ({ reason: 'load', generation: 0, epoch: 0 }), [bookId]);
+  const [update, setUpdate] = useState<{ page: ViewRefresh; refresh: ViewRefresh }>();
   const [failure, setFailure] = useState<{ bookId: string | undefined; error: DisplayFeedback }>();
   useEffect(() => {
     setLoaded(undefined);
@@ -27,6 +30,13 @@ export function useRuntime(bookId: string | undefined, saves: ManuscriptSaves) {
     let workerId: string | undefined;
     // The latest reported identity alone does not establish which Worker owns `seen`.
     let cursorWorker: string | undefined;
+    let generation = 0;
+    const invalidate = (trigger: UiRefreshContext, numbered: boolean) => {
+      // Capture obligations before React batches events. Only the time check outlives a page.
+      if (['focus', 'sequence_gap', 'backend_reset'].includes(trigger.reason ?? '')) checks.requested++;
+      if (!numbered) generation++;
+      setUpdate({ page: initial, refresh: { ...trigger, generation, epoch } });
+    };
     let traceTrigger: UiRefreshContext | undefined = { reason: 'load' };
     let timer: ReturnType<typeof setTimeout> | undefined;
     const schedule = () => {
@@ -48,7 +58,15 @@ export function useRuntime(bookId: string | undefined, saves: ManuscriptSaves) {
       try {
         const snapshot = await api.request<RuntimeView>('runtime.snapshot', { bookId: bookId ?? null });
         if (!disposed && current === epoch) {
-          workerId = snapshot.workerId ?? workerId;
+          const owner = knownWorker(snapshot.workerId);
+          if (owner && workerId && owner !== workerId) {
+            // A reset push can be lost. Do not retry an older worker's higher cursor forever.
+            epoch++;
+            seen = 0;
+            cursorWorker = undefined;
+            invalidate({ reason: 'backend_reset', workerId: owner }, false);
+          }
+          workerId = owner ?? workerId;
           if (snapshot.cursor >= seen) {
             cursorWorker = Number.isSafeInteger(snapshot.cursor)
               ? knownWorker(snapshot.workerId)
@@ -64,7 +82,7 @@ export function useRuntime(bookId: string | undefined, saves: ManuscriptSaves) {
               seen = snapshot.cursor;
               const trigger = { workerId, journalSeq: seen, reason: 'snapshot_advanced' } as const;
               reload ??= startReload('runtime', trigger, started);
-              setRefresh(trigger);
+              invalidate(trigger, !!cursorWorker);
             }
             setLoaded({ bookId, view: snapshot });
             reload?.finish('ok');
@@ -85,19 +103,21 @@ export function useRuntime(bookId: string | undefined, saves: ManuscriptSaves) {
     };
     const off = api.subscribe((event) => {
       if (event.type === 'toggle-harness' || event.type === transferMethods.changed) return;
-      if (typeof event.workerId === 'string') {
-        if (event.workerId !== workerId) cursorWorker = undefined;
-        workerId = event.workerId;
-      }
-      if (event.type === 'backend-reset') {
+      const source = knownWorker(event.workerId);
+      const replaced = !!source && !!workerId && source !== workerId;
+      if (source) workerId = source;
+      if (event.type === 'backend-reset' || replaced) {
         seen = 0;
         cursorWorker = undefined;
         epoch++;
       }
       let gap = false;
       let skipWorkspaceReload = false;
-      const seq = typeof event.seq === 'number' ? event.seq : undefined;
-      if (seq !== undefined) {
+      const seq =
+        typeof event.seq === 'number' && Number.isSafeInteger(event.seq) && event.seq > 0
+          ? event.seq
+          : undefined;
+      if (seq !== undefined && source) {
         // Receipt and application are distinct: an already-reconciled push may be ignored below.
         if (
           event.type === 'book-change' &&
@@ -119,7 +139,6 @@ export function useRuntime(bookId: string | undefined, saves: ManuscriptSaves) {
             journalSeq: seq,
             via: 'push',
           });
-        const source = Number.isSafeInteger(seq) ? knownWorker(event.workerId) : undefined;
         skipWorkspaceReload =
           event.type === 'book-change' &&
           source !== undefined &&
@@ -134,21 +153,24 @@ export function useRuntime(bookId: string | undefined, saves: ManuscriptSaves) {
         cursorWorker = source;
       }
       if (
+        replaced ||
         gap ||
         (!skipWorkspaceReload && event.type !== 'runtime-change' && event.type !== 'review-change')
       ) {
-        const reason = gap
-          ? 'sequence_gap'
-          : event.type === 'book-change'
-            ? 'book_change'
-            : event.type === 'backend-reset'
-              ? 'backend_reset'
-              : event.type === 'focus'
-                ? 'focus'
-                : 'profiles_change';
-        const trigger: UiRefreshContext = { journalSeq: seq, workerId, reason };
+        const reason = replaced
+          ? 'backend_reset'
+          : gap
+            ? 'sequence_gap'
+            : event.type === 'book-change'
+              ? 'book_change'
+              : event.type === 'backend-reset'
+                ? 'backend_reset'
+                : event.type === 'focus'
+                  ? 'focus'
+                  : 'profiles_change';
+        const trigger: UiRefreshContext = { journalSeq: source ? seq : undefined, workerId, reason };
         traceTrigger = trigger;
-        setRefresh(trigger);
+        invalidate(trigger, !replaced && !!source && seq !== undefined);
       }
       needed = true;
       schedule();
@@ -159,12 +181,13 @@ export function useRuntime(bookId: string | undefined, saves: ManuscriptSaves) {
       off();
       clearTimeout(timer);
     };
-  }, [bookId, saves]);
+  }, [bookId, saves, initial, checks]);
   const snapshot = loaded?.bookId === bookId ? loaded : undefined;
   return {
     view: snapshot?.view ?? emptyView,
     ready: !!snapshot,
-    refresh,
+    refresh: update?.page === initial ? update.refresh : initial,
+    checks,
     error: failure?.bookId === bookId ? failure?.error : undefined,
   };
 }

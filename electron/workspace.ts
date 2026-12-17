@@ -1,5 +1,7 @@
 import { diagnosticScope, noDiagnostic, type ReportDiagnostic } from '../shared/diagnostics.js';
 import { classified, elapsed, safeReporter } from './diagnostics/trace.js';
+import type { ReadProbe } from './read-probe.js';
+import { waitForRead } from './view-reads.js';
 import { randomUUID } from 'node:crypto';
 import { watch, promises as fs, type FSWatcher } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -88,6 +90,7 @@ interface WorkspaceWriteOptions {
   onCommitted?: (document: DocRef, revision?: string) => Promise<void>;
 }
 interface WorkspaceOptions {
+  probe?: ReadProbe;
   libraryRoot: string;
   onChange?: (bookId: string, docs: DocRef[], changeId: string, autosaveId?: string) => number | void;
   beforeReplace?: (path: string) => void | Promise<void>;
@@ -322,6 +325,9 @@ export class WorkspaceService {
       if (!absent(error)) throw error;
     }
   }
+  locationEpoch(bookId: string) {
+    return this.locationEpochs.get(this.locationKey(bookId)) ?? 0;
+  }
   private locationChanged(bookId: string) {
     const key = this.locationKey(bookId);
     this.locationEpochs.set(key, (this.locationEpochs.get(key) ?? 0) + 1);
@@ -381,7 +387,9 @@ export class WorkspaceService {
       throw error;
     }
   }
-  async listTrashedBooks(pending: ReadonlySet<string>) {
+  async listTrashedBooks(pending: ReadonlySet<string>, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    this.options.probe?.add('trash');
     const books: TrashedBook[] = [];
     const diagnostics: ReturnType<typeof readDiagnostic>[] = [];
     const ids = new Set(pending);
@@ -397,28 +405,46 @@ export class WorkspaceService {
             );
         }
     } catch {
+      signal?.throwIfAborted();
       diagnostics.push(readDiagnostic('.trash', '无法读取回收站', { id: 'bookTrashUnreadable' }));
     }
     for (const id of ids) {
+      signal?.throwIfAborted();
       const row: TrashedBook = { id, title: id, summary: '', pendingPurge: pending.has(id) };
       try {
         const meta = await this.trashMetadata(id);
         if (meta) Object.assign(row, meta);
         else if (!row.pendingPurge) throw this.unavailableBook();
       } catch {
+        signal?.throwIfAborted();
         diagnostics.push(readDiagnostic(id, '无法读取回收站作品信息', { id: 'bookTrashUnreadable' }));
       }
+      signal?.throwIfAborted();
       try {
         if (!row.pendingPurge || !(await this.trashDirectoryMissing(id))) {
-          const doc = await this.readAt(await this.checkedTrashBook(id), id, { type: 'book', id });
+          // On Windows a restore cannot rename the directory while its book.md
+          // is open. Keep the handle lifetime on the same queue as the move,
+          // even if the caller has stopped waiting for the list.
+          const summary = this.enqueue(
+            id,
+            async () => {
+              signal?.throwIfAborted();
+              return this.readAt(await this.checkedTrashBook(id), id, { type: 'book', id }, signal);
+            },
+            false,
+            'history',
+          );
+          const doc = await waitForRead(summary, signal);
           Object.assign(row, this.summaryOf(doc));
         }
       } catch {
+        signal?.throwIfAborted();
         if (!row.pendingPurge)
           diagnostics.push(readDiagnostic(id, '无法读取作品', { id: 'bookUnreadable' }));
       }
       books.push(row);
     }
+    signal?.throwIfAborted();
     books.sort(
       (a, b) => (b.trashedAt ?? '').localeCompare(a.trashedAt ?? '') || a.id.localeCompare(b.id),
     );
@@ -465,19 +491,15 @@ export class WorkspaceService {
   private async waitForWrites(bookId: string, signal?: AbortSignal) {
     signal?.throwIfAborted();
     const pending = this.writes.get(this.locationKey(bookId));
-    if (!pending || !signal) return pending;
-    // Cancellation can leave the wait, not a read we already started.
-    await new Promise<void>((resolve, reject) => {
-      const abort = () => reject(signal.reason);
-      signal.addEventListener('abort', abort, { once: true });
-      void pending.then(() => {
-        signal.removeEventListener('abort', abort);
-        resolve();
-      });
-    });
-    signal.throwIfAborted();
+    if (pending) await waitForRead(pending, signal);
   }
-  async readDocument(bookId: string, ref: DocRef, signal?: AbortSignal, foreground = false) {
+  async readDocument(
+    bookId: string,
+    ref: DocRef,
+    signal?: AbortSignal,
+    foreground = false,
+    begin?: () => void,
+  ) {
     const key = this.locationKey(bookId);
     const scopes = this.writeScopes.get(key);
     const independent =
@@ -486,6 +508,8 @@ export class WorkspaceService {
       [...scopes].every(({ only }) => only && only !== docKey(ref).toLowerCase());
     if (!independent) await this.waitForWrites(bookId, signal);
     signal?.throwIfAborted();
+    begin?.();
+    this.options.probe?.add('document');
     const epoch = this.locationEpochs.get(key);
     const doc = await this.readAt(await this.checkedRoot(bookId), bookId, ref, signal);
     if (epoch !== this.locationEpochs.get(key)) throw this.unavailableBook();
@@ -586,13 +610,19 @@ export class WorkspaceService {
   async readAll(bookId: string, signal?: AbortSignal) {
     return this.inspect(bookId, signal);
   }
-  async readDiagnostics(bookId: string, signal: AbortSignal): Promise<FileDiagnostics> {
-    const { documents: _, ...diagnostics } = await this.inspect(bookId, signal, true);
+  async readDiagnostics(
+    bookId: string,
+    signal: AbortSignal,
+    begin?: () => void,
+  ): Promise<FileDiagnostics> {
+    const { documents: _, ...diagnostics } = await this.inspect(bookId, signal, true, begin);
     return diagnostics;
   }
-  private async inspect(bookId: string, signal?: AbortSignal, background = false) {
+  private async inspect(bookId: string, signal?: AbortSignal, background = false, begin?: () => void) {
     await this.waitForWrites(bookId, signal);
     signal?.throwIfAborted();
+    begin?.();
+    if (background) this.options.probe?.add('diagnostics');
     const { documents, diagnostics } = await this.load(
       await this.checkedRoot(bookId),
       bookId,
@@ -647,6 +677,7 @@ export class WorkspaceService {
     const file = await fs.open(path, 'r');
     let header: Uint8Array | undefined;
     try {
+      signal?.throwIfAborted();
       header = await readFrontmatter(file, info.size);
     } finally {
       await file.close();
@@ -657,21 +688,32 @@ export class WorkspaceService {
       : (await this.readAt(root, bookId, ref, signal)).fields;
     return { ...ref, fields };
   }
-  async readNavigation(bookId: string, signal?: AbortSignal): Promise<BookNavigationView> {
+  async readNavigation(
+    bookId: string,
+    signal?: AbortSignal,
+    begin?: () => void,
+  ): Promise<BookNavigationView> {
     await this.waitForWrites(bookId, signal);
     signal?.throwIfAborted();
+    begin?.();
+    this.options.probe?.add('navigation');
     const root = await this.checkedRoot(bookId);
     const { refs, directories, diagnostics } = await this.enumerate(root, bookId, signal, true);
+    if (this.options.probe) await this.options.probe.pause('enumerated', signal);
     const documents: DocMetadata[] = [],
       unreadable: DocRef[] = [];
     const width = 12;
     for (let offset = 0; offset < refs.length; offset += width) {
+      if (offset && this.options.probe) await this.options.probe.pause('batch', signal);
+      signal?.throwIfAborted();
       const results = await Promise.all(
         refs.slice(offset, offset + width).map(async (ref) => {
           try {
+            this.options.probe?.add('metadata');
             return { document: await this.readMetadata(root, bookId, ref, signal) };
           } catch (e) {
-            signal?.throwIfAborted();
+            // Let the rest of the batch close its handles before reporting cancellation.
+            if (signal?.aborted) return {};
             // A disappearance after enumeration is not proof that the directory was complete.
             const missingRootFile = (ref.type === 'book' || ref.type === 'outline') && absent(e);
             return {
@@ -681,6 +723,7 @@ export class WorkspaceService {
           }
         }),
       );
+      signal?.throwIfAborted();
       for (const result of results) {
         if (result.document) documents.push(result.document);
         if (result.unreadable) unreadable.push(result.unreadable);
@@ -691,34 +734,39 @@ export class WorkspaceService {
     documents.sort(compare);
     return { documents, unreadable, directories, ...diagnosticView(diagnostics) };
   }
-  async listBooks(): Promise<LibraryView> {
+  async listBooks(signal?: AbortSignal, reconcile = false): Promise<LibraryView> {
+    signal?.throwIfAborted();
+    this.options.probe?.add('library');
+    if (this.options.probe) await this.options.probe.pause('library', signal);
     const books: PersonalBook[] = [],
       diagnostics: ReturnType<typeof readDiagnostic>[] = [];
     for (const dir of await fs.readdir(this.canonicalRoot, { withFileTypes: true })) {
+      signal?.throwIfAborted();
       if (!dir.isDirectory() || dir.isSymbolicLink() || !isId(dir.name)) continue;
       try {
         const id = dir.name;
-        books.push(
-          await this.enqueue(
-            id,
-            async () => {
-              const root = await this.checkedRoot(id);
-              const doc = await this.readAt(root, id, { type: 'book', id });
-              const first = !this.histories.has(id);
-              const history = this.history(id);
-              const times = await history.read(root, this.externalChange ? 'summary' : 'reconcile');
-              if (first && this.externalChange) this.pendingChecks.add(id);
-              if (history.failed)
-                diagnostics.push(
-                  readDiagnostic(id, '作品时间记录不可用', { id: 'bookTimeUnavailable' }),
-                );
-              return { ...this.summaryOf(doc), ...times };
-            },
-            false,
-            'history',
-          ),
+        const summary = this.enqueue(
+          id,
+          async () => {
+            signal?.throwIfAborted();
+            const root = await this.checkedRoot(id);
+            signal?.throwIfAborted();
+            this.options.probe?.add('libraryFiles');
+            const doc = await this.readAt(root, id, { type: 'book', id }, signal);
+            const first = !this.histories.has(id);
+            const history = this.history(id);
+            const times = await history.read(root, this.externalChange ? 'summary' : 'reconcile');
+            if ((first || reconcile) && this.externalChange) this.pendingChecks.add(id);
+            if (history.failed)
+              diagnostics.push(readDiagnostic(id, '作品时间记录不可用', { id: 'bookTimeUnavailable' }));
+            return { ...this.summaryOf(doc), ...times };
+          },
+          false,
+          'history',
         );
+        books.push(await waitForRead(summary, signal));
       } catch (e) {
+        signal?.throwIfAborted();
         diagnostics.push(
           readDiagnostic(
             dir.name,
@@ -728,6 +776,7 @@ export class WorkspaceService {
         );
       }
     }
+    signal?.throwIfAborted();
     books.sort(compareBooks);
     if (this.pendingChecks.size) void this.checkLibraryTimes();
     return { books, trash: [], ...diagnosticView(diagnostics) };
@@ -1640,7 +1689,9 @@ export class WorkspaceService {
         const history = this.history(id);
         const before = await history.read(root, 'summary');
         const failed = history.failed;
+        this.options.probe?.add('checks');
         const after = await history.read(root, 'reconcile');
+        if (this.options.probe) await this.options.probe.pause('checked');
         return (
           failed !== history.failed ||
           before.createdAt !== after.createdAt ||
@@ -1658,8 +1709,8 @@ export class WorkspaceService {
     try {
       // Scan one book at a time, yielding between books to keep desktop requests responsive.
       for (const id of this.pendingChecks) {
-        this.pendingChecks.delete(id);
         await yieldToIo();
+        if (!this.pendingChecks.delete(id)) continue;
         if (await this.reconcileBookTime(id).catch(() => false)) this.externalChange?.(id);
       }
     } finally {
@@ -1671,6 +1722,7 @@ export class WorkspaceService {
     const books = new Set<string>();
     try {
       watcher = watch(this.canonicalRoot, { recursive: true, persistent: false }, (_type, name) => {
+        if (this.options.probe?.suppressWatch) return;
         if (name?.endsWith('.tmp') || name?.startsWith('.pending-')) return;
         const parts = name?.split(/[\\/]/) ?? [];
         const [id, folder] = parts[0] === '.trash' ? parts.slice(1) : parts;

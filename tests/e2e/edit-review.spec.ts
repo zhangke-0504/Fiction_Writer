@@ -36,10 +36,16 @@ const mode = (page: Page, name: string) =>
 const navigation = (page: Page) => page.locator('.edit-review-navigation');
 const viewportActions = (page: Page) => page.locator('.edit-review-current-actions');
 
-async function launch(root: string) {
+async function launch(root: string, probe = false) {
   const app = await electron.launch({
     args: ['.'],
-    env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root, FW_E2E_SHOW_WINDOW: '0' },
+    env: {
+      ...process.env,
+      FW_E2E: '1',
+      FW_TEST_ROOT: root,
+      FW_E2E_SHOW_WINDOW: '0',
+      ...(probe && { FW_E2E_READ_PROBE: '1' }),
+    },
   });
   const page = await firstWindowInChinese(app);
   await (await app.browserWindow(page)).evaluate((window) => window.setSize(1450, 850));
@@ -160,11 +166,23 @@ test('review committed changes by hunk across files, preserve Keep on restart, a
     await narrowNavigation.press('Enter');
     await expect(editor(page)).toContainText('潮水开始退却');
     await app.close();
-    ({ app, page } = await launch(root));
+    ({ app, page } = await launch(root, true));
     await openSession(page);
     expect((await snapshot()).runs[0]?.pending).toBe(2);
+    const detailReads = async () =>
+      (await rpc<Record<string, number>>(page, 'test.readProbe'))['ipc:review.detail'];
+    await expect(row(page, outline)).toBeVisible();
+    const beforeSwitch = await detailReads();
+    expect(beforeSwitch).toBeGreaterThan(0);
     await button(page, '大纲').click();
     await expect(mode(page, '源码')).toHaveAttribute('aria-pressed', 'true');
+    await expect(navigation(page)).toBeVisible();
+    await button(page, 'Session 历史').click();
+    await expect(panel(page)).toHaveCount(0);
+    await expect(navigation(page)).toBeVisible();
+    await selectSession(page);
+    await expect(row(page, outline)).toBeVisible();
+    expect(await detailReads()).toBe(beforeSwitch);
     await panel(page).getByRole('button', { name: '全部撤回', exact: true }).click();
     await expect.poll(async () => (await snapshot()).runs).toEqual([]);
     await expect(panel(page)).toHaveCount(0);

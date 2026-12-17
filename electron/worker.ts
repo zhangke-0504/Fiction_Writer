@@ -4,7 +4,10 @@ import { dirname, join } from 'node:path';
 import { net } from 'electron';
 import {
   bookDreamsStartMethod,
+  cancelReadMethod,
   duplicateBookMethod,
+  extendReadMethod,
+  isViewReadMethod,
   transferMethods,
   type TransferEvent,
   type BookDreamProfileChoices,
@@ -34,6 +37,8 @@ import { WorkspaceService } from './workspace.js';
 import { BookDeletions } from './book-deletions.js';
 import { FeedbackError, feedbackOf } from './feedback.js';
 import { Journal } from './journal.js';
+import { ReadProbe } from './read-probe.js';
+import { ViewReads, waitForRead, type ViewReadContext } from './view-reads.js';
 import { EditReviewStore } from './edit-review.js';
 import { DocumentOccupancy } from './document-occupancy.js';
 import { RunManager } from './agent/runs.js';
@@ -85,6 +90,8 @@ if (!port) throw new Error('Missing Electron parent port');
 const [libraryRoot, stateRoot, userData, mode, skillsPath] = process.argv.slice(2);
 if (!libraryRoot || !stateRoot || !userData || !skillsPath) throw new Error('Missing worker roots');
 const test = mode === 'test';
+const probe = test && process.env.FW_E2E_READ_PROBE === '1' ? new ReadProbe() : undefined;
+if (test && process.env.FW_E2E_HOLD_READY === '1') probe?.inspect({ hold: 'ready' });
 function post(message: unknown) {
   port!.postMessage(message);
 }
@@ -102,6 +109,7 @@ const editReviews = new EditReviewStore(
 );
 let testSaveGate: { gate: Gate; reached: boolean } | undefined;
 const workspace = new WorkspaceService({
+  probe,
   beforeReplace: test
     ? async () => {
         const pending = testSaveGate;
@@ -260,12 +268,18 @@ const ready = workspace
   })
   .then(() => transfers.init())
   .then(() => bookDeletions.resume())
+  .then(() => probe?.pause('ready'))
   .then(() => {
     closeWatcher = workspace.watchExternal((bookId) => invalidate('watcher', bookId));
     void runs.cleanMissingBookSessions((bookId) => bookDeletions.confirmedMissing(bookId));
     diagnostic('worker.ready', { pid: process.pid });
   });
 void ready.catch(() => diagnostic('worker.initialization_failed', { reason: 'initialization_failed' }));
+const viewReads = new ViewReads(
+  ready,
+  () => journal.cursor,
+  (id) => workspace.locationEpoch(id),
+);
 const profileInit = profiles.init().then(
   () => undefined,
   (error) => error as Error,
@@ -593,7 +607,35 @@ async function handle(
   report: ReportDiagnostic,
   requestId?: string,
 ): Promise<unknown> {
+  if (probe && method === 'test.readProbe') return probe.inspect(args);
+  const waiting = probe && performance.now();
+  probe?.add('ipc:' + method);
+  if (method === extendReadMethod) {
+    const accepted = viewReads.extend(args);
+    if (accepted === true) probe?.add('extended');
+    return accepted;
+  }
+  if (method === cancelReadMethod) {
+    if (viewReads.cancel(args.id)) probe?.add('cancelled');
+    return;
+  }
+  const dispatch = (read?: ViewReadContext) => {
+    if (waiting !== undefined) probe?.add('waitMs:' + method, performance.now() - waiting);
+    return handleReady(method, args, report, requestId, read);
+  };
+  if (isViewReadMethod(method) && args?.read)
+    return viewReads.run(args.read, method === 'library.list' ? undefined : args.bookId, dispatch);
   await ready;
+  return dispatch();
+}
+
+async function handleReady(
+  method: string,
+  args: any,
+  report: ReportDiagnostic,
+  requestId?: string,
+  read?: ViewReadContext,
+): Promise<unknown> {
   switch (method) {
     case 'ping':
       return { pid: process.pid, libraryRoot };
@@ -612,9 +654,11 @@ async function handle(
       return;
     }
     case 'library.list': {
-      const view = await bookCopies.libraryView(() => bookDeletions.libraryView());
-      if (args?.reconcile) void workspace.checkLibraryTimes(view.books.map((b) => b.id));
-      return view;
+      const reconcile = read?.begin().reconcile || args?.reconcile;
+      return bookCopies.libraryView(
+        () => bookDeletions.libraryView(read?.signal, reconcile),
+        read?.signal,
+      );
     }
     case bookDreamsStartMethod:
       for (const [id, choices] of Object.entries((args ?? {}) as BookDreamProfileChoices)) {
@@ -634,8 +678,9 @@ async function handle(
     case 'book.read':
       return workspace.readBook(args.bookId);
     case 'book.navigation.read':
-      return workspace.readNavigation(args.bookId);
+      return workspace.readNavigation(args.bookId, read?.signal, read?.begin);
     case 'book.diagnostics.read': {
+      if (read) return workspace.readDiagnostics(args.bookId, read.signal, read.begin);
       workspaceDiagnostic?.controller.abort();
       const scan = { scanId: args.scanId as string, controller: new AbortController() };
       workspaceDiagnostic = scan;
@@ -657,8 +702,9 @@ async function handle(
       return workspace.readDocument(
         args.bookId,
         args.doc as DocRef,
-        undefined,
+        read?.signal,
         args.foreground === true,
+        read?.begin,
       );
     case 'book.doc.write': {
       const { bookId, doc, review, autosaveId } = args as DesktopDocumentWrite;
@@ -692,7 +738,9 @@ async function handle(
     case 'review.bookSnapshot': {
       const bookId: unknown = args?.bookId;
       if (!isId(bookId)) throw new DiagnosticFailure('input_validation', '无效作品 ID');
+      read?.begin();
       await workspace.checkedRoot(bookId);
+      read?.signal.throwIfAborted();
       if (!reviewAvailable) return { runs: [], unavailable: true };
       const snapshot = editReviews.snapshot({ bookId });
       const rows = snapshot.runs.flatMap((run) => {
@@ -707,11 +755,13 @@ async function handle(
     }
     case 'review.detail': {
       const run = args as EditReviewRun;
+      read?.begin();
       await workspace.checkedRoot(run.bookId);
+      read?.signal.throwIfAborted();
       const running = checkReviewAccess(run);
       const hold = test && testReviewDetailGates.get(run.sessionId);
-      if (hold) await hold.promise;
-      const detail = await editReviews.detail(run, workspace);
+      if (hold) await waitForRead(hold.promise, read?.signal);
+      const detail = await editReviews.detail(run, workspace, read?.signal);
       runs.reviewAccess(run.bookId, run.sessionId);
       return { ...detail, running };
     }
@@ -977,11 +1027,12 @@ port.on(
     let responseFields: DiagnosticFields = {};
     try {
       const result = await handle(data.method, data.args, report, data.requestId);
+      if (probe) await probe.pause('reply:' + data.method);
       if (tracked) responseFields = responseDiagnostic(data.method, result);
       post({ id: data.id, result });
     } catch (error) {
-      outcome = 'failed';
       reason = classified(error);
+      outcome = reason === 'cancelled' ? 'cancelled' : 'failed';
       const feedback = error instanceof Error ? feedbackOf(error) : ({ id: 'backendFailed' } as const);
       post({
         id: data.id,

@@ -21,13 +21,16 @@ import { startReload } from './diagnostics';
 import { useEditReviewMessages } from './EditReviewPanel';
 import { useLanguage } from './i18n';
 import { ManuscriptZoom } from './ManuscriptZoom';
+import { markdownWorkspace } from './markdown-workspace-loader';
 import { PaneSeparator } from './PaneSeparator';
 import { mergeFileDiagnostics, useBookDiagnostics } from './use-book-diagnostics';
 import { sameReviewDocument, type EditReview } from './use-edit-review';
+import { isReadCancelled, useViewReads, type ViewRefresh } from './view-reads';
 import type { Draft } from './workspace-drafts';
+import { chapterRows } from './workspace-navigation';
 import { documentKey, type ManuscriptSaves } from './manuscript-saves';
 import type { MarkdownMode, WorkspaceLayout } from './workspace-layout';
-import type { UiRefreshContext, UiReloadContext } from '../shared/diagnostics';
+import type { UiReloadContext } from '../shared/diagnostics';
 import { Dialog, ErrorText, Icon, errorDetails, type DisplayFeedback } from './ui';
 import type {
   BookNavigationView,
@@ -43,9 +46,7 @@ import type {
   SubjectKind,
   WriteReport,
 } from '../shared/contracts';
-const MarkdownWorkspace = lazy(() =>
-  import('./MarkdownWorkspace').then((m) => ({ default: m.MarkdownWorkspace })),
-);
+const MarkdownWorkspace = lazy(markdownWorkspace.load);
 const modes = ['source', 'split', 'preview'] as const;
 const subjectKinds = ['character', 'item', 'scene'] as const satisfies readonly SubjectKind[];
 const splitWidth = 600;
@@ -88,6 +89,7 @@ type LoadedDocument = {
   doc: Manuscript;
   origin?: ReturnType<typeof startReload>['origin'];
 };
+const emptyChapters: DocMetadata[] = [];
 
 export function Workspace({
   bookId,
@@ -104,7 +106,7 @@ export function Workspace({
 }: {
   bookId: string;
   bookTitle: string;
-  refresh: UiRefreshContext;
+  refresh: ViewRefresh;
   previews: ChapterPreview[];
   saves: ManuscriptSaves;
   layout: WorkspaceLayout;
@@ -115,6 +117,7 @@ export function Workspace({
   recovery?: DocRef;
 }) {
   const { drafts } = saves;
+  const reads = useViewReads(bookId, refresh);
   const { actions, workspace, feedback } = useLanguage();
   const reviewMessages = useEditReviewMessages();
   const title = (doc?: DocMetadata) => doc?.fields.title ?? doc?.fields.name ?? workspace.untitled;
@@ -122,6 +125,7 @@ export function Workspace({
   const [navigation, setNavigation] = useState<{
       generation: UiReloadContext;
       view?: BookNavigationView;
+      chapters?: DocMetadata[];
       error?: DisplayFeedback;
     }>(),
     [loaded, setLoaded] = useState<LoadedDocument>(),
@@ -142,6 +146,7 @@ export function Workspace({
       | 'missingAssetName'
     >(),
     [tick, setTick] = useState(0),
+    [documentRetry, setDocumentRetry] = useState(0),
     [saving, setSaving] = useState(false);
   const [editing, setEditing] = useState<EditingProperties>();
   const [confirmation, setConfirmation] = useState<Confirmation>();
@@ -157,7 +162,7 @@ export function Workspace({
   const [orphan, setOrphan] = useState<Draft>(),
     [, redraw] = useState(0);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
-  const [appliedReload, setAppliedReload] = useState<string>();
+  const [appliedRead, setAppliedRead] = useState<string>();
   const [wideEditor, setWideEditor] = useState(true);
   const writingArea = useRef<HTMLDivElement>(null);
   const propertiesFormElement = useRef<HTMLFormElement>(null);
@@ -215,28 +220,23 @@ export function Workspace({
       flushReadingPosition();
     };
   }, [flushReadingPosition]);
+  const generation = useMemo(() => ({ ...refresh, workspaceRef: bookId }), [bookId, refresh, tick]);
+  const activeGeneration = useRef(generation);
   useLayoutEffect(() => {
+    activeGeneration.current = generation;
     activeSelection.current = selection;
     return () => {
       activeSelection.current = undefined;
     };
-  }, [selection]);
-  const generation = useMemo<UiReloadContext>(
-    () => ({ ...refresh, workspaceRef: bookId }),
-    [bookId, refresh, tick],
-  );
+  }, [generation, selection]);
   const navigationCurrent = navigation?.generation === generation;
   const documentCurrent =
     documentRead?.generation === generation && documentRead.selection === selection;
   const documentError = documentCurrent ? documentRead.error : undefined;
   const view = navigation?.view;
   const lastReadDocument = useRef<string>(undefined);
-  const directoryDocuments = view?.documents;
-  const chapters = useMemo(
-    () => directoryDocuments?.filter((d) => d.type === 'chapter') ?? [],
-    [directoryDocuments],
-  );
-  const documents = directoryDocuments ?? [],
+  const chapters = navigation?.chapters ?? emptyChapters;
+  const documents = view?.documents ?? [],
     book = documents.find((d) => d.type === 'book');
   const subjects = documents.filter((d) => d.type === 'subject'),
     clues = documents.filter((d) => d.type === 'clue');
@@ -284,14 +284,23 @@ export function Workspace({
   }, [listType, selectionType, selectionId]);
   const draftKey = documentKey(bookId, selection),
     draft = drafts.get(draftKey);
+  const showConfirmedDocument = useCallback(
+    (doc: Manuscript) => {
+      // A verified save or review readback can supersede an ordinary reload while
+      // diagnostics are waiting for an applied document.
+      setLoaded({ selection, doc });
+      setDocumentRead({ selection, generation: activeGeneration.current });
+    },
+    [selection],
+  );
   useLayoutEffect(() => {
     drafts.onReviewCommitted = (key, doc) => {
-      if (key === draftKey && activeSelection.current === selection) setLoaded({ selection, doc });
+      if (key === draftKey && activeSelection.current === selection) showConfirmedDocument(doc);
     };
     return () => {
       drafts.onReviewCommitted = undefined;
     };
-  }, [drafts, draftKey, selection]);
+  }, [drafts, draftKey, selection, showConfirmedDocument]);
   const live =
     !draft && current?.type === 'chapter'
       ? previews.find(
@@ -427,6 +436,9 @@ export function Workspace({
       flushReadingPosition();
     } else {
       flushReadingPosition();
+      // Re-selecting a healthy document keeps its editor and any newer readback.
+      // Re-selecting after an actual failure still retries the load.
+      if (!documentError) return;
     }
     setSelection(next);
   };
@@ -450,34 +462,35 @@ export function Workspace({
   useEffect(() => {
     let active = true;
     const reload = startReload('workspace', generation);
-    void api.request<BookNavigationView>('book.navigation.read', { bookId }).then(
+    const ticket = reads.read<BookNavigationView>('book.navigation.read', { bookId }, generation, {
+      cause: tick,
+    });
+    const current = () => active && !!activeSelection.current && activeGeneration.current === generation;
+    void ticket.result.then(
       (v) => {
-        if (active)
-          setNavigation((previous) => {
-            // Metadata is unaffected by body-only writes. Keep the memoized chapter list stable.
-            const docs = previous?.view?.documents;
-            return {
-              generation,
-              view:
-                docs && JSON.stringify(docs) === JSON.stringify(v.documents)
-                  ? { ...v, documents: docs }
-                  : v,
-            };
-          });
-        reload.finish(active ? 'ok' : 'superseded', {
+        const accepted = current();
+        if (accepted)
+          setNavigation((previous) => ({
+            generation,
+            view: v,
+            chapters: chapterRows(v.documents, previous?.chapters),
+          }));
+        reload.finish(accepted ? 'ok' : 'superseded', {
           count: v.documents.length,
           issueCount: v.diagnostics.length,
         });
       },
       (e) => {
-        if (active) setNavigation({ generation, error: errorDetails(e) });
-        reload.finish(active ? 'failed' : 'superseded');
+        const accepted = current() && !isReadCancelled(e);
+        if (accepted) setNavigation({ generation, error: errorDetails(e) });
+        reload.finish(accepted ? 'failed' : 'superseded');
       },
     );
     return () => {
       active = false;
+      ticket.release();
     };
-  }, [bookId, generation]);
+  }, [bookId, generation, reads, tick]);
   useEffect(() => {
     onChapter?.(selection.type === 'chapter' ? { bookId, chapterId: selection.id } : undefined);
     api.diagnostic('ui.section', {
@@ -499,20 +512,30 @@ export function Workspace({
       lastReadDocument.current !== documentRef && origin.reason !== 'load' ? 'user' : origin.reason;
     lastReadDocument.current = documentRef;
     const reload = startReload('document', { ...origin, reason, workspaceRef: bookId, documentRef });
-    const acceptRead = drafts.trackRead(draftKey);
-    void api.request<Manuscript>('book.doc.read', { bookId, doc: selection, foreground: true }).then(
+    const ticket = reads.read<Manuscript, ReturnType<typeof drafts.trackRead>>(
+      'book.doc.read',
+      { bookId, doc: selection, foreground: true },
+      generation,
+      { key: documentRef, cause: `${tick}/${documentRetry}`, onStart: () => drafts.trackRead(draftKey) },
+    );
+    // Sharing a read must not give an old disk result a newer place in the draft history.
+    const current = () =>
+      active && activeGeneration.current === generation && activeSelection.current === selection;
+    void ticket.result.then(
       (d) => {
-        const accepted =
-          active && activeSelection.current === selection && acceptRead(d.revision) === 'accepted';
-        if (accepted) {
+        const status = current() ? ticket.guard(d.revision) : undefined;
+        if (status === 'accepted') {
           saves.observe(draftKey, d);
           setLoaded({ selection, doc: d, origin: reload.origin });
-          setDocumentRead({ selection, generation });
         }
-        reload.finish(accepted ? 'ok' : 'superseded', { revision: d.revision });
+        // A later independent readback may already be displayed. Matching revisions
+        // satisfy this generation without applying the shared result a second time.
+        if (status === 'accepted' || status === 'same') setDocumentRead({ selection, generation });
+        else if (status === 'superseded') setDocumentRetry((n) => n + 1);
+        reload.finish(status === 'accepted' ? 'ok' : 'superseded', { revision: d.revision });
       },
       (e) => {
-        const accepted = active && activeSelection.current === selection && acceptRead() === 'accepted';
+        const accepted = !isReadCancelled(e) && current() && ticket.guard() === 'accepted';
         if (accepted) {
           saves.observe(draftKey);
           setLoaded(undefined);
@@ -523,18 +546,20 @@ export function Workspace({
     );
     return () => {
       active = false;
+      ticket.release();
     };
-  }, [bookId, selection, generation, drafts, draftKey]);
+  }, [bookId, selection, generation, drafts, draftKey, reads, saves, tick, documentRetry]);
   const lastVisible = useRef('');
   const currentRef = current && `${current.type}/${current.id}`;
   const revision = current?.revision,
     base = draft?.base;
   const showingPreview = !!live,
     showingDraft = !!draft;
-  const reloadId = loaded?.selection === selection ? loaded.origin?.reloadId : undefined;
+  const readId =
+    loaded?.selection === selection ? (loaded.origin?.reloadId ?? loaded.doc.revision) : undefined;
   const markApplied = useCallback(() => {
-    if (reloadId) setAppliedReload(reloadId);
-  }, [reloadId]);
+    if (readId) setAppliedRead(readId);
+  }, [readId]);
   const observeVisible = useCallback(() => {
     markApplied();
     if (!currentRef || !revision || showingPreview) {
@@ -565,12 +590,13 @@ export function Workspace({
     markApplied,
   ]);
   const bookDiagnostic = useBookDiagnostics(
+    reads,
     bookId,
     generation,
+    tick,
     navigationCurrent &&
       !!view &&
-      (!selectionId ||
-        (documentCurrent && (!!documentError || (!!reloadId && reloadId === appliedReload)))),
+      (!selectionId || (documentCurrent && (!!documentError || (!!readId && readId === appliedRead)))),
   );
   const fileDiagnostics = useMemo(
     () => mergeFileDiagnostics(view, bookDiagnostic?.view),
@@ -642,7 +668,7 @@ export function Workspace({
       if (key !== draftKey || activeSelection.current !== selection) return;
       if (doc) {
         if (ranges) confirmedReview.current = { key, revision: doc.revision, ranges };
-        setLoaded({ selection, doc });
+        showConfirmedDocument(doc);
       }
       if (partial) setError(partial);
       if (refresh) refreshLocal();
@@ -651,7 +677,7 @@ export function Workspace({
     return () => {
       saves.onUpdate = undefined;
     };
-  }, [saves, draftKey, selection]);
+  }, [saves, draftKey, selection, showConfirmedDocument]);
   function editText(text: string, ranges?: ReviewRange[]) {
     if (error === 'missingBookSynopsis' && text.trim()) setError(undefined);
     if (manuscript) saves.edit(bookId, bookName, manuscript, text, ranges);

@@ -299,17 +299,20 @@ export class BookDeletions {
     this.changed(bookId, report);
   }
 
-  async libraryView(): Promise<LibraryView> {
+  async libraryView(signal?: AbortSignal, reconcile = false): Promise<LibraryView> {
     // A scan spanning a directory move can otherwise show both locations or neither.
     for (let attempt = 0; ; attempt++) {
+      signal?.throwIfAborted();
       const revision = this.revision;
-      const view = await this.readLibraryView();
+      const view = await this.readLibraryView(signal, reconcile);
+      signal?.throwIfAborted();
       if (this.revision === revision || attempt === 2) return view;
     }
   }
 
-  private async readLibraryView(): Promise<LibraryView> {
-    const view = await this.workspace.listBooks();
+  private async readLibraryView(signal?: AbortSignal, reconcile = false): Promise<LibraryView> {
+    const view = await this.workspace.listBooks(signal, reconcile);
+    signal?.throwIfAborted();
     let pending = new Set<string>();
     const issues = [...this.issues.values()];
     const reportInvalid = () =>
@@ -319,7 +322,7 @@ export class BookDeletions {
     } catch {
       reportInvalid();
     }
-    const trash = await this.workspace.listTrashedBooks(pending);
+    const trash = await this.workspace.listTrashedBooks(pending, signal);
     view.trash = trash.books;
     if (this.completed.size) view.completedBookDeletions = [...this.completed];
     if (trash.diagnostics.length || issues.length) {

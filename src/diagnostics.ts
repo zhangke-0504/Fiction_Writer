@@ -8,7 +8,9 @@ export function startReload(
   started = performance.now(),
 ) {
   const reloadId = crypto.randomUUID();
-  const fields = { ...context, area, reloadId };
+  // Scheduling metadata is private to the renderer. Only forward diagnostic fields.
+  const { journalSeq, workerId, workspaceRef, documentRef, reason } = context;
+  const fields = { journalSeq, workerId, workspaceRef, documentRef, reason, area, reloadId };
   api.diagnostic('ui.reload.started', fields);
   return {
     origin: { reloadId, journalSeq: context.journalSeq, workerId: context.workerId },
