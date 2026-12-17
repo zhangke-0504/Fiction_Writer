@@ -1,0 +1,257 @@
+import { Worker } from 'node:worker_threads';
+import { randomUUID } from 'node:crypto';
+import { realpath } from 'node:fs/promises';
+import { join, basename, dirname, extname, isAbsolute } from 'node:path';
+import {
+  canCancelTransfer,
+  importTarget,
+  type TransferRequest,
+  type TransferTask,
+  type TransferProblem,
+  type TransferReply,
+  type TransferSnapshot,
+} from '../shared/contracts.js';
+import { isId } from '../shared/workspace-id.js';
+import type { WorkspaceService } from './workspace.js';
+import type { Progress, TransferWork } from './transfer-files.js';
+import { TransferError, fileStamp } from './transfer-path.js';
+import { Publication, recoverTransfers } from './transfer-publication.js';
+import { fileInfo } from './novel-txt.js';
+
+interface Job {
+  task: TransferTask;
+  file: string;
+  stamp?: string;
+  key: string;
+  pub: Publication;
+  stop: AbortController;
+  running?: Promise<void>;
+}
+interface ThreadMessage {
+  progress?: Progress;
+  ready?: boolean;
+  confirm?: boolean;
+  problem?: TransferProblem;
+}
+const pathKey = (file: string) => (process.platform === 'win32' ? file.toLowerCase() : file);
+
+function runThread(
+  work: TransferWork,
+  signal: AbortSignal,
+  progress: (p: Progress) => void,
+  confirm: () => Promise<void>,
+) {
+  signal.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    const thread = new Worker(new URL('./transfer-thread.js', import.meta.url), { workerData: work });
+    let ready = false,
+      error: unknown;
+    const stop = () => void thread.terminate();
+    signal.addEventListener('abort', stop, { once: true });
+    thread.on('message', (msg: ThreadMessage) => {
+      if (signal.aborted) return;
+      if (msg.progress) progress(msg.progress);
+      if (msg.ready) ready = true;
+      if (msg.problem) error = new TransferError(msg.problem);
+      if (msg.confirm)
+        void confirm().then(
+          () => thread.postMessage(true),
+          (e) => {
+            error = e;
+            stop();
+          },
+        );
+    });
+    thread.once('error', (e) => {
+      error = e;
+    });
+    thread.once('exit', (code) => {
+      signal.removeEventListener('abort', stop);
+      if (code === 0 && ready && !error && !signal.aborted) resolve();
+      else reject(error ?? new TransferError('interrupted'));
+    });
+  });
+}
+
+export class BookTransferManager {
+  private readonly epoch = randomUUID();
+  private version = 0;
+  private jobs = new Map<string, Job>();
+  private history: TransferTask[] = [];
+  private requests = new Map<string, string>();
+  private closing = false;
+  constructor(
+    private workspace: WorkspaceService,
+    private notify: (s: TransferSnapshot) => void,
+    private published: (id: string) => void,
+    private hold?: (signal: AbortSignal) => Promise<void>,
+    private execute = runThread,
+  ) {}
+  async init() {
+    this.history = (await recoverTransfers(this.workspace)).slice(-16);
+  }
+  snapshot(): TransferSnapshot {
+    return {
+      epoch: this.epoch,
+      version: this.version,
+      tasks: [...this.history, ...Array.from(this.jobs.values(), (j) => ({ ...j.task }))],
+    };
+  }
+  private changed() {
+    this.version++;
+    this.notify(this.snapshot());
+  }
+  async start(
+    input: TransferRequest,
+    file: string,
+    selectedStamp?: string | null,
+  ): Promise<TransferReply> {
+    if (
+      input.format !== 'txt' ||
+      !isId(input.requestKey) ||
+      !isAbsolute(file) ||
+      extname(file).toLowerCase() !== '.txt'
+    )
+      return { problem: 'invalid' };
+    const importing = input.direction === 'import';
+    if (importing ? !importTarget(input.target) : input.direction !== 'export' || !isId(input.bookId))
+      return { problem: 'invalid' };
+    try {
+      const stamp = await fileStamp(file);
+      if (selectedStamp !== undefined && selectedStamp !== (stamp ?? null)) return { problem: 'target' };
+      const bookId = importing ? randomUUID() : input.bookId;
+      const info = importing
+        ? fileInfo(file)
+        : (await this.workspace.readDocument(bookId, { type: 'book', id: bookId })).fields;
+      if (importing && !stamp) return { problem: 'io' };
+      const canonical = join(await realpath(dirname(file)), basename(file));
+      const key = pathKey(canonical);
+      const previous = this.requests.get(input.requestKey);
+      if (previous) return { taskId: previous };
+      if (this.closing) return { problem: 'busy' };
+      for (const existing of this.jobs.values()) {
+        const same = existing.key === key || (stamp && existing.stamp === stamp);
+        if (same || (!importing && existing.task.bookId === bookId)) return { problem: 'busy' };
+      }
+      const taskId = randomUUID(),
+        createdAt = new Date().toISOString();
+      const task: TransferTask = {
+        taskId,
+        bookId,
+        createdAt,
+        direction: input.direction,
+        phase: 'queued',
+        title: info.title!,
+        author: info.author,
+      };
+      const pub = new Publication(this.workspace, {
+        taskId,
+        bookId,
+        createdAt,
+        destination: importing ? undefined : canonical,
+      });
+      const job: Job = { task, file: canonical, key, stamp, pub, stop: new AbortController() };
+      this.jobs.set(taskId, job);
+      this.requests.set(input.requestKey, taskId);
+      this.changed();
+      this.schedule();
+      return { taskId };
+    } catch {
+      return { problem: 'io' };
+    }
+  }
+  cancel(id: string) {
+    const job = this.jobs.get(id);
+    if (!job || !canCancelTransfer(job.task)) return false;
+    job.stop.abort();
+    if (!job.running) this.finish(job, 'cancelled');
+    return true;
+  }
+  async shutdown() {
+    this.closing = true;
+    const jobs = [...this.jobs.values()];
+    for (const job of jobs) this.cancel(job.task.taskId);
+    await Promise.allSettled(jobs.map((job) => job.running));
+  }
+  private schedule() {
+    if (this.closing) return;
+    const active = new Set<TransferTask['direction']>();
+    for (const job of this.jobs.values()) {
+      if (active.has(job.task.direction)) continue;
+      active.add(job.task.direction);
+      job.running ??= this.run(job);
+    }
+  }
+  private finish(job: Job, phase: 'completed' | 'failed' | 'cancelled', problem?: TransferProblem) {
+    const { task } = job;
+    this.jobs.delete(task.taskId);
+    this.history.push({ ...task, phase, problem });
+    if (this.history.length > 16) {
+      const old = this.history.shift()!;
+      for (const [key, id] of this.requests) if (id === old.taskId) this.requests.delete(key);
+    }
+    this.changed();
+    this.schedule();
+  }
+  private async run(job: Job) {
+    const {
+      task,
+      pub,
+      file,
+      stamp,
+      stop: { signal },
+    } = job;
+    const update = (p: Partial<TransferTask>) => {
+      Object.assign(task, p);
+      this.changed();
+    };
+    let result: 'completed' | 'failed' | 'cancelled' = 'failed';
+    let problem: TransferProblem | undefined;
+    try {
+      update({ phase: 'preparing' });
+      await pub.init();
+      const importing = task.direction === 'import';
+      const version = () => this.workspace.exportVersion(task.bookId);
+      const origin = importing ? undefined : await version();
+      for (let attempt = 0; ; attempt++) {
+        signal.throwIfAborted();
+        const before = attempt && origin ? await version() : origin;
+        if (before?.location !== origin?.location) throw new TransferError('changed');
+        const work = {
+          task,
+          root: before?.root ?? '',
+          staging: pub.staging,
+          file,
+          stamp,
+          tempId: pub.record.tempId,
+        };
+        try {
+          await this.execute(work, signal, update, async () => {
+            const now = await version();
+            if (now.location !== before?.location || now.version !== before.version)
+              throw new TransferError('changed');
+          });
+          break;
+        } catch (e) {
+          if (importing || !(e instanceof TransferError) || e.problem !== 'changed' || attempt >= 2)
+            throw e;
+          update({ phase: 'preparing', done: 0, total: undefined });
+        }
+      }
+      signal.throwIfAborted();
+      await this.hold?.(signal);
+      if (importing && (await fileStamp(file)) !== stamp) throw new TransferError('changed');
+      signal.throwIfAborted();
+      update({ phase: 'publishing' });
+      await pub.publish(stamp);
+      result = 'completed';
+      if (importing) this.published(task.bookId);
+    } catch (e) {
+      if (signal.aborted) result = 'cancelled';
+      else problem = e instanceof TransferError ? e.problem : 'io';
+    } finally {
+      await pub.clean().catch(() => {});
+      this.finish(job, result, problem);
+    }
+  }
+}

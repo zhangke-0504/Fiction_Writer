@@ -781,6 +781,25 @@ export class WorkspaceService {
       throw error;
     }
   }
+  // Only sample the version under the queue. Snapshot file I/O happens on the transfer thread.
+  exportVersion(bookId: string) {
+    return this.enqueue(bookId, async () => {
+      const key = this.locationKey(bookId);
+      const root = await this.checkedRoot(bookId);
+      const stat = await fs.lstat(root, { bigint: true });
+      return {
+        root,
+        location: [stat.dev, stat.ino, this.locationEpochs.get(key)].join('/'),
+        version: this.manuscriptVersions.get(key) ?? 0,
+      };
+    });
+  }
+  async publishImport(id: string, staging: string) {
+    return this.enqueue(id, async () => {
+      if (!(await this.trashDirectoryMissing(id))) throw this.trashConflict();
+      await this.moveDirectory(staging, this.bookRoot(id));
+    });
+  }
   prepareDuplicate(bookId: string) {
     return this.enqueue(bookId, async () => {
       const root = await this.checkedRoot(bookId);

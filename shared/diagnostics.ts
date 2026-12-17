@@ -14,6 +14,8 @@ export const diagnosticMethods = [
   'library.list',
   'book.create',
   'book.duplicate',
+  'book.transfer.start',
+  'book.transfer.cancel',
   'book.read',
   'book.navigation.read',
   'book.diagnostics.read',

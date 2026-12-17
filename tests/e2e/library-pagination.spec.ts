@@ -102,7 +102,7 @@ test('library pages fit the window and preserve search and navigation through da
     await expect(lastActions).toBeInViewport({ ratio: 1 });
     await lastActions.press('Enter');
     await expect(menu).toBeInViewport({ ratio: 1 });
-    await expect(items).toHaveText(['编辑', '复制', '删除', '打开本地目录']);
+    await expect(items).toHaveText(['编辑', '复制', '删除', '打开本地目录', '导出']);
     await expect(items.first()).toBeFocused();
     await page.keyboard.press('ArrowUp');
     await expect(items.last()).toBeFocused();

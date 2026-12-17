@@ -1,3 +1,4 @@
+import { transferMethods } from '../shared/rpc';
 import { useEffect, useState } from 'react';
 import type { RuntimeView } from '../shared/contracts';
 import { isId } from '../shared/workspace-id';
@@ -83,7 +84,7 @@ export function useRuntime(bookId: string | undefined, saves: ManuscriptSaves) {
       }
     };
     const off = api.subscribe((event) => {
-      if (event.type === 'toggle-harness') return;
+      if (event.type === 'toggle-harness' || event.type === transferMethods.changed) return;
       if (typeof event.workerId === 'string') {
         if (event.workerId !== workerId) cursorWorker = undefined;
         workerId = event.workerId;

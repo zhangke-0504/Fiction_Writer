@@ -2,13 +2,14 @@ import {
   attachmentRevealMethod,
   displayThemeMethod,
   duplicateBookMethod,
+  transferMethods,
   type AttachmentRevealArgs,
   type DesktopBridge,
   type DuplicateBookArgs,
   type InterfaceTheme,
 } from '../shared/rpc';
 import type { FeedbackMessage } from '../shared/feedback';
-import type { PendingCopy } from '../shared/contracts';
+import type { PendingCopy, TransferSnapshot, TransferReply, TransferRequest } from '../shared/contracts';
 declare global {
   interface Window {
     fw: DesktopBridge;
@@ -46,3 +47,9 @@ export function reportTheme(theme: InterfaceTheme) {
     /* The window keeps its initial material when the report cannot be delivered. */
   });
 }
+
+export const transferApi = {
+  start: (args: TransferRequest) => api.request<TransferReply>(transferMethods.start, args),
+  list: () => api.request<TransferSnapshot>(transferMethods.list),
+  cancel: (taskId: string) => api.request<boolean>(transferMethods.cancel, { taskId }),
+};

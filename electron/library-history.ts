@@ -3,9 +3,8 @@ import { promises as fs, type BigIntStats } from 'node:fs';
 import { join } from 'node:path';
 import type { BookTimes } from '../shared/contracts.js';
 import { digest, isId, itemFolders, maxDocBytes } from './documents.js';
-
-export const documentStamp = ({ dev, ino, size, mtimeNs, ctimeNs }: BigIntStats) =>
-  `${dev}/${ino}/${size}/${mtimeNs}/${ctimeNs}`;
+import { documentStamp } from './document-stamp.js';
+export { documentStamp };
 
 const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
 export type FileRecord = { stamp: string; revision: string };

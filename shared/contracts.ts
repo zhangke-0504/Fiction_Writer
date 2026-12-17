@@ -344,3 +344,48 @@ export interface ToolResult {
   error?: string;
   reason?: string;
 }
+
+export type ImportTarget = 'personal';
+export function importTarget(tab: unknown): ImportTarget | undefined {
+  return tab === 'personal' ? 'personal' : undefined;
+}
+export const bookFormats = ['txt'] as const;
+export type TransferRequest = { requestKey: string; format: (typeof bookFormats)[number] } & (
+  { direction: 'import'; target: ImportTarget } | { direction: 'export'; bookId: string }
+);
+export type TransferProblem =
+  'invalid' | 'encoding' | 'empty' | 'changed' | 'target' | 'io' | 'interrupted' | 'busy';
+export type TransferPhase =
+  | 'queued'
+  | 'preparing'
+  | 'processing'
+  | 'checking'
+  | 'publishing'
+  | 'completed'
+  | 'cancelled'
+  | 'failed';
+export interface TransferTask {
+  taskId: string;
+  bookId: string;
+  direction: TransferRequest['direction'];
+  createdAt: string;
+  title: string;
+  author?: string;
+  phase: TransferPhase;
+  done?: number;
+  total?: number;
+  automatic?: boolean;
+  problem?: TransferProblem;
+}
+export function transferActive(task: TransferTask) {
+  return !['completed', 'cancelled', 'failed'].includes(task.phase);
+}
+export function canCancelTransfer(task: TransferTask) {
+  return transferActive(task) && task.phase !== 'publishing';
+}
+export interface TransferSnapshot {
+  epoch: string;
+  version: number;
+  tasks: TransferTask[];
+}
+export type TransferReply = { taskId: string } | { problem: TransferProblem } | null;
