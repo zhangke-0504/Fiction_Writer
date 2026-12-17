@@ -118,7 +118,16 @@ test('offline library search, metadata edits, three subject groups, linked clues
     await button(page, '保存').click();
     await expect(page.getByText('已保存', { exact: true })).toBeVisible();
     await button(page, '归航').click();
+    const beforeDelete = await rpc<BookView>(page, 'book.read', { bookId: id });
     await button(page, '删除章节').click();
+    const confirmation = page.getByRole('dialog', { name: '删除章节' });
+    await expect(confirmation).toContainText('归航');
+    await expect(page.locator('.chapter-row').filter({ hasText: '归航' })).toBeVisible();
+    // Revisions include the saved body and the clue's linked chapter.
+    expect((await rpc<BookView>(page, 'book.read', { bookId: id })).documents).toEqual(
+      beforeDelete.documents,
+    );
+    await confirmation.getByRole('button', { name: '删除章节' }).click();
     await expect(button(page, '归航')).toHaveCount(0);
     await button(page, '伏笔').click();
     await page.getByRole('button', { name: /灯光约定/ }).click();

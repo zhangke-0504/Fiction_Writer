@@ -1,5 +1,13 @@
-import { createElement, memo, useDeferredValue, useEffect, useLayoutEffect, useRef } from 'react';
-import type { ComponentPropsWithoutRef } from 'react';
+import {
+  createElement,
+  memo,
+  useDeferredValue,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+} from 'react';
+import type { ComponentPropsWithoutRef, CSSProperties } from 'react';
 import type { EditorView } from 'codemirror';
 import type { ReviewRange } from '../shared/edit-review';
 import Markdown, { type Components, type ExtraProps } from 'react-markdown';
@@ -10,7 +18,7 @@ import { MarkdownReviewOverlay, type MarkdownReview } from './MarkdownReviewOver
 import { connectMarkdownScroll } from './markdown-scroll';
 import { outlinePreviewText } from './outline-preview';
 import { textLang } from './script-language';
-import type { MarkdownMode } from './workspace-layout';
+import type { MarkdownMode, WorkspaceLayout } from './workspace-layout';
 import './markdown-workspace.css';
 
 const remarkPlugins = [remarkGfm];
@@ -66,6 +74,8 @@ const MarkdownContent = memo(function MarkdownContent({
 
 export function MarkdownWorkspace({
   mode,
+  scale,
+  setScale,
   value,
   onChange,
   isOutline = false,
@@ -78,6 +88,8 @@ export function MarkdownWorkspace({
   onLineRestored,
 }: {
   mode: MarkdownMode;
+  scale: number;
+  setScale: WorkspaceLayout['setScale'];
   value: string;
   onChange: (value: string, ranges?: ReviewRange[]) => void;
   isOutline?: boolean;
@@ -95,11 +107,36 @@ export function MarkdownWorkspace({
   const scroll = useRef<ReturnType<typeof connectMarkdownScroll> | null>(null);
   const previewValue = useDeferredValue(value);
   const previewCurrent = previewValue === value;
+  const lineCount = useMemo(() => previewValue.split(/\r\n?|\n/).length, [previewValue]);
   const pendingRestore = useRef(initialLine);
   const lineChangeCallback = useRef(onLineChange);
   const lineRestoredCallback = useRef(onLineRestored);
   lineChangeCallback.current = onLineChange;
   lineRestoredCallback.current = onLineRestored;
+
+  useEffect(() => {
+    const panes = [editor.current!.scrollDOM, preview.current!];
+    let delta = 0;
+    let last = 0;
+    const zoom = (event: WheelEvent) => {
+      if (!event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || !event.deltaY) {
+        delta = 0;
+        return;
+      }
+      event.preventDefault();
+      // Treat a wheel notch as a single step, accumulating fine trackpad motion within a gesture.
+      if (event.timeStamp - last > 180 || delta * event.deltaY < 0) delta = 0;
+      last = event.timeStamp;
+      delta += event.deltaY;
+      if (event.deltaMode === WheelEvent.DOM_DELTA_PIXEL && Math.abs(delta) < 40) return;
+      setScale(delta < 0 ? 'increase' : 'decrease');
+      delta = 0;
+    };
+    for (const pane of panes) pane.addEventListener('wheel', zoom, { passive: false, capture: true });
+    return () => {
+      for (const pane of panes) pane.removeEventListener('wheel', zoom, true);
+    };
+  }, [setScale]);
 
   useLayoutEffect(() => {
     const connection = connectMarkdownScroll(editor.current!, preview.current!, (line) => {
@@ -111,21 +148,24 @@ export function MarkdownWorkspace({
   }, []);
 
   useLayoutEffect(() => {
-    scroll.current?.update(mode, previewCurrent, previewValue.split(/\r\n?|\n/).length);
+    scroll.current?.update(mode, previewCurrent, lineCount, scale);
     if (pendingRestore.current !== undefined && (mode === 'source' || previewCurrent)) {
       const target = pendingRestore.current;
       pendingRestore.current = undefined;
       scroll.current?.restoreLine(target);
       lineRestoredCallback.current?.();
     }
-  }, [mode, previewCurrent, previewValue]);
+  }, [mode, previewCurrent, previewValue, lineCount, scale]);
 
   useEffect(() => {
     if (mode === 'preview' && previewCurrent) onApplied?.();
   }, [mode, onApplied, previewCurrent, previewValue]);
 
   return (
-    <div className={`markdown-workspace markdown-workspace-${mode}`}>
+    <div
+      className={`markdown-workspace markdown-workspace-${mode}`}
+      style={{ '--manuscript-scale': scale / 100 } as CSSProperties}
+    >
       <MarkdownEditor
         value={value}
         onChange={onChange}

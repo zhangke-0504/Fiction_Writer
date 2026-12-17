@@ -35,7 +35,9 @@ import { useEditReview } from './use-edit-review';
 import { Drafts } from './workspace-drafts';
 import { confirmBookModel, readModelPreferences } from './session-model-preferences';
 import {
+  nextScale,
   readWorkspacePreferences,
+  type ScaleChange,
   saveWorkspacePreferences,
   workspaceSidebarBounds,
   type Sidebar,
@@ -114,6 +116,12 @@ function App({
   const desktop = useRef<HTMLDivElement>(null);
   const [desktopWidth, setDesktopWidth] = useState(() => document.documentElement.clientWidth);
   const [preferences, setPreferences] = useState(readWorkspacePreferences);
+  const setScale = useCallback((change: ScaleChange) => {
+    setPreferences((current) => {
+      const scale = nextScale(current.scale, change);
+      return scale === current.scale ? current : { ...current, scale };
+    });
+  }, []);
   const [sizing, setSizing] = useState<{ side: Sidebar; width: number }>();
   const bounds = workspaceSidebarBounds(desktopWidth, aiOpen);
   const navWidth = Math.min(bounds.nav.max, sizing?.side === 'nav' ? sizing.width : preferences.nav);
@@ -331,6 +339,8 @@ function App({
                 onDocument={setReviewDocument}
                 editReview={editorReview}
                 layout={{
+                  scale: preferences.scale,
+                  setScale,
                   mode: preferences.mode,
                   setMode: (mode) => setPreferences((current) => ({ ...current, mode })),
                   navWidth,

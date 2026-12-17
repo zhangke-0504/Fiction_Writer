@@ -20,6 +20,7 @@ import { ChapterNavigation } from './ChapterNavigation';
 import { startReload } from './diagnostics';
 import { useEditReviewMessages } from './EditReviewPanel';
 import { useLanguage } from './i18n';
+import { ManuscriptZoom } from './ManuscriptZoom';
 import { PaneSeparator } from './PaneSeparator';
 import { mergeFileDiagnostics, useBookDiagnostics } from './use-book-diagnostics';
 import { sameReviewDocument, type EditReview } from './use-edit-review';
@@ -74,6 +75,15 @@ function workspaceError(error: unknown) {
   return error instanceof DocumentWriteFailure ? error.report : errorDetails(error);
 }
 
+type Confirmation = {
+  key: string;
+  doc: Manuscript;
+  draft?: Draft;
+  action: string;
+  warning: string;
+  trigger: Element | null;
+};
+
 type LoadedDocument = {
   selection: DocRef;
   doc: Manuscript;
@@ -126,11 +136,22 @@ export function Workspace({
       | 'missingBookTitle'
       | 'missingBookSynopsis'
       | 'bookPropertiesConflict'
+      | 'confirmationExpired'
       | 'missingAssetName'
     >(),
     [tick, setTick] = useState(0),
     [saving, setSaving] = useState(false);
   const [editing, setEditing] = useState<EditingProperties>();
+  const [confirmation, setConfirmation] = useState<Confirmation>();
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (!confirmation) return;
+    cancelButton.current?.focus();
+    return () => {
+      if (confirmation.trigger instanceof HTMLElement)
+        confirmation.trigger.focus({ preventScroll: true });
+    };
+  }, [confirmation]);
   const [orphan, setOrphan] = useState<Draft>(),
     [, redraw] = useState(0);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
@@ -280,6 +301,7 @@ export function Workspace({
       : undefined;
   const conflict = !!draft && !!current && draft.base !== current.revision;
   const manuscriptText = live?.content ?? draft?.text ?? manuscript?.body ?? '';
+  const characterCount = useMemo(() => Array.from(manuscriptText).length, [manuscriptText]);
   const reviewTarget = editReview?.target;
   const reviewResult = editReview?.result;
   const reviewProblem = reviewResult?.stale
@@ -625,7 +647,7 @@ export function Workspace({
     }
     if (visible && status === 'accepted') setLoaded({ selection, doc: latest });
   }
-  async function saveBody() {
+  function saveBody() {
     const pending = drafts.get(draftKey);
     if (
       !manuscript ||
@@ -633,13 +655,21 @@ export function Workspace({
       saving ||
       live ||
       mode === 'preview' ||
-      editing
+      editing ||
+      confirmation
     )
       return;
     if (manuscript.type === 'book' && !pending.text.trim()) {
       setError('missingBookSynopsis');
       return;
     }
+    if (manuscript.type === 'outline' && manuscript.body.trim() && !pending.text.trim()) {
+      askToConfirm(manuscript, workspace.clearOutline, workspace.clearOutlineWarning);
+      return;
+    }
+    void submitBody(manuscript, pending);
+  }
+  async function submitBody(manuscript: Manuscript, pending: Draft) {
     writingDraftKey.current = draftKey;
     setSaving(true);
     setError(undefined);
@@ -661,9 +691,9 @@ export function Workspace({
   }
   const saveRef = useRef<() => void>(() => {});
   saveRef.current = () => {
-    if (saving || showDiagnostics) return;
+    if (saving || showDiagnostics || confirmation) return;
     if (editing) propertiesFormElement.current?.requestSubmit();
-    else void saveBody();
+    else saveBody();
   };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -675,13 +705,59 @@ export function Workspace({
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
-  async function remove(item: DocRef) {
+  function askToConfirm(doc: Manuscript, action: string, warning: string) {
+    setConfirmation({ key: draftKey, doc, draft, action, warning, trigger: document.activeElement });
+  }
+  function askToRemove(doc: Manuscript) {
+    if (doc.type === 'chapter') {
+      const number = chapterOrderKnown ? chapters.findIndex((c) => c.id === doc.id) + 1 : 0;
+      askToConfirm(
+        doc,
+        actions.deleteChapter,
+        workspace.deleteChapterWarning(
+          title(doc),
+          workspace.characterCount(Array.from(doc.body).length),
+          number || undefined,
+        ),
+      );
+    } else if (doc.type === 'subject' || doc.type === 'clue') {
+      askToConfirm(
+        doc,
+        doc.type === 'subject' ? workspace.deleteSubject : workspace.deleteClue,
+        workspace.deleteAssetWarning(title(doc)),
+      );
+    }
+  }
+  function confirmOperation() {
+    if (!confirmation || saving) return;
+    setConfirmation(undefined);
+    if (
+      confirmation.key !== draftKey ||
+      confirmation.doc.revision !== current?.revision ||
+      confirmation.draft !== drafts.get(draftKey) ||
+      editing ||
+      (confirmation.doc.type === 'outline' &&
+        (previewOnly || confirmation.draft?.base !== current.revision))
+    ) {
+      setError('confirmationExpired');
+      refreshLocal();
+      return;
+    }
+    if (confirmation.doc.type === 'outline') {
+      if (confirmation.draft) void submitBody(confirmation.doc, confirmation.draft);
+    } else void remove(confirmation.doc);
+  }
+  async function remove({ type, id, revision }: Manuscript) {
+    setSaving(true);
     setError(undefined);
     try {
-      check(await api.request<WriteReport>('book.doc.delete', { bookId, doc: item }));
+      // Unlike book.doc.delete, this checks the revision the author actually confirmed.
+      const changes: Change[] = [{ type, id, expect: revision, delete: true }];
+      check(await api.request<DesktopChangesWriteReport>('book.changes.write', { bookId, changes }));
     } catch (e) {
       setError(workspaceError(e));
     } finally {
+      setSaving(false);
       refreshLocal();
     }
   }
@@ -993,7 +1069,8 @@ export function Workspace({
                       className="icon-button destructive"
                       aria-label={deleteAction}
                       title={deleteAction}
-                      onClick={() => void remove(current)}
+                      disabled={saving}
+                      onClick={() => askToRemove(current)}
                     >
                       <Icon name="trash" />
                     </button>
@@ -1160,7 +1237,8 @@ export function Workspace({
                       ]
                     }
                   </span>
-                  <span>{workspace.characterCount(Array.from(manuscriptText).length)}</span>
+                  <span className="editor-count">{workspace.characterCount(characterCount)}</span>
+                  <ManuscriptZoom key={draftKey} scale={layout.scale} setScale={layout.setScale} />
                 </div>
                 {narrowSplit && <p className="editor-layout-note">{workspace.narrowSplit}</p>}
                 {manuscript.type !== 'book' && reviewProblem && (
@@ -1180,6 +1258,8 @@ export function Workspace({
                   <MarkdownWorkspace
                     key={`${manuscript.type}/${manuscript.id}`}
                     mode={mode}
+                    scale={layout.scale}
+                    setScale={layout.setScale}
                     value={manuscriptText}
                     isOutline={manuscript.type === 'outline'}
                     onChange={editText}
@@ -1243,7 +1323,7 @@ export function Workspace({
                     <button
                       className="primary"
                       disabled={saving || !draft || conflict || !!live}
-                      onClick={() => void saveBody()}
+                      onClick={saveBody}
                     >
                       <Icon name="check" />
                       {actions.save}
@@ -1264,6 +1344,22 @@ export function Workspace({
           </div>
         </section>
       </div>
+      {confirmation && (
+        <Dialog title={confirmation.action} kicker={bookName} close={() => setConfirmation(undefined)}>
+          <p className="trash-warning">{confirmation.warning}</p>
+          {confirmation.doc.type !== 'outline' && confirmation.draft && (
+            <p className="notice">{workspace.unsavedWarning}</p>
+          )}
+          <footer className="dialog-actions">
+            <button type="button" ref={cancelButton} onClick={() => setConfirmation(undefined)}>
+              {actions.cancel}
+            </button>
+            <button type="button" className="destructive trash-confirm" onClick={confirmOperation}>
+              {confirmation.action}
+            </button>
+          </footer>
+        </Dialog>
+      )}
       {showDiagnostics && (
         <Dialog
           title={actions.fileDiagnostics}
