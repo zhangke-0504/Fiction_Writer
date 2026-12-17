@@ -3,6 +3,31 @@ import type { DocMetadata, DocRef } from '../shared/contracts';
 import { useLanguage } from './i18n';
 import { ErrorText, Icon, norm, type DisplayFeedback } from './ui';
 
+const ChapterRow = memo(function ChapterRow({
+  chapter,
+  number,
+  title,
+  selected,
+  onSelect,
+}: {
+  chapter: DocMetadata;
+  number: string;
+  title: string;
+  selected: boolean;
+  onSelect: (chapter: DocRef) => void;
+}) {
+  return (
+    <div className={`chapter-row ${selected ? 'selected' : ''}`}>
+      <button className="nav-item" onClick={() => onSelect(chapter)}>
+        <span aria-hidden="true" className="chapter-number">
+          {number}
+        </span>
+        {title}
+      </button>
+    </div>
+  );
+});
+
 export const ChapterNavigation = memo(function ChapterNavigation({
   chapters,
   selectedId,
@@ -25,25 +50,42 @@ export const ChapterNavigation = memo(function ChapterNavigation({
   const { actions, workspace } = useLanguage();
   const [query, setQuery] = useState('');
   const chapterList = useRef<HTMLElement>(null);
-  const normalizedQuery = norm(query);
-  // A metadata refresh can temporarily change toolbar availability without changing a row.
-  const rows = useMemo(
+  const normalizedQuery = useMemo(() => norm(query), [query]);
+  const entries = useMemo(
     () =>
       chapters.map((chapter, index) => {
         const title = chapter.fields.title ?? chapter.fields.name ?? workspace.untitled;
-        if (normalizedQuery && !norm(title).includes(normalizedQuery)) return null;
-        return (
-          <div className={`chapter-row ${selectedId === chapter.id ? 'selected' : ''}`} key={chapter.id}>
-            <button className="nav-item" onClick={() => onSelect(chapter)}>
-              <span aria-hidden="true" className="chapter-number">
-                {workspace.number(index + 1)}
-              </span>
-              {title}
-            </button>
-          </div>
-        );
+        return { chapter, title, number: workspace.number(index + 1) };
       }),
-    [chapters, normalizedQuery, selectedId, onSelect, workspace],
+    [chapters, workspace],
+  );
+  // Unchanged rows survive a directory update. Drop the cache when the localized fallback changes.
+  const normalized = useMemo(() => new WeakMap<DocMetadata, string>(), [workspace]);
+  const matches = useMemo(
+    () =>
+      normalizedQuery
+        ? entries.filter(({ chapter, title }) => {
+            let key = normalized.get(chapter);
+            if (key === undefined) {
+              key = norm(title);
+              normalized.set(chapter, key);
+            }
+            return key.includes(normalizedQuery);
+          })
+        : entries,
+    [entries, normalized, normalizedQuery],
+  );
+  const rows = useMemo(
+    () =>
+      matches.map((entry) => (
+        <ChapterRow
+          key={entry.chapter.id}
+          {...entry}
+          selected={selectedId === entry.chapter.id}
+          onSelect={onSelect}
+        />
+      )),
+    [matches, selectedId, onSelect],
   );
 
   return (

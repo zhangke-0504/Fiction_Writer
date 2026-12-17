@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import type { DocMetadata } from '../shared/contracts';
 import { ReadCoordinator } from '../src/read-coordinator';
 import { Drafts } from '../src/workspace-drafts';
-import { chapterRows } from '../src/workspace-navigation';
+import { chapterRows, navigationIndex } from '../src/workspace-navigation';
 
 const one: DocMetadata = {
   type: 'chapter',
@@ -11,6 +11,25 @@ const one: DocMetadata = {
   fields: { title: '甲', order: 1, subjectIds: ['a', 'b'], beatIds: ['beginning'] },
 };
 const two: DocMetadata = { type: 'chapter', id: 'two', fields: { title: '乙', order: 2 } };
+
+test('equivalent navigation reuses lookups and isolates metadata with the same id by type', () => {
+  const subject: DocMetadata = { type: 'subject', id: 'one', fields: { kind: 'character' } };
+  const clue: DocMetadata = { type: 'clue', id: 'one', fields: { subjectIds: ['one'] } };
+  const docs = [subject, one, two, clue];
+  const index = navigationIndex(docs);
+  assert.equal(navigationIndex(structuredClone(docs), index), index);
+  assert.equal(index.byRef.get('subject/one'), subject);
+  assert.equal(index.byRef.get('clue/one'), clue);
+  assert.equal(index.byRef.get('chapter/one'), one);
+  assert.deepEqual(index.subjectGroups.character, [subject]);
+  const updated = navigationIndex([{ ...subject, fields: { kind: 'item' } }, one, two, clue], index);
+  assert.equal(updated.chapterIndex, index.chapterIndex);
+  assert.equal(updated.subjectGroups.item[0].id, 'one');
+  assert.equal(updated.subjectGroups.character.length, 0);
+  const reordered = navigationIndex([two, one], updated);
+  assert.equal(reordered.chapterIndex.get('one'), 1);
+  assert.equal(reordered.byRef.has('clue/one'), false);
+});
 
 test('equivalent chapter rows survive a fresh directory with different non-chapter metadata', () => {
   const rows = chapterRows([one, two]);

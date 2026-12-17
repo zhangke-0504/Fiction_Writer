@@ -1,4 +1,5 @@
 import type { DocRef, Manuscript } from '../shared/contracts';
+import type { ManuscriptEdit } from './manuscript-edit';
 import type {
   EditReviewDraft,
   ReviewRange,
@@ -12,6 +13,7 @@ export type Draft = {
   baseText?: string;
   generation?: number;
   ranges?: ReviewRange[];
+  edit?: ManuscriptEdit;
 };
 
 function submittedBody(doc: DocRef, text: string): string {

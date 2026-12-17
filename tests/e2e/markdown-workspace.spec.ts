@@ -108,6 +108,81 @@ async function openDocument(page: Page, doc: DocRef) {
   await expect(mode(page, '源码')).toBeVisible();
 }
 
+test('split preview samples ongoing edits and releases pending work across modes and chapters', async ({}, info) => {
+  const { app, page } = await launchWide(info.outputPath('app'));
+  try {
+    await manualSaves(page);
+    const book = await seedBook(page);
+    await openDocument(page, chapter);
+    await expect(previewHeading(page, '原稿标题')).toBeVisible();
+
+    // Drive each sampling opportunity explicitly, leaving other timers (including CodeMirror's) alone.
+    const clock = await page.evaluateHandle(() => {
+      const schedule = window.setTimeout.bind(window);
+      const cancel = window.clearTimeout.bind(window);
+      let serial = -1;
+      const tasks = new Map<number, () => void>();
+      let fail = false;
+      window.setTimeout = ((fn: TimerHandler, delay?: number, ...args: unknown[]) => {
+        if (delay !== 8 || typeof fn !== 'function') return schedule(fn, delay, ...args);
+        if (fail) throw new Error('Simulated preview scheduling failure');
+        const id = serial--;
+        tasks.set(id, () => fn(...args));
+        return id;
+      }) as typeof window.setTimeout;
+      window.clearTimeout = (id) => {
+        if (id === undefined || !tasks.delete(id)) cancel(id);
+      };
+      return {
+        pending: () => tasks.size,
+        fail: () => (fail = true),
+        flush() {
+          for (const [id, run] of tasks) {
+            tasks.delete(id);
+            run();
+          }
+        },
+      };
+    });
+    const pending = () => clock.evaluate((value) => value.pending());
+    const fill = async (heading: string) => {
+      await source(page).fill('# ' + heading);
+      await expect(source(page)).toContainText(heading);
+    };
+    await fill('第一批');
+    await expect.poll(pending).toBe(1);
+    await fill('第二批');
+    await expect.poll(pending).toBe(1);
+    await expect(previewHeading(page, '原稿标题')).toBeVisible();
+    await clock.evaluate((value) => value.flush());
+    await expect(previewHeading(page, '第二批')).toBeVisible();
+    await fill('直接进入预览');
+    await expect.poll(pending).toBe(1);
+    await mode(page, '预览').click();
+    await expect(previewHeading(page, '直接进入预览')).toBeVisible();
+    await expect.poll(pending).toBe(0);
+    await mode(page, '源码').click();
+    await fill('源码更新');
+    await expect(page.locator('.markdown-preview-body')).toHaveCount(0);
+    await expect.poll(pending).toBe(0);
+    await mode(page, '分屏').click();
+    await expect(previewHeading(page, '源码更新')).toBeVisible();
+    await fill('切章前的草稿');
+    await expect.poll(pending).toBe(1);
+    await button(page, nextChapterTitle).click();
+    await expect(preview(page)).toHaveText('');
+    await expect.poll(pending).toBe(0);
+    await openDocument(page, chapter);
+    await expect(previewHeading(page, '切章前的草稿')).toBeVisible();
+    await clock.evaluate((value) => value.fail());
+    await fill('调度失败后依旧可编辑');
+    await expect(previewHeading(page, '调度失败后依旧可编辑')).toBeVisible();
+    expect((await readDoc(page, book, chapter)).body).toBe(chapterBody);
+  } finally {
+    await app.close();
+  }
+});
+
 test('manual deletion protects edits, cancels safely and removes the confirmed item once', async ({}, info) => {
   test.setTimeout(100_000);
   const { app, page } = await launchWide(info.outputPath('app'));
@@ -461,11 +536,14 @@ test('inline writing stays transient until accepted in each of the four document
       expect(request.wire.messages.map(({ role }) => role)).toEqual(['system', 'user']);
       await expect(preview(page)).toContainText(marker + after);
       await expect(preview(page)).not.toContainText(suggestedText);
+      const count = page.locator('.editor-count');
+      await expect(count).toHaveText(Array.from(before + after).length + ' 字符');
       expect((await readDoc(page, bookId, ref)).body).toBe(body);
 
       await editor.press('Tab');
       await expect(suggestion).toHaveCount(0);
       await expect(preview(page)).toContainText(marker + suggestedText + after);
+      await expect(count).toHaveText(Array.from(before + suggestedText + after).length + ' 字符');
       expect((await readDoc(page, bookId, ref)).body).toBe(body);
       await editor.press('Control+z');
       await expect(preview(page)).toContainText(marker + after);
@@ -1113,7 +1191,8 @@ test('outline renders Markdown structure and aligns split scrolling in both dire
   const markup = [
     '# 海图',
     '这里是**关键线索**，使用 `方位` 标记。',
-    '- 北岸\n- 南岸',
+    '- 北岸\n  - 灯塔\n- 南岸',
+    '[档案](https://example.invalid) ![航线图](map.png)',
     '> 密封的信件。',
     '```text\n灯号：三短一长\n```',
     '| 时辰 | 方位 |\n| --- | --- |\n| 黎明 | 北岸 |',
@@ -1131,7 +1210,10 @@ test('outline renders Markdown structure and aligns split scrolling in both dire
     const rendered = preview(page);
     await expect(previewHeading(page, '海图')).toBeVisible();
     await expect(rendered.locator('strong')).toHaveText('关键线索');
-    await expect(rendered.getByRole('listitem')).toHaveCount(2);
+    await expect(rendered.getByRole('listitem')).toHaveCount(3);
+    await expect(rendered.locator('li li')).toHaveText('灯塔');
+    await expect(rendered).toContainText('档案 航线图');
+    await expect(rendered.locator('a, img')).toHaveCount(0);
     await expect(rendered.locator('blockquote')).toContainText('密封的信件。');
     await expect(rendered.locator('pre')).toContainText('灯号：三短一长');
     await expect(rendered.getByRole('table')).toContainText('黎明');
@@ -1545,6 +1627,9 @@ test('chapter generation follows every Markdown mode through commit and cancella
     const { sessionId, runId } = await start();
     await expect(rendered).toContainText('海面亮了。');
     await expect(editor).toContainText('海面亮了。');
+    await expect(page.locator('.editor-count')).toHaveText(
+      Array.from(chapterBody + '\n\n海面亮了。').length + ' 字符',
+    );
     await zoomWheel(page, rendered, -100);
     await expect(page.locator('.zoom-toggle')).toHaveText('Aa 105%');
     await expect(editor).not.toBeEditable();
@@ -1590,6 +1675,7 @@ test('chapter generation follows every Markdown mode through commit and cancella
     await rpc(page, 'session.stop', { id: cancelled.sessionId });
     await expect(page.getByText('已保存', { exact: true })).toBeVisible();
     await expect(rendered.getByText('海面亮了。潮水开始退却。', { exact: true })).toHaveCount(1);
+    await expect(page.locator('.editor-count')).toHaveText(Array.from(committedBody).length + ' 字符');
     expect((await readDoc(page, bookId, chapter)).body).toBe(committedBody);
   } finally {
     await app.close();

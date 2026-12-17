@@ -141,6 +141,33 @@ test('disabling keeps the second draft manual without stopping the confirmed fir
   assert.equal(drafts.get(key)?.base, 'r1');
   assert.equal(drafts.get(key)?.text, 'v2');
 });
+
+test('each edit binds its count and tracked ranges to the same draft, without sending UI markers', async () => {
+  const { saves, drafts, disk, key, gate, writes } = fixture();
+  const a = { characters: 1 };
+  const b = { characters: 2 };
+  const first = [{ from: 0, to: 1, source: 'old', tail: false, deletion: false }];
+  const last = [{ ...first[0], from: 2, to: 3 }];
+  const doc = disk();
+  saves.edit('book', 'title', doc, '甲', first, a);
+  const firstGeneration = drafts.get(key)!.generation;
+  saves.manual(key);
+  saves.edit('book', 'title', doc, '😀甲', last, b);
+  const latest = drafts.get(key)!;
+  assert.equal(latest.edit, b);
+  assert.notEqual(latest.generation, firstGeneration);
+  assert.deepEqual(writes[0].review, { base: 'r0', generation: firstGeneration, ranges: first });
+  assert.equal(writes[0].doc.body, '甲');
+  assert.equal('edit' in drafts.snapshot('book')[0], false);
+  saves.leave(key);
+  gate.resolve();
+  assert.equal(await saves.flush(), true);
+  assert.equal(writes.length, 2);
+  assert.equal(writes[1].doc.body, '😀甲');
+  assert.equal(writes[1].review?.base, 'r1');
+  assert.deepEqual(writes[1].review?.ranges, last);
+  assert.equal(drafts.has(key), false);
+});
 for (const reason of ['conflict', 'worker', 'readback'] as const)
   test('stop on ' + reason + ' without replaying newer text', async () => {
     const { saves, key, edit, gate, drafts, time, writes, external } = fixture();

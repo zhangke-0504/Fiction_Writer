@@ -1,4 +1,4 @@
-import type { DocMetadata, Fields } from '../shared/contracts';
+import type { DocMetadata, Fields, SubjectKind } from '../shared/contracts';
 
 function sameFields(left: Fields, right: Fields) {
   const keys = Object.keys(left) as (keyof Fields)[];
@@ -31,3 +31,47 @@ export function chapterRows(documents: DocMetadata[], previous: DocMetadata[] = 
   }
   return unchanged && rows.length === previous.length ? previous : rows;
 }
+
+export function navigationIndex(documents: DocMetadata[], previous?: NavigationIndex): NavigationIndex {
+  if (
+    previous &&
+    documents.length === previous.documents.length &&
+    documents.every((doc, i) => {
+      const old = previous.documents[i];
+      return doc.type === old.type && doc.id === old.id && sameFields(doc.fields, old.fields);
+    })
+  )
+    return previous;
+
+  const chapters = chapterRows(documents, previous?.chapters);
+  const chapterIndex =
+    previous && previous.chapters === chapters
+      ? previous.chapterIndex
+      : new Map(chapters.map((chapter, i) => [chapter.id, i]));
+  const byRef = new Map<string, DocMetadata>();
+  const clues: DocMetadata[] = [];
+  const subjects: DocMetadata[] = [];
+  const subjectGroups: Record<SubjectKind, DocMetadata[]> = { character: [], item: [], scene: [] };
+  let book: DocMetadata | undefined;
+  for (const doc of documents) {
+    byRef.set(`${doc.type}/${doc.id}`, doc);
+    if (doc.type === 'book') book ??= doc;
+    else if (doc.type === 'clue') clues.push(doc);
+    else if (doc.type === 'subject') {
+      subjects.push(doc);
+      if (doc.fields.kind) subjectGroups[doc.fields.kind]?.push(doc);
+    }
+  }
+  return { documents, chapters, chapterIndex, byRef, book, clues, subjects, subjectGroups };
+}
+
+export type NavigationIndex = {
+  documents: DocMetadata[];
+  chapters: DocMetadata[];
+  chapterIndex: Map<string, number>;
+  byRef: Map<string, DocMetadata>;
+  book?: DocMetadata;
+  clues: DocMetadata[];
+  subjects: DocMetadata[];
+  subjectGroups: Record<SubjectKind, DocMetadata[]>;
+};

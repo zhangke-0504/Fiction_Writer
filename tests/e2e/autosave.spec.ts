@@ -99,6 +99,41 @@ for (const alreadySaving of [true, false])
     },
   );
 
+test('a canceled composition keeps confirmed text and a final candidate survives immediate navigation', async ({}, info) => {
+  const root = info.outputPath('app');
+  await seed(root);
+  const { app, page } = await start(root);
+  const ime = await page.context().newCDPSession(page);
+  const compose = (text: string) =>
+    ime.send('Input.imeSetComposition', {
+      text,
+      selectionStart: text.length,
+      selectionEnd: text.length,
+    });
+  try {
+    const body = editor(page);
+    await body.press('Control+End');
+    await page.keyboard.insertText('😀');
+    await compose('pin');
+    await expect(body).toHaveText('原稿1😀pin');
+    await compose('');
+    await expect(body).toHaveText('原稿1😀');
+    await expect(page.locator('.editor-count')).toHaveText('4 字符');
+    await compose('yin');
+    await ime.send('Input.insertText', { text: '音' });
+    await click(page, chapter(2));
+    await expect(body).toHaveText('原稿2');
+    await changed(root, 'alpha', 1, '原稿1😀音');
+    await click(page, chapter(1));
+    await expect(body).toHaveText('原稿1😀音');
+    await expect(page.locator('.editor-count')).toHaveText('5 字符');
+    await expect(page.locator('.markdown-preview')).toHaveText('原稿1😀音');
+  } finally {
+    await ime.detach();
+    await app.close();
+  }
+});
+
 test('ten chapters, a matching ID in another book and close with the last edit', async ({}, info) => {
   test.setTimeout(100000);
   const root = info.outputPath('app');

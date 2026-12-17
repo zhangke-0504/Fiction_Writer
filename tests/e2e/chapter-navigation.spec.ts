@@ -123,6 +123,15 @@ test('chapter search keeps original numbering, keyboard selection and unsaved dr
       };
       return state;
     });
+    await search.fill('probe');
+    await expect(rows).toHaveCount(chapterCount);
+    await button(page, 'Probe 2').click();
+    await expect(rows.nth(1)).toHaveClass(/selected/);
+    await target.click();
+    await expect(editor).toHaveText(body + suffix);
+    await search.fill(query);
+    await expect(rows).toHaveCount(1);
+    expect((await matches.jsonValue()).titles).toBe(0);
     const extra = join(info.outputPath('app'), 'library', bookId, 'chapters', 'extra.md');
     await writeFile(extra, '---\ntitle: [\n---\n');
     await expect(list.getByText('部分章节无法读取。')).toBeVisible();

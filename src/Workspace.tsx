@@ -11,6 +11,8 @@ import {
 } from 'react';
 import { api } from './bridge';
 import type { ReviewRange } from '../shared/edit-review';
+import { characterCount } from './manuscript-character-count';
+import type { OnManuscriptEdit } from './manuscript-edit';
 import {
   readBookReadingPosition,
   saveBookReadingPosition,
@@ -27,7 +29,7 @@ import { mergeFileDiagnostics, useBookDiagnostics } from './use-book-diagnostics
 import { sameReviewDocument, type EditReview } from './use-edit-review';
 import { isReadCancelled, useViewReads, type ViewRefresh } from './view-reads';
 import type { Draft } from './workspace-drafts';
-import { chapterRows } from './workspace-navigation';
+import { navigationIndex, type NavigationIndex } from './workspace-navigation';
 import { documentKey, type ManuscriptSaves } from './manuscript-saves';
 import type { MarkdownMode, WorkspaceLayout } from './workspace-layout';
 import type { UiReloadContext } from '../shared/diagnostics';
@@ -89,7 +91,7 @@ type LoadedDocument = {
   doc: Manuscript;
   origin?: ReturnType<typeof startReload>['origin'];
 };
-const emptyChapters: DocMetadata[] = [];
+const emptyNavigation = navigationIndex([]);
 
 export function Workspace({
   bookId,
@@ -125,7 +127,7 @@ export function Workspace({
   const [navigation, setNavigation] = useState<{
       generation: UiReloadContext;
       view?: BookNavigationView;
-      chapters?: DocMetadata[];
+      index?: NavigationIndex;
       error?: DisplayFeedback;
     }>(),
     [loaded, setLoaded] = useState<LoadedDocument>(),
@@ -235,12 +237,9 @@ export function Workspace({
   const documentError = documentCurrent ? documentRead.error : undefined;
   const view = navigation?.view;
   const lastReadDocument = useRef<string>(undefined);
-  const chapters = navigation?.chapters ?? emptyChapters;
-  const documents = view?.documents ?? [],
-    book = documents.find((d) => d.type === 'book');
-  const subjects = documents.filter((d) => d.type === 'subject'),
-    clues = documents.filter((d) => d.type === 'clue');
-  const selected = documents.find((d) => matches(d, selection));
+  const { chapters, chapterIndex, byRef, book, clues, subjects, subjectGroups } =
+    navigation?.index ?? emptyNavigation;
+  const selected = byRef.get(documentReference(selection));
   const current = loaded?.selection === selection ? loaded.doc : undefined;
   const bookName = (current?.type === 'book' ? current.fields.title : book?.fields.title) ?? bookTitle;
   const bookUnavailable = selection.type === 'book' && !!documentError;
@@ -320,7 +319,11 @@ export function Workspace({
   const conflict =
     !!draft && !!current && draft.base !== current.revision && savingBody?.submitted !== current.body;
   const manuscriptText = live?.content ?? draft?.text ?? manuscript?.body ?? '';
-  const characterCount = useMemo(() => Array.from(manuscriptText).length, [manuscriptText]);
+  const manuscriptEdit = live ? undefined : draft?.edit;
+  const manuscriptCharacters = useMemo(
+    () => manuscriptEdit?.characters ?? characterCount(manuscriptText),
+    [manuscriptEdit, manuscriptText],
+  );
   const reviewTarget = editReview?.target;
   const reviewResult = editReview?.result;
   const reviewProblem = reviewResult?.stale
@@ -473,7 +476,7 @@ export function Workspace({
           setNavigation((previous) => ({
             generation,
             view: v,
-            chapters: chapterRows(v.documents, previous?.chapters),
+            index: navigationIndex(v.documents, previous?.index),
           }));
         reload.finish(accepted ? 'ok' : 'superseded', {
           count: v.documents.length,
@@ -678,10 +681,10 @@ export function Workspace({
       saves.onUpdate = undefined;
     };
   }, [saves, draftKey, selection, showConfirmedDocument]);
-  function editText(text: string, ranges?: ReviewRange[]) {
+  const editText: OnManuscriptEdit = (text, ranges, edit) => {
     if (error === 'missingBookSynopsis' && text.trim()) setError(undefined);
-    if (manuscript) saves.edit(bookId, bookName, manuscript, text, ranges);
-  }
+    if (manuscript) saves.edit(bookId, bookName, manuscript, text, ranges, edit);
+  };
   async function readCommittedDocument(original: Manuscript, report: WriteReport, revision?: string) {
     try {
       if (revision !== undefined && !(await saves.reconcile(bookId, original, revision)))
@@ -743,13 +746,13 @@ export function Workspace({
   }
   function askToRemove(doc: Manuscript) {
     if (doc.type === 'chapter') {
-      const number = chapterOrderKnown ? chapters.findIndex((c) => c.id === doc.id) + 1 : 0;
+      const number = chapterOrderKnown ? (chapterIndex.get(doc.id) ?? -1) + 1 : 0;
       askToConfirm(
         doc,
         actions.deleteChapter,
         workspace.deleteChapterWarning(
           title(doc),
-          workspace.characterCount(Array.from(doc.body).length),
+          workspace.characterCount(characterCount(doc.body)),
           number || undefined,
         ),
       );
@@ -1031,9 +1034,7 @@ export function Workspace({
             <div className="workspace-title">
               {selection.type === 'chapter' && (
                 <p className="eyebrow">
-                  {workspace.chapterNumber(
-                    Math.max(1, chapters.findIndex((c) => c.id === selection.id) + 1),
-                  )}
+                  {workspace.chapterNumber((chapterIndex.get(selection.id) ?? 0) + 1)}
                 </p>
               )}
               <h1 title={sectionTitle}>{sectionTitle}</h1>
@@ -1086,12 +1087,7 @@ export function Workspace({
                           aria-label={actions.moveChapterUp}
                           title={actions.moveChapterUp}
                           disabled={!chapterOrderKnown || chapters[0]?.id === current.id}
-                          onClick={() =>
-                            void reorder(
-                              chapters.findIndex((c) => c.id === current.id),
-                              -1,
-                            )
-                          }
+                          onClick={() => void reorder(chapterIndex.get(current.id) ?? -1, -1)}
                         >
                           <Icon name="up" />
                         </button>
@@ -1100,12 +1096,7 @@ export function Workspace({
                           aria-label={actions.moveChapterDown}
                           title={actions.moveChapterDown}
                           disabled={!chapterOrderKnown || chapters.at(-1)?.id === current.id}
-                          onClick={() =>
-                            void reorder(
-                              chapters.findIndex((c) => c.id === current.id),
-                              1,
-                            )
-                          }
+                          onClick={() => void reorder(chapterIndex.get(current.id) ?? -1, 1)}
                         >
                           <Icon name="down" />
                         </button>
@@ -1233,7 +1224,7 @@ export function Workspace({
               (selection.type === 'subject' ? (
                 <div className="asset-groups">
                   {subjectKinds.map((kind) => {
-                    const members = subjects.filter((s) => s.fields.kind === kind);
+                    const members = subjectGroups[kind];
                     return (
                       <section className="asset-group" key={kind}>
                         <h2>{workspace.subjectGroups[kind]}</h2>
@@ -1293,7 +1284,7 @@ export function Workspace({
                       ]
                     }
                   </span>
-                  <span className="editor-count">{workspace.characterCount(characterCount)}</span>
+                  <span className="editor-count">{workspace.characterCount(manuscriptCharacters)}</span>
                   <ManuscriptZoom key={draftKey} scale={layout.scale} setScale={layout.setScale} />
                 </div>
                 {narrowSplit && <p className="editor-layout-note">{workspace.narrowSplit}</p>}
@@ -1312,15 +1303,18 @@ export function Workspace({
                 )}
                 <Suspense fallback={<p>{workspace.editorLoading}</p>}>
                   <MarkdownWorkspace
-                    key={`${manuscript.type}/${manuscript.id}`}
+                    key={draftKey}
                     mode={mode}
                     scale={layout.scale}
                     setScale={layout.setScale}
                     value={manuscriptText}
+                    characters={manuscriptCharacters}
+                    edit={manuscriptEdit}
                     isOutline={manuscript.type === 'outline'}
                     onChange={editText}
                     onComposition={(active) => saves.composition(draftKey, active)}
                     readOnly={!!live}
+                    previewOrigin={live?.base}
                     completionDisabled={manuscript.type === 'book' || !!reviewDocument}
                     initialLine={
                       pendingRestoreRef.current && matches(pendingRestoreRef.current.doc, manuscript)
@@ -1355,20 +1349,20 @@ export function Workspace({
                       <dd>
                         {workspace.listNames(
                           (manuscript.fields.subjectIds ?? []).map((id) =>
-                            title(subjects.find((s) => s.id === id)),
+                            title(byRef.get('subject/' + id)),
                           ),
                         ) || workspace.none}
                       </dd>
                       <dt>{workspace.setupChapter}</dt>
                       <dd>
                         {manuscript.fields.setupChapterId
-                          ? title(chapters.find((c) => c.id === manuscript.fields.setupChapterId))
+                          ? title(byRef.get('chapter/' + manuscript.fields.setupChapterId))
                           : workspace.unset}
                       </dd>
                       <dt>{workspace.payoffChapter}</dt>
                       <dd>
                         {manuscript.fields.payoffChapterId
-                          ? title(chapters.find((c) => c.id === manuscript.fields.payoffChapterId))
+                          ? title(byRef.get('chapter/' + manuscript.fields.payoffChapterId))
                           : workspace.unset}
                       </dd>
                     </dl>

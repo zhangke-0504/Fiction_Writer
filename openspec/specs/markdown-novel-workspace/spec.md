@@ -362,6 +362,8 @@
 
 章节导航 SHALL 响应搜索、选中项、界面语言及有效目录状态和数据变化。搜索 SHALL 沿用标题回退与全半角、大小写及首尾空白的处理方式，匹配后保留原目录章号与总章数。修改搜索词 SHALL 将列表滚动到顶部；同次打开作品期间切章或切到非章节区块 SHALL 保留搜索词，打开另一本作品 SHALL 不沿用上一作品的搜索词。
 
+工作区 SHALL 在有效目录元数据变化时更新文档的分类与定位结果。正文的单独更新 MUST NOT 重算主体、伏笔分类、文档和章序查找。搜索输入、标题来源和语言不变时，选中章变化 MUST NOT 重新匹配所有标题，也不得重建无关行。
+
 #### Scenario: Edit, undo, or switch modes without recalculating the list
 
 - **WHEN** 大作品的章节导航输入不变，作者编辑正文、撤销或切换 Markdown 模式
@@ -382,6 +384,12 @@
 - **WHEN** 作者在千章目录中搜索，回读后可读章节的身份、顺序和行数据未变，但多了一份不可读文件
 - **THEN** 不重复逐章匹配标题或生成列表行，搜索结果及原章号保留，局部错误和可执行的目录操作按最新结果更新
 - **AND** 随后该文件修复并成为可读章节时，列表、计数、搜索结果和错误提示随之更新
+
+#### Scenario: Change the selected chapter without repeating search matching
+
+- **WHEN** 作者在千章作品的搜索结果中切换选中章，目录、搜索词和语言均未变化
+- **THEN** 搜索结果、原章序、总数和列表滚动保持，选中状态仅在相应行更新
+- **AND** 编辑当前章不会重算其他文档分类或重复扫描目录以定位正文
 
 ### Requirement: Independent navigation and document loading on workspace open
 
@@ -614,6 +622,10 @@
 
 全书大纲的分屏预览和纯预览 SHALL 兼容以单行章节标记 `<!-- chapter:章节ID -->` 开头、且同一源码行随后有概要正文的无序列表项。预览 SHALL 隐藏该标记并把章号和概要渲染在原列表项内，不改写源码，不改变原始 HTML 的处理，也不丢失分屏所用的源行位置。代码中的字面标记不适用此兼容行为。
 
+实际显示源码模式时 SHALL 跳过隐藏 Markdown 预览的派生、解析和锚点测量。分屏可合并尚未渲染的中间版本，SHALL 在持续输入期间继续更新并在停止输入后渲染最新正文。预览 MUST NOT 倒退到已经取代的渲染版本，也不得在切换文档、模式或取消生成预览后采用已失效的结果。显式进入纯预览时 SHALL 优先渲染当前正文。
+
+分屏的预览锚点和行号 SHALL 对应实际显示的 Markdown 版本。两侧文档版本不匹配时 MUST NOT 用旧版锚点定位新版正文。跟进当前版本后 SHALL 恢复按逻辑源码位置双向滚动，保留主动滚动的方向、快速跳转校准和底部对齐。
+
 #### Scenario: Render the same unsaved draft across modes
 
 - **WHEN** 关闭自动保存后，作者首次在有足够空间的窗口打开其中一类文档，在分屏中输入包含 Markdown 结构的文本，再切换到预览及源码
@@ -661,6 +673,55 @@
 
 - **WHEN** 作者修改正文后在 2 秒内进入纯预览，并在预览按 `Ctrl+S`
 - **THEN** 离开编辑模式时只安排一次保存，预览立即显示当前文字，快捷键不发出新写入；回执不切回源码，返回编辑时保留光标和撤销历史
+
+#### Scenario: Keep the split preview moving during sustained editing
+
+- **WHEN** 作者在长章连续输入多批文字，产生比渲染更快的正文更新
+- **THEN** 编辑和保存可读取最新作者正文；预览在停笔前仍更新，已渲染版本不倒退，停笔后最终显示完整的最新正文
+- **AND** 预览仍在追赶时的滚动不使用旧版行号联动新版源码，就绪后恢复双向联动
+
+#### Scenario: Drop preview work when the document or mode changes
+
+- **WHEN** 分屏有待处理的旧章正文，作者切到新章、切为源码或取消生成预览
+- **THEN** 旧任务的结果不能闪现或用于滚动，实际显示源码时没有隐藏预览工作
+- **AND** 进入纯预览时显示当前符合条件的正文，按原有规则保持只读并处理已有的保存请求
+
+### Requirement: Apply author edits independently of derived workspace views
+
+五类 Markdown 正文的已确认作者输入 SHALL 在编辑事务中更新所属作品与文档的最新草稿和对应待审范围，无需等待 React 提交、预览或布局测量。提交、复制草稿及审阅决定 SHALL 各按既有规则取得对应草稿版本。提交所依据的文本、基线、草稿代次和适用的审阅映射 SHALL 来自同一快照。
+
+可确认来自同一编辑器实例、同一文档及当前本地编辑代次的文本回传 MUST NOT 再次提取或比较全文，也不得作为外部正文替换。修订就绪、审阅范围绑定和只读状态 SHALL 独立应用。相同文本本身不足以判断来源相同。
+
+#### Scenario: Keep the last input when leaving during a delayed preview and save
+
+- **WHEN** 保存快照 A 尚未核对，作者继续输入 B，分屏预览还停留在 A，随后立即切章或退出
+- **THEN** A 的在途快照不变，原文档的 B 及对应审阅位置在离开前已更新；A 的核对不能清除 B，后续写入和退出沿用现有保存规则
+- **AND** 关闭自动保存且没有显式保存请求时，切章或退出不提交这些输入
+
+#### Scenario: Apply a revision or review binding even when text is unchanged
+
+- **WHEN** 同文档的本地编辑回传后又收到正文相同的已确认修订或新的审阅绑定
+- **THEN** 本地回传无需重新提取全文或替换 CodeMirror 文档；后到的有效修订仍报告就绪，审阅范围按有效绑定更新，光标、选区和普通撤销保持
+
+#### Scenario: Keep only confirmed composition text
+
+- **WHEN** 作者组词期间触发保存或离开，候选最终确认或取消
+- **THEN** 候选中间文字不被写入磁盘，最终确认的事务按现有保存规则处理；取消或未确认即离开时仍保留组合前已确认的输入
+
+### Requirement: Count manuscript characters in Unicode code points
+
+五类正文的状态栏 SHALL 按当前稿件文本的 Unicode 码点计数，包含空白和换行。作者事务后 SHALL 与最新正文相符，即使分屏渲染尚在追赶。无草稿时使用当前文档，适用只读生成预览时使用其正文，未接受的行内建议及审阅装饰不进入计数。已保存正文的删除确认计数仍使用磁盘版本。
+
+#### Scenario: Count exact characters through mixed edits
+
+- **WHEN** 作者在含中文、英文、emoji 和 CRLF 的长章中多选替换、在 Unicode 边界粘贴，再撤销和重做
+- **THEN** 每次事务后的计数均等于对应正文按码点逐个统计的结果，行尾转换和代理对边界不会累积误差
+
+#### Scenario: Display the count for the relevant text source
+
+- **WHEN** 作者在分屏中编辑正文、撤销一条已接受的续写建议，再打开该章的删除确认
+- **THEN** 状态栏跟随每次实际正文编辑；删除确认始终显示已保存正文的字符数
+- **AND** 无草稿且章节进入或退出适用的只读生成预览时，状态栏改为对应正文的计数，不触发保存
 
 ### Requirement: Adjust manuscript font size from the editor status row or wheel
 
