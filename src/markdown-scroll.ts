@@ -85,6 +85,7 @@ export function connectMarkdownScroll(
     `${panes.source.clientWidth}:${panes.source.clientHeight}:${preview.clientWidth}:${preview.clientHeight}`;
   const expected: Partial<Record<Pane, number>> = {};
   let mode: MarkdownMode | undefined;
+  let scale: number | undefined;
   let previewCurrent = false;
   let previewLineCount = 1;
   let anchors: Anchor[] | undefined;
@@ -156,7 +157,7 @@ export function connectMarkdownScroll(
       if (mode === 'split' && previewCurrent) move(origin === 'source' ? 'preview' : 'source');
       onLineChange?.(line);
     } else {
-      if (restoreSource && isVisible('source')) move('source');
+      if (restoreSource && isVisible('source')) move('source', true);
       if (isVisible('preview') && (mode === 'preview' || previewCurrent)) move('preview');
     }
     restoreSource = false;
@@ -195,8 +196,10 @@ export function connectMarkdownScroll(
   resize.observe(preview);
 
   return {
-    update(nextMode: MarkdownMode, current: boolean, lineCount: number) {
-      if (nextMode !== mode) {
+    update(nextMode: MarkdownMode, current: boolean, lineCount: number, nextScale: number) {
+      // Changing font metrics rewraps both panes even when their outer sizes are unchanged.
+      if (nextMode !== mode || nextScale !== scale) {
+        scale = nextScale;
         restoreSource ||= mode !== undefined;
         mode = nextMode;
         size = viewportSize();

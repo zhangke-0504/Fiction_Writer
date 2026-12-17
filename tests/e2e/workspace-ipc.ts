@@ -7,6 +7,7 @@ type WorkspaceGate = {
   bookId: string;
   docId?: string;
   phase?: 'before' | 'after';
+  beforeReply?: DesktopReply;
 };
 
 type WorkspacePause = { reached: boolean; reply?: DesktopReply; release: () => void };
@@ -44,7 +45,7 @@ export async function holdWorkspaceReply(app: ElectronApplication, rule: Workspa
         if (rule.phase === 'before') {
           pause.reached = true;
           await promise;
-          return original(event, method, args);
+          return rule.beforeReply ?? original(event, method, args);
         }
         pause.reply = await original(event, method, args);
         pause.reached = true;

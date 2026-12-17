@@ -15,6 +15,7 @@ import type {
   BookSummary,
   Change,
   DocRef,
+  LibraryView,
   Manuscript,
   ModelCatalog,
   ModelCatalogConnection,
@@ -106,6 +107,198 @@ async function openDocument(page: Page, doc: DocRef) {
   if (doc.type === 'clue') await page.getByRole('button', { name: new RegExp(`^${clueName}`) }).click();
   await expect(mode(page, '源码')).toBeVisible();
 }
+
+test('manual deletion protects edits, cancels safely and removes the confirmed item once', async ({}, info) => {
+  test.setTimeout(100_000);
+  const { app, page } = await launchWide(info.outputPath('app'));
+  try {
+    const bookId = await seedBook(page);
+    const dialog = page.getByRole('dialog');
+    const deleteAsset = button(page, '删除资料');
+    for (const [ref, name, action] of [
+      [subject, subjectName, '删除主体'],
+      [clue, clueName, '删除伏笔'],
+    ] as const) {
+      await openDocument(page, ref);
+      const original = await readDoc(page, bookId, ref);
+      await source(page).fill('资料草稿');
+      await deleteAsset.click();
+      await expect(dialog).toContainText(name);
+      await expect(dialog).toContainText('未保存');
+      await expect(dialog).toContainText('无法撤销');
+      await expect(button(page, '取消')).toBeFocused();
+      await page.keyboard.press('Control+s');
+      await page.keyboard.press('Enter');
+      await expect(deleteAsset).toBeFocused();
+      await deleteAsset.click();
+      await page.keyboard.press('Escape');
+      await expect(deleteAsset).toBeFocused();
+      await deleteAsset.click();
+      await page.mouse.click(2, 2);
+      await expect(dialog).toHaveCount(0);
+      await expect(source(page)).toHaveText('资料草稿');
+      expect(await readDoc(page, bookId, ref)).toEqual(original);
+      await deleteAsset.click();
+      await dialog.getByRole('button', { name: action }).click();
+      await expect(deleteAsset).toHaveCount(0);
+      await expect
+        .poll(async () =>
+          (await rpc<{ documents: DocRef[] }>(page, 'book.read', { bookId })).documents.some(
+            (d) => d.id === ref.id,
+          ),
+        )
+        .toBe(false);
+      if (ref === subject)
+        expect((await readDoc(page, bookId, clue)).fields.subjectIds ?? []).toEqual([]);
+    }
+    await openDocument(page, chapter);
+    await source(page).fill('章节草稿');
+    const remove = button(page, '删除章节');
+    await remove.click();
+    await expect(dialog).toContainText('第 1 章');
+    await expect(dialog).toContainText(chapterTitle);
+    await expect(dialog).toContainText(Array.from(chapterBody).length + ' 字符');
+    await button(page, '取消').click();
+    await expect(source(page)).toHaveText('章节草稿');
+    await remove.click();
+    const gate = await holdWorkspaceReply(app, {
+      method: 'book.changes.write',
+      bookId,
+      phase: 'before',
+    });
+    await dialog.getByRole('button', { name: '删除章节' }).dblclick();
+    await gate.wait();
+    await expect(remove).toBeDisabled();
+    expect((await readDoc(page, bookId, chapter)).body).toBe(chapterBody);
+    await gate.release();
+    await expect(button(page, chapterTitle)).toHaveCount(0);
+    await page.evaluate(() => {
+      Object.defineProperty(navigator.clipboard, 'writeText', {
+        value: async (text: string) => {
+          document.body.dataset.testClipboard = text;
+        },
+      });
+    });
+    await button(page, '复制未保存文字').click();
+    await expect(page.locator('body')).toHaveAttribute('data-test-clipboard', '章节草稿');
+  } finally {
+    await app.close();
+  }
+});
+
+test('a stale delete preserves the newer file and reports partial reference cleanup', async ({}, info) => {
+  const { app, page } = await launchWide(info.outputPath('app'));
+  try {
+    const bookId = await seedBook(page);
+    await openDocument(page, chapter);
+    const remove = async () => {
+      await button(page, '删除章节').click();
+      await page.getByRole('dialog').getByRole('button', { name: '删除章节' }).click();
+    };
+    const gate = await holdWorkspaceReply(app, {
+      method: 'book.changes.write',
+      bookId,
+      phase: 'before',
+    });
+    await remove();
+    await gate.wait();
+    const original = await readDoc(page, bookId, chapter);
+    await rpc(page, 'book.doc.write', { bookId, doc: { ...original, body: '外部新版' } });
+    await gate.release();
+    await expect(page.getByRole('alert')).toContainText('变化');
+    await expect(source(page)).toHaveText('外部新版');
+    const linked = await readDoc(page, bookId, clue);
+    expect(linked.fields.setupChapterId).toBe(chapter.id);
+
+    // Commit just the reference cleanup and return a controlled partial result for the failed unlink.
+    const partial = await holdWorkspaceReply(app, {
+      method: 'book.changes.write',
+      bookId,
+      phase: 'before',
+      beforeReply: {
+        result: { committed: [clue], pending: [chapter], error: '删除失败' } satisfies WriteReport,
+      },
+    });
+    await remove();
+    await partial.wait();
+    delete linked.fields.setupChapterId;
+    const report = await rpc<WriteReport>(page, 'book.doc.write', { bookId, doc: linked });
+    expect(report.error).toBeUndefined();
+    await partial.release();
+    await expect(page.getByRole('alert')).toContainText(
+      '已提交：clue/clue-one；未提交：chapter/chapter-one',
+    );
+    await expect(button(page, chapterTitle)).toBeVisible();
+    expect((await readDoc(page, bookId, chapter)).body).toBe('外部新版');
+  } finally {
+    await app.close();
+  }
+});
+
+test('only an explicit nonblank-to-blank outline save asks before unlinking beats', async ({}, info) => {
+  test.setTimeout(100_000);
+  const { app, page } = await launchWide(info.outputPath('app'));
+  try {
+    const marker = '<!-- beat:one -->';
+    const bookId = await seedBook(page, marker + '\n\n故事开始');
+    const linked = await readDoc(page, bookId, chapter);
+    linked.fields.beatIds = ['one'];
+    expect(
+      (await rpc<WriteReport>(page, 'book.doc.write', { bookId, doc: linked })).error,
+    ).toBeUndefined();
+    await openDocument(page, outline);
+    const editor = source(page);
+    const dialog = page.getByRole('dialog', { name: '清空大纲' });
+    await editor.fill(marker);
+    await button(page, '保存').click();
+    await expect(page.getByText('已保存', { exact: true })).toBeVisible();
+    expect((await readDoc(page, bookId, outline)).body).toBe(marker);
+    await editor.press('Control+a');
+    await editor.press('Backspace');
+    await expect(dialog).toHaveCount(0);
+    await editor.press('Control+s');
+    await expect(dialog).toContainText('情节点');
+    await page.keyboard.press('Escape');
+    await expect(editor).toBeFocused();
+    await editor.press('Control+z');
+    await expect(editor).toHaveText(marker);
+    await editor.fill('   ');
+    await mode(page, '预览').click();
+    await page.keyboard.press('Control+s');
+    await expect(dialog).toHaveCount(0);
+    await mode(page, '源码').click();
+    await button(page, '保存').click();
+    await expect(dialog).toContainText('不会删除章节正文');
+    expect((await readDoc(page, bookId, chapter)).fields.beatIds).toEqual(['one']);
+    await dialog.getByRole('button', { name: '清空大纲' }).click();
+    await expect(page.getByText('已保存', { exact: true })).toBeVisible();
+    expect((await readDoc(page, bookId, outline)).body.trim()).toBe('');
+    expect(await readDoc(page, bookId, chapter)).toMatchObject({
+      body: chapterBody,
+      fields: { beatIds: [] },
+    });
+    await editor.fill(' ');
+    await editor.press('Control+s');
+    await expect(page.getByText('已保存', { exact: true })).toBeVisible();
+    await expect(dialog).toHaveCount(0);
+    await editor.fill('旧稿');
+    await editor.press('Control+s');
+    await expect(page.getByText('已保存', { exact: true })).toBeVisible();
+    await editor.fill('');
+    await editor.press('Control+s');
+    await expect(dialog).toBeVisible();
+    const before = await readDoc(page, bookId, outline);
+    await rpc(page, 'book.doc.write', { bookId, doc: { ...before, body: '新大纲' } });
+    await expect(page.locator('.editor-meta')).toContainText('编辑冲突');
+    await dialog.getByRole('button', { name: '清空大纲' }).click();
+    await expect(page.getByRole('alert')).toContainText('变化');
+    await editor.press('Control+s');
+    await expect(dialog).toHaveCount(0);
+    expect((await readDoc(page, bookId, outline)).body).toBe('新大纲');
+  } finally {
+    await app.close();
+  }
+});
 
 const suggestedText = '她悄悄推开了门。';
 const heldText = '测试迟到回复';
@@ -468,6 +661,13 @@ test('the writing interface changes language while manuscript and linked names s
     const manuscriptFiles = () => Promise.all(files.map((file) => readFile(join(directory, file))));
     const before = await manuscriptFiles();
 
+    await expect(button(page, 'Manuscript font size 100%')).toHaveAttribute(
+      'title',
+      'Adjust manuscript font size (Ctrl + mouse wheel)',
+    );
+    await button(page, 'Manuscript font size 100%').click();
+    await expect(page.getByRole('slider', { name: 'Manuscript font size' })).toHaveValue('100');
+    await page.keyboard.press('Escape');
     await expect(page.getByText('Synopsis', { exact: true })).toBeVisible();
     await expect(page.getByLabel('Markdown editor', { exact: true })).toHaveText('测试稿件的简介。');
     await expect(page.getByLabel('Search chapters')).toBeVisible();
@@ -531,13 +731,15 @@ test('the writing interface changes language while manuscript and linked names s
 });
 
 test('all five documents share modes and live drafts while restart restores the last location and mode without drafts', async ({}, info) => {
-  test.setTimeout(90_000);
+  test.setTimeout(150_000);
   const root = info.outputPath('app');
   const { app, page } = await launchWide(root);
   const editor = source(page);
   const references = page.getByRole('region', { name: '伏笔关系' });
   try {
     const bookId = await seedBook(page);
+    await zoomWheel(page, preview(page), -100);
+    await expect(page.locator('.zoom-toggle')).toHaveText('Aa 105%');
     const documents: { ref: DocRef; heading: string; saved: string }[] = [
       { ref: { type: 'book', id: bookId }, heading: '简介草稿', saved: '测试稿件的简介。' },
       { ref: chapter, heading: '章回草稿', saved: chapterBody },
@@ -548,6 +750,7 @@ test('all five documents share modes and live drafts while restart restores the 
     for (const { ref, heading, saved } of documents) {
       await openDocument(page, ref);
       await expect(editor).toBeEditable();
+      await expect(editor).toHaveCSS('font-size', '15.75px');
       await expect(preview(page)).toBeVisible();
       const body = `# ${heading}\n\n有一段新稿。`;
       await editor.fill(body);
@@ -555,7 +758,11 @@ test('all five documents share modes and live drafts while restart restores the 
       if (ref.type === 'chapter' || ref.type === 'book') {
         await editor.press('Control+End');
         await editor.press('Shift+ArrowLeft');
+        await zoomWheel(page, preview(page), -100);
+        await expect(editor).toHaveCSS('font-size', '16.5px');
         await expect.poll(() => page.evaluate(() => window.getSelection()?.toString())).toBe('。');
+        await zoomWheel(page, editor, 100);
+        await expect(editor).toHaveCSS('font-size', '15.75px');
       }
       if (ref.type === 'clue') await expect(references).toContainText(subjectName);
 
@@ -599,6 +806,7 @@ test('all five documents share modes and live drafts while restart restores the 
   try {
     await button(reopened.page, `${bookTitle}`).click();
     await expect(previewHeading(reopened.page, '伏笔原说明')).toBeVisible();
+    await expect(reopened.page.locator('.zoom-toggle')).toHaveText('Aa 105%');
     await expect(source(reopened.page)).toBeHidden();
     await button(reopened.page, '基本信息').click();
     await expect(preview(reopened.page)).toHaveText('测试稿件的简介。');
@@ -634,6 +842,10 @@ test('night selection is visible on a wrapped source line in both editor modes',
     const paragraph = 'The calm tide covered the old road before sunrise. '.repeat(9).trim();
     await seedBook(page, paragraph);
     await openDocument(page, outline);
+    await button(page, '稿件字号 100%').click();
+    await page.getByRole('slider', { name: '稿件字号' }).press('ArrowRight');
+    await page.keyboard.press('Escape');
+    await expect(source(page)).toHaveCSS('font-size', '15.75px');
     await page.evaluate(() => document.fonts.ready.then(() => undefined));
 
     for (const editorMode of ['源码', '分屏'] as const) {
@@ -716,6 +928,169 @@ async function scrollByBlock(page: Page, region: Locator, item: Locator, inset =
 async function expectNearTop(region: Locator, item: Locator) {
   await expect.poll(async () => Math.abs((await top(item)) - (await top(region)))).toBeLessThan(95);
 }
+
+async function zoomWheel(
+  page: Page,
+  pane: Locator,
+  delta: number,
+  modifier: 'Control' | 'Alt' = 'Control',
+) {
+  await pane.hover();
+  await page.keyboard.down(modifier);
+  try {
+    await page.mouse.wheel(0, delta);
+  } finally {
+    await page.keyboard.up(modifier);
+  }
+}
+
+test('font controls expand in the status row and adapt to a narrow preview without shifting the manuscript', async ({}, info) => {
+  test.setTimeout(100_000);
+  const { app, page } = await launchWide(info.outputPath('app'));
+  try {
+    await seedBook(page);
+    await openDocument(page, chapter);
+    const toggle = page.locator('.zoom-toggle');
+    const slider = page.getByRole('slider', { name: '稿件字号' });
+    const body = page.locator('.markdown-workspace');
+    const nav = page.locator('.chapter-list');
+    await expect(toggle).toHaveAttribute('title', '调整稿件字号（Ctrl + 滚轮）');
+    await zoomWheel(page, preview(page), -100, 'Alt');
+    await expect(source(page)).toHaveCSS('font-size', '15px');
+    const box = await body.boundingBox();
+    const navSize = await nav.evaluate((el) => getComputedStyle(el).fontSize);
+    await toggle.click();
+    await expect(slider).toBeFocused();
+    await expect(slider).toHaveValue('100');
+    expect(await body.boundingBox()).toEqual(box);
+    const track = (await slider.boundingBox())!;
+    const y = track.y + track.height / 2;
+    await page.mouse.move(track.x + track.width / 2, y);
+    await page.mouse.down();
+    await page.mouse.move(track.x + track.width + 15, y + 30, { steps: 4 });
+    await expect(slider).toHaveValue('200');
+    await page.mouse.up();
+    await button(page, '恢复默认字号').click();
+    await slider.press('ArrowRight');
+    await button(page, '减小字号').click();
+    await expect(toggle).toHaveText('Aa 100%');
+    await button(page, '增大字号').click();
+    for (let n = 0; n < 3; n++) await slider.press('ArrowRight');
+    await expect(slider).toHaveAttribute('aria-valuetext', '120%');
+    await expect(source(page)).toHaveCSS('font-size', '18px');
+    await expect(preview(page).locator('p')).toHaveCSS('font-size', '19.2px');
+    await expect(previewHeading(page, '原稿标题')).toHaveCSS('font-size', '31.68px');
+    await expect(nav).toHaveCSS('font-size', navSize);
+    await page.locator('.workspace-main').screenshot({ path: info.outputPath('zoom-wide.png') });
+    await page.keyboard.press('Escape');
+    await expect(toggle).toBeFocused();
+    await toggle.press('Enter');
+    await expect(slider).toBeVisible();
+    await source(page).click();
+    await expect(slider).toHaveCount(0);
+    await expect(source(page)).toBeFocused();
+    await button(page, '返回书库').click();
+    await seedBook(page, '新书大纲', '另一本稿件');
+    await expect(toggle).toHaveText('Aa 120%');
+    await button(page, 'AI').click();
+    const win = await app.browserWindow(page);
+    await win.evaluate((w) => w.setSize(760, 540));
+    await expect(page.getByText('空间不足，暂以源码显示')).toBeVisible();
+    await expect(source(page)).toHaveCSS('font-size', '18px');
+    await win.evaluate((w) => w.setSize(1320, 900));
+    await expect(preview(page)).toBeVisible();
+    await expect(preview(page).locator('p')).toHaveCSS('font-size', '19.2px');
+    await mode(page, '预览').click();
+    await win.evaluate((w) => w.setSize(760, 540));
+    await toggle.click();
+    await expect(slider).toBeInViewport({ ratio: 1 });
+    await expect(page.locator('.zoom-controls')).toHaveCSS('position', 'absolute');
+    expect(await top(slider)).toBeLessThan(await top(toggle));
+    await page.screenshot({ path: info.outputPath('zoom-narrow.png') });
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.editor-count')).toBeInViewport();
+    await expect(mode(page, '预览')).toBeInViewport();
+    expect(
+      await page.evaluate(() => [
+        document.documentElement.scrollWidth - innerWidth,
+        document.documentElement.scrollHeight - innerHeight,
+      ]),
+    ).toEqual([0, 0]);
+  } finally {
+    await app.close();
+  }
+});
+
+test('manuscript zoom keeps the reading anchor across wrapped paragraphs and the end', async ({}, info) => {
+  test.setTimeout(90_000);
+  const { app, page } = await launchWide(info.outputPath('app'));
+  try {
+    const body = Array.from(
+      { length: 60 },
+      (_, i) => '## 标记 ' + i + '\n\n' + '海上的小船亮起了灯火。'.repeat(18),
+    ).join('\n\n');
+    const bookId = await seedBook(page, body);
+    await openDocument(page, outline);
+    const before = await readDoc(page, bookId, outline);
+    const recent = async () =>
+      (await rpc<LibraryView>(page, 'library.list')).books.find((b) => b.id === bookId)?.lastEditedAt;
+    const initialTime = await recent();
+    const rendered = preview(page);
+    const scroller = page.locator('.cm-scroller');
+    const toggle = page.locator('.zoom-toggle');
+    const anchor = previewHeading(page, '标记 32');
+    const line = scroller.locator('.cm-line').filter({ hasText: '## 标记 32' });
+    await anchor.evaluate((el) => el.scrollIntoView({ block: 'start' }));
+    await expectNearTop(scroller, line);
+    await zoomWheel(page, rendered, -100);
+    await expect(toggle).toHaveText('Aa 105%');
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(source(page)).not.toBeFocused();
+    await zoomWheel(page, scroller, 100);
+    await expect(toggle).toHaveText('Aa 100%');
+    await toggle.click();
+    const slider = page.getByRole('slider', { name: '稿件字号' });
+    await slider.press('End');
+    await expect(source(page)).toHaveCSS('font-size', '30px');
+    await expectNearTop(rendered, anchor);
+    await expectNearTop(scroller, line);
+    await slider.press('Escape');
+    await zoomWheel(page, rendered, -100);
+    await expectNearTop(rendered, anchor);
+    await mode(page, '预览').click();
+    await zoomWheel(page, rendered, 100);
+    await expect(toggle).toHaveText('Aa 195%');
+    await expectNearTop(rendered, anchor);
+    await mode(page, '源码').click();
+    await toggle.click();
+    await slider.press('Home');
+    await expectNearTop(scroller, line);
+    await slider.press('Escape');
+    await mode(page, '分屏').click();
+    await expectNearTop(rendered, anchor);
+    await zoomWheel(page, page.locator('.chapter-list'), -100);
+    await expect(toggle).toHaveText('Aa 80%');
+    const bottom = (pane: Locator) =>
+      pane.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight);
+    await scroller.evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+    });
+    await expect.poll(() => bottom(rendered)).toBeLessThanOrEqual(2);
+    await toggle.click();
+    await slider.press('End');
+    await expect(source(page)).toHaveCSS('font-size', '30px');
+    for (const pane of [rendered, scroller])
+      await expect.poll(() => bottom(pane)).toBeLessThanOrEqual(2);
+    await scroller.hover();
+    await page.mouse.wheel(0, -400);
+    await expect.poll(() => bottom(rendered)).toBeGreaterThan(10);
+    await expect(toggle).toHaveText('Aa 200%');
+    expect(await readDoc(page, bookId, outline)).toEqual(before);
+    expect(await recent()).toBe(initialTime);
+  } finally {
+    await app.close();
+  }
+});
 
 test('outline renders Markdown structure and aligns split scrolling in both directions', async ({}, info) => {
   const { app, page } = await launchWide(info.outputPath('app'));
@@ -1150,6 +1525,8 @@ test('chapter generation follows every Markdown mode through commit and cancella
     const { sessionId, runId } = await start();
     await expect(rendered).toContainText('海面亮了。');
     await expect(editor).toContainText('海面亮了。');
+    await zoomWheel(page, rendered, -100);
+    await expect(page.locator('.zoom-toggle')).toHaveText('Aa 105%');
     await expect(editor).not.toBeEditable();
     await expect(button(page, '保存')).toBeDisabled();
 
@@ -1220,6 +1597,8 @@ test('left navigation opens a known review in the regular source editor and pres
     await openDocument(page, subject);
     await openDocument(page, outline);
     await expect(mode(page, '分屏')).toHaveAttribute('aria-pressed', 'true');
+    await zoomWheel(page, source(page), -100);
+    await expect(page.locator('.zoom-toggle')).toHaveText('Aa 105%');
     await expect(source(page).locator('.edit-review-added-line')).toContainText('修订大纲续');
     await expect(previewHeading(page, '修订大纲续')).toBeVisible();
     await expect(preview(page)).not.toContainText('原始大纲');

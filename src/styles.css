@@ -760,15 +760,88 @@ textarea {
   align-items: center;
   justify-content: space-between;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--text-xs);
   gap: 8px;
 }
 .editor-document-label {
   color: var(--ink);
   font-weight: 550;
 }
-.editor-document-label + span {
-  margin-inline-end: auto;
+.editor-meta {
+  container-type: inline-size;
+}
+.editor-count {
+  margin-inline-start: auto;
+  font-variant-numeric: tabular-nums;
+}
+.manuscript-zoom,
+.zoom-controls {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+.manuscript-zoom {
+  position: relative;
+  border-inline-start: 1px solid var(--border);
+  padding-inline-start: 6px;
+}
+.manuscript-zoom button {
+  min-height: 22px;
+  padding: 1px 4px;
+  color: inherit;
+  border: 0;
+  background: transparent;
+  gap: 4px;
+}
+.manuscript-zoom button:is(:hover, [aria-expanded='true']) {
+  color: var(--ink);
+  background: var(--hover);
+}
+.zoom-controls .zoom-reset {
+  width: 22px;
+  font-size: var(--text-lg);
+  line-height: 1;
+}
+.zoom-toggle span {
+  min-width: 5ch;
+  font-variant-numeric: tabular-nums;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .zoom-toggle span {
+    animation: zoom-readout 650ms ease-out;
+  }
+  @keyframes zoom-readout {
+    from {
+      color: var(--ink);
+      background-color: var(--selected);
+    }
+  }
+}
+.zoom-controls input[type='range'] {
+  width: 110px;
+  min-height: 22px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+@container (max-width: 500px) {
+  .zoom-controls {
+    position: absolute;
+    z-index: 1;
+    right: 0;
+    bottom: calc(100% + 17px);
+    padding: 6px;
+    background: var(--paper);
+    border: 1px solid var(--control-border);
+    border-radius: var(--radius-overlay);
+  }
+  .zoom-controls input[type='range'] {
+    width: 84px;
+  }
 }
 .markdown-editor {
   background: var(--editor-bg);
@@ -784,6 +857,7 @@ textarea {
   font-size: var(--text-editor);
 }
 .markdown-editor .cm-scroller {
+  font-size: calc(var(--text-editor) * var(--manuscript-scale));
   overscroll-behavior-y: contain;
 }
 .cm-editor .cm-content {

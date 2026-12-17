@@ -1,4 +1,5 @@
 .markdown-workspace {
+  --manuscript-scale: 1;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
@@ -39,7 +40,7 @@
   max-width: 52rem;
   margin-inline: auto;
   padding: 16px clamp(12px, 2.25vw, 24px);
-  font-size: var(--text-lg);
+  font-size: calc(var(--text-lg) * var(--manuscript-scale));
   line-height: 1.8;
   font-variant-numeric: normal;
   overflow-wrap: anywhere;
