@@ -13,6 +13,7 @@ export interface ReadCoverage extends ViewRead {
   startSeq: number;
 }
 export const extendReadMethod = 'view.read.extend';
+export const runtimeProjectMethod = 'runtime.project';
 export const cancelReadMethod = 'view.read.cancel';
 export interface CancelViewRead {
   id: string;

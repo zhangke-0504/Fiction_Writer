@@ -1,7 +1,8 @@
 import { diagnosticScope, noDiagnostic, type ReportDiagnostic } from '../shared/diagnostics.js';
 import { classified, elapsed, safeReporter } from './diagnostics/trace.js';
 import type { ReadProbe } from './read-probe.js';
-import { documentFacts, type DocumentFacts, type IndexBudgets } from './book-index.js';
+import { BookIndex, documentFacts, type DocumentFacts, type IndexBudgets } from './book-index.js';
+import { BatchWork, type BatchKind, type BatchOptions } from './batch-work.js';
 import { BookIndexes, directoryIdentity, type IndexedBook } from './book-indexes.js';
 import type { ViewReadContext } from './view-reads.js';
 import {
@@ -65,6 +66,11 @@ import {
 } from './documents.js';
 export { WorkspaceError } from './documents.js';
 export type Guard = DocRef & { revision: string };
+export interface BatchSource {
+  location: string;
+  version: string;
+  memoryRevision: number;
+}
 export type EditReviewOrigin = EditReviewRun & { callId: string };
 export type ReviewReferenceField = 'beatIds' | 'setupBeatId' | 'payoffBeatId';
 export type ReviewBaseline =
@@ -92,6 +98,7 @@ interface WorkspaceWriteOptions extends PlanningOptions {
   onCommitted?: (document: DocRef, revision?: string) => Promise<void>;
 }
 interface WorkspaceOptions {
+  batch?: BatchOptions;
   fullPlanning?: boolean;
   indexBudgets?: Partial<IndexBudgets>;
   directReads?: boolean;
@@ -177,6 +184,7 @@ function beginCommit(
 }
 
 export class WorkspaceService {
+  readonly batches: BatchWork;
   readonly libraryRoot: string;
   private canonicalRoot: string;
   // Every queued operation participates, including lifecycle and unknown/multi-file writes.
@@ -184,6 +192,10 @@ export class WorkspaceService {
   private readonly writes = new Map<string, Promise<unknown>>();
   private readonly locationEpochs = new Map<string, number>();
   private readonly manuscriptVersions = new Map<string, number>();
+  private readonly suppliedSources = new WeakMap<Manuscript[], BatchSource>();
+  private readonly externalVersions = new Map<string, number>();
+  private readonly memoryRevisions = new Map<string, number>();
+  private externalGeneration = 0;
   private readonly indexes: BookIndexes;
   private readonly histories = new Map<string, LibraryHistory>();
   private readonly pendingChecks = new Set<string>();
@@ -198,10 +210,12 @@ export class WorkspaceService {
     return history;
   }
   constructor(private readonly options: WorkspaceOptions) {
+    this.batches = new BatchWork(options.probe, options.batch, options.directReads);
     this.indexes = new BookIndexes(options.probe, options.indexBudgets);
     this.canonicalRoot = this.libraryRoot = resolve(options.libraryRoot);
   }
   discardIndex(bodiesOnly = false) {
+    if (!bodiesOnly) this.batches.cacheOwner = {};
     if (bodiesOnly) this.indexes.clearBodies();
     else this.indexes.clear();
   }
@@ -340,6 +354,8 @@ export class WorkspaceService {
   private locationChanged(bookId: string) {
     const key = this.locationKey(bookId);
     this.locationEpochs.set(key, (this.locationEpochs.get(key) ?? 0) + 1);
+    this.externalVersions.delete(key);
+    this.memoryRevisions.delete(key);
     this.indexes.drop(key);
     for (const id of this.histories.keys()) if (this.locationKey(id) === key) this.histories.delete(id);
   }
@@ -486,6 +502,8 @@ export class WorkspaceService {
   private async readBytes(root: string, path: string, signal?: AbortSignal) {
     signal?.throwIfAborted();
     await this.checkedFile(root, path);
+    // Another member of this batch can trigger cancellation while metadata is in flight.
+    signal?.throwIfAborted();
     return fs.readFile(path, { signal });
   }
   private async readAt(
@@ -526,6 +544,7 @@ export class WorkspaceService {
     signal?: AbortSignal,
     foreground = false,
     begin?: () => void,
+    reuseParse = false,
   ) {
     const key = this.locationKey(bookId);
     const scopes = this.writeScopes.get(key);
@@ -543,7 +562,7 @@ export class WorkspaceService {
     const identity = await directoryIdentity(root);
     const previous = this.indexes.get(key);
     const book = previous?.identity === identity ? previous : undefined;
-    const doc = await this.readEntry(root, bookId, ref, book, 'body', true, signal);
+    const doc = await this.readEntry(root, bookId, ref, book, 'body', true, signal, { reuseParse });
     if ((await directoryIdentity(root)) !== identity) throw this.unavailableBook();
     signal?.throwIfAborted();
     if (epoch !== this.locationEpochs.get(key)) throw this.unavailableBook();
@@ -553,7 +572,7 @@ export class WorkspaceService {
   private async withIndex<T>(
     bookId: string,
     signal: AbortSignal | undefined,
-    work: (root: string, book?: IndexedBook) => Promise<T>,
+    work: (root: string, book: IndexedBook | undefined, identity: string) => Promise<T>,
     diagnostics = false,
   ) {
     const key = this.locationKey(bookId);
@@ -575,7 +594,7 @@ export class WorkspaceService {
       const scan = diagnostics && book ? ++book.diagnostics : undefined;
       const version = book?.generation;
       const manuscript = this.manuscriptVersions.get(key);
-      const result = await work(root, book);
+      const result = await work(root, book, identity);
       signal?.throwIfAborted();
       if (epoch !== this.locationEpoch(bookId)) throw this.unavailableBook();
       if (identity !== (await directoryIdentity(root))) {
@@ -609,7 +628,7 @@ export class WorkspaceService {
     kind: K,
     force: boolean,
     signal?: AbortSignal,
-    reuseParse = false,
+    options: { reuseParse?: boolean; inspect?: (document: Manuscript) => Promise<void> } = {},
   ): Promise<{ metadata: DocMetadata; body: Manuscript; dependencies: DocumentFacts }[K]> {
     type Result = { metadata: DocMetadata; body: Manuscript; dependencies: DocumentFacts }[K];
     const path = docPath(root, bookId, ref);
@@ -634,7 +653,9 @@ export class WorkspaceService {
       const doc =
         kind === 'metadata'
           ? undefined
-          : (existing ?? (await this.readAt(root, bookId, ref, signal, reuseParse ? book : undefined)));
+          : (existing ??
+            (await this.readAt(root, bookId, ref, signal, options.reuseParse ? book : undefined)));
+      if (doc && options.inspect) await options.inspect(doc);
       const facts = kind === 'dependencies' && doc ? documentFacts(doc) : undefined;
       const value = facts ?? doc ?? (await this.readMetadata(root, bookId, ref, signal));
       if (index && before && publish) {
@@ -705,27 +726,35 @@ export class WorkspaceService {
     signal: AbortSignal | undefined,
     read: (ref: DocRef) => Promise<T>,
     width: number,
-    background = false,
+    background?: BatchKind,
   ) {
-    const { refs, diagnostics, directories } = await this.enumerate(root, bookId, signal);
+    const list = () => this.enumerate(root, bookId, signal);
+    const { refs, diagnostics, directories } = await (background
+      ? this.batches.read(background, signal, list)
+      : list());
     const documents: T[] = [];
     for (let offset = 0; offset < refs.length; offset += width) {
       signal?.throwIfAborted();
       const entries = await Promise.all(
         refs.slice(offset, offset + width).map(async (ref) => {
           try {
-            return { document: await read(ref) };
+            return {
+              document: await (background
+                ? this.batches.read(background, signal, () => read(ref))
+                : read(ref)),
+            };
           } catch (e) {
-            signal?.throwIfAborted();
+            if (signal?.aborted) return {};
             return { diagnostic: documentReadDiagnostic(ref, e) };
           }
         }),
       );
+      signal?.throwIfAborted();
       for (const { document, diagnostic } of entries) {
         if (document) documents.push(document);
         if (diagnostic) diagnostics.push(diagnostic);
       }
-      if (background) await yieldToIo(undefined, { signal });
+      if (background) await this.batches.checkpoint(background, signal);
     }
     documents.sort(compare);
     return {
@@ -742,7 +771,8 @@ export class WorkspaceService {
   }
 
   async readAll(bookId: string, signal?: AbortSignal) {
-    return this.withIndex(bookId, signal, async (root, book) => {
+    return this.withIndex(bookId, signal, async (root, book, identity) => {
+      const source = this.batchSource(bookId, identity);
       const { documents, diagnostics } = await this.scan(
         root,
         bookId,
@@ -750,6 +780,7 @@ export class WorkspaceService {
         (ref) => this.readEntry(root, bookId, ref, book, 'body', false, signal),
         book ? 12 : 1,
       );
+      this.suppliedSources.set(documents, source);
       return { documents, ...this.fullDiagnostics(documents, diagnostics) };
     });
   }
@@ -797,28 +828,21 @@ export class WorkspaceService {
       async (root, book) => {
         const force = begin?.().reconcile === true;
         this.options.probe?.add('diagnostics');
-        if (!book) {
-          const { documents, diagnostics } = await this.scan(
-            root,
-            bookId,
-            signal,
-            (ref) => this.readAt(root, bookId, ref, signal),
-            2,
-            true,
-          );
-          return this.fullDiagnostics(documents, diagnostics);
-        }
-        const generation = book.generation;
-        const scan = book.diagnostics;
+        const generation = book?.generation;
+        const scan = book?.diagnostics;
         const { documents, diagnostics, refs, complete } = await this.scan(
           root,
           bookId,
           signal,
           (ref) => this.readEntry(root, bookId, ref, book, 'dependencies', force, signal),
           2,
-          true,
+          'diagnostics',
         );
         signal.throwIfAborted();
+        if (!book) {
+          const { duplicateBeats, broken } = new BookIndex().diagnose(documents);
+          return this.diagnosticsView(diagnostics, duplicateBeats, broken);
+        }
         if (generation !== book.generation || book.retired || scan !== book.diagnostics)
           return diagnosticView(diagnostics);
         const result = book.use(() => {
@@ -834,15 +858,120 @@ export class WorkspaceService {
     );
   }
 
-  /** Search and recall still receive the whole ordered inventory, including local failures. */
+  /** Full context requests still receive the whole ordered inventory, including local failures. */
   async readIndexed(bookId: string, signal?: AbortSignal) {
     return this.readAll(bookId, signal);
+  }
+
+  private batchSource(bookId: string, identity: string): BatchSource {
+    const key = this.locationKey(bookId);
+    return {
+      location: [bookId, this.locationEpoch(bookId), identity].join('/'),
+      version: [
+        this.manuscriptVersions.get(key),
+        this.externalVersions.get(key),
+        this.externalGeneration,
+      ].join('/'),
+      memoryRevision: this.memoryRevisions.get(key) ?? 0,
+    };
+  }
+
+  async captureSource(bookId: string, signal?: AbortSignal, supplied?: Manuscript[]) {
+    if (supplied) {
+      const original = this.suppliedSources.get(supplied);
+      if (original) return original;
+    }
+    const epoch = this.locationEpoch(bookId);
+    await this.waitForWrites(bookId, signal);
+    const identity = await directoryIdentity(await this.checkedRoot(bookId));
+    signal?.throwIfAborted();
+    if (epoch !== this.locationEpoch(bookId)) throw this.unavailableBook();
+    return this.batchSource(bookId, identity);
+  }
+
+  // Legacy search exposes a book-wide diagnostics bit, including broken references
+  // outside the filter. Keep only compact dependency facts while establishing it.
+  async searchInventory(
+    bookId: string,
+    signal: AbortSignal,
+    hasMatch: (document: Manuscript) => Promise<boolean>,
+  ) {
+    return this.withIndex(bookId, signal, async (root, book) => {
+      const { documents, diagnostics } = await this.scan(
+        root,
+        bookId,
+        signal,
+        async (ref) => {
+          // A cold dependency scan already has these bytes. A definitive miss saves
+          // another disk read. Cached facts alone say nothing about this query.
+          let matched: boolean | undefined;
+          const facts = await this.readEntry(root, bookId, ref, book, 'dependencies', false, signal, {
+            inspect: async (document) => {
+              matched = await hasMatch(document);
+            },
+          });
+          return { ...facts, matched };
+        },
+        this.batches.width,
+        'search',
+      );
+      const { duplicateBeats, broken } = new BookIndex().diagnose(documents);
+      return {
+        documents: documents.map(({ type, id, fields, revision, matched }) => ({
+          type,
+          id,
+          fields,
+          revision,
+          matched,
+        })),
+        incomplete: !!(diagnostics.length || duplicateBeats || broken.size),
+      };
+    });
+  }
+
+  // Keep the body inside the scheduled operation, returning only compact search results.
+  async searchDocument<T>(
+    bookId: string,
+    ref: DocRef,
+    signal: AbortSignal,
+    compute: (document: Manuscript) => Promise<T>,
+  ) {
+    await this.waitForWrites(bookId, signal);
+    return this.batches.read('search', signal, async () => {
+      let document: Manuscript;
+      try {
+        document = await this.readDocument(bookId, ref, signal, false, undefined, true);
+      } catch {
+        signal.throwIfAborted();
+        return;
+      }
+      const release = this.batches.track(document.body);
+      try {
+        return await compute(document);
+      } finally {
+        release?.();
+      }
+    });
+  }
+
+  async memoryDocuments(bookId: string, signal?: AbortSignal) {
+    return this.withIndex(bookId, signal, async (root, book) => {
+      const { documents, complete, diagnostics } = await this.scan(
+        root,
+        bookId,
+        signal,
+        (ref) => this.readEntry(root, bookId, ref, book, 'body', false, signal),
+        this.batches.width,
+        'memory',
+      );
+      return { documents, complete: complete && !diagnostics.length };
+    });
   }
 
   /** For revision-sensitive consumers. Never serves a draft or a superseded saved revision. */
   async readSavedDocument(bookId: string, ref: DocRef, signal?: AbortSignal) {
     return this.withIndex(bookId, signal, (root, book) =>
-      this.readEntry(root, bookId, ref, book, 'body', true, signal, true),
+      this.readEntry(root, bookId, ref, book, 'body', true, signal, { reuseParse: true }),
     );
   }
   async readBook(bookId: string): Promise<BookView> {
@@ -884,15 +1013,19 @@ export class WorkspaceService {
     bookId: string,
     signal?: AbortSignal,
     begin?: ViewReadContext['begin'],
+    background?: BatchKind,
   ): Promise<BookNavigationView> {
     return this.withIndex(bookId, signal, async (root, book) => {
       const force = begin?.().reconcile === true;
       this.options.probe?.add('navigation');
-      const { refs, directories, diagnostics } = await this.enumerate(root, bookId, signal, true);
+      const list = () => this.enumerate(root, bookId, signal, true);
+      const { refs, directories, diagnostics } = await (background
+        ? this.batches.read(background, signal, list)
+        : list());
       if (this.options.probe) await this.options.probe.pause('enumerated', signal);
       const documents: DocMetadata[] = [],
         unreadable: DocRef[] = [];
-      const width = 12;
+      const width = background ? this.batches.width : 12;
       for (let offset = 0; offset < refs.length; offset += width) {
         if (offset && this.options.probe) await this.options.probe.pause('batch', signal);
         signal?.throwIfAborted();
@@ -900,8 +1033,9 @@ export class WorkspaceService {
           refs.slice(offset, offset + width).map(async (ref) => {
             try {
               this.options.probe?.add('metadata');
+              const read = () => this.readEntry(root, bookId, ref, book, 'metadata', force, signal);
               return {
-                document: await this.readEntry(root, bookId, ref, book, 'metadata', force, signal),
+                document: await (background ? this.batches.read(background, signal, read) : read()),
               };
             } catch (e) {
               // Let the rest of the batch close its handles before reporting cancellation.
@@ -921,6 +1055,7 @@ export class WorkspaceService {
           if (result.unreadable) unreadable.push(result.unreadable);
           if (result.diagnostic) diagnostics.push(result.diagnostic);
         }
+        if (background) await this.batches.checkpoint(background, signal);
       }
       signal?.throwIfAborted();
       documents.sort(compare);
@@ -1148,7 +1283,7 @@ export class WorkspaceService {
   updateBookMemory<T>(
     bookId: string,
     edit: (source?: string) => { value: T; replacement?: string },
-    options: { signal?: AbortSignal; bestEffort?: boolean } = {},
+    options: { signal?: AbortSignal; bestEffort?: boolean; source?: BatchSource } = {},
   ): Promise<{ value: T; storage: 'unchanged' | 'created' | 'updated' | 'write_failed' }> {
     return this.enqueue(bookId, async () => {
       options.signal?.throwIfAborted();
@@ -1167,13 +1302,26 @@ export class WorkspaceService {
       } catch (error) {
         if (!absent(error)) throw error;
       }
+      options.signal?.throwIfAborted();
       const { value, replacement } = edit(source);
       if (replacement !== undefined && replacement !== source) {
+        if (options.source) {
+          const actual = this.batchSource(bookId, await directoryIdentity(root));
+          // Index updates are disposable. Never replace a newer inventory or a moved book.
+          if (
+            actual.location !== options.source.location ||
+            actual.version !== options.source.version ||
+            actual.memoryRevision !== options.source.memoryRevision
+          )
+            return { value, storage: 'unchanged' };
+        }
         try {
           if (Buffer.byteLength(replacement) > limit)
             throw new WorkspaceError('作品记忆超过限制', undefined, { id: 'memoryTooLarge' });
           await this.checkFileParent(root, path, true);
           await this.replace(path, replacement, options.signal);
+          if (options.source)
+            this.memoryRevisions.set(this.locationKey(bookId), options.source.memoryRevision + 1);
           return { value, storage: source === undefined ? 'created' : 'updated' };
         } catch (error) {
           options.signal?.throwIfAborted();
@@ -1862,6 +2010,10 @@ export class WorkspaceService {
         const probe = this.options.probe;
         if (!books.size) probe?.add('active');
         const bookId = id || '';
+        if (bookId) {
+          const key = this.locationKey(bookId);
+          this.externalVersions.set(key, (this.externalVersions.get(key) ?? 0) + 1);
+        } else this.externalGeneration++;
         const path = name && join(this.canonicalRoot, name);
         const target = path && this.managedPath(path);
         if (target && target.bookId === id) {

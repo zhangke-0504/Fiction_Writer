@@ -12,6 +12,7 @@ import type { WorkspaceService } from './workspace.js';
 const suffix = '.pending';
 const absent = (error: unknown) => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
 type Source = 'personal' | 'trash';
+type PendingDeletion = { source: Source; bookId: string };
 type Action = 'move' | 'restore' | Source;
 const alreadyPending = () => new FeedbackError('作品已有待清理记录', { id: 'bookTrashPending' });
 
@@ -19,6 +20,8 @@ export class BookDeletions {
   private readonly directory: string;
   private readonly active = new Map<string, { action: Action; promise: Promise<void> }>();
   private readonly completed = new Set<string>();
+  // Unlike trash entries, legacy removals still live under the ordinary library root.
+  private readonly pendingPersonal = new Set<string>();
   private revision = 0;
   private readonly issues = new Map<string, DiagnosticFeedback>();
 
@@ -176,6 +179,7 @@ export class BookDeletions {
           },
         );
         this.completed.add(bookId);
+        if (source === 'personal') this.pendingPersonal.delete(directoryKey(bookId));
         this.issues.delete(bookId);
         this.notify(bookId, report);
       } catch (error) {
@@ -258,17 +262,35 @@ export class BookDeletions {
     return ids;
   }
 
-  async resume() {
+  /** Identify both sources before opening the library. Removal itself requires recovered owners. */
+  async identify() {
+    const records: PendingDeletion[] = [];
     for (const source of ['personal', 'trash'] as const) {
       try {
         for (const bookId of await this.listPending(source, () =>
           this.reportFailure(undefined, new Error('Invalid pending book deletion record')),
-        ))
-          void this.remove(bookId, source, this.diagnostic, true).catch(() => {});
+        )) {
+          if (source === 'personal') this.pendingPersonal.add(directoryKey(bookId));
+          records.push({ source, bookId });
+        }
       } catch (error) {
         this.reportFailure(undefined, error);
       }
     }
+    return records;
+  }
+
+  async resume(records?: PendingDeletion[]) {
+    for (const { source, bookId } of records ?? (await this.identify()))
+      void this.remove(bookId, source, this.diagnostic, true).catch(() => {});
+  }
+
+  async settle() {
+    await Promise.allSettled([...this.active.values()].map(({ promise }) => promise));
+  }
+
+  pendingPersonalRemoval(bookId: string) {
+    return this.pendingPersonal.size > 0 && this.pendingPersonal.has(directoryKey(bookId));
   }
 
   async confirmedMissing(bookId: string) {
@@ -313,6 +335,8 @@ export class BookDeletions {
   private async readLibraryView(signal?: AbortSignal, reconcile = false): Promise<LibraryView> {
     const view = await this.workspace.listBooks(signal, reconcile);
     signal?.throwIfAborted();
+    if (this.pendingPersonal.size)
+      view.books = view.books.filter(({ id }) => !this.pendingPersonalRemoval(id));
     let pending = new Set<string>();
     const issues = [...this.issues.values()];
     const reportInvalid = () =>

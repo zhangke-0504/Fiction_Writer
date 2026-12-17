@@ -1,4 +1,6 @@
-import { manualSaves } from './workspace-ipc';
+import { holdWorkspaceReply, manualSaves } from './workspace-ipc';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { _electron as electron, expect, test, type Page } from '@playwright/test';
 import type { BookSummary, DocRef, Manuscript, RuntimeView, WriteReport } from '../../shared/contracts';
 import type {
@@ -614,6 +616,67 @@ test('review a running novel with the conversation closed and show pending line 
     await app.close();
   }
 });
+
+for (const change of ['none', 'external', 'draft']) {
+  test(`a click during a file recheck waits for the displayed revisions (change: ${change})`, async ({}, info) => {
+    const root = info.outputPath('app');
+    const { app, page } = await launch(root, true);
+    try {
+      const counters = () =>
+        rpc<Record<string, number>>(page, 'test.readProbe', { suppressWatch: true });
+      await counters();
+      const bookId = await seed(page);
+      await rpc(page, 'test.start', {
+        bookId,
+        chapterId: chapter.id,
+        addSubject: false,
+        reviewOutline: revisedOutline,
+      });
+      await openSession(page);
+      await row(page, outline).click();
+      const undo = viewportActions(page).getByRole('button', { name: '撤回', exact: true });
+      await expect(undo).toBeEnabled();
+      const held = await holdWorkspaceReply(app, { method: 'review.detail', bookId, phase: 'before' });
+      await app.evaluate(({ BrowserWindow }, bookId) => {
+        BrowserWindow.getAllWindows()[0].webContents.send('fw:push', { type: 'book-change', bookId });
+      }, bookId);
+      try {
+        await held.wait();
+        await expect(undo).toBeEnabled();
+        await undo.click();
+        await expect(undo).toBeDisabled();
+        expect((await counters())['ipc:review.decide'] ?? 0).toBe(0);
+        if (change === 'external')
+          await writeFile(join(root, 'library', bookId, 'outline.md'), '外部修改。\n' + revisedOutline);
+        if (change === 'draft') {
+          await editor(page).press('Control+Home');
+          await page.keyboard.insertText('复核期间的草稿。');
+        }
+      } finally {
+        await held.release();
+      }
+      const read = async () =>
+        (await rpc<Manuscript>(page, 'book.doc.read', { bookId, doc: outline })).body;
+      if (change !== 'none') {
+        await expect(panel(page)).toContainText('待审改动已更新，未执行本次操作。');
+        expect(await read()).toBe(
+          change === 'external' ? '外部修改。\n' + revisedOutline : revisedOutline,
+        );
+        if (change === 'draft') {
+          await expect(editor(page)).toContainText('复核期间的草稿。');
+          await button(page, '保存').click();
+          await expect.poll(read).toContain('复核期间的草稿。');
+        }
+        expect((await counters())['ipc:review.decide'] ?? 0).toBe(0);
+      } else {
+        await expect.poll(read).toContain('灯塔仍旧熄灭');
+        expect((await counters())['ipc:review.decide']).toBe(1);
+      }
+    } finally {
+      await app.close();
+    }
+  });
+}
 
 test('live changes on both sides of an unchanged paragraph preserve the reading position', async ({}, info) => {
   test.setTimeout(90_000);

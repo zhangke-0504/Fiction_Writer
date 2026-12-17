@@ -291,7 +291,13 @@ test('progress-only transfer snapshots do not normalize the library again or req
     await expect(activity).toContainText('2 / 10');
     expect((await matches.jsonValue()).count).toBe(0);
     const after = await stats(page);
-    for (const name of ['library', 'document', 'navigation', 'ipc:runtime.snapshot'])
+    for (const name of [
+      'library',
+      'document',
+      'navigation',
+      'ipc:runtime.snapshot',
+      'ipc:runtime.project',
+    ])
       expect(after[name]).toBe(before[name]);
   } finally {
     await app.close();

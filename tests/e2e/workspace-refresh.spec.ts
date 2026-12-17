@@ -90,9 +90,10 @@ async function instrument(app: ElectronApplication) {
           if (args?.bookId !== bookId || !methods.includes(method)) return original(event, method, args);
           const observation: Read = { method, request: args.read };
           state.reads.push(observation);
-          if (method === 'runtime.snapshot') await state.snapshotGate?.promise;
+          const runtime = method === 'runtime.snapshot' || method === 'runtime.project';
+          if (runtime) await state.snapshotGate?.promise;
           const reply = await original(event, method, args);
-          if (method === 'runtime.snapshot') {
+          if (runtime) {
             observation.cursor = reply.result?.cursor;
             observation.workerId = reply.result?.workerId;
           }
@@ -100,7 +101,7 @@ async function instrument(app: ElectronApplication) {
         },
       );
     },
-    { bookId: b, methods: [...workspaceReads, 'runtime.snapshot'] },
+    { bookId: b, methods: [...workspaceReads, 'runtime.snapshot', 'runtime.project'] },
   );
 
   return {

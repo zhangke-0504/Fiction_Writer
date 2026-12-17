@@ -2,12 +2,16 @@ import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join, normalize } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import type {
   ChapterPreview,
   ChatAttachment,
   ChatLine,
   LocalWritingProgress,
   RunInfo,
+  RuntimeOperation,
+  RuntimeProjection,
+  RuntimeQuery,
   RuntimeView,
   Session,
   SessionView,
@@ -15,6 +19,8 @@ import type {
   ToolResult,
   WorkProgress,
 } from '../../shared/contracts.js';
+import { conversationRun } from '../../shared/runtime-projection.js';
+import { previewOperation, RuntimePublications } from './runtime-publications.js';
 import type { FeedbackMessage } from '../../shared/feedback.js';
 import { FeedbackError, feedbackOf } from '../feedback.js';
 import { Journal } from '../journal.js';
@@ -123,6 +129,7 @@ function authorTitle(text: string) {
 }
 export class RunManager {
   private readonly states = new Map<string, SessionView>();
+  private readonly publications = new RuntimePublications();
   private readonly checkpoints = new Map<string, SessionCheckpoint>();
   private readonly receipts = new Map<string, ToolReceipt[]>();
   // Keep actual per-chapter completion evidence after the recent-turn receipt window rolls over.
@@ -150,29 +157,33 @@ export class RunManager {
   ) {
     this.directory = join(root, 'sessions');
   }
-  async init(resolveBookRoot?: (bookId: string) => string) {
+  async init(resolveBookRoot?: (bookId: string) => string, signal?: AbortSignal) {
     this.resolveBookRoot = resolveBookRoot;
     await mkdir(this.directory, { recursive: true });
     for (const file of await readdir(this.directory)) {
+      signal?.throwIfAborted();
       if (!/^[0-9a-f-]{36}\.jsonl$/.test(file)) continue;
-      await this.loadHistory(file.slice(0, -6));
+      await this.loadHistory(file.slice(0, -6), signal);
     }
     for (const id of this.states.keys()) {
+      signal?.throwIfAborted();
       try {
         await clearChapterCheckpoints(this.directory, id, true);
       } catch (error) {
         this.diagnostic('session.history_load_failed', { sessionRef: id, reason: classified(error) });
       }
     }
+    signal?.throwIfAborted();
   }
-  private async loadHistory(id: string) {
+  private async loadHistory(id: string, signal?: AbortSignal) {
     const path = this.historyPath(id);
+    const retry = this.unreadableHistories.has(id);
     let raw: string;
     try {
       if (!(await lstat(path)).isFile()) throw new Error('Invalid session history file');
-      raw = await readFile(path, 'utf8');
-      this.unreadableHistories.delete(id);
+      raw = await readFile(path, { encoding: 'utf8', signal });
     } catch (error) {
+      signal?.throwIfAborted();
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') this.unreadableHistories.delete(id);
       else {
         this.unreadableHistories.add(id);
@@ -180,9 +191,21 @@ export class RunManager {
       }
       return;
     }
-    const lines = raw.split('\n');
     let state: SessionView | undefined;
-    for (const line of lines) {
+    let start = 0,
+      batch = 0,
+      deadline = performance.now() + 4;
+    while (start < raw.length) {
+      if (++batch > 128 || performance.now() >= deadline) {
+        await setImmediate();
+        signal?.throwIfAborted();
+        batch = 1;
+        deadline = performance.now() + 4;
+      }
+      const newline = raw.indexOf('\n', start);
+      const end = newline < 0 ? raw.length : newline;
+      const line = raw.slice(start, end);
+      start = end + 1;
       if (!line) continue;
       try {
         const entry = JSON.parse(line) as StateEntry;
@@ -227,6 +250,15 @@ export class RunManager {
         /* A crash can leave the last log record incomplete. */
       }
     }
+    signal?.throwIfAborted();
+    // A nonempty file with no valid Session is not proof that its review is orphaned.
+    // Keep ownership unknown and use the existing retry path before permanent deletion.
+    if (!state && raw.length) {
+      this.unreadableHistories.add(id);
+      this.diagnostic('session.history_load_failed', { sessionRef: id, reason: 'input_validation' });
+      return;
+    }
+    this.unreadableHistories.delete(id);
     if (state) {
       if (this.resolveBookRoot && state.session.bookId)
         state.session.cwd = this.resolveBookRoot(state.session.bookId);
@@ -247,6 +279,11 @@ export class RunManager {
         });
       }
       this.states.set(id, state);
+      this.publications.load(state, !!first);
+      if (retry) {
+        this.publications.invalidate(state.session.bookId);
+        this.journal.emit({ type: 'runtime-change', sessionId: id });
+      }
     }
   }
   private async checkHistoryOwnership() {
@@ -317,8 +354,18 @@ export class RunManager {
     });
     return update;
   }
-  private changed(id: string) {
-    this.journal.emit({ type: 'runtime-change', sessionId: id });
+  private changed(view: SessionView, operation: RuntimeOperation, previousChapter?: string) {
+    this.publications.publish(view, operation, previousChapter);
+    this.journal.emit({
+      type: 'runtime-change',
+      sessionId: view.session.id,
+      bookId: view.session.bookId,
+      kind: operation.kind,
+      ...(operation.kind === 'line' && operation.title && { hasTitle: true }),
+    });
+  }
+  project(query: RuntimeQuery): RuntimeProjection {
+    return this.publications.read(query, this.states.values(), this.journal.cursor);
   }
   private sessionTrace(session: Session, report: ReportDiagnostic = this.diagnostic) {
     return diagnosticScope(safeReporter(report), {
@@ -359,7 +406,7 @@ export class RunManager {
       });
       this.states.set(session.id, view);
       this.sessionTrace(session, report)('session.created');
-      this.changed(session.id);
+      this.changed(view, { kind: 'create', session });
       return structuredClone(session);
     });
     this.creating.set(creation, target);
@@ -478,7 +525,7 @@ export class RunManager {
     const local = view.run?.progress?.local;
     const previousLocalWork =
       view.session.bookId && local?.remaining?.length ? structuredClone(local) : undefined;
-    const run: RunInfo = {
+    let run: RunInfo = {
       id: randomUUID(),
       status: 'running',
       effort,
@@ -520,10 +567,9 @@ export class RunManager {
       }
     };
     const pushLine = async (line: ChatLine) => {
+      if (view.run !== run || run.status !== 'running') return;
       const firstTitle =
-        line.role === 'user' && !view.messages.some((m) => m.role === 'user' && m.text.trim())
-          ? authorTitle(line.text)
-          : '';
+        line.role === 'user' && !this.publications.hasAuthorMessage(id) ? authorTitle(line.text) : '';
       if (firstTitle) {
         const session = { ...view.session, label: firstTitle };
         await this.append({ ...view, session }, { line });
@@ -531,11 +577,23 @@ export class RunManager {
       } else await this.append(view, { line });
       view.messages.push(line);
       if (line.role === 'assistant') view.streaming = '';
-      this.changed(id);
+      this.changed(view, {
+        kind: 'line',
+        title: firstTitle || undefined,
+        message: { index: view.messages.length - 1, line },
+      });
     };
     view.run = run;
     view.streaming = '';
-    view.session.updated = new Date().toISOString();
+    view.session = { ...view.session, updated: new Date().toISOString() };
+    const publishRun = (final?: ChatLine) =>
+      this.changed(view, {
+        kind: 'run',
+        run: conversationRun(run),
+        session: view.session,
+        hasAuthorMessage: this.publications.hasAuthorMessage(id),
+        ...(final && { final: { index: view.messages.length - 1, line: final } }),
+      });
     const active: Active = { controller: cancel, settled: Promise.resolve(), directory: key, novel };
     this.active.set(id, active);
     trace('run.started', { effort, thinkingOption });
@@ -635,33 +693,41 @@ export class RunManager {
             cancel.abort();
           },
           text: (delta) => {
-            if (!cancel.signal.aborted) {
+            if (!cancel.signal.aborted && run.status === 'running') {
+              const offset = view.streaming.length;
               view.streaming += delta;
-              this.changed(id);
+              this.changed(view, { kind: 'stream', offset, text: delta });
             }
           },
           resetText: () => {
+            if (run.status !== 'running') return;
+            const offset = view.streaming.length;
             view.streaming = '';
-            this.changed(id);
+            this.changed(view, { kind: 'stream', offset, text: null });
           },
           preview: (value) => {
-            if (!cancel.signal.aborted || !value) {
-              run.preview = value;
-              this.changed(id);
+            if (run.status === 'running' && (!cancel.signal.aborted || !value)) {
+              const before = run.preview?.bookId === view.session.bookId ? run.preview : undefined;
+              run.preview = value && { ...value };
+              const after = run.preview?.bookId === view.session.bookId ? run.preview : undefined;
+              this.changed(view, previewOperation(before, after), before?.chapterId);
             }
           },
           taskOutcome: (value) => {
+            if (run.status !== 'running') return;
             run.taskOutcome = value;
-            this.changed(id);
+            this.changed(view, { kind: 'activity', run: conversationRun(run) });
           },
           progress: (value) => {
-            run.progress = value;
-            this.changed(id);
+            if (run.status !== 'running') return;
+            run.progress = structuredClone(value);
+            this.changed(view, { kind: 'activity', run: conversationRun(run) });
           },
         });
-        run.status = cancel.signal.aborted ? 'cancelled' : 'completed';
+        // Keep all readers on the last published state until the terminal append settles.
+        run = { ...run, status: cancel.signal.aborted ? 'cancelled' : 'completed' };
       } catch (e) {
-        run.status = cancel.signal.aborted ? 'cancelled' : 'failed';
+        run = { ...run, status: cancel.signal.aborted ? 'cancelled' : 'failed' };
         reason = classified(e, cancel.signal);
         if (!cancel.signal.aborted) {
           run.error = e instanceof Error ? e.message : String(e);
@@ -685,7 +751,7 @@ export class RunManager {
         if (run.taskOutcome && (run.status === 'cancelled' || run.status === 'interrupted'))
           run.taskOutcome = run.status;
         run.preview = undefined;
-        view.streaming = '';
+        let final: ChatLine | undefined;
         try {
           if (
             run.status === 'completed' &&
@@ -704,7 +770,7 @@ export class RunManager {
             const line = { role: 'assistant' as const, text: renderEditProposal(stagedEdit.plan) };
             // The saved proposal is authoritative only together with its visible line and completed Run.
             await this.append(view, { run: { ...run }, line, editProposal: proposal });
-            view.messages.push(line);
+            final = line;
             this.bookEdits.set(id, { proposal, commits: [] });
           } else await this.append(view, { run: { ...run } });
           if (run.status === 'completed') await clearPublishedDrafts();
@@ -719,11 +785,14 @@ export class RunManager {
           reason,
           elapsedMs: elapsed(started),
         });
+        view.run = run;
+        view.streaming = '';
+        if (final) view.messages.push(final);
         this.active.delete(id);
-        this.changed(id);
+        publishRun(final);
       }
     })();
-    this.changed(id);
+    publishRun();
     return { runId: run.id };
   }
   async wait(id: string) {
@@ -739,6 +808,11 @@ export class RunManager {
     trace('run.stop_requested', { reason: stopReason });
     if (running) {
       running.controller.abort();
+      if (state?.run?.preview) {
+        const { chapterId } = state.run.preview;
+        state.run.preview = undefined;
+        this.changed(state, { kind: 'preview', value: null }, chapterId);
+      }
       await running.settled;
     }
     const uncertain = this.uncertain.get(id);
@@ -776,7 +850,7 @@ export class RunManager {
         this.humanizations.delete(id);
         this.sessionTrace(state.session, report)('session.deleted');
         this.uncertain.delete(id);
-        this.changed(id);
+        this.changed(state, { kind: 'remove' });
       });
     });
     this.deleting.set(id, deletion);
@@ -886,7 +960,7 @@ export class RunManager {
                 try {
                   await this.append(state);
                 } finally {
-                  this.changed(id);
+                  this.journal.emit({ type: 'runtime-change', sessionId: id });
                 }
               });
             }),

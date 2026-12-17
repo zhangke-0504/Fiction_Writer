@@ -1040,6 +1040,7 @@ dialog::backdrop {
 .harness-header [aria-pressed='true'] {
   background: var(--soft);
 }
+.session-loading,
 .session-list {
   padding: 13px;
   flex: 1;

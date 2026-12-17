@@ -148,7 +148,11 @@ function App({
   const aiWidth = Math.min(bounds.ai.max, sizing?.side === 'ai' ? sizing.width : preferences.ai);
   const [autosave, setAutosave] = useState(readAutosave);
   const [saves] = useState(() => new ManuscriptSaves(new Drafts(), api, autosave));
-  const { view, ready, refresh, localCommit, checks, error } = useRuntime(editorBook, saves);
+  const { reads, view, refresh, localCommit, checks } = useRuntime(
+    editorBook,
+    saves,
+    chapter?.bookId === editorBook ? chapter?.chapterId : undefined,
+  );
   const [reviewSession, setReviewSession] = useState<EditReviewScope>();
   const [reviewDocument, setReviewDocument] = useState<ActiveDocument>();
   const panelSessionId =
@@ -439,15 +443,13 @@ function App({
             open={aiOpen}
             width={aiWidth}
             close={() => setOpen(false)}
-            view={view}
-            ready={ready}
+            reads={reads}
             bookId={bookId}
             chapter={chapter}
             activeConnection={activeConnection}
             catalogReady={!!catalog}
             catalogError={catalogError}
             settings={() => showSettings('models')}
-            backendError={error}
             editReview={panelReview}
             onReviewSession={setReviewSession}
             onConfirmBookModel={onConfirmBookModel}

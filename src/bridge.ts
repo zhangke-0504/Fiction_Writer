@@ -1,5 +1,6 @@
 import {
   attachmentRevealMethod,
+  runtimeProjectMethod,
   cancelReadMethod,
   extendReadMethod,
   type CancelViewRead,
@@ -15,6 +16,7 @@ import {
   type InterfaceTheme,
 } from '../shared/rpc';
 import type { FeedbackMessage } from '../shared/feedback';
+import type { RuntimeQuery, RuntimeProjection, RuntimeView } from '../shared/contracts';
 import type { PendingCopy, TransferSnapshot, TransferReply, TransferRequest } from '../shared/contracts';
 declare global {
   interface Window {
@@ -42,6 +44,11 @@ export const api = {
   closeState: window.fw.closeState,
   diagnostic: window.fw.diagnostic,
 };
+export const runtimeApi = {
+  project: (query: RuntimeQuery) => api.request<RuntimeProjection>(runtimeProjectMethod, query),
+  snapshot: (bookId: string | null) => api.request<RuntimeView>('runtime.snapshot', { bookId }),
+};
+
 export function duplicateBook(args: DuplicateBookArgs) {
   return api.request<PendingCopy>(duplicateBookMethod, args);
 }

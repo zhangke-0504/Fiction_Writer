@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { DerivedCache } from '../batch-work.js';
 import type { DocRef, Manuscript } from '../../shared/contracts.js';
 import { docKey, isId } from '../documents.js';
 import {
@@ -137,9 +138,38 @@ function terms(text: string): Set<string> {
         found.add(chars[i - 1] + chars[i]);
         if (i > 1) found.add(chars[i - 2] + chars[i - 1] + chars[i]);
       }
-    } else if (word.length >= 2 && word.length <= 50) found.add(word);
+    } else if (word.length >= 2 && word.length <= 50) {
+      // A Latin word may be a slice of the original manuscript. Detach long substrings
+      // before retaining them in a byte-limited cache.
+      found.add(Buffer.from(word, 'utf16le').toString('utf16le'));
+    }
   }
   return found;
+}
+
+const termCaches = new WeakMap<object, DerivedCache<string[]>>();
+function extractor(workspace: WorkspaceService) {
+  const { batches } = workspace;
+  let cache = termCaches.get(batches.cacheOwner);
+  if (!cache) {
+    cache = new DerivedCache(batches.memoryBytes, 'memory', batches.probe);
+    termCaches.set(batches.cacheOwner, cache);
+  }
+  return (key: string, text: string, start = 0, end = text.length) => {
+    const reused = cache.get(key);
+    if (reused) return reused;
+    const finish = batches.probe?.timer('batch.memory.extract');
+    const words = [...terms(text.slice(start, end))];
+    finish?.();
+    batches.probe?.add('batch.memory.extracts');
+    batches.probe?.add('batch.memory.scanBytes', (end - start) * 2);
+    if (batches.memoryBytes) {
+      // Include the array, references and extracted strings, not just their UTF-16 payload.
+      const bytes = words.reduce((n, word) => n + 40 + word.length * 2, 64);
+      cache.put(key, words, bytes);
+    }
+    return words;
+  };
 }
 const title = (doc: Manuscript) => doc.fields.title ?? doc.fields.name ?? doc.id;
 
@@ -281,17 +311,23 @@ async function recall(
   bookId: string,
   options: RecallOptions,
   report?: ReportDiagnostic,
+  retryLocation?: string,
 ): Promise<BookRecall> {
   const { signal, chapterId } = options;
   signal?.throwIfAborted();
-  const documents = options.documents ?? (await workspace.readAll(bookId)).documents;
+  const source = await workspace.captureSource(bookId, signal, options.documents);
+  if (retryLocation !== undefined && retryLocation !== source.location)
+    throw new DiagnosticFailure('conflict', '作品位置已变化，请重新召回。');
+  const { documents, complete } = options.documents
+    ? { documents: options.documents, complete: false }
+    : await workspace.memoryDocuments(bookId, signal);
   const chapters = documents.filter((doc) => doc.type === 'chapter');
   const target = chapterId === undefined ? 0 : chapters.findIndex((doc) => doc.id === chapterId);
   if (target < 0) throw new DiagnosticFailure('missing', '记忆查询的目标章节不存在');
   const allowed = new Set(chapters.slice(0, target).map((doc) => doc.id));
   const indexed = (file: MemoryFile) => {
     const sources: MemoryFile['sources'] = {};
-    const remaining = report && new Set(Object.keys(file.sources));
+    const remaining = report || !complete ? new Set(Object.keys(file.sources)) : undefined;
     let count = 0,
       sourceCount = 0,
       reusedCount = 0,
@@ -315,13 +351,31 @@ async function recall(
         }
         return { doc, ranges };
       });
-    for (const key of remaining ?? []) if (typeof file.sources[key]?.revision === 'string') staleCount++;
+    // A caller-provided selection or a failed directory read cannot prove a source vanished.
+    // Keep its offsets only. No omitted entry participates in this query's ranking.
+    for (const key of remaining ?? []) {
+      const row = file.sources[key];
+      if (typeof row?.revision !== 'string') continue;
+      if (complete) staleCount++;
+      else if (
+        Array.isArray(row.passages) &&
+        count + row.passages.length <= cacheLimit &&
+        sourceCount < 1200
+      ) {
+        sources[key] = row;
+        count += row.passages.length;
+        sourceCount++;
+      }
+    }
     return { rows, next: { ...file, sources }, stats: { reusedCount, rebuiltCount, staleCount } };
   };
   const started = performance.now();
   let failedStage: 'read_failed' | 'invalid_format' | 'processing_failed' = 'read_failed';
   const indexFinished = (fields: DiagnosticFields) =>
     report?.('memory.index.finished', { ...fields, elapsedMs: elapsed(started) });
+  const { batches } = workspace;
+  await batches.probe?.pause('batch.memory.index', signal);
+  let expectedMemory = source.memoryRevision;
   const { rows, next } = await workspace
     .updateBookMemory(
       bookId,
@@ -329,13 +383,17 @@ async function recall(
         failedStage = 'invalid_format';
         const file = load(source, bookId);
         failedStage = 'processing_failed';
+        const finish = batches.probe?.timer('batch.memory.index');
         const value = indexed(file);
-        return { value, replacement: JSON.stringify(value.next) };
+        const replacement = JSON.stringify(value.next);
+        finish?.();
+        return { value, replacement };
       },
-      { signal, bestEffort: true },
+      { signal, bestEffort: true, source },
     )
     .then(
       ({ value, storage }) => {
+        if (storage === 'created' || storage === 'updated') expectedMemory++;
         const degraded = storage === 'write_failed';
         indexFinished({
           ...value.stats,
@@ -364,28 +422,37 @@ async function recall(
   signal?.throwIfAborted();
 
   const query = terms(options.query.slice(0, 1400));
+  const extract = extractor(workspace);
   const frequencies = new Map<string, number>();
   const candidates: { doc: Manuscript; range: Range; hits: string[]; cue: number; score: number }[] = [];
   let population = 0;
+  let work = 0;
   for (const { doc, ranges } of rows) {
     if (!query.size || (doc.type === 'chapter' && !allowed.has(doc.id))) continue;
-    const meta = terms(`${title(doc)} ${doc.id}`);
-    const cue = [...meta].filter((word) => query.has(word)).length;
+    // v1 identifies the passage and extraction rules. Rank and query matches are never cached.
+    const prefix = `v1/${source.location}/${docKey(doc)}/${doc.revision}/`;
+    const meta = extract(prefix + 'title', `${title(doc)} ${doc.id}`);
+    const cue = meta.filter((word) => query.has(word)).length;
     population += ranges.length;
     for (const range of ranges) {
-      const hits = [...terms(doc.body.slice(...range))].filter((word) => query.has(word));
+      if (++work % 32 === 0) await batches.checkpoint('memory', signal);
+      const hits = extract(prefix + range.join('/'), doc.body, ...range).filter((word) =>
+        query.has(word),
+      );
       for (const word of hits) frequencies.set(word, (frequencies.get(word) ?? 0) + 1);
       // Title-only matches need one excerpt, not all of the document's passages.
       if (hits.length || (cue && range === ranges[0]))
         candidates.push({ doc, range, hits, cue, score: 0 });
     }
   }
-  for (const row of candidates)
+  for (const row of candidates) {
+    if (++work % 512 === 0) await batches.checkpoint('memory', signal);
     row.score = row.hits.reduce(
       (sum, word) =>
         sum + Math.log1p(population / (1 + frequencies.get(word)!)) * (word.length >= 3 ? 1.5 : 1),
       Math.min(row.cue, 6),
     );
+  }
   candidates.sort((a, b) => b.score - a.score);
   const result: BookRecall = {
     conventions: next.conventions,
@@ -397,6 +464,7 @@ async function recall(
   const chosen = new Map<string, Range[]>();
   let count = 0;
   for (const { doc, range } of candidates) {
+    if (++work % 512 === 0) await batches.checkpoint('memory', signal);
     const key = docKey(doc);
     const used = chosen.get(key) ?? [];
     if (
@@ -424,6 +492,29 @@ async function recall(
     set.push(evidence);
     chosen.set(key, [...used, range]);
     if (++count >= (options.limit ?? 8)) break;
+  }
+  const current = await workspace.captureSource(bookId, signal);
+  if (current.location !== source.location)
+    throw new DiagnosticFailure('conflict', '作品位置已变化，请重新召回。');
+  if (current.version !== source.version || current.memoryRevision !== expectedMemory) {
+    // Supplied documents are the drafting request's own snapshot. An overlapping cache
+    // build alone need not invalidate it, but do not attach evidence from a different revision.
+    if (options.documents) {
+      const saved = await workspace.memoryDocuments(bookId, signal);
+      const latest = new Map(saved.documents.map((doc) => [docKey(doc), doc.revision]));
+      const verified = await workspace.captureSource(bookId, signal);
+      if (
+        documents.every((doc) => latest.get(docKey(doc)) === doc.revision) &&
+        verified.location === source.location &&
+        verified.version === current.version &&
+        verified.memoryRevision === current.memoryRevision
+      )
+        return result;
+    } else if (retryLocation === undefined) {
+      // Recompute the entire eligible corpus once. A partial refresh could mix timelines.
+      return recall(workspace, bookId, options, report, source.location);
+    }
+    throw new DiagnosticFailure('conflict', '作品在召回期间已变化，请重新读取。');
   }
   return result;
 }

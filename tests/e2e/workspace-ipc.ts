@@ -6,6 +6,7 @@ type WorkspaceGate = {
   method: string;
   bookId: string;
   docId?: string;
+  runtimeScope?: 'panel' | 'book';
   phase?: 'before' | 'after';
   beforeReply?: DesktopReply;
 };
@@ -17,7 +18,7 @@ export async function holdWorkspaceReply(app: ElectronApplication, rule: Workspa
   const key = randomUUID();
   await app.evaluate(
     ({ ipcMain }, { key, rule }) => {
-      type RequestArgs = { bookId?: string; doc?: { id: string } };
+      type RequestArgs = { bookId?: string; doc?: { id: string }; scope?: string };
       type Handler = (
         event: Electron.IpcMainInvokeEvent,
         method: string,
@@ -38,6 +39,7 @@ export async function holdWorkspaceReply(app: ElectronApplication, rule: Workspa
           matched ||
           method !== rule.method ||
           args?.bookId !== rule.bookId ||
+          (rule.runtimeScope !== undefined && args.scope !== rule.runtimeScope) ||
           (rule.docId !== undefined && args.doc?.id !== rule.docId)
         )
           return original(event, method, args);

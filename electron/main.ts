@@ -12,12 +12,13 @@ import type { IpcMainEvent, IpcMainInvokeEvent, UtilityProcess } from 'electron'
 import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join } from 'node:path';
 import { selectTransfer } from './transfer-dialog.js';
-import type { TransferRequest } from '../shared/contracts.js';
+import type { RuntimeQuery, TransferRequest } from '../shared/contracts.js';
 import { stat } from 'node:fs/promises';
 import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   attachmentRevealMethod,
+  runtimeProjectMethod,
   transferMethods,
   displayThemeMethod,
   type AttachmentRevealArgs,
@@ -517,8 +518,13 @@ async function invoke(method: string, args: unknown, requestId?: string) {
     const directoryToken = 'directoryToken' in input ? input.directoryToken : undefined;
     return request(method, { ...profile, models, directoryToken }, requestId);
   }
-  if (method === 'runtime.snapshot') {
+  if (method === 'runtime.snapshot' || method === runtimeProjectMethod) {
     const selectedWorker = workerId;
+    if (method === runtimeProjectMethod) {
+      const query = args as RuntimeQuery;
+      // A Worker-local publication number can coincide after a restart.
+      if (!selectedWorker || query.workerId !== selectedWorker) args = { ...query, base: undefined };
+    }
     const snapshot = await request(method, args, requestId);
     return { ...(snapshot as object), workerId: selectedWorker };
   }

@@ -54,6 +54,7 @@ export class ViewReads {
     demand: ViewRead,
     bookId: string | undefined,
     operation: (read: ViewReadContext) => Promise<unknown>,
+    ready: Promise<unknown> = this.ready,
   ) {
     if (!demand.id || this.pending.has(demand.id))
       throw new DiagnosticFailure('invalid_request', '无效的读取请求');
@@ -69,7 +70,7 @@ export class ViewReads {
     };
     this.pending.set(demand.id, entry);
     try {
-      await waitForRead(this.ready, signal);
+      await waitForRead(ready, signal);
       check();
       const result = await operation({
         signal,
