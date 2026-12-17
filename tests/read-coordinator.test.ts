@@ -86,6 +86,73 @@ test('a later snapshot can be covered by the start cursor but not a subsequent f
   assert.deepEqual(await focus.result, { value: 'result1' });
 });
 
+test('workspace checks survive weaker triggers and finish separately for navigation and diagnostics', async () => {
+  const { reads, starts, begin, finish } = setup();
+  const focus = { workerId: 'worker', generation: 1, manuscriptCheck: 1 };
+  const open = reads.read('book.navigation.read', {}, { generation: 0 });
+  const nav = reads.read('book.navigation.read', {}, focus);
+  open.release();
+  await assert.rejects(open.result, isReadCancelled);
+  assert.equal(starts[0].demand.reconcile, true);
+  begin(0, 5);
+  const later = reads.read('book.navigation.read', {}, { ...focus, journalSeq: 6 });
+  await setImmediate();
+  finish(0);
+  await nav.result;
+  // The newer request still needs the change at 6, but the focus obligation has been covered.
+  assert.equal(starts[1].demand.reconcile, false);
+  begin(1, 6);
+  finish(1);
+  await later.result;
+
+  const check = reads.read('book.diagnostics.read', {}, focus, { deferred: true });
+  const save = { ...focus, journalSeq: 7 };
+  check.release();
+  const replacement = reads.read('book.diagnostics.read', {}, save, { deferred: true });
+  await assert.rejects(check.result, isReadCancelled);
+  assert.equal(starts.length, 2);
+  replacement.resume();
+  assert.equal(starts[2].demand.reconcile, true);
+  starts[2].reply.reject(new Error('unavailable'));
+  await assert.rejects(replacement.result, /unavailable/);
+  const retry = reads.read('book.diagnostics.read', {}, save);
+  assert.equal(starts[3].demand.reconcile, true);
+  begin(3, 7);
+  finish(3);
+  await retry.result;
+  const ordinary = reads.read('book.diagnostics.read', {}, { ...save, journalSeq: 8 });
+  assert.equal(starts[4].demand.reconcile, false);
+  begin(4, 8);
+  finish(4);
+  await ordinary.result;
+});
+
+test('a snapshot ahead of the renderer can reuse only a strong read covering that cursor', async () => {
+  const { reads, starts, navigation, begin, finish } = setup();
+  const first = navigation();
+  begin(0, 40);
+  finish(0);
+  await first.result;
+  const latest = (journalSeq: number, manuscriptCheck: number) =>
+    reads.read(
+      'book.navigation.read',
+      {},
+      { generation: 0, workerId: 'worker', journalSeq, manuscriptCheck },
+    );
+  const gap = latest(40, 1);
+  assert.equal(starts[1].demand.reconcile, true);
+  begin(1, 42);
+  finish(1);
+  await gap.result;
+  assert.deepEqual(await latest(42, 2).result, { value: 'result1' });
+  assert.equal(starts.length, 2);
+  const save = latest(43, 2);
+  assert.equal(starts[2].demand.reconcile, false);
+  begin(2, 43);
+  finish(2);
+  await save.result;
+});
+
 test('two changes after enumeration keep a live reader and get one follow-up', async () => {
   const { navigation, begin, finish, starts, cancelled, calls } = setup();
   const before = navigation();

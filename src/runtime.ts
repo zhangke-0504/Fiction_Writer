@@ -1,5 +1,5 @@
 import { transferMethods } from '../shared/rpc';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ViewRefresh } from './view-reads';
 import type { RuntimeView } from '../shared/contracts';
 import { isId } from '../shared/workspace-id';
@@ -16,8 +16,13 @@ const knownWorker = (value: unknown) => (typeof value === 'string' && value.trim
 export function useRuntime(bookId: string | undefined, saves: ManuscriptSaves) {
   const [loaded, setLoaded] = useState<{ bookId: string | undefined; view: RuntimeView }>();
   const [checks] = useState(() => ({ requested: 0, accepted: 0 }));
+  const previousCursor = useRef<{ workerId: string; seq: number } | undefined>(undefined);
   const initial = useMemo<ViewRefresh>(() => ({ reason: 'load', generation: 0, epoch: 0 }), [bookId]);
-  const [update, setUpdate] = useState<{ page: ViewRefresh; refresh: ViewRefresh }>();
+  const [update, setUpdate] = useState<{
+    page: ViewRefresh;
+    refresh: ViewRefresh;
+    localCommit?: ViewRefresh;
+  }>();
   const [failure, setFailure] = useState<{ bookId: string | undefined; error: DisplayFeedback }>();
   useEffect(() => {
     setLoaded(undefined);
@@ -30,12 +35,16 @@ export function useRuntime(bookId: string | undefined, saves: ManuscriptSaves) {
     let workerId: string | undefined;
     // The latest reported identity alone does not establish which Worker owns `seen`.
     let cursorWorker: string | undefined;
-    let generation = 0;
+    let generation = 0,
+      manuscriptCheck = 0;
     const invalidate = (trigger: UiRefreshContext, numbered: boolean) => {
       // Capture obligations before React batches events. Only the time check outlives a page.
-      if (['focus', 'sequence_gap', 'backend_reset'].includes(trigger.reason ?? '')) checks.requested++;
+      if (['focus', 'sequence_gap', 'backend_reset'].includes(trigger.reason ?? '')) {
+        checks.requested++;
+        manuscriptCheck++;
+      }
       if (!numbered) generation++;
-      setUpdate({ page: initial, refresh: { ...trigger, generation, epoch } });
+      setUpdate({ page: initial, refresh: { ...trigger, generation, epoch, manuscriptCheck } });
     };
     let traceTrigger: UiRefreshContext | undefined = { reason: 'load' };
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -68,10 +77,17 @@ export function useRuntime(bookId: string | undefined, saves: ManuscriptSaves) {
           }
           workerId = owner ?? workerId;
           if (snapshot.cursor >= seen) {
-            cursorWorker = Number.isSafeInteger(snapshot.cursor)
-              ? knownWorker(snapshot.workerId)
-              : undefined;
+            const initialSnapshot = !epoch && !seen && !cursorWorker;
+            cursorWorker = Number.isSafeInteger(snapshot.cursor) ? owner : undefined;
             if (snapshot.cursor > seen) {
+              // A new page still needs its own ordinary reads and start cursors. Seeing the
+              // same global cursor on entry does not call for another full disk check.
+              const repeated =
+                initialSnapshot &&
+                cursorWorker &&
+                previousCursor.current?.workerId === cursorWorker &&
+                previousCursor.current.seq === snapshot.cursor;
+              if (!repeated) manuscriptCheck++;
               // The snapshot can overtake a push. Refresh the file projection before treating it as seen.
               api.diagnostic('ui.sequence_gap', {
                 workerId,
@@ -139,16 +155,34 @@ export function useRuntime(bookId: string | undefined, saves: ManuscriptSaves) {
             journalSeq: seq,
             via: 'push',
           });
+        const eventBook = event.bookId;
+        const knownBooks = isId(bookId) && isId(eventBook);
+        const sameBook = knownBooks && bookId.toLowerCase() === eventBook.toLowerCase();
         skipWorkspaceReload =
           event.type === 'book-change' &&
           source !== undefined &&
           source === cursorWorker &&
           seq === seen + 1 &&
-          isId(bookId) &&
-          isId(event.bookId) &&
+          knownBooks &&
           // The coordinator already reads this exact single-file write back. Consume the
           // sequence and snapshot normally; independent watcher events still refresh.
-          (bookId.toLowerCase() !== event.bookId.toLowerCase() || saves.owns(event.autosaveId));
+          (!sameBook || saves.owns(event.autosaveId));
+        if (skipWorkspaceReload && sameBook) {
+          // The commit may repair a broken link, even if the author has since switched chapters.
+          const localCommit: ViewRefresh = {
+            reason: 'book_change',
+            journalSeq: seq,
+            workerId: source,
+            generation,
+            epoch,
+            manuscriptCheck,
+          };
+          setUpdate((previous) => ({
+            page: initial,
+            refresh: previous?.page === initial ? previous.refresh : initial,
+            localCommit,
+          }));
+        }
         seen = seq;
         cursorWorker = source;
       }
@@ -178,6 +212,7 @@ export function useRuntime(bookId: string | undefined, saves: ManuscriptSaves) {
     void load();
     return () => {
       disposed = true;
+      previousCursor.current = cursorWorker ? { workerId: cursorWorker, seq: seen } : undefined;
       off();
       clearTimeout(timer);
     };
@@ -187,6 +222,7 @@ export function useRuntime(bookId: string | undefined, saves: ManuscriptSaves) {
     view: snapshot?.view ?? emptyView,
     ready: !!snapshot,
     refresh: update?.page === initial ? update.refresh : initial,
+    localCommit: update?.page === initial ? update.localCommit : undefined,
     checks,
     error: failure?.bookId === bookId ? failure?.error : undefined,
   };

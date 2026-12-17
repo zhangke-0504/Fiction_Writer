@@ -607,7 +607,10 @@ async function handle(
   report: ReportDiagnostic,
   requestId?: string,
 ): Promise<unknown> {
-  if (probe && method === 'test.readProbe') return probe.inspect(args);
+  if (probe && method === 'test.readProbe') {
+    if (args?.evictBodies) workspace.discardIndex(true);
+    return probe.inspect(args);
+  }
   const waiting = probe && performance.now();
   probe?.add('ipc:' + method);
   if (method === extendReadMethod) {
@@ -621,6 +624,19 @@ async function handle(
   }
   const dispatch = (read?: ViewReadContext) => {
     if (waiting !== undefined) probe?.add('waitMs:' + method, performance.now() - waiting);
+    if (probe) {
+      const scope =
+        method === 'book.doc.read'
+          ? 'document'
+          : method === 'book.navigation.read'
+            ? 'navigation'
+            : method === 'book.diagnostics.read'
+              ? 'diagnostics'
+              : method === 'library.list'
+                ? 'library'
+                : undefined;
+      if (scope) return probe.run(scope, () => handleReady(method, args, report, requestId, read));
+    }
     return handleReady(method, args, report, requestId, read);
   };
   if (isViewReadMethod(method) && args?.read)

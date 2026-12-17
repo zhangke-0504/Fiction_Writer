@@ -144,7 +144,11 @@ function frontmatterFields(ref: DocRef, header: string, body?: string): Fields {
 }
 
 /** Stop at the closing line without decoding any body bytes from the same block. */
-export async function readFrontmatter(file: Pick<FileHandle, 'read'>, size: number) {
+export async function readFrontmatter(
+  file: Pick<FileHandle, 'read'>,
+  size: number,
+  onRead?: (bytes: number) => void,
+) {
   if (!size) throw missingFrontmatter();
   const buffer = Buffer.allocUnsafe(Math.min(size, 24_000));
   let length = 0;
@@ -155,6 +159,7 @@ export async function readFrontmatter(file: Pick<FileHandle, 'read'>, size: numb
       Math.min(buffer.length - length, 1024),
       length,
     );
+    onRead?.(bytesRead);
     length += bytesRead;
     const atEnd = bytesRead === 0 || length === size;
     if (length < 8 && !atEnd) continue;
@@ -245,18 +250,15 @@ export function storyBeats(body: string) {
   });
   return ids;
 }
-type Reference = Omit<InvalidReference, 'document'>;
+export type Reference = Omit<InvalidReference, 'document'>;
 export const referenceKey = ({ type, id }: Reference['target']) => `${type}/${id}`;
-export function referenceIssues(
-  doc: Pick<Manuscript, 'type' | 'fields' | 'body'>,
-  targetKeys: ReadonlySet<string>,
-  beats: ReadonlySet<string>,
-) {
-  const issues = new Map<string, Reference>();
+/** Preserve the field and first occurrence of each edge, including currently missing targets. */
+export function documentReferences(doc: Pick<Manuscript, 'type' | 'fields' | 'body'>) {
+  const references = new Map<string, Reference>();
   const check = (field: Reference['field'], type: Reference['target']['type'], id?: string) => {
-    if (!id || (type === 'beat' ? beats.has(id) : targetKeys.has(docKey({ type, id })))) return;
+    if (!id) return;
     const key = `${field}:${type}/${id}`;
-    if (!issues.has(key)) issues.set(key, { field, target: { type, id } });
+    if (!references.has(key)) references.set(key, { field, target: { type, id } });
   };
   for (const link of storyLinks(doc.body)) check('body', link.ref.type, link.ref.id);
   if (doc.type === 'clue') {
@@ -267,6 +269,17 @@ export function referenceIssues(
       check(field, 'beat', doc.fields[field]);
   }
   if (doc.type === 'chapter') for (const id of doc.fields.beatIds ?? []) check('beatIds', 'beat', id);
+  return references;
+}
+export function referenceIssues(
+  doc: Pick<Manuscript, 'type' | 'fields' | 'body'>,
+  targetKeys: ReadonlySet<string>,
+  beats: ReadonlySet<string>,
+) {
+  const issues = documentReferences(doc);
+  for (const [key, { target }] of issues)
+    if (target.type === 'beat' ? beats.has(target.id) : targetKeys.has(referenceKey(target)))
+      issues.delete(key);
   return issues;
 }
 export function referenceErrors(

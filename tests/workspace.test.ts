@@ -51,7 +51,9 @@ test('short frontmatter costs one bounded read regardless of the body length', a
         order: 1,
       });
       assert.equal(read.mock.callCount(), 1);
-      assert.equal(read.mock.calls[0].arguments[2], 1024);
+      // The mock's inferred overload only exposes the options-object signature.
+      const args: readonly unknown[] = read.mock.calls[0].arguments;
+      assert.equal(args[2], 1024);
     } finally {
       await file.close();
     }
@@ -112,13 +114,21 @@ test('deferred diagnostics preserve full reference checks and stop on cancellati
   assert.match(expected.diagnostics[0], /chapter\/missing/);
   assert.equal(await readFile(chapter, 'utf8'), original);
 
+  // Force an actual disk check even though the preceding scan has populated the index.
   const cancelled = new AbortController();
   const originalRead = fs.readFile.bind(fs);
   const reads = t.mock.method(fs, 'readFile', (...args: Parameters<typeof fs.readFile>) => {
     cancelled.abort();
     return originalRead(...args);
   });
-  await assert.rejects(service.readDiagnostics(id, cancelled.signal), { name: 'AbortError' });
+  await assert.rejects(
+    service.readDiagnostics(id, cancelled.signal, () => ({
+      id: 'cancelled',
+      generation: 1,
+      reconcile: true,
+    })),
+    { name: 'AbortError' },
+  );
   assert.equal(reads.mock.callCount(), 1);
 });
 test('desktop book writes report the committed revision without changing ordinary write receipts', async (t) => {

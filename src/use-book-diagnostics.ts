@@ -10,6 +10,7 @@ export function useBookDiagnostics(
   generation: ViewRefresh,
   tick: number,
   ready: boolean,
+  localCommit?: ViewRefresh,
 ) {
   const scan = useRef<{ resume(): void } | undefined>(undefined);
   const [result, setResult] = useState<{
@@ -21,10 +22,13 @@ export function useBookDiagnostics(
   // Transfer ownership immediately so a late snapshot covered by the same scan
   // doesn't discard its work. Only a genuinely new scan waits for idle time.
   useEffect(() => {
-    const ticket = reads.read<FileDiagnostics>('book.diagnostics.read', { bookId }, generation, {
-      cause: tick,
-      deferred: true,
-    });
+    // A local autosave advances diagnostics only. Keep unrelated issues visible during that check.
+    const ticket = reads.read<FileDiagnostics>(
+      'book.diagnostics.read',
+      { bookId },
+      localCommit ?? generation,
+      { cause: tick, deferred: true },
+    );
     scan.current = ticket;
     let active = true;
     void ticket.result.then(
@@ -40,13 +44,13 @@ export function useBookDiagnostics(
       scan.current = undefined;
       ticket.release();
     };
-  }, [bookId, generation, reads, tick]);
+  }, [bookId, generation, localCommit, reads, tick]);
 
   useEffect(() => {
     if (!ready || !scan.current) return;
     const idle = window.requestIdleCallback(scan.current.resume, { timeout: 750 });
     return () => window.cancelIdleCallback(idle);
-  }, [bookId, generation, reads, tick, ready]);
+  }, [bookId, generation, localCommit, reads, tick, ready]);
 
   return result?.generation === generation ? result : undefined;
 }

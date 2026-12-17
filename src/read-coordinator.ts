@@ -6,6 +6,8 @@ export interface ViewRefresh extends UiRefreshContext {
   /** Increases on invalidations without a usable journal sequence, including focus. */
   generation?: number;
   reconcile?: boolean;
+  /** Cumulative within this workspace. Navigation and diagnostics cover it independently. */
+  manuscriptCheck?: number;
 }
 
 interface Transport {
@@ -25,6 +27,7 @@ interface Demand {
 
 interface Reader extends Demand {
   args: object;
+  manuscriptCheck: number;
   deferred: boolean;
   start?: () => unknown;
   guard?: unknown;
@@ -49,6 +52,7 @@ interface Slot {
   last?: { generation?: number; cause: unknown };
   generation: number;
   pendingCheck?: boolean;
+  checked: number;
 }
 
 const cancelled = new Error('View read released');
@@ -87,11 +91,15 @@ export class ReadCoordinator {
     const key = method + '/' + (options.key ?? '');
     let slot = this.slots.get(key);
     if (!slot) {
-      slot = { method, readers: new Set(), generation: 0, subscribed: 0 };
+      slot = { method, readers: new Set(), generation: 0, subscribed: 0, checked: 0 };
       this.slots.set(key, slot);
     }
     const group = slot;
     const { generation, workerId, journalSeq: seq, reconcile } = refresh;
+    const manuscriptCheck =
+      method === 'book.navigation.read' || method === 'book.diagnostics.read'
+        ? (refresh.manuscriptCheck ?? 0)
+        : 0;
     if (!group.last || generation !== group.last.generation || options.cause !== group.last.cause)
       group.generation++;
     group.last = { generation, cause: options.cause };
@@ -106,7 +114,11 @@ export class ReadCoordinator {
       deferred: !!options.deferred,
       start: options.onStart,
       generation: group.generation,
-      reconcile: !!reconcile,
+      manuscriptCheck,
+      // The first strong read may satisfy a queued reader's check before its follow-up starts.
+      get reconcile() {
+        return !!reconcile || manuscriptCheck > group.checked;
+      },
       workerId,
       seq,
       resolve: (value) => accept(value as T),
@@ -251,6 +263,8 @@ export class ReadCoordinator {
 
   private deliver(group: Slot, reader: Reader, flight: Flight) {
     group.readers.delete(reader);
+    if (reader.manuscriptCheck > group.checked && flight.coverage?.reconcile)
+      group.checked = reader.manuscriptCheck;
     if (reader.order !== flight.firstOrder) this.api.metric('shared');
     reader.guard = flight.guard;
     reader.resolve(flight.result);

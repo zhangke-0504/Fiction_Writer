@@ -201,7 +201,7 @@ async function currentDocument(
   signal?: AbortSignal,
 ) {
   try {
-    return await workspace.readDocument(bookId, ref, signal);
+    return await workspace.readSavedDocument(bookId, ref, signal);
   } catch {
     signal?.throwIfAborted();
     return undefined;

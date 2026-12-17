@@ -148,7 +148,7 @@ function App({
   const aiWidth = Math.min(bounds.ai.max, sizing?.side === 'ai' ? sizing.width : preferences.ai);
   const [autosave, setAutosave] = useState(readAutosave);
   const [saves] = useState(() => new ManuscriptSaves(new Drafts(), api, autosave));
-  const { view, ready, refresh, checks, error } = useRuntime(editorBook, saves);
+  const { view, ready, refresh, localCommit, checks, error } = useRuntime(editorBook, saves);
   const [reviewSession, setReviewSession] = useState<EditReviewScope>();
   const [reviewDocument, setReviewDocument] = useState<ActiveDocument>();
   const panelSessionId =
@@ -390,6 +390,7 @@ function App({
                 bookId={openedBook.id}
                 bookTitle={openedBook.title}
                 refresh={refresh}
+                localCommit={localCommit}
                 previews={previews}
                 back={back}
                 saves={saves}

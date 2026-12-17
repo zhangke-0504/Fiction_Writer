@@ -97,6 +97,7 @@ export function Workspace({
   bookId,
   bookTitle,
   refresh,
+  localCommit,
   previews,
   saves,
   layout,
@@ -109,6 +110,7 @@ export function Workspace({
   bookId: string;
   bookTitle: string;
   refresh: ViewRefresh;
+  localCommit?: ViewRefresh;
   previews: ChapterPreview[];
   saves: ManuscriptSaves;
   layout: WorkspaceLayout;
@@ -600,6 +602,7 @@ export function Workspace({
     navigationCurrent &&
       !!view &&
       (!selectionId || (documentCurrent && (!!documentError || (!!readId && readId === appliedRead)))),
+    localCommit,
   );
   const fileDiagnostics = useMemo(
     () => mergeFileDiagnostics(view, bookDiagnostic?.view),

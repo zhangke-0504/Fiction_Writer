@@ -5,7 +5,7 @@ import {
   type ElectronApplication,
   type Page,
 } from '@playwright/test';
-import { mkdir, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { initializeHistory } from '../../electron/library-history';
 import type { Push } from '../../shared/rpc';
@@ -167,6 +167,82 @@ test('delivery of a completed old directory cannot replace a reopened view', asy
     await rows.last().click();
     await expect(page.locator('.cm-content')).toHaveText('正文31');
     await expect(rows).toHaveCount(31);
+  } finally {
+    await app.close();
+  }
+});
+
+test('a local autosave repairs diagnostics after switching chapters without a watcher or directory refresh', async ({}, info) => {
+  const { app, chapters } = await launch(info.outputPath('app'));
+  try {
+    const page = await app.firstWindow();
+    await expect(book(page)).toHaveText('测试书', { timeout: 15000 });
+    await count(page, 'checks').toBe(1);
+    const file = join(chapters, '1.md');
+    await writeFile(file, chapter(1) + ' [断链](subjects/missing.md)');
+    await book(page).click();
+    const rows = page.locator('.chapter-row button');
+    const body = page.locator('.cm-content');
+    const issues = page.locator('.workspace-diagnostics');
+    await rows.first().click();
+    await expect(body).toContainText('subjects/missing.md');
+    await expect(issues).toHaveText(/\(1\)/);
+    const initial = await stats(page);
+    await writeFile(join(chapters, '3.md'), chapter(3) + ' [保留](subjects/other.md)');
+    await signal(app, { type: 'focus' }, { type: 'profiles-change' });
+    await expect(issues).toHaveText(/\(2\)/);
+    const before = await stats(page);
+    // A weaker trigger must not drop a pending disk check of the 30 chapters, book and outline.
+    expect(before['io:diagnostics:full'] - initial['io:diagnostics:full']).toBeGreaterThanOrEqual(32);
+    await body.fill('已移除断链');
+    await rows.nth(1).click();
+    await expect(body).toHaveText('正文2');
+    await expect(issues).toHaveText(/\(1\)/, { timeout: 15000 });
+    expect(await readFile(file, 'utf8')).toContain('已移除断链');
+    await issues.click();
+    await expect(page.locator('.diagnostics p')).toHaveCount(1);
+    await expect(page.locator('.diagnostics p')).toContainText('subject/other');
+    const after = await stats(page);
+    expect(after.navigation).toBe(before.navigation);
+    expect(after.diagnostics).toBe(before.diagnostics + 1);
+    expect(after['io:diagnostics:full'] - before['io:diagnostics:full']).toBeLessThanOrEqual(1);
+  } finally {
+    await app.close();
+  }
+});
+
+test('reopening at an already consumed cursor checks the current files without forcing a full reread', async ({}, info) => {
+  const { app, chapters } = await launch(info.outputPath('app'));
+  try {
+    const page = await app.firstWindow();
+    await expect(book(page)).toHaveText('测试书', { timeout: 15000 });
+    await count(page, 'checks').toBe(1);
+    await book(page).click();
+    const rows = page.locator('.chapter-row button');
+    const body = page.locator('.cm-content');
+    await rows.first().click();
+    await expect(body).toHaveText('正文1');
+    await count(page, 'done:diagnostics').toBe(1);
+    await body.fill('本地编辑');
+    await rows.nth(1).click();
+    await expect(body).toHaveText('正文2');
+    await count(page, 'done:diagnostics').toBe(2);
+    expect(await readFile(join(chapters, '1.md'), 'utf8')).toContain('本地编辑');
+    await page.locator('.workspace-back').click();
+    await expect(book(page)).toHaveText('测试书');
+
+    // The watcher is suppressed. The journal cursor is unchanged but this file has a new stamp.
+    await writeFile(join(chapters, '3.md'), chapter(3) + ' [断链](subjects/new.md)');
+    const before = await stats(page);
+    await book(page).click();
+    await expect(rows).toHaveCount(30);
+    await expect(body).toHaveText('正文2');
+    await expect(page.locator('.workspace-diagnostics')).toHaveText(/\(1\)/, { timeout: 15000 });
+    const after = await stats(page);
+    expect(after.navigation).toBe(before.navigation + 1);
+    expect(after.diagnostics).toBe(before.diagnostics + 1);
+    expect(after['io:diagnostics:full'] - before['io:diagnostics:full']).toBe(1);
+    expect(after['index.dependencies.hits'] - before['index.dependencies.hits']).toBe(31);
   } finally {
     await app.close();
   }

@@ -78,6 +78,10 @@ export class ViewReads {
           entry.startSeq ??= this.cursor();
           return entry.demand;
         },
+      }).catch((error) => {
+        // A location change can itself make the underlying file read fail.
+        check();
+        throw error;
       });
       check();
       if (entry.startSeq === undefined) throw new Error('Missing read coverage');
