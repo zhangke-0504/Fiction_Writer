@@ -13,7 +13,7 @@ import type {
   EditReviewSnapshot,
 } from '../shared/edit-review';
 import { api } from './bridge';
-import type { Drafts } from './workspace-drafts';
+import { documentKey, type ManuscriptSaves } from './manuscript-saves';
 
 export type ReviewTarget = { doc: DocRef; hunkId: string; serial: number };
 
@@ -64,7 +64,7 @@ export function useEditReview({
   document,
   previewOnly,
   refresh,
-  drafts,
+  saves,
 }: {
   bookId?: string;
   panelSessionId?: string;
@@ -72,8 +72,9 @@ export function useEditReview({
   document?: DocRef;
   previewOnly: boolean;
   refresh: UiRefreshContext;
-  drafts: Drafts;
+  saves: ManuscriptSaves;
 }) {
+  const { drafts } = saves;
   const [loaded, setLoaded] = useState<{
     bookId: string;
     snapshot: EditReviewSnapshot;
@@ -345,23 +346,33 @@ export function useEditReview({
     // a view the author has replaced before the decision settles.
     const advanceFromSerial = previewOnly ? undefined : serial.current;
     const decision: EditReviewDecision = { ...scope, action, unitId, decisionId, reviewVersion };
-    const docs =
-      action === 'undo'
-        ? detail.documents.flatMap(({ doc, hunks }) =>
-            hunks
-              .filter((hunk) => !unitId || hunk.unitId === unitId)
-              .flatMap((hunk) => [doc, ...(hunk.linkedDocuments ?? [])]),
-          )
-        : [];
-    if (action === 'undo')
-      decision.drafts = drafts
-        .snapshot(bookId)
-        .filter(({ doc }) => docs.some((target) => sameReviewDocument(target, doc)));
-    inFlight.current = { id: decisionId, bookId, docs, cancelled: false };
+    const members = detail.documents.flatMap(({ doc, hunks }) =>
+      hunks
+        .filter((h) => !unitId || h.unitId === unitId)
+        .flatMap((h) =>
+          [doc, ...(h.linkedDocuments ?? [])].map((target) => ({
+            doc: target,
+            unit: h.unitId,
+            key: documentKey(bookId, target),
+          })),
+        ),
+    );
+    const keys = members.map((m) => m.key);
+    const pause = saves.pause(keys);
+    let unsafe = keys;
+    inFlight.current = { id: decisionId, bookId, docs: [], cancelled: false };
     setBusy(true);
     setResult(undefined);
     const documents = detail.documents.map(({ doc, title }) => ({ doc, title }));
     try {
+      // Do not snapshot before a preceding save has updated the draft baseline.
+      await pause.ready;
+      if (action === 'undo') {
+        decision.drafts = drafts
+          .snapshot(bookId)
+          .filter(({ doc }) => keys.includes(documentKey(bookId, doc)));
+        inFlight.current.docs = members.map((m) => m.doc);
+      }
       const {
         outcomes,
         stale,
@@ -370,14 +381,25 @@ export function useEditReview({
       // Once the worker has settled, applying our own verified changes must not cancel the decision.
       inFlight.current.docs = [];
       const applied = await Promise.all(
-        receipts.map((receipt) =>
-          drafts
-            .reconcileReview(bookId, receipt, () =>
-              api.request<Manuscript>('book.doc.read', { bookId, doc: receipt.doc }),
-            )
-            .catch(() => false),
-        ),
+        receipts.map(async (receipt) => {
+          let latest: Manuscript | undefined;
+          const applied = await drafts
+            .reconcileReview(bookId, receipt, async () => {
+              latest = await api.request<Manuscript>('book.doc.read', { bookId, doc: receipt.doc });
+              return latest;
+            })
+            .catch(() => false);
+          if (applied && latest) saves.reviewCommitted(bookId, latest);
+          return applied;
+        }),
       );
+      const successes = new Set(
+        outcomes.filter((o) => o.status === 'kept' || o.status === 'undone').map((o) => o.unitId),
+      );
+      unsafe = members.filter((m) => stale || !successes.has(m.unit)).map((m) => m.key);
+      receipts.forEach((receipt, i) => {
+        if (!applied[i]) unsafe.push(documentKey(bookId, receipt.doc));
+      });
       if (currentBook.current === bookId)
         setResult({
           ...scope,
@@ -393,6 +415,7 @@ export function useEditReview({
         setResult({ ...scope, documents, outcomes: [], failed: true, showInEditor });
     } finally {
       inFlight.current = undefined;
+      pause.resume(unsafe);
       setBusy(false);
       reload();
     }

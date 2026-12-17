@@ -1,3 +1,4 @@
+import { manualSaves } from './workspace-ipc';
 import { _electron as electron, expect, test, type Page } from '@playwright/test';
 import type {
   LibraryView,
@@ -23,6 +24,7 @@ test('duplicate a saved manuscript without model, review, position or draft stat
   });
   try {
     const page = await firstWindowInChinese(app);
+    await manualSaves(page);
     const { id } = await rpc<{ id: string }>(page, 'book.create', {
       title,
       summary: '已保存简介',

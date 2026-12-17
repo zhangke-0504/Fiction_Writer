@@ -1,4 +1,4 @@
-import { memo, useRef, useState } from 'react';
+import { memo, useMemo, useRef, useState } from 'react';
 import type { DocMetadata, DocRef } from '../shared/contracts';
 import { useLanguage } from './i18n';
 import { ErrorText, Icon, norm, type DisplayFeedback } from './ui';
@@ -26,6 +26,25 @@ export const ChapterNavigation = memo(function ChapterNavigation({
   const [query, setQuery] = useState('');
   const chapterList = useRef<HTMLElement>(null);
   const normalizedQuery = norm(query);
+  // A metadata refresh can temporarily change toolbar availability without changing a row.
+  const rows = useMemo(
+    () =>
+      chapters.map((chapter, index) => {
+        const title = chapter.fields.title ?? chapter.fields.name ?? workspace.untitled;
+        if (normalizedQuery && !norm(title).includes(normalizedQuery)) return null;
+        return (
+          <div className={`chapter-row ${selectedId === chapter.id ? 'selected' : ''}`} key={chapter.id}>
+            <button className="nav-item" onClick={() => onSelect(chapter)}>
+              <span aria-hidden="true" className="chapter-number">
+                {workspace.number(index + 1)}
+              </span>
+              {title}
+            </button>
+          </div>
+        );
+      }),
+    [chapters, normalizedQuery, selectedId, onSelect, workspace],
+  );
 
   return (
     <div className="nav-block chapters-nav">
@@ -61,23 +80,7 @@ export const ChapterNavigation = memo(function ChapterNavigation({
         tabIndex={0}
         ref={chapterList}
       >
-        {chapters.map((chapter, index) => {
-          const title = chapter.fields.title ?? chapter.fields.name ?? workspace.untitled;
-          if (normalizedQuery && !norm(title).includes(normalizedQuery)) return null;
-          return (
-            <div
-              className={`chapter-row ${selectedId === chapter.id ? 'selected' : ''}`}
-              key={chapter.id}
-            >
-              <button className="nav-item" onClick={() => onSelect(chapter)}>
-                <span aria-hidden="true" className="chapter-number">
-                  {workspace.number(index + 1)}
-                </span>
-                {title}
-              </button>
-            </div>
-          );
-        })}
+        {rows}
         {status === 'failed' ? (
           <ErrorText text={error ?? workspace.chapterListUnavailable} />
         ) : status === 'loading' ? (

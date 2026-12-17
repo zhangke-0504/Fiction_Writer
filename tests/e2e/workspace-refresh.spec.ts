@@ -16,7 +16,7 @@ import type {
 import type { Push } from '../../shared/rpc';
 import { readDiagnostics } from './diagnostic-files';
 import { firstWindowInChinese } from './interface-language';
-import { holdWorkspaceReply } from './workspace-ipc';
+import { holdWorkspaceReply, manualSaves } from './workspace-ipc';
 
 const a = 'book-a';
 const b = 'book-b';
@@ -334,6 +334,7 @@ test('cross-book sequence consumption preserves same-book changes, push gaps, an
   const app = await launch(root);
   try {
     const page = await firstWindowInChinese(app);
+    await manualSaves(page);
     const probe = await instrument(app);
     await ready(page, probe, chapterTitle, '初始正文。');
     await probe.holdBookChanges();
@@ -477,6 +478,7 @@ const selectedChapter = { type: 'chapter', id: chapter } as const;
 
 async function openChapterDraft(app: ElectronApplication, root: string) {
   const page = await firstWindowInChinese(app);
+  await manualSaves(page);
   const probe = await instrument(app);
   await ready(page, probe, chapterTitle, '初始正文。');
   await probe.holdBookChanges();

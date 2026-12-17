@@ -1520,3 +1520,22 @@ dialog::backdrop {
   overflow-wrap: anywhere;
   user-select: text;
 }
+
+.topbar .save-issues {
+  color: var(--danger);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+.save-problems {
+  max-height: 55vh;
+  overflow-wrap: anywhere;
+  -webkit-app-region: no-drag;
+}
+.save-problems section + section {
+  border-top: 1px solid var(--border);
+  margin-top: 12px;
+  padding-top: 12px;
+}
+.save-problems button + button {
+  margin-inline-start: 8px;
+}

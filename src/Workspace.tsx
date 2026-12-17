@@ -24,7 +24,8 @@ import { ManuscriptZoom } from './ManuscriptZoom';
 import { PaneSeparator } from './PaneSeparator';
 import { mergeFileDiagnostics, useBookDiagnostics } from './use-book-diagnostics';
 import { sameReviewDocument, type EditReview } from './use-edit-review';
-import { draftAfterCommit, reviewForSave, type Draft, type Drafts } from './workspace-drafts';
+import type { Draft } from './workspace-drafts';
+import { documentKey, type ManuscriptSaves } from './manuscript-saves';
 import type { MarkdownMode, WorkspaceLayout } from './workspace-layout';
 import type { UiRefreshContext, UiReloadContext } from '../shared/diagnostics';
 import { Dialog, ErrorText, Icon, errorDetails, type DisplayFeedback } from './ui';
@@ -33,7 +34,6 @@ import type {
   Change,
   ChapterPreview,
   DesktopChangesWriteReport,
-  DesktopDocumentWrite,
   DesktopDocumentWriteReport,
   DocRef,
   DocMetadata,
@@ -62,7 +62,6 @@ const icons = {
 } as const;
 const matches = (doc: DocRef, ref: DocRef) => doc.type === ref.type && doc.id === ref.id;
 const documentReference = ({ type, id }: DocRef) => `${type}/${id}`;
-const documentKey = (bookId: string, doc: DocRef) => `${bookId}/${documentReference(doc)}`;
 class DocumentWriteFailure extends Error {
   constructor(readonly report: WriteReport) {
     super(report.error);
@@ -95,24 +94,27 @@ export function Workspace({
   bookTitle,
   refresh,
   previews,
-  drafts,
+  saves,
   layout,
   back,
   onChapter,
   onDocument,
   editReview,
+  recovery,
 }: {
   bookId: string;
   bookTitle: string;
   refresh: UiRefreshContext;
   previews: ChapterPreview[];
-  drafts: Drafts;
+  saves: ManuscriptSaves;
   layout: WorkspaceLayout;
   back: () => void;
   onChapter?: (chapter: ActiveChapter | undefined) => void;
   onDocument?: (document: ActiveDocument | undefined) => void;
   editReview?: EditReview;
+  recovery?: DocRef;
 }) {
+  const { drafts } = saves;
   const { actions, workspace, feedback } = useLanguage();
   const reviewMessages = useEditReviewMessages();
   const title = (doc?: DocMetadata) => doc?.fields.title ?? doc?.fields.name ?? workspace.untitled;
@@ -160,7 +162,7 @@ export function Workspace({
   const writingArea = useRef<HTMLDivElement>(null);
   const propertiesFormElement = useRef<HTMLFormElement>(null);
   const bookEditButton = useRef<HTMLButtonElement>(null);
-  const writingDraftKey = useRef<string>(undefined);
+
   const content = useRef<HTMLDivElement>(null);
   const assetListScroll = useRef({ subject: 0, clue: 0 });
   const activeSelection = useRef<DocRef>(undefined);
@@ -299,7 +301,15 @@ export function Workspace({
             preview.base === current.revision,
         )
       : undefined;
-  const conflict = !!draft && !!current && draft.base !== current.revision;
+  const savingBody = saves.state(draftKey);
+  const modalKey = editing?.item ? documentKey(bookId, editing.item) : confirmation?.key;
+  useLayoutEffect(() => {
+    if (!modalKey) return;
+    const pause = saves.pause([modalKey]);
+    return () => pause.resume();
+  }, [saves, modalKey]);
+  const conflict =
+    !!draft && !!current && draft.base !== current.revision && savingBody?.submitted !== current.body;
   const manuscriptText = live?.content ?? draft?.text ?? manuscript?.body ?? '';
   const characterCount = useMemo(() => Array.from(manuscriptText).length, [manuscriptText]);
   const reviewTarget = editReview?.target;
@@ -361,6 +371,7 @@ export function Workspace({
     if (listType && content.current) assetListScroll.current[listType] = content.current.scrollTop;
     setError(undefined);
     if (!sameReviewDocument(selection, reviewTarget.doc)) {
+      saves.leave(draftKey);
       flushReadingPosition();
       pendingRestoreRef.current = undefined;
       currentPositionRef.current = { doc: reviewTarget.doc };
@@ -376,14 +387,22 @@ export function Workspace({
   }, [currentJump, previewOnly, layout]);
   function changeMode(next: MarkdownMode) {
     editReview?.cancelNavigation();
+    if (next === 'preview' && !previewOnly) saves.leave(draftKey);
     layout.setMode(next);
   }
   function closeReview() {
     if (reviewKey) setDismissedReview({ ...inspection, key: reviewKey });
   }
   let displayError: string | DisplayFeedback | undefined;
-  if (typeof error === 'string') displayError = workspace[error];
-  else if (error && 'committed' in error) {
+  const saveError = savingBody?.error;
+  const problem =
+    saveError && typeof saveError === 'object' && 'committed' in saveError
+      ? (saveError as WriteReport)
+      : undefined;
+  const failure = error ?? problem;
+  if (typeof failure === 'string') displayError = workspace[failure];
+  else if (failure && 'committed' in failure) {
+    const error = failure;
     const message = error.error ?? '';
     displayError = error.committed.length
       ? workspace.partialWrite(
@@ -392,7 +411,7 @@ export function Workspace({
           error.pending.map(documentReference),
         )
       : { message, feedback: error.errorFeedback };
-  } else displayError = error ?? documentError;
+  } else displayError = failure ?? (saveError ? errorDetails(saveError) : documentError);
   const select = (ref: DocRef) => {
     editReview?.openDocument(ref);
     setDismissedReview(undefined);
@@ -400,6 +419,7 @@ export function Workspace({
     setError(undefined);
     const next: DocRef = { type: ref.type, id: ref.id };
     if (!matches(selection, next)) {
+      saves.leave(draftKey);
       flushReadingPosition();
       pendingRestoreRef.current = undefined;
       currentPositionRef.current = { doc: next };
@@ -410,6 +430,12 @@ export function Workspace({
     }
     setSelection(next);
   };
+  useLayoutEffect(() => {
+    if (recovery) {
+      select(recovery);
+      if (previewOnly) layout.setMode('source');
+    }
+  }, [recovery]);
   const latestSelect = useRef(select);
   useLayoutEffect(() => {
     latestSelect.current = select;
@@ -426,7 +452,18 @@ export function Workspace({
     const reload = startReload('workspace', generation);
     void api.request<BookNavigationView>('book.navigation.read', { bookId }).then(
       (v) => {
-        if (active) setNavigation({ generation, view: v });
+        if (active)
+          setNavigation((previous) => {
+            // Metadata is unaffected by body-only writes. Keep the memoized chapter list stable.
+            const docs = previous?.view?.documents;
+            return {
+              generation,
+              view:
+                docs && JSON.stringify(docs) === JSON.stringify(v.documents)
+                  ? { ...v, documents: docs }
+                  : v,
+            };
+          });
         reload.finish(active ? 'ok' : 'superseded', {
           count: v.documents.length,
           issueCount: v.diagnostics.length,
@@ -463,11 +500,12 @@ export function Workspace({
     lastReadDocument.current = documentRef;
     const reload = startReload('document', { ...origin, reason, workspaceRef: bookId, documentRef });
     const acceptRead = drafts.trackRead(draftKey);
-    void api.request<Manuscript>('book.doc.read', { bookId, doc: selection }).then(
+    void api.request<Manuscript>('book.doc.read', { bookId, doc: selection, foreground: true }).then(
       (d) => {
         const accepted =
           active && activeSelection.current === selection && acceptRead(d.revision) === 'accepted';
         if (accepted) {
+          saves.observe(draftKey, d);
           setLoaded({ selection, doc: d, origin: reload.origin });
           setDocumentRead({ selection, generation });
         }
@@ -476,6 +514,7 @@ export function Workspace({
       (e) => {
         const accepted = active && activeSelection.current === selection && acceptRead() === 'accepted';
         if (accepted) {
+          saves.observe(draftKey);
           setLoaded(undefined);
           setDocumentRead({ selection, generation, error: errorDetails(e) });
         }
@@ -560,7 +599,7 @@ export function Workspace({
     ) {
       if (draft) {
         setOrphan(draft);
-        drafts.delete(draftKey);
+        saves.observe(draftKey);
         const { journalSeq, workerId } = generation;
         api.diagnostic('ui.draft_preserved', {
           workspaceRef: bookId,
@@ -598,54 +637,34 @@ export function Workspace({
   useEffect(() => {
     if (editing?.type === 'book') return () => bookEditButton.current?.focus();
   }, [editing]);
-  function editText(text: string, ranges?: ReviewRange[]) {
-    if (!manuscript) return;
-    const pending = drafts.get(draftKey);
-    if (
-      text === manuscript.body &&
-      writingDraftKey.current !== draftKey &&
-      (!pending || pending.base === manuscript.revision)
-    )
-      drafts.delete(draftKey);
-    else
-      drafts.set(draftKey, {
-        base: pending?.base ?? manuscript.revision,
-        baseText: pending?.baseText ?? manuscript.body,
-        ranges: ranges?.length ? ranges : undefined,
-        text,
-      });
-    redraw((n) => n + 1);
-  }
-  async function readCommittedDocument(
-    original: Manuscript,
-    report: WriteReport,
-    committedRevision: string | undefined,
-    submittedText?: string,
-  ) {
-    if (committedRevision === undefined) return;
-    const key = documentKey(bookId, original);
-    const acceptRead = drafts.trackRead(key, 'readback');
-    const latest = await api
-      .request<Manuscript>('book.doc.read', { bookId, doc: original })
-      .catch((error: unknown) => {
-        check(report);
-        throw error;
-      });
-    if (!matches(latest, original)) return;
-    const visible = activeSelection.current === selection && matches(selection, original);
-    const status = acceptRead(latest.revision, visible);
-    if (status === 'superseded') return;
-    const pending = drafts.get(key);
-    const next = draftAfterCommit(pending, original, latest, committedRevision, submittedText);
-    if (next !== pending) {
-      if (next) drafts.set(key, next);
-      else {
-        const saved = pending && reviewForSave(original, pending);
-        if (saved) confirmedReview.current = { key, revision: latest.revision, ranges: saved.ranges };
-        drafts.delete(key);
+  useLayoutEffect(() => {
+    saves.onUpdate = (key, { doc, ranges, refresh, partial }) => {
+      if (key !== draftKey || activeSelection.current !== selection) return;
+      if (doc) {
+        if (ranges) confirmedReview.current = { key, revision: doc.revision, ranges };
+        setLoaded({ selection, doc });
       }
+      if (partial) setError(partial);
+      if (refresh) refreshLocal();
+      redraw((n) => n + 1);
+    };
+    return () => {
+      saves.onUpdate = undefined;
+    };
+  }, [saves, draftKey, selection]);
+  function editText(text: string, ranges?: ReviewRange[]) {
+    if (error === 'missingBookSynopsis' && text.trim()) setError(undefined);
+    if (manuscript) saves.edit(bookId, bookName, manuscript, text, ranges);
+  }
+  async function readCommittedDocument(original: Manuscript, report: WriteReport, revision?: string) {
+    try {
+      if (revision !== undefined && !(await saves.reconcile(bookId, original, revision)))
+        saves.hold(documentKey(bookId, original));
+    } catch (error) {
+      saves.hold(documentKey(bookId, original));
+      check(report);
+      throw error;
     }
-    if (visible && status === 'accepted') setLoaded({ selection, doc: latest });
   }
   function saveBody() {
     const pending = drafts.get(draftKey);
@@ -667,31 +686,19 @@ export function Workspace({
       askToConfirm(manuscript, workspace.clearOutline, workspace.clearOutlineWarning);
       return;
     }
-    void submitBody(manuscript, pending);
-  }
-  async function submitBody(manuscript: Manuscript, pending: Draft) {
-    writingDraftKey.current = draftKey;
-    setSaving(true);
     setError(undefined);
-    try {
-      const report = await api.request<DesktopDocumentWriteReport>('book.doc.write', {
-        bookId,
-        doc: { ...manuscript, revision: pending.base, body: pending.text },
-        review: reviewForSave(manuscript, pending),
-      } satisfies DesktopDocumentWrite);
-      await readCommittedDocument(manuscript, report, report.committedRevision, pending.text);
-      check(report);
-    } catch (e) {
-      setError(workspaceError(e));
-    } finally {
-      refreshLocal();
-      writingDraftKey.current = undefined;
-      setSaving(false);
-    }
+    saves.manual(draftKey);
   }
   const saveRef = useRef<() => void>(() => {});
   saveRef.current = () => {
-    if (saving || showDiagnostics || confirmation) return;
+    const dialog = document.activeElement?.closest('dialog[open]');
+    if (
+      saving ||
+      showDiagnostics ||
+      confirmation ||
+      (dialog && !dialog.contains(propertiesFormElement.current))
+    )
+      return;
     if (editing) propertiesFormElement.current?.requestSubmit();
     else saveBody();
   };
@@ -744,19 +751,23 @@ export function Workspace({
       return;
     }
     if (confirmation.doc.type === 'outline') {
-      if (confirmation.draft) void submitBody(confirmation.doc, confirmation.draft);
+      if (confirmation.draft) saves.manual(draftKey, confirmation.doc.revision);
     } else void remove(confirmation.doc);
   }
   async function remove({ type, id, revision }: Manuscript) {
+    const pause = saves.pause([draftKey]);
     setSaving(true);
     setError(undefined);
     try {
+      await pause.ready;
       // Unlike book.doc.delete, this checks the revision the author actually confirmed.
       const changes: Change[] = [{ type, id, expect: revision, delete: true }];
       check(await api.request<DesktopChangesWriteReport>('book.changes.write', { bookId, changes }));
+      saves.missing(draftKey);
     } catch (e) {
       setError(workspaceError(e));
     } finally {
+      pause.resume();
       setSaving(false);
       refreshLocal();
     }
@@ -767,15 +778,21 @@ export function Workspace({
       b = chapters[index + offset];
     if (!a || !b) return;
     setError(undefined);
+    const reordered = [...chapters];
+    [reordered[index], reordered[index + offset]] = [b, a];
+    const pause = saves.pause(
+      reordered
+        .filter((item, i) => item.fields.order !== i + 1)
+        .map((item) => documentKey(bookId, item)),
+    );
     try {
-      const reordered = [...chapters];
-      [reordered[index], reordered[index + offset]] = [b, a];
+      await pause.ready;
       const changes: Change[] = [];
-      let currentBeforeReorder: Manuscript | undefined;
+      const affected: Manuscript[] = [];
       for (const [i, item] of reordered.entries()) {
         if (item.fields.order === i + 1) continue;
         const full = await api.request<Manuscript>('book.doc.read', { bookId, doc: item });
-        if (current && matches(full, current)) currentBeforeReorder = full;
+        if (drafts.has(documentKey(bookId, full))) affected.push(full);
         changes.push({
           type: item.type,
           id: item.id,
@@ -788,8 +805,7 @@ export function Workspace({
         bookId,
         changes,
       });
-      const original = currentBeforeReorder;
-      if (original) {
+      for (const original of affected) {
         const committed = report.committedRevisions.find(({ doc }) => matches(doc, original));
         await readCommittedDocument(original, report, committed?.revision);
       }
@@ -797,6 +813,7 @@ export function Workspace({
     } catch (e) {
       setError(workspaceError(e));
     } finally {
+      pause.resume();
       refreshLocal();
     }
   }
@@ -826,8 +843,8 @@ export function Workspace({
         },
       });
       check(report);
-      setEditing(undefined);
       await readCommittedDocument(original, report, report.committedRevision);
+      setEditing(undefined);
     } catch (e) {
       setError(
         e instanceof DocumentWriteFailure && e.report.reason === 'conflict'
@@ -881,10 +898,9 @@ export function Workspace({
         doc: { ...ref, revision: original?.revision ?? '', body, fields },
       });
       check(report);
+      if (original) await readCommittedDocument(original, report, report.committedRevision);
       setEditing(undefined);
-      if (original) {
-        await readCommittedDocument(original, report, report.committedRevision);
-      } else if (type === 'chapter') {
+      if (!original && type === 'chapter') {
         select(ref);
       }
     } catch (e) {
@@ -895,14 +911,17 @@ export function Workspace({
     }
   }
   async function editAsset(item: DocRef) {
+    const pause = saves.pause([documentKey(bookId, item)]);
     try {
       setError(undefined);
-      setEditing({
-        type: item.type as 'chapter' | 'subject' | 'clue',
-        item: await api.request('book.doc.read', { bookId, doc: item }),
-      });
+      await pause.ready;
+      const fresh = await api.request<Manuscript>('book.doc.read', { bookId, doc: item });
+      if (activeSelection.current === selection)
+        setEditing({ type: item.type as 'chapter' | 'subject' | 'clue', item: fresh });
     } catch (e) {
       setError(workspaceError(e));
+    } finally {
+      pause.resume();
     }
   }
   const openSection = (type: DocType) =>
@@ -1011,6 +1030,7 @@ export function Workspace({
                 {manuscript?.type === 'book' && (
                   <button
                     ref={bookEditButton}
+                    disabled={!!savingBody?.running || saving}
                     className="icon-button"
                     aria-label={workspace.editBookProperties}
                     title={workspace.editBookProperties}
@@ -1069,7 +1089,7 @@ export function Workspace({
                       className="icon-button destructive"
                       aria-label={deleteAction}
                       title={deleteAction}
-                      disabled={saving}
+                      disabled={saving || !!savingBody?.running}
                       onClick={() => askToRemove(current)}
                     >
                       <Icon name="trash" />
@@ -1116,6 +1136,11 @@ export function Workspace({
           >
             <div className={markdown ? 'workspace-alerts scroll-region' : undefined}>
               {!editing && <ErrorText text={displayError} />}
+              {!editing && !conflict && current && savingBody?.problem === 'failed' && !previewOnly && (
+                <button type="button" className="text-button" onClick={saveBody}>
+                  {workspace.retrySave}
+                </button>
+              )}
               {documentError && draft && (
                 <p className="notice">
                   {bookUnavailable ? workspace.bookFileUnavailable : workspace.documentUnavailable}
@@ -1153,7 +1178,7 @@ export function Workspace({
                   <button
                     className="text-button"
                     onClick={() => {
-                      drafts.delete(draftKey);
+                      saves.discard(draftKey);
                       setError(undefined);
                       redraw((n) => n + 1);
                       refreshLocal();
@@ -1233,7 +1258,12 @@ export function Workspace({
                   <span role="status">
                     {
                       workspace.editorStatus[
-                        live ? 'generating' : conflict ? 'conflict' : draft ? 'unsaved' : 'saved'
+                        live
+                          ? 'generating'
+                          : conflict
+                            ? 'conflict'
+                            : (savingBody?.problem ??
+                              (savingBody?.running ? 'saving' : draft ? 'unsaved' : 'saved'))
                       ]
                     }
                   </span>
@@ -1263,6 +1293,7 @@ export function Workspace({
                     value={manuscriptText}
                     isOutline={manuscript.type === 'outline'}
                     onChange={editText}
+                    onComposition={(active) => saves.composition(draftKey, active)}
                     readOnly={!!live}
                     completionDisabled={manuscript.type === 'book' || !!reviewDocument}
                     initialLine={

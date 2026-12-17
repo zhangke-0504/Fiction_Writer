@@ -28,7 +28,7 @@ import type { ReportableUiEvents } from '../../shared/diagnostics';
 import { readDiagnostics } from './diagnostic-files';
 import { composerModelTrigger, expectComposerSelection, selectComposerModel } from './composer-controls';
 import { firstWindowInChinese } from './interface-language';
-import { holdWorkspaceReply } from './workspace-ipc';
+import { holdWorkspaceReply, manualSaves } from './workspace-ipc';
 
 const bookTitle = 'Markdown 稿件';
 const chapter = { type: 'chapter', id: 'chapter-one' } as const;
@@ -112,6 +112,7 @@ test('manual deletion protects edits, cancels safely and removes the confirmed i
   test.setTimeout(100_000);
   const { app, page } = await launchWide(info.outputPath('app'));
   try {
+    await manualSaves(page);
     const bookId = await seedBook(page);
     const dialog = page.getByRole('dialog');
     const deleteAsset = button(page, '删除资料');
@@ -239,6 +240,7 @@ test('only an explicit nonblank-to-blank outline save asks before unlinking beat
   test.setTimeout(100_000);
   const { app, page } = await launchWide(info.outputPath('app'));
   try {
+    await manualSaves(page);
     const marker = '<!-- beat:one -->';
     const bookId = await seedBook(page, marker + '\n\n故事开始');
     const linked = await readDoc(page, bookId, chapter);
@@ -424,6 +426,7 @@ test('inline writing stays transient until accepted in each of the four document
   const { app, page } = await launchWide(info.outputPath('app'));
   const fixture = await completionFixture();
   try {
+    await manualSaves(page);
     const profile = await saveCompletionProfile(page, fixture.url);
     await checkCompletionDefault(page);
     const outlineBody = '# 原始大纲\n\n最后一幕发生在夜里。';
@@ -507,14 +510,26 @@ test('inline writing cancels stale requests and yields to composition and focus 
     await ime.send('Input.imeSetComposition', { text: 'jin', selectionStart: 3, selectionEnd: 3 });
     await expect(editor).toContainText('jin');
     // Keep the input method open longer than the writing suggestion debounce.
-    await new Promise((resolve) => setTimeout(resolve, 700));
+    await new Promise((resolve) => setTimeout(resolve, 2200));
+    expect((await readDoc(page, bookId, chapter)).body).not.toContain('jin');
     expect(fixture.requests).toHaveLength(1);
     await expect(suggestion).toHaveCount(0);
     await ime.send('Input.insertText', { text: '确认输入。' });
     await expect(suggestion).toHaveText(suggestedText);
     expect(fixture.requests[1].context.before).toBe(chapterBody + heldText + '确认输入。');
     await ime.detach();
-
+    await expect
+      .poll(async () => (await readDoc(page, bookId, chapter)).body)
+      .toBe(chapterBody + heldText + '确认输入。');
+    await expect(suggestion).toHaveText(suggestedText);
+    await editor.press('Tab');
+    await expect
+      .poll(async () => (await readDoc(page, bookId, chapter)).body)
+      .toBe(chapterBody + heldText + '确认输入。' + suggestedText);
+    await editor.press('Control+z');
+    await expect(editor).not.toContainText(suggestedText);
+    await page.keyboard.insertText('续');
+    await expect(suggestion).toHaveText(suggestedText);
     await editor.press('Escape');
     await expect(suggestion).toHaveCount(0);
     await page.keyboard.insertText('随后');
@@ -737,6 +752,7 @@ test('all five documents share modes and live drafts while restart restores the 
   const editor = source(page);
   const references = page.getByRole('region', { name: '伏笔关系' });
   try {
+    await manualSaves(page);
     const bookId = await seedBook(page);
     await zoomWheel(page, preview(page), -100);
     await expect(page.locator('.zoom-toggle')).toHaveText('Aa 105%');
@@ -1226,6 +1242,7 @@ test('asset attributes and Markdown descriptions commit independently', async ({
   const editor = source(page);
   const dialog = page.getByRole('dialog');
   try {
+    await manualSaves(page);
     const bookId = await seedBook(page);
     await openDocument(page, subject);
     await editor.fill('# 主体新说明');
@@ -1346,6 +1363,7 @@ test('a description draft keeps its original base when external metadata changes
   const root = info.outputPath('app');
   const { app, page } = await launchWide(root);
   try {
+    await manualSaves(page);
     const bookId = await seedBook(page);
     await openDocument(page, subject);
     const original = await readDoc(page, bookId, subject);
@@ -1404,6 +1422,7 @@ for (const { name, continued, externalEdit } of [
     const root = info.outputPath('app');
     const { app, page } = await launchWide(root);
     try {
+      await manualSaves(page);
       const bookId = await seedBook(page);
       await openDocument(page, chapter);
       const editor = source(page);
@@ -1467,6 +1486,7 @@ test('external writes and deletion preserve a recoverable description draft', as
   const root = info.outputPath('app');
   const { app, page } = await launchWide(root);
   try {
+    await manualSaves(page);
     const bookId = await seedBook(page);
     await openDocument(page, subject);
     const draft = '# 尚未保存的说明';
@@ -1579,6 +1599,7 @@ test('chapter generation follows every Markdown mode through commit and cancella
 test('left navigation opens a known review in the regular source editor and preserves split when chosen', async ({}, info) => {
   const { app, page } = await launchWide(info.outputPath('app'));
   try {
+    await manualSaves(page);
     const bookId = await seedBook(page);
     const { sessionId } = await rpc<{ sessionId: string }>(page, 'test.start', {
       bookId,

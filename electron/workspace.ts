@@ -79,6 +79,7 @@ interface ReviewRecorder {
   interrupt(bookId: string, documents: DocRef[]): void;
 }
 interface WorkspaceWriteOptions {
+  autosaveId?: string;
   origin?: EditReviewOrigin;
   writerSessionId?: string;
   coupled?: boolean;
@@ -88,7 +89,7 @@ interface WorkspaceWriteOptions {
 }
 interface WorkspaceOptions {
   libraryRoot: string;
-  onChange?: (bookId: string, docs: DocRef[], changeId: string) => number | void;
+  onChange?: (bookId: string, docs: DocRef[], changeId: string, autosaveId?: string) => number | void;
   beforeReplace?: (path: string) => void | Promise<void>;
   review?: ReviewRecorder;
   occupancy?: DocumentOccupancy;
@@ -171,6 +172,8 @@ function beginCommit(
 export class WorkspaceService {
   readonly libraryRoot: string;
   private canonicalRoot: string;
+  // Every queued operation participates, including lifecycle and unknown/multi-file writes.
+  private readonly writeScopes = new Map<string, Set<{ only?: string }>>();
   private readonly writes = new Map<string, Promise<unknown>>();
   private readonly locationEpochs = new Map<string, number>();
   private readonly manuscriptVersions = new Map<string, number>();
@@ -474,10 +477,19 @@ export class WorkspaceService {
     });
     signal.throwIfAborted();
   }
-  async readDocument(bookId: string, ref: DocRef, signal?: AbortSignal) {
-    await this.waitForWrites(bookId, signal);
+  async readDocument(bookId: string, ref: DocRef, signal?: AbortSignal, foreground = false) {
+    const key = this.locationKey(bookId);
+    const scopes = this.writeScopes.get(key);
+    const independent =
+      foreground &&
+      scopes &&
+      [...scopes].every(({ only }) => only && only !== docKey(ref).toLowerCase());
+    if (!independent) await this.waitForWrites(bookId, signal);
     signal?.throwIfAborted();
-    return this.readAt(await this.checkedRoot(bookId), bookId, ref, signal);
+    const epoch = this.locationEpochs.get(key);
+    const doc = await this.readAt(await this.checkedRoot(bookId), bookId, ref, signal);
+    if (epoch !== this.locationEpochs.get(key)) throw this.unavailableBook();
+    return doc;
   }
   private async indexedDocument(
     root: string,
@@ -687,17 +699,24 @@ export class WorkspaceService {
       try {
         const id = dir.name;
         books.push(
-          await this.enqueue(id, async () => {
-            const root = await this.checkedRoot(id);
-            const doc = await this.readAt(root, id, { type: 'book', id });
-            const first = !this.histories.has(id);
-            const history = this.history(id);
-            const times = await history.read(root, this.externalChange ? 'summary' : 'reconcile');
-            if (first && this.externalChange) this.pendingChecks.add(id);
-            if (history.failed)
-              diagnostics.push(readDiagnostic(id, '作品时间记录不可用', { id: 'bookTimeUnavailable' }));
-            return { ...this.summaryOf(doc), ...times };
-          }),
+          await this.enqueue(
+            id,
+            async () => {
+              const root = await this.checkedRoot(id);
+              const doc = await this.readAt(root, id, { type: 'book', id });
+              const first = !this.histories.has(id);
+              const history = this.history(id);
+              const times = await history.read(root, this.externalChange ? 'summary' : 'reconcile');
+              if (first && this.externalChange) this.pendingChecks.add(id);
+              if (history.failed)
+                diagnostics.push(
+                  readDiagnostic(id, '作品时间记录不可用', { id: 'bookTimeUnavailable' }),
+                );
+              return { ...this.summaryOf(doc), ...times };
+            },
+            false,
+            'history',
+          ),
         );
       } catch (e) {
         diagnostics.push(
@@ -801,11 +820,20 @@ export class WorkspaceService {
     if (!isId(bookId)) throw new WorkspaceError('无效作品 ID', 'invalid_id', { id: 'bookInvalidId' });
     return process.platform === 'win32' ? bookId.toLowerCase() : bookId;
   }
-  private enqueue<T>(bookId: string, issue: () => Promise<T>, lifecycle = false) {
+  private enqueue<T>(
+    bookId: string,
+    issue: () => Promise<T>,
+    lifecycle = false,
+    only?: DocRef | 'history',
+  ) {
     if (!isId(bookId))
       return Promise.reject(new WorkspaceError('无效作品 ID', 'invalid_id', { id: 'bookInvalidId' }));
     const key = this.locationKey(bookId);
     const epoch = this.locationEpochs.get(key);
+    const scopes = this.writeScopes.get(key) ?? new Set<{ only?: string }>();
+    const scope = { only: only === 'history' ? only : only && docKey(only).toLowerCase() };
+    scopes.add(scope);
+    this.writeScopes.set(key, scopes);
     const turn = (this.writes.get(key) ?? Promise.resolve()).then(() => {
       if (!lifecycle && epoch !== this.locationEpochs.get(key)) throw this.unavailableBook();
       return issue();
@@ -813,12 +841,19 @@ export class WorkspaceService {
     const tail = turn.catch(() => undefined);
     this.writes.set(key, tail);
     void tail.then(() => {
+      scopes.delete(scope);
+      if (!scopes.size) this.writeScopes.delete(key);
       if (this.writes.get(key) === tail) this.writes.delete(key);
     });
     return turn;
   }
-  private changed(bookId: string, docs: DocRef[], operation: ReturnType<typeof beginCommit>) {
-    const journalSeq = this.options.onChange?.(bookId, docs, operation.changeId);
+  private changed(
+    bookId: string,
+    docs: DocRef[],
+    operation: ReturnType<typeof beginCommit>,
+    autosaveId?: string,
+  ) {
+    const journalSeq = this.options.onChange?.(bookId, docs, operation.changeId, autosaveId);
     if (typeof journalSeq === 'number')
       operation.trace('workspace.notified', { journalSeq, count: docs.length, reason: 'managed' });
   }
@@ -986,17 +1021,21 @@ export class WorkspaceService {
       );
     }
     try {
-      return await this.enqueue(bookId, () =>
-        this.commit(
-          bookId,
-          changes,
-          signal,
-          guards,
-          diagnostic,
-          bindNewClues,
-          expectedChapterPlacement,
-          options,
-        ),
+      return await this.enqueue(
+        bookId,
+        () =>
+          this.commit(
+            bookId,
+            changes,
+            signal,
+            guards,
+            diagnostic,
+            bindNewClues,
+            expectedChapterPlacement,
+            options,
+          ),
+        false,
+        options?.autosaveId && changes.length === 1 ? changes[0] : undefined,
       );
     } finally {
       release?.();
@@ -1063,7 +1102,7 @@ export class WorkspaceService {
             id: 'documentChanged',
             params: { document: docKey(guard) },
           });
-      const { documents } = await this.load(root, bookId);
+      const { documents, diagnostics } = await this.load(root, bookId);
       if (expectedChapterPlacement !== undefined) {
         const actualRevision = chapterPlacementFingerprint(documents);
         if (actualRevision !== expectedChapterPlacement) {
@@ -1092,6 +1131,19 @@ export class WorkspaceService {
             id: 'documentFileChanged',
             params: { document: key },
           });
+        if (options?.autosaveId) {
+          const before = original.get(key);
+          if (
+            changes.length !== 1 ||
+            'delete' in change ||
+            !before ||
+            !change.expect ||
+            before.revision !== change.expect
+          )
+            throw new WorkspaceError('自动保存目标已变化', 'conflict');
+          if (!change.body.trim() && (before.body.trim() || ref.type === 'book'))
+            throw new WorkspaceError('请手动保存', 'manual_required');
+        }
         if ('delete' in change) {
           if (ref.type === 'book' || ref.type === 'outline')
             throw new WorkspaceError('不能通过资产删除操作删除基本信息或大纲', undefined, {
@@ -1103,7 +1155,11 @@ export class WorkspaceService {
         } else {
           if (ref.type === 'book' && change.expect === null)
             throw new WorkspaceError('请通过书库新建小说', undefined, { id: 'writeCreateFromLibrary' });
-          const text = renderDocument(ref, change.fields, change.body);
+          const text = renderDocument(
+            ref,
+            options?.autosaveId ? original.get(key)!.fields : change.fields,
+            change.body,
+          );
           projected.set(key, parseDocument(ref, Buffer.from(text)));
           planned.set(key, { ref, expect: change.expect, text });
           if (!beneath(root, path))
@@ -1115,12 +1171,16 @@ export class WorkspaceService {
       if (planned.has('outline/outline') && new Set(nextBeats).size !== nextBeats.length)
         throw new WorkspaceError('大纲里存在重复的情节点 ID', undefined, { id: 'writeDuplicateBeats' });
       const removedBeats = new Set(priorBeats.filter((id) => !nextBeats.includes(id)));
+      if (options?.autosaveId && removedBeats.size && diagnostics.length)
+        throw new WorkspaceError('无法核对关联，请手动保存', 'manual_required');
       const addedBeats = new Set(nextBeats.filter((id) => !priorBeats.includes(id)));
       const referenceFields = new Map<string, ReviewReferenceField[]>();
       if (removed.size || removedBeats.size)
         for (const [key, doc] of projected) {
           const cleanup = unlinkRemoved(doc, removed, removedBeats);
           if (cleanup.changed) {
+            // This contract also allows unrelated foreground reads to proceed during the write.
+            if (options?.autosaveId) throw new WorkspaceError('涉及关联，请手动保存', 'manual_required');
             if (options?.reviewUndo)
               throw new WorkspaceError('撤回会修改审阅范围外的关联。', 'invalid_references', {
                 id: 'documentInvalidReferences',
@@ -1270,26 +1330,32 @@ export class WorkspaceService {
               params: { document: docKey(item.ref) },
             });
         };
-        const checkReplacement = options?.reviewUndo
-          ? async () => {
-              await checkRevision();
-              if (item.ref.type !== 'outline' || !removedBeats.size) return;
-              // An external editor can add references while the temporary replacement is being written.
-              const current = await this.load(root, bookId);
-              for (const doc of current.documents) {
-                const key = docKey(doc);
-                const replacement = planned.get(key);
-                const next = projected.get(key);
-                const final = next && replacement?.expect === doc.revision ? next : doc;
-                if (unlinkRemoved(final, removed, removedBeats).changed)
-                  throw new WorkspaceError('撤回会修改审阅范围外的关联。', 'invalid_references', {
-                    id: 'documentInvalidReferences',
-                    params: { document: key, references: [...removedBeats] },
-                  });
+        const checkReplacement =
+          options?.reviewUndo || (options?.autosaveId && removedBeats.size)
+            ? async () => {
+                await checkRevision();
+                if (item.ref.type !== 'outline' || !removedBeats.size) return;
+                // An external editor can add references while the temporary replacement is being written.
+                const current = await this.load(root, bookId);
+                if (options?.autosaveId && current.diagnostics.length)
+                  throw new WorkspaceError('无法核对关联，请手动保存', 'manual_required');
+                for (const doc of current.documents) {
+                  const key = docKey(doc);
+                  const replacement = planned.get(key);
+                  const next = projected.get(key);
+                  const final = next && replacement?.expect === doc.revision ? next : doc;
+                  if (unlinkRemoved(final, removed, removedBeats).changed) {
+                    if (options?.autosaveId)
+                      throw new WorkspaceError('大纲关联已变化，请手动保存', 'manual_required');
+                    throw new WorkspaceError('撤回会修改审阅范围外的关联。', 'invalid_references', {
+                      id: 'documentInvalidReferences',
+                      params: { document: key, references: [...removedBeats] },
+                    });
+                  }
+                }
+                await checkRevision();
               }
-              await checkRevision();
-            }
-          : checkRevision;
+            : checkRevision;
         if (item.text === undefined || options?.reviewUndo) await checkRevision();
         if (item.text === undefined) await fs.unlink(path);
         else {
@@ -1345,7 +1411,7 @@ export class WorkspaceService {
         pending,
         ...(invalidReferences && { invalidReferences }),
         ...(e instanceof DocumentBusyError && { documentBusy: e.busy }),
-        reason: failure,
+        reason: e instanceof WorkspaceError && e.code === 'manual_required' ? e.code : failure,
         error: e instanceof Error ? e.message : '写入失败',
       };
       const feedback = e instanceof Error ? feedbackOf(e) : { id: 'writeFailed' };
@@ -1377,7 +1443,7 @@ export class WorkspaceService {
             : 'failed';
       operation.finish(outcome, committed.length, pending.length, failure);
       try {
-        if (committed.length) this.changed(bookId, committed, operation);
+        if (committed.length) this.changed(bookId, committed, operation, options?.autosaveId);
       } finally {
         releasePlanned?.();
       }
@@ -1437,12 +1503,14 @@ export class WorkspaceService {
     doc: Manuscript,
     diagnostic = noDiagnostic,
     reviewMapping?: ReviewMapping,
+    autosaveId?: string,
   ): Promise<DesktopDocumentWriteReport> {
     const { committedRevisions, ...report } = await this.writeDesktopChanges(
       bookId,
       [{ ...refOf(doc), expect: doc.revision || null, fields: doc.fields, body: doc.body }],
       diagnostic,
       reviewMapping,
+      autosaveId,
     );
     const committedRevision = committedRevisions.find(
       ({ doc: target }) => docKey(target) === docKey(doc),
@@ -1454,6 +1522,7 @@ export class WorkspaceService {
     changes: Change[],
     diagnostic = noDiagnostic,
     reviewMapping?: ReviewMapping,
+    autosaveId?: string,
   ): Promise<DesktopChangesWriteReport> {
     const committedRevisions: DesktopChangesWriteReport['committedRevisions'] = [];
     const report = await this.writeChanges(
@@ -1466,6 +1535,7 @@ export class WorkspaceService {
       undefined,
       {
         reviewMapping,
+        autosaveId,
         onCommitted: async (doc, revision) => {
           if (revision !== undefined) committedRevisions.push({ doc, revision });
         },
@@ -1544,18 +1614,23 @@ export class WorkspaceService {
     return report;
   }
   async reconcileBookTime(id: string) {
-    return this.enqueue(id, async () => {
-      const root = await this.checkedRoot(id);
-      const history = this.history(id);
-      const before = await history.read(root, 'summary');
-      const failed = history.failed;
-      const after = await history.read(root, 'reconcile');
-      return (
-        failed !== history.failed ||
-        before.createdAt !== after.createdAt ||
-        before.lastEditedAt !== after.lastEditedAt
-      );
-    });
+    return this.enqueue(
+      id,
+      async () => {
+        const root = await this.checkedRoot(id);
+        const history = this.history(id);
+        const before = await history.read(root, 'summary');
+        const failed = history.failed;
+        const after = await history.read(root, 'reconcile');
+        return (
+          failed !== history.failed ||
+          before.createdAt !== after.createdAt ||
+          before.lastEditedAt !== after.lastEditedAt
+        );
+      },
+      false,
+      'history',
+    );
   }
   async checkLibraryTimes(ids: string[] = []) {
     for (const id of ids) this.pendingChecks.add(id);

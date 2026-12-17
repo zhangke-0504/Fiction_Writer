@@ -1,3 +1,4 @@
+import { manualSaves } from './workspace-ipc';
 import { _electron as electron, expect, test, type Page } from '@playwright/test';
 import type {
   BookNavigationView,
@@ -38,6 +39,7 @@ test('chapter search keeps original numbering, keyboard selection and unsaved dr
   });
   try {
     const page = await firstWindowInChinese(app);
+    await manualSaves(page);
     const title = '章节导航测试';
     const otherTitle = '另一部作品';
     const chapterCount = 60;

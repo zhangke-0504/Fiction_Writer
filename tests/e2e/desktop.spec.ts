@@ -1,3 +1,4 @@
+import { manualSaves } from './workspace-ipc';
 import { test, expect, _electron as electron } from '@playwright/test';
 import { join } from 'node:path';
 import type { RuntimeView, Session } from '../../shared/contracts';
@@ -74,6 +75,7 @@ test('the same run stays live across books and a page reload; buffers stay separ
   });
   try {
     const page = await firstWindowInChinese(app);
+    await manualSaves(page);
     const call = <T>(method: string, args?: unknown) =>
       page.evaluate(([m, a]) => window.fw.request<T>(m, a), [method, args] as const);
     await createNovel(page, '小说 A');

@@ -97,12 +97,27 @@ const editReviews = new EditReviewStore(
   },
   occupancy,
 );
+let testSaveGate: { gate: Gate; reached: boolean } | undefined;
 const workspace = new WorkspaceService({
+  beforeReplace: test
+    ? async () => {
+        const pending = testSaveGate;
+        if (!pending || pending.reached) return;
+        pending.reached = true;
+        await pending.gate.wait(new AbortController().signal);
+      }
+    : undefined,
   libraryRoot,
   review: editReviews,
   occupancy,
-  onChange: (bookId, documents, changeId) =>
-    journal.emit({ type: 'book-change', bookId, documents, changeId }),
+  onChange: (bookId, documents, changeId, autosaveId) =>
+    journal.emit({
+      type: 'book-change',
+      bookId,
+      documents,
+      changeId,
+      ...(autosaveId && { autosaveId }),
+    }),
 });
 let workspaceDiagnostic: { scanId: string; controller: AbortController } | undefined;
 const skills = new SkillCatalog(skillsPath);
@@ -605,10 +620,15 @@ async function handle(
     case 'internal.attachmentPath':
       return runs.attachment(args?.sessionId, args?.attachmentId)?.path;
     case 'book.doc.read':
-      return workspace.readDocument(args.bookId, args.doc as DocRef);
+      return workspace.readDocument(
+        args.bookId,
+        args.doc as DocRef,
+        undefined,
+        args.foreground === true,
+      );
     case 'book.doc.write': {
-      const { bookId, doc, review } = args as DesktopDocumentWrite;
-      return writeReply(workspace.writeDesktopDocument(bookId, doc, report, review));
+      const { bookId, doc, review, autosaveId } = args as DesktopDocumentWrite;
+      return writeReply(workspace.writeDesktopDocument(bookId, doc, report, review, autosaveId));
     }
     case 'book.changes.write':
       return writeReply(workspace.writeDesktopChanges(args.bookId, args.changes as Change[], report));
@@ -735,6 +755,14 @@ async function handle(
         Promise.allSettled([...reviewDecisions.values()].map((entry) => entry.result)),
       ]);
       return;
+    case 'test.holdSave': {
+      if (!test) throw new Error('仅在 E2E 模式可用');
+      if (args.hold !== undefined) {
+        testSaveGate?.gate.release();
+        testSaveGate = args.hold ? { gate: new Gate(), reached: false } : undefined;
+      }
+      return testSaveGate?.reached ?? false;
+    }
     case 'test.holdCopy': {
       if (!test) throw new Error('仅在 E2E 模式可用');
       testCopyGate?.gate.release();

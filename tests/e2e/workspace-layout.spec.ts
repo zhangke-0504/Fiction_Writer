@@ -1,3 +1,4 @@
+import { manualSaves } from './workspace-ipc';
 import { modelFixtureRpc } from './model-fixtures';
 import {
   _electron as electron,
@@ -102,6 +103,7 @@ test('sidebar sizing preserves split preference, unsaved text and workspace sett
   let app = await launch(root);
   try {
     let page = await firstWindowInChinese(app);
+    await manualSaves(page);
     const bookId = await seedNovel(page);
     await button(page, 'AI').click();
     await expect(modeButton(page, '分屏')).toHaveAttribute('aria-pressed', 'true');

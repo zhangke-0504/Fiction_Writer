@@ -31,6 +31,8 @@ export const api = {
     return reply.result;
   },
   subscribe: window.fw.subscribe,
+  onCloseRequest: window.fw.onCloseRequest,
+  closeState: window.fw.closeState,
   diagnostic: window.fw.diagnostic,
 };
 export function duplicateBook(args: DuplicateBookArgs) {

@@ -1,3 +1,4 @@
+import { manualSaves } from './workspace-ipc';
 import { _electron as electron, expect, test, type Page } from '@playwright/test';
 import type { BookSummary, DocRef, Manuscript, RuntimeView, WriteReport } from '../../shared/contracts';
 import type {
@@ -293,6 +294,7 @@ test('preview the same unsaved draft and return to its editable review', async (
   const activeEditor = editor(page).filter({ visible: true });
   const lastLine = activeEditor.locator('.cm-line').filter({ hasText: '结尾，守夜人驶过港湾。' });
   try {
+    await manualSaves(page);
     const bookId = await seed(page);
     const { sessionId, runId } = await rpc<{ sessionId: string; runId: string }>(page, 'test.start', {
       bookId,
@@ -647,6 +649,7 @@ test('live changes on both sides of an unchanged paragraph preserve the reading 
 test('edit a green line through composition, paste, undo and edge Enter without dismissing review', async ({}, info) => {
   const { app, page } = await launch(info.outputPath('app'));
   try {
+    await manualSaves(page);
     const bookId = await seed(page);
     await rpc(page, 'test.start', {
       bookId,
@@ -729,69 +732,78 @@ test('edit a green line through composition, paste, undo and edge Enter without 
   }
 });
 
-test('save twice without losing review, reopen, then undo the saved and unsaved polish', async ({}, info) => {
-  test.setTimeout(90_000);
-  const root = info.outputPath('app');
-  let { app, page } = await launch(root);
-  try {
-    const bookId = await seed(page);
-    const { sessionId } = await rpc<{ sessionId: string }>(page, 'test.start', {
-      bookId,
-      chapterId: chapter.id,
-      addSubject: false,
-      reviewOutline: outlineBody.replace('仍旧熄灭', '重新点亮'),
-    });
-    await openSession(page);
-    await mode(page, '预览').click();
-    await row(page, outline).click();
-    const id = await navigation(page).getAttribute('data-review-hunk-id');
-    const read = async () =>
-      (await rpc<Manuscript>(page, 'book.doc.read', { bookId, doc: outline })).body;
-    const check = async () => {
-      await expect(navigation(page)).toHaveAttribute('data-review-hunk-id', id!);
-      await expect(
-        viewportActions(page).getByRole('button', { name: '撤回', exact: true }),
-      ).toBeEnabled();
-      await expect(editor(page).locator('.edit-review-deleted')).toContainText('灯塔仍旧熄灭');
-      await expect(editor(page).locator('.edit-review-added-line')).toContainText('天空渐亮');
-    };
-    await editor(page).press('Control+Home');
-    await editor(page).press('Shift+End');
-    await page.keyboard.insertText('天空渐亮');
-    await check();
-    await editor(page).press('Control+s');
-    await expect(page.getByText('已保存', { exact: true })).toBeVisible();
-    await check();
-    await expect(editor(page)).toBeFocused();
-    await page.keyboard.insertText('。');
-    await button(page, '保存').click();
-    await expect.poll(read).toContain('天空渐亮。');
-    await check();
-    await rpc(page, 'session.stop', { id: sessionId });
-    await app.close();
-    ({ app, page } = await launch(root));
-    await openSession(page);
-    await row(page, outline).click();
-    await check();
-    await editor(page).press('Control+Home');
-    await page.keyboard.insertText('又改');
-    await navigation(page).getByRole('button', { name: '撤回导航选中的改动' }).click();
-    await expect(navigation(page)).toHaveCount(0);
-    await expect.poll(read).toBe(outlineBody);
-    await expect(page.getByText('已保存', { exact: true })).toBeVisible();
-    await expect(editor(page)).toContainText('北面的灯塔仍旧熄灭。');
-    await editor(page).press('Control+z');
-    await expect(editor(page)).not.toContainText('天空渐亮');
-    await expect(navigation(page)).toHaveCount(0);
-  } finally {
-    await app.close();
-  }
-});
+for (const auto of [false, true])
+  test(`save twice without losing review, reopen, then undo the saved and unsaved polish (auto: ${auto})`, async ({}, info) => {
+    test.setTimeout(90_000);
+    const root = info.outputPath('app');
+    let { app, page } = await launch(root);
+    try {
+      if (!auto) await manualSaves(page);
+      const bookId = await seed(page);
+      const { sessionId } = await rpc<{ sessionId: string }>(page, 'test.start', {
+        bookId,
+        chapterId: chapter.id,
+        addSubject: false,
+        reviewOutline: outlineBody.replace('仍旧熄灭', '重新点亮'),
+      });
+      await openSession(page);
+      await mode(page, '预览').click();
+      await row(page, outline).click();
+      const id = await navigation(page).getAttribute('data-review-hunk-id');
+      const read = async () =>
+        (await rpc<Manuscript>(page, 'book.doc.read', { bookId, doc: outline })).body;
+      const check = async () => {
+        await expect(navigation(page)).toHaveAttribute('data-review-hunk-id', id!);
+        await expect(
+          viewportActions(page).getByRole('button', { name: '撤回', exact: true }),
+        ).toBeEnabled();
+        await expect(editor(page).locator('.edit-review-deleted')).toContainText('灯塔仍旧熄灭');
+        await expect(editor(page).locator('.edit-review-added-line')).toContainText('天空渐亮');
+      };
+      await editor(page).press('Control+Home');
+      await editor(page).press('Shift+End');
+      await page.keyboard.insertText('天空渐亮');
+      await check();
+      if (!auto) await editor(page).press('Control+s');
+      await expect(page.getByText('已保存', { exact: true })).toBeVisible();
+      await check();
+      await expect(editor(page)).toBeFocused();
+      await page.keyboard.insertText('。');
+      if (!auto) await button(page, '保存').click();
+      await expect.poll(read).toContain('天空渐亮。');
+      await check();
+      await rpc(page, 'session.stop', { id: sessionId });
+      await app.close();
+      ({ app, page } = await launch(root));
+      await openSession(page);
+      await row(page, outline).click();
+      await check();
+      await editor(page).press('Control+Home');
+      await page.keyboard.insertText('又改');
+      const undo = navigation(page).getByRole('button', { name: '撤回导航选中的改动' });
+      if (auto) {
+        await expect(page.getByText('已保存', { exact: true })).toBeVisible();
+        await expect.poll(read).toContain('又改');
+        await expect(undo).toBeEnabled();
+      }
+      await undo.click();
+      await expect(navigation(page)).toHaveCount(0);
+      await expect.poll(read).toBe(outlineBody);
+      await expect(page.getByText('已保存', { exact: true })).toBeVisible();
+      await expect(editor(page)).toContainText('北面的灯塔仍旧熄灭。');
+      await editor(page).press('Control+z');
+      await expect(editor(page)).not.toContainText('天空渐亮');
+      await expect(navigation(page)).toHaveCount(0);
+    } finally {
+      await app.close();
+    }
+  });
 
 test('red-only anchor keeps new text outside and a cleared replacement stays reviewable', async ({}, info) => {
   test.setTimeout(90000);
   const { app, page } = await launch(info.outputPath('app'));
   try {
+    await manualSaves(page);
     const bookId = await seed(page);
     const read = async () => await rpc<Manuscript>(page, 'book.doc.read', { bookId, doc: outline });
     const initial = await read();

@@ -1,4 +1,4 @@
-import { expect, type ElectronApplication } from '@playwright/test';
+import { expect, type ElectronApplication, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import type { DesktopReply } from '../../shared/rpc';
 
@@ -72,4 +72,11 @@ export async function holdWorkspaceReply(app: ElectronApplication, rule: Workspa
     release: () =>
       app.evaluate((_, key) => (globalThis as MainWithPauses).workspacePauses!.get(key)!.release(), key),
   };
+}
+
+/** These scenarios explicitly exercise keeping a draft off disk across navigation. */
+export async function manualSaves(page: Page) {
+  await page.getByRole('button', { name: '设置', exact: true }).click();
+  await page.getByRole('checkbox', { name: '自动保存', exact: true }).uncheck();
+  await page.getByRole('button', { name: '书库', exact: true }).click();
 }

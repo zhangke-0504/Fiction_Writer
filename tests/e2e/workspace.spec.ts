@@ -1,3 +1,4 @@
+import { manualSaves } from './workspace-ipc';
 import { test, expect, _electron as electron, type Page } from '@playwright/test';
 import { access, mkdir, readFile, rename, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -247,6 +248,7 @@ test('basic information commits properties and Markdown independently without a 
   });
   try {
     const page = await firstWindowInChinese(app);
+    await manualSaves(page);
     await create(page, '灯塔', '磁盘原简介');
     const id = (await rpc<LibraryView>(page, 'library.list')).books[0].id;
     const read = () => rpc<Manuscript>(page, 'book.doc.read', { bookId: id, doc: { type: 'book', id } });
@@ -335,6 +337,7 @@ test('external changes preserve the synopsis draft and stale property inputs wit
   });
   try {
     const page = await firstWindowInChinese(app);
+    await manualSaves(page);
     await create(page, '灯塔', '磁盘原简介');
     await button(page, '灯塔').click();
     await button(page, '源码').click();

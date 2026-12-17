@@ -58,6 +58,8 @@ export function Settings({
   setDisplay,
   completion,
   setCompletion,
+  autosave,
+  setAutosave,
 }: {
   category: SettingsCategory;
   setCategory: (category: SettingsCategory) => void;
@@ -68,6 +70,8 @@ export function Settings({
   setDisplay: (preferences: InterfacePreferences) => void;
   completion: CompletionPreferences;
   setCompletion: (preferences: CompletionPreferences) => void;
+  autosave: boolean;
+  setAutosave: (value: boolean) => void;
 }) {
   const { actions, shell } = useLanguage();
   const content = useRef<HTMLElement>(null);
@@ -109,7 +113,12 @@ export function Settings({
           />
         </div>
         {category === 'general' && (
-          <GeneralSettings completion={completion} setCompletion={setCompletion} />
+          <GeneralSettings
+            autosave={autosave}
+            setAutosave={setAutosave}
+            completion={completion}
+            setCompletion={setCompletion}
+          />
         )}
         {category === 'language' && (
           <div className="settings-page page-container">

@@ -19,6 +19,7 @@ import {
   displayThemeMethod,
   type AttachmentRevealArgs,
   type DesktopReply,
+  type CloseState,
   type DisplayThemeArgs,
   type InterfaceTheme,
   type Push,
@@ -259,6 +260,43 @@ function applyWindowTheme(win: BrowserWindow, theme: InterfaceTheme) {
   themeReported = true;
   showWhenReady(win);
 }
+// Keep the worker available until the renderer has verified all outstanding saves.
+let closeLanguage: string | undefined,
+  closeId: string | undefined,
+  closeDeadline: NodeJS.Timeout | undefined;
+function resetClose() {
+  clearTimeout(closeDeadline);
+  closeId = undefined;
+  closeLanguage = undefined;
+}
+function prepareClose() {
+  const win = window;
+  if (!win || win.isDestroyed() || !closeLanguage || quitting || stopped) return false;
+  if (closeId) return true;
+  const id = randomUUID();
+  closeId = id;
+  win.webContents.send('fw:prepare-close', id);
+  closeDeadline = setTimeout(async () => {
+    if (closeId !== id || win.isDestroyed()) return;
+    const zh = closeLanguage === 'zh-CN';
+    const choice = await dialog.showMessageBox(win, {
+      type: 'warning',
+      buttons: zh ? ['返回', '放弃未保存的修改并退出'] : ['Go back', 'Discard unsaved changes and quit'],
+      defaultId: 0,
+      cancelId: 0,
+      message: zh
+        ? '编辑器未响应，修改可能尚未保存。'
+        : 'The editor is not responding. Changes may not be saved.',
+    });
+    if (closeId !== id) return;
+    closeId = undefined;
+    if (choice.response === 1) {
+      resetClose();
+      app.quit();
+    }
+  }, 15000);
+  return true;
+}
 function createWindow() {
   const material = windowMaterials[initialTheme()];
   const win = new BrowserWindow({
@@ -314,6 +352,7 @@ function createWindow() {
   };
   win.webContents.on('did-start-navigation', (event) => {
     if (event.isMainFrame && !event.isSameDocument) {
+      resetClose();
       startRenderer();
       loadFailed = false;
     }
@@ -328,7 +367,12 @@ function createWindow() {
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event) => event.preventDefault());
   win.on('focus', () => push({ type: 'focus' }));
+  win.on('close', (event) => {
+    if (prepareClose()) event.preventDefault();
+  });
+  win.webContents.on('render-process-gone', resetClose);
   win.on('closed', () => {
+    resetClose();
     if (window === win) {
       report('window.closed', { rendererId });
       window = undefined;
@@ -559,6 +603,23 @@ if (!testRoot && !app.requestSingleInstanceLock()) {
     process.on('uncaughtExceptionMonitor', () => {
       report('app.fatal', { reason: 'exception' });
     });
+    ipcMain.on('fw:close-state', (event, state: CloseState) => {
+      if (!validSender(event) || !state) return;
+      if (state.state === 'ready') {
+        closeLanguage = state.language;
+        return;
+      }
+      if (!closeId || state.id !== closeId) return;
+      clearTimeout(closeDeadline);
+      if (state.state === 'prompt') return;
+      closeId = undefined;
+      if (state.state === 'proceed') {
+        // Editing must not resume between the last verified draft and worker shutdown.
+        window?.hide();
+        resetClose();
+        app.quit();
+      }
+    });
     ipcMain.on('fw:diagnostic', (event, input: unknown) => {
       if (!validSender(event) || !input || typeof input !== 'object') return;
       const { event: name, fields } = input as DiagnosticEvent;
@@ -627,7 +688,7 @@ if (!testRoot && !app.requestSingleInstanceLock()) {
   app.on('before-quit', (event) => {
     if (stopped || !logger) return;
     event.preventDefault();
-    if (quitting) return;
+    if (quitting || prepareClose()) return;
     quitting = true;
     report('app.stopping', { reason: 'application_exit' });
     if (window) report('window.closing', { rendererId, reason: 'application_exit' });
