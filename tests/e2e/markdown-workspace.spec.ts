@@ -27,6 +27,7 @@ import type {
 import type { ReportableUiEvents } from '../../shared/diagnostics';
 import { readDiagnostics } from './diagnostic-files';
 import { composerModelTrigger, expectComposerSelection, selectComposerModel } from './composer-controls';
+import { contrast, dragSelection, sampleBackgrounds, spaceRows } from './selection-paint';
 import { firstWindowInChinese } from './interface-language';
 import { holdWorkspaceReply, manualSaves } from './workspace-ipc';
 
@@ -913,17 +914,6 @@ test('all five documents share modes and live drafts while restart restores the 
   }
 });
 
-function contrast(a: number[], b: number[]) {
-  const luminance = (rgb: number[]) =>
-    rgb.slice(0, 3).reduce((sum, channel, i) => {
-      const srgb = channel / 255;
-      const linear = srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
-      return sum + linear * [0.2126, 0.7152, 0.0722][i];
-    }, 0);
-  const values = [luminance(a), luminance(b)];
-  return (Math.max(...values) + 0.05) / (Math.min(...values) + 0.05);
-}
-
 test('night selection is visible on a wrapped source line in both editor modes', async ({}, info) => {
   test.setTimeout(60_000);
   const { app, page } = await launchWide(info.outputPath('app'));
@@ -947,55 +937,22 @@ test('night selection is visible on a wrapped source line in both editor modes',
       await source(page).press('Control+Home');
       const line = source(page).locator('.cm-line');
       await expect(line).toHaveText(paragraph);
-      const { start, end, samples, ink } = await line.evaluate((element) => {
-        const text = element.firstChild!;
-        const range = document.createRange();
-        type Point = { offset: number; x: number; y: number; caretX: number };
-        const rows = new Map<number, Point[]>();
-        // A pixel at the center of a space measures the painted background, not glyph antialiasing.
-        for (const match of text.textContent!.matchAll(/ /g)) {
-          range.setStart(text, match.index);
-          range.setEnd(text, match.index + 1);
-          const box = range.getBoundingClientRect();
-          if (box.width < 2) continue;
-          const row = rows.get(box.top) ?? [];
-          row.push({
-            offset: match.index,
-            x: Math.floor(box.left + box.width / 2),
-            y: Math.floor(box.top + box.height / 2),
-            caretX: box.left + 0.5,
-          });
-          rows.set(box.top, row);
-        }
-        const [first, , last] = rows.values();
-        return {
-          start: first[3],
-          end: last[3],
-          samples: [first[2], first[4], last[2], last[4]],
-          ink: getComputedStyle(element).color.match(/\d+/g)!.map(Number),
-        };
-      });
-      await page.mouse.move(start.caretX, start.y);
-      await page.mouse.down();
-      await page.mouse.move(end.caretX, end.y, { steps: 3 });
-      await page.mouse.up();
+      const [first, , last] = await spaceRows(line);
+      const start = first[3],
+        end = last[3];
+      const ink = await line.evaluate((el) => getComputedStyle(el).color.match(/\d+/g)!.map(Number));
+      await dragSelection(page, start, end);
       await expect
         .poll(() => page.evaluate(() => document.getSelection()?.toString()))
         .toBe(paragraph.slice(start.offset, end.offset));
       await expect(page.locator('.cm-selectionBackground').first()).toBeVisible();
 
-      const png = (await page.screenshot({ scale: 'css' })).toString('base64');
-      const [outsideStart, insideStart, insideEnd, outsideEnd] = await page.evaluate(
-        async ({ png, samples }) => {
-          const bytes = Uint8Array.from(atob(png), (char) => char.charCodeAt(0));
-          const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
-          const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-          const ctx = canvas.getContext('2d')!;
-          ctx.drawImage(bitmap, 0, 0);
-          return samples.map(({ x, y }) => Array.from(ctx.getImageData(x, y, 1, 1).data));
-        },
-        { png, samples },
-      );
+      const [outsideStart, insideStart, insideEnd, outsideEnd] = await sampleBackgrounds(page, [
+        first[2],
+        first[4],
+        last[2],
+        last[4],
+      ]);
       for (const [inside, outside] of [
         [insideStart, outsideStart],
         [insideEnd, outsideEnd],

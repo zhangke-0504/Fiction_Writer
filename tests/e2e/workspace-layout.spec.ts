@@ -294,9 +294,15 @@ test('resizing and reopening AI retains an unsent draft, attachments and reading
     await button(panel, '添加参考文件').click();
     const removeAttachment = button(panel, '移除参考文件 缩放参考.md');
     await expect(removeAttachment).toBeVisible();
-    await field.fill('未发送的下一条消息');
+    const draft = '未发送的下一条消息'.repeat(10);
+    const height = () => field.evaluate((el) => el.clientHeight);
+    const initialHeight = await height();
+    await field.fill(draft);
+    expect(await height()).toBeGreaterThan(initialHeight);
+    await expect.poll(bottomGap).toBeLessThanOrEqual(2);
     const ai = aiSeparator(page);
     await drag(page, ai, -110);
+    await expect.poll(height).toBe(initialHeight);
     await expect.poll(bottomGap).toBeLessThanOrEqual(2);
 
     await marker.evaluate((node) => {
@@ -305,7 +311,15 @@ test('resizing and reopening AI retains an unsent draft, attachments and reading
     });
     await expect(marker).toBeInViewport();
     await drag(page, ai, 100);
+    await expect.poll(height).toBeGreaterThan(initialHeight);
     await expect(marker).toBeInViewport();
+    const readingTop = () => feed.evaluate((el) => el.scrollTop);
+    const top = await readingTop();
+    await field.clear();
+    expect(await height()).toBe(initialHeight);
+    await field.fill(draft);
+    await expect(marker).toBeInViewport();
+    expect(await readingTop()).toBe(top);
     const context = await panel.locator('.session-context strong').textContent();
     await resize(app, page, 760, 540);
     await expect(composerField).toBeInViewport({ ratio: 1 });
@@ -314,7 +328,8 @@ test('resizing and reopening AI retains an unsent draft, attachments and reading
     await button(panel, '关闭 AI 侧栏').click();
     await button(page, 'AI').click();
     await expect(panel.locator('.session-context strong')).toHaveText(context!);
-    await expect(field).toHaveValue('未发送的下一条消息');
+    await expect(field).toHaveValue(draft);
+    expect(await height()).toBeGreaterThan(initialHeight);
     await expect(removeAttachment).toBeVisible();
     await expect(button(panel, '发送')).toBeInViewport({ ratio: 1 });
     await expect(button(panel, '发送')).toBeEnabled();

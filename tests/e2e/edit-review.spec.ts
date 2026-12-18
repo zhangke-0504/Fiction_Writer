@@ -8,6 +8,7 @@ import type {
   EditReviewDetail,
   EditReviewSnapshot,
 } from '../../shared/edit-review';
+import { contrast, dragSelection, sampleBackgrounds, spaceRows } from './selection-paint';
 import { firstWindowInChinese } from './interface-language';
 
 const outline = { type: 'outline', id: 'outline' } as const;
@@ -54,13 +55,13 @@ async function launch(root: string, probe = false) {
   return { app, page };
 }
 
-async function seed(page: Page) {
+async function seed(page: Page, body = outlineBody) {
   const { id: bookId } = await rpc<BookSummary>(page, 'book.create', { title, summary: '海港的故事。' });
   const initial = await rpc<Manuscript>(page, 'book.doc.read', { bookId, doc: outline });
   const created = await rpc<WriteReport>(page, 'book.changes.write', {
     bookId,
     changes: [
-      { ...initial, expect: initial.revision, body: outlineBody },
+      { ...initial, expect: initial.revision, body },
       { ...chapter, expect: null, fields: { title: '港湾', order: 1 }, body: chapterBody },
     ],
   });
@@ -727,6 +728,146 @@ test('live changes on both sides of an unchanged paragraph preserve the reading 
   }
 });
 
+test('green lines show the selected text in both themes and source layouts', async ({}, info) => {
+  test.setTimeout(90_000);
+  const { app, page } = await launch(info.outputPath('app'));
+  try {
+    const paragraph = Array.from(
+      { length: 12 },
+      (_, i) => `第${i + 1}段 风 从 海 上 来 潮 水 又 涨 了`,
+    ).join(' ');
+    const bookId = await seed(page, '灯塔尚未点亮。');
+    await rpc(page, 'test.start', {
+      bookId,
+      chapterId: chapter.id,
+      addSubject: false,
+      reviewOutline: paragraph,
+    });
+    await openSession(page);
+    await button(page, '大纲').click();
+    const source = editor(page);
+    const green = source.locator('.edit-review-added-line.edit-review-current');
+    for (const theme of ['light', 'dark']) {
+      if (theme === 'dark') {
+        await button(page, '设置').click();
+        await button(page, '主题').click();
+        await button(page, '夜间').click();
+        await button(page, '返回小说').click();
+      }
+      for (const layout of ['源码', '分屏']) {
+        await mode(page, layout).click();
+        await expect(green).toContainText(paragraph);
+        await source.press('Control+Home');
+        await page.evaluate(() => document.fonts.ready.then(() => undefined));
+        const [first, middle, last] = await spaceRows(green);
+        const points = [first[2], first[4], middle[3], last[2], last[4]];
+        const before = await sampleBackgrounds(page, points);
+        await dragSelection(page, first[3], last[3]);
+        await expect
+          .poll(() => page.evaluate(() => document.getSelection()?.toString()))
+          .toBe(paragraph.slice(first[3].offset, last[3].offset));
+        const selected = await sampleBackgrounds(
+          page,
+          points,
+          info.outputPath(`selection-${theme}-${layout}.png`),
+        );
+        const ink = await green
+          .locator('.edit-review-inserted')
+          .first()
+          .evaluate((el) => getComputedStyle(el, '::selection').color.match(/\d+/g)!.map(Number));
+        for (const index of [1, 2, 3]) {
+          expect(contrast(selected[index], before[index])).toBeGreaterThanOrEqual(2.5);
+          expect(contrast(ink, selected[index])).toBeGreaterThanOrEqual(4.5);
+        }
+        expect(selected[0]).toEqual(before[0]);
+        expect(selected[4]).toEqual(before[4]);
+        await source.press('Control+Home');
+        expect(await sampleBackgrounds(page, points)).toEqual(before);
+      }
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+function copyText(page: Page) {
+  return editor(page).evaluate((element) => {
+    const data = new DataTransfer();
+    element.dispatchEvent(
+      new ClipboardEvent('copy', { bubbles: true, cancelable: true, clipboardData: data }),
+    );
+    return data.getData('text/plain');
+  });
+}
+
+test('selection crosses inline edits and ordinary text without changing the review target', async ({}, info) => {
+  const { app, page } = await launch(info.outputPath('app'));
+  try {
+    const plain = 'The water is still here.';
+    const line = 'We see the **new blue** light by the pier.';
+    const bookId = await seed(
+      page,
+      ['灯塔未亮。', plain, line.replace('new blue', 'old red')].join('\n'),
+    );
+    await rpc(page, 'test.start', {
+      bookId,
+      chapterId: chapter.id,
+      addSubject: false,
+      reviewOutline: ['灯塔已亮。', plain, line].join('\n'),
+    });
+    await openSession(page);
+    await button(page, '大纲').click();
+    await mode(page, '源码').click();
+    const source = editor(page);
+    const first = source.locator('.edit-review-added-line.edit-review-current');
+    const second = source.locator('.edit-review-added-line:not(.edit-review-current)');
+    await expect(first).toContainText('灯塔已亮');
+    await expect(second).toContainText(line);
+    await expect(source.locator('.edit-review-deleted').last()).toHaveJSProperty(
+      'isContentEditable',
+      false,
+    );
+    const target = await first.getAttribute('data-review-hunk');
+    await source.press('Control+End');
+    await page.evaluate(() => document.fonts.ready.then(() => undefined));
+    const [spaces] = await spaceRows(second);
+    const points = [spaces[1], spaces[3], spaces[5]];
+    const before = await sampleBackgrounds(page, points);
+    await source.press('Shift+Home');
+    expect(await copyText(page)).toBe(line);
+    const selected = await sampleBackgrounds(page, points);
+    for (const [i, color] of selected.entries()) {
+      expect(color).toEqual(selected[0]);
+      expect(contrast(color, before[i])).toBeGreaterThanOrEqual(2.5);
+    }
+    await source.press('Control+End');
+    expect(await sampleBackgrounds(page, points)).toEqual(before);
+
+    const [ordinary] = await spaceRows(source.locator('.cm-line').filter({ hasText: plain }));
+    await dragSelection(page, ordinary[0], ordinary[3]);
+    const [normalColor] = await sampleBackgrounds(page, [ordinary[1]]);
+    expect(normalColor).not.toEqual(selected[0]);
+    const from = ordinary[0],
+      to = spaces[6];
+    for (const [start, end] of [
+      [from, to],
+      [to, from],
+    ]) {
+      await source.press('Control+End');
+      await dragSelection(page, start, end);
+      expect(await copyText(page)).toBe(plain.slice(from.offset) + '\n' + line.slice(0, to.offset));
+      const [outside, inside] = await sampleBackgrounds(page, [ordinary[1], spaces[3]]);
+      // The ordinary line also has a faint active-line tint when the drag ends on it.
+      expect(contrast(outside, normalColor)).toBeLessThan(1.1);
+      expect(inside).toEqual(selected[0]);
+      await expect(viewportActions(page)).toHaveAttribute('data-review-hunk-id', target!);
+      await expect(navigation(page)).toContainText('1 / 2');
+    }
+  } finally {
+    await app.close();
+  }
+});
+
 test('edit a green line through composition, paste, undo and edge Enter without dismissing review', async ({}, info) => {
   const { app, page } = await launch(info.outputPath('app'));
   try {
@@ -786,13 +927,7 @@ test('edit a green line through composition, paste, undo and edge Enter without 
     await expect(row(page, outline).locator('.edit-review-line-counts')).toContainText(/\+2\s*−2/);
     await expect(source).toBeFocused();
     await source.press('Control+a');
-    const copy = await source.evaluate((element) => {
-      const data = new DataTransfer();
-      element.dispatchEvent(
-        new ClipboardEvent('copy', { bubbles: true, cancelable: true, clipboardData: data }),
-      );
-      return data.getData('text/plain');
-    });
+    const copy = await copyText(page);
     expect(copy).toContain('风起\n船来');
     expect(copy).not.toContain('灯塔仍旧熄灭');
     expect(copy).not.toContain('+');

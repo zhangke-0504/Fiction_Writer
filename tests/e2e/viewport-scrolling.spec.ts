@@ -7,7 +7,7 @@ import {
   type Locator,
   type Page,
 } from '@playwright/test';
-import { writeFile } from 'node:fs/promises';
+import { unlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -460,7 +460,31 @@ test('Harness keeps its scroll regions and composer accessible in a short window
     await expect(composer.locator('.attachment')).toHaveCount(attachments.length);
     await button(composer, '移除参考文件 viewport-reference-8.md').click();
     await expect(composer.locator('.attachment')).toHaveCount(attachments.length - 1);
-    await field.fill('多附件时保留输入和发送');
+    const draft = '多附件时保留输入和发送。'.repeat(80);
+    await field.fill(draft);
+    const height = () => field.evaluate((el) => el.clientHeight);
+    const capped = await height();
+    await rpc(page, 'test.start', {
+      bookId,
+      sessionId: active.session.id,
+      chapterId: 'chapter-28',
+      plan: {},
+      addSubject: false,
+      reviewAssets: true,
+      reviewOutline: '待审大纲',
+    });
+    await expect(panel.locator('.edit-review-file')).toHaveCount(3);
+    await panel.screenshot({ path: info.outputPath('composer-review-minimum.png') });
+    await expect(button(panel, '全部保留')).toBeInViewport({ ratio: 1 });
+    await expect(button(composer, '停止')).toBeInViewport({ ratio: 1 });
+    expect(await height()).toBeLessThan(capped);
+    await field.clear();
+    await expect(button(composer, '停止')).toBeInViewport({ ratio: 1 });
+    await field.fill(draft);
+    await checkWheel(page, field, feed);
+    await checkWheel(page, feed, content);
+    await button(composer, '停止').click();
+    await expect.poll(runStatus).toBe('cancelled');
     await expect(field).toBeInViewport({ ratio: 1 });
     await expect(send).toBeInViewport({ ratio: 1 });
     await expect(send).toBeEnabled();
@@ -469,6 +493,13 @@ test('Harness keeps its scroll regions and composer accessible in a short window
     await expect(composerModelPicker(panel)).toBeHidden();
     await expectRootFixed(page);
     await checkWheel(page, feed, content);
+    // A rejected submission adds a diagnostic above the already crowded composer.
+    await unlink(attachments[0]);
+    await send.click();
+    await expect(panel.getByText(/无法附加文件/)).toBeInViewport();
+    await expect(field).toHaveValue(draft);
+    await expect(send).toBeInViewport({ ratio: 1 });
+    await writeFile(attachments[0], '合成参考资料', 'utf8');
     // Hold a local run so the in-field Stop action remains observable at the minimum size.
     await send.click();
     const stop = button(composer, '停止');

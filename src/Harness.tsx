@@ -319,6 +319,7 @@ export function Harness({
   const submitting = useRef(false);
   const composing = useRef(false);
   const composerHint = useId();
+  const input = useRef<HTMLTextAreaElement>(null);
   const sessions = view.sessions;
   const current = selection && sessions.find((s) => s.session.id === selection.id);
   const list = useRef<HTMLElement>(null);
@@ -384,9 +385,19 @@ export function Harness({
       feed.current.scrollTop = feed.current.scrollHeight;
   }, [open, ready, showList, current]);
   useLayoutEffect(() => {
-    if (open && !showList && sticky.current && feed.current)
-      feed.current.scrollTop = feed.current.scrollHeight;
-  }, [open, showList, width]);
+    const node = feed.current;
+    if (!open || !node) return;
+    // Composer growth changes the viewport even when the transcript hasn't changed.
+    const observer = new ResizeObserver(() => {
+      if (sticky.current) node.scrollTop = node.scrollHeight;
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [open, ready, showList]);
+  useLayoutEffect(() => {
+    // A manual resize leaves an inline height that overrides content sizing.
+    input.current?.style.removeProperty('height');
+  }, [prompt, width, open]);
   async function perform(work: () => Promise<void>) {
     setBusy(true);
     setError(undefined);
@@ -641,15 +652,15 @@ export function Harness({
               />
               <ErrorText text={catalogError} />
               {session?.missing && <p className="notice">{harness.unavailableWorkspaceHistory}</p>}
+              {warnNoModel && !resolvedModel && catalogReady && !catalogError && (
+                <p className="notice composer-model-warning" role="alert">
+                  {activeConnection ? harness.addModelBeforeSending : harness.enableProfileBeforeSending}{' '}
+                  <button type="button" className="text-button" onClick={settings}>
+                    {actions.goToSettings}
+                  </button>
+                </p>
+              )}
             </div>
-            {warnNoModel && !resolvedModel && catalogReady && !catalogError && (
-              <p className="notice composer-model-warning" role="alert">
-                {activeConnection ? harness.addModelBeforeSending : harness.enableProfileBeforeSending}{' '}
-                <button type="button" className="text-button" onClick={settings}>
-                  {actions.goToSettings}
-                </button>
-              </p>
-            )}
             <div className="composer-field">
               {!!attachments.length && (
                 <div className="attachment-list composer-attachments scroll-region">
@@ -668,6 +679,7 @@ export function Harness({
                 </div>
               )}
               <textarea
+                ref={input}
                 aria-label={harness.composer}
                 aria-describedby={composerHint}
                 rows={3}

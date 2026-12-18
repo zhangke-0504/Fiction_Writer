@@ -1109,7 +1109,7 @@ dialog::backdrop {
 }
 .chat-feed {
   flex: 1;
-  min-height: 0;
+  min-height: 64px;
   padding: 0 13px 10px;
 }
 .chat-line {
@@ -1251,18 +1251,21 @@ dialog::backdrop {
   color: var(--success);
 }
 .composer {
-  flex: none;
+  display: grid;
+  min-height: 0;
+  grid-template-columns: minmax(0, 1fr);
   padding: 10px 12px 13px;
   border-top: 1px solid var(--border);
   background: var(--paper);
 }
-.composer textarea {
-  resize: vertical;
-  max-height: min(130px, 24vh);
-  overscroll-behavior-y: contain;
-}
 .composer-details {
   max-height: min(115px, 20vh);
+}
+.composer-details:not(:empty) {
+  min-height: 32px;
+}
+.composer-model-warning {
+  margin: 0;
 }
 .composer-options {
   display: flex;
@@ -1274,6 +1277,9 @@ dialog::backdrop {
 .composer-field {
   anchor-name: --composer-field;
   display: grid;
+  /* Share available height across notices, attachments, text and the fixed toolbar. */
+  grid-row: span 3;
+  grid-template-rows: subgrid;
   grid-template-columns: minmax(0, 1fr);
   border: 1px solid var(--border);
   border-radius: var(--radius-control);
@@ -1284,7 +1290,12 @@ dialog::backdrop {
   box-shadow: 0 0 0 1px var(--focus);
 }
 .composer-field textarea {
-  min-height: 74px;
+  field-sizing: content;
+  min-width: 0;
+  min-height: calc(3lh + 12px);
+  max-height: min(160px, 24vh);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
   border: 0;
   padding: 9px 10px 3px;
   background: transparent;
@@ -1297,6 +1308,7 @@ dialog::backdrop {
   font-size: var(--text-xs);
 }
 .composer-field .composer-attachments {
+  min-height: 26px;
   max-height: min(70px, 12vh);
   margin: 6px 8px 0;
 }
