@@ -1,11 +1,12 @@
-import { useLayoutEffect, useRef, useState, type RefObject } from 'react';
-import { StateEffect, StateField, type Text, type Range } from '@codemirror/state';
-import { Decoration, EditorView, WidgetType } from '@codemirror/view';
-import type { EditReviewDocument, EditReviewHunk, ReviewRange } from '../shared/edit-review';
+import { useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { StateEffect } from '@codemirror/state';
+import { EditorView } from '@codemirror/view';
+import type { EditReviewDocument, ReviewRange } from '../shared/edit-review';
 import { reviewDocumentLabel, useEditReviewMessages } from './EditReviewPanel';
 import { Icon } from './ui';
 import { bindRanges, trackedRanges } from './review-tracking';
 import { sameReviewDocument, type EditReview } from './use-edit-review';
+import { reviewDecorations, setReviewDisplay } from './review-decorations';
 
 export type MarkdownReview = {
   controller: EditReview;
@@ -15,126 +16,12 @@ export type MarkdownReview = {
   close: () => void;
 };
 
-function reviewSign(document: Document, change: 'add' | 'remove') {
-  const sign = document.createElement('span');
-  sign.className = 'edit-review-sign';
-  sign.dataset.reviewSign = change;
-  sign.setAttribute('aria-hidden', 'true');
-  sign.textContent = change === 'add' ? '+' : '−';
-  return sign;
-}
-
-class AddedLineSign extends WidgetType {
-  toDOM(view: EditorView) {
-    return reviewSign(view.dom.ownerDocument, 'add');
-  }
-}
-
-const addedLineSign = new AddedLineSign();
-
-class PreviousText extends WidgetType {
-  constructor(
-    readonly hunkId: string,
-    readonly text: string,
-    readonly label: string,
-    readonly current: boolean,
-  ) {
-    super();
-  }
-
-  eq(other: PreviousText) {
-    return (
-      this.hunkId === other.hunkId &&
-      this.text === other.text &&
-      this.label === other.label &&
-      this.current === other.current
-    );
-  }
-
-  toDOM(view: EditorView) {
-    const document = view.dom.ownerDocument;
-    const element = document.createElement('div');
-    element.className = `edit-review-deleted${this.current ? ' edit-review-current' : ''}`;
-    element.dataset.reviewHunk = this.hunkId;
-    element.setAttribute('role', 'group');
-    element.setAttribute('aria-label', this.label);
-    const lines = this.text.split(/\r\n|\r|\n/);
-    if (/\r$|\n$/.test(this.text)) lines.pop();
-    for (const line of lines) {
-      const row = document.createElement('div');
-      row.className = 'edit-review-deleted-line';
-      const contents = document.createElement('span');
-      contents.textContent = line;
-      row.append(reviewSign(document, 'remove'), contents);
-      element.append(row);
-    }
-    return element;
-  }
-}
-
-type Display = { hunks: EditReviewHunk[]; label: string; activeId?: string };
-const setDisplay = StateEffect.define<Display | null>();
-const display = StateField.define<Display | null>({
-  create: () => null,
-  update(previous, transaction) {
-    for (const effect of transaction.effects) if (effect.is(setDisplay)) return effect.value;
-    return previous;
-  },
-  provide: (field) =>
-    EditorView.decorations.compute([field, trackedRanges, 'doc'], (state) => {
-      const config = state.field(field);
-      return config ? decorateHunks(state.doc, config, state.field(trackedRanges)) : Decoration.none;
-    }),
-});
 const viewportListeners = new WeakMap<EditorView, () => void>();
 const reviewViewport = EditorView.updateListener.of(
   ({ view, viewportChanged, geometryChanged, docChanged }) => {
     if (docChanged || viewportChanged || geometryChanged) viewportListeners.get(view)?.();
   },
 );
-
-function decorateHunks(text: Text, { hunks, label, activeId }: Display, tracked: ReviewRange[]) {
-  const ranges: Range<Decoration>[] = [];
-  const markedLines = new Set<number>();
-  const positions = new Map(tracked.map((range) => [range.source, range]));
-  for (const hunk of hunks) {
-    const span = hunk.tracking && positions.get(hunk.tracking.source);
-    if (!span || span.blocked || span.to > text.length) continue;
-    const current = activeId === hunk.id;
-    const activeClass = current ? ' edit-review-current' : '';
-    const from = span.from,
-      to = span.to - Number(span.tail);
-    const first = text.lineAt(from);
-    const attributes = { 'data-review-hunk': hunk.id };
-    const previousText = hunk.lineDiff?.before ?? hunk.before;
-    if (!span.deletion && (!span.empty || !previousText)) {
-      const last = text.lineAt(to);
-      for (let number = first.number; number <= last.number; number++) {
-        const line = text.line(number);
-        ranges.push(
-          Decoration.line({
-            attributes: { ...attributes, class: `edit-review-added-line${activeClass}` },
-          }).range(line.from),
-        );
-        if (!markedLines.has(line.from)) {
-          markedLines.add(line.from);
-          ranges.push(Decoration.widget({ widget: addedLineSign, side: -1 }).range(line.from));
-        }
-      }
-    }
-    if (from < to && hunk.after.trim())
-      ranges.push(Decoration.mark({ class: 'edit-review-inserted', attributes }).range(from, to));
-    if (previousText) {
-      const widget = Decoration.widget({
-        widget: new PreviousText(hunk.id, previousText, label, current),
-        block: true,
-        side: -1,
-      });
-      ranges.push(widget.range(first.from));
-    }
-  }
-  return Decoration.set(ranges, true);
-}
 
 export function MarkdownReviewOverlay({
   editor,
@@ -152,6 +39,10 @@ export function MarkdownReviewOverlay({
   const handled = useRef(0);
   const measureKey = useRef({});
   const visibleId = showPositions ? visible : undefined;
+  const positions = useMemo(
+    () => (showPositions ? (ranges ?? document.hunks.flatMap((h) => h.tracking ?? [])) : []),
+    [showPositions, ranges, document.hunks],
+  );
   const current = document.hunks.find((hunk) => hunk.id === visibleId);
   const navigationHunk = navigation[position]?.hunk;
   const relatedDocuments = current
@@ -170,32 +61,34 @@ export function MarkdownReviewOverlay({
   useLayoutEffect(() => {
     const view = editor.current;
     if (!view) return;
-    const configured = view.state.field(display, false) !== undefined;
-    if (!configured && !showPositions) return;
-    const previous = view.state.field(display, false);
-    const positions = showPositions ? (ranges ?? document.hunks.flatMap((h) => h.tracking ?? [])) : [];
+    const state = view.state.field(reviewDecorations, false);
+    const configured = state !== undefined;
+    const previous = state?.display;
+    if (!showPositions && !previous) return;
+    const bound = view.state.field(trackedRanges) === positions;
     if (
       previous?.hunks === document.hunks &&
       previous.activeId === visibleId &&
       previous.label === messages.deleted &&
-      view.state.field(trackedRanges) === positions
+      bound
     )
       return;
     view.dispatch({
       effects: [
-        ...(!configured ? [StateEffect.appendConfig.of([display, reviewViewport])] : []),
-        bindRanges.of(positions),
-        setDisplay.of(
+        ...(!configured ? [StateEffect.appendConfig.of([reviewDecorations, reviewViewport])] : []),
+        ...(bound ? [] : [bindRanges.of(positions)]),
+        setReviewDisplay.of(
           showPositions ? { hunks: document.hunks, label: messages.deleted, activeId: visibleId } : null,
         ),
       ],
     });
-  }, [editor, document.hunks, ranges, value, showPositions, messages.deleted, visibleId]);
+  }, [editor, document.hunks, positions, value, showPositions, messages.deleted, visibleId]);
 
   useLayoutEffect(() => {
     const view = editor.current;
     return () => {
-      if (view?.dom.isConnected) view.dispatch({ effects: [setDisplay.of(null), bindRanges.of([])] });
+      if (view?.dom.isConnected)
+        view.dispatch({ effects: [setReviewDisplay.of(null), bindRanges.of([])] });
     };
   }, [editor]);
 

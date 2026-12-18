@@ -5,6 +5,7 @@ import type {
   Manuscript,
 } from '../shared/contracts';
 import type { ReviewRange } from '../shared/edit-review';
+import type { ManuscriptEdit } from './manuscript-edit';
 import { Drafts, draftAfterCommit, reviewForSave, type Draft } from './workspace-drafts';
 
 export const documentKey = (bookId: string, doc: DocRef) => [bookId, doc.type, doc.id].join('/');
@@ -117,7 +118,14 @@ export class ManuscriptSaves {
     }
   }
 
-  edit(bookId: string, title: string, doc: Manuscript, text: string, ranges?: ReviewRange[]) {
+  edit(
+    bookId: string,
+    title: string,
+    doc: Manuscript,
+    text: string,
+    ranges?: ReviewRange[],
+    edit?: ManuscriptEdit,
+  ) {
     const key = documentKey(bookId, doc),
       pending = this.drafts.get(key);
     const e: Entry = this.entries.get(key) ?? { key, bookId, title, original: doc };
@@ -131,6 +139,7 @@ export class ManuscriptSaves {
       baseText: pending?.baseText ?? doc.body,
       text,
       ranges: ranges?.length ? ranges : undefined,
+      edit,
     });
     if (e.problem === 'manual') {
       e.problem = undefined;

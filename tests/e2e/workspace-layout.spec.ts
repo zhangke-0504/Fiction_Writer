@@ -97,6 +97,59 @@ async function expectFixedRoot(page: Page) {
   ).toEqual([0, 0]);
 }
 
+test('sidebar coalesces pointer moves and discards canceled or obsolete frames', async ({}, info) => {
+  const app = await launch(info.outputPath('app'));
+  try {
+    const page = await firstWindowInChinese(app);
+    await seedNovel(page);
+    const nav = navSeparator(page);
+    const initial = await width(nav);
+    const result = await nav.evaluate((element) => {
+      // Hold only frames requested during these synthetic pointer events.
+      const originalRequest = window.requestAnimationFrame;
+      const originalCancel = window.cancelAnimationFrame;
+      const frames = new Map<number, FrameRequestCallback>();
+      let id = -1;
+      element.setPointerCapture = () => {};
+      window.requestAnimationFrame = (callback) => {
+        frames.set(--id, callback);
+        return id;
+      };
+      window.cancelAnimationFrame = (frame) => {
+        if (!frames.delete(frame)) originalCancel.call(window, frame);
+      };
+      function fire(type: string, clientX: number) {
+        element.dispatchEvent(
+          new PointerEvent(type, { bubbles: true, pointerId: 9, isPrimary: true, clientX }),
+        );
+      }
+      try {
+        const sizes: number[] = [];
+        for (const type of ['pointercancel', 'lostpointercapture', 'pointerup']) {
+          fire('pointerdown', 30);
+          fire('pointermove', 35);
+          fire('pointermove', 45);
+          fire('pointermove', 55);
+          sizes.push(frames.size);
+          fire(type, 75);
+          sizes.push(frames.size);
+        }
+        return sizes;
+      } finally {
+        window.requestAnimationFrame = originalRequest;
+        window.cancelAnimationFrame = originalCancel;
+        Reflect.deleteProperty(element, 'setPointerCapture');
+      }
+    });
+    expect(result).toEqual([1, 0, 1, 0, 1, 0]);
+    await expectWidth(nav, initial + 45);
+    await nav.press('ArrowLeft');
+    await expectWidth(nav, initial + 33);
+  } finally {
+    await app.close();
+  }
+});
+
 test('sidebar sizing preserves split preference, unsaved text and workspace settings across restart', async ({}, info) => {
   test.setTimeout(75_000);
   const root = info.outputPath('app');
@@ -241,9 +294,15 @@ test('resizing and reopening AI retains an unsent draft, attachments and reading
     await button(panel, '添加参考文件').click();
     const removeAttachment = button(panel, '移除参考文件 缩放参考.md');
     await expect(removeAttachment).toBeVisible();
-    await field.fill('未发送的下一条消息');
+    const draft = '未发送的下一条消息'.repeat(10);
+    const height = () => field.evaluate((el) => el.clientHeight);
+    const initialHeight = await height();
+    await field.fill(draft);
+    expect(await height()).toBeGreaterThan(initialHeight);
+    await expect.poll(bottomGap).toBeLessThanOrEqual(2);
     const ai = aiSeparator(page);
     await drag(page, ai, -110);
+    await expect.poll(height).toBe(initialHeight);
     await expect.poll(bottomGap).toBeLessThanOrEqual(2);
 
     await marker.evaluate((node) => {
@@ -252,7 +311,15 @@ test('resizing and reopening AI retains an unsent draft, attachments and reading
     });
     await expect(marker).toBeInViewport();
     await drag(page, ai, 100);
+    await expect.poll(height).toBeGreaterThan(initialHeight);
     await expect(marker).toBeInViewport();
+    const readingTop = () => feed.evaluate((el) => el.scrollTop);
+    const top = await readingTop();
+    await field.clear();
+    expect(await height()).toBe(initialHeight);
+    await field.fill(draft);
+    await expect(marker).toBeInViewport();
+    expect(await readingTop()).toBe(top);
     const context = await panel.locator('.session-context strong').textContent();
     await resize(app, page, 760, 540);
     await expect(composerField).toBeInViewport({ ratio: 1 });
@@ -261,7 +328,8 @@ test('resizing and reopening AI retains an unsent draft, attachments and reading
     await button(panel, '关闭 AI 侧栏').click();
     await button(page, 'AI').click();
     await expect(panel.locator('.session-context strong')).toHaveText(context!);
-    await expect(field).toHaveValue('未发送的下一条消息');
+    await expect(field).toHaveValue(draft);
+    expect(await height()).toBeGreaterThan(initialHeight);
     await expect(removeAttachment).toBeVisible();
     await expect(button(panel, '发送')).toBeInViewport({ ratio: 1 });
     await expect(button(panel, '发送')).toBeEnabled();

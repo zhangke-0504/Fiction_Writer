@@ -9,7 +9,8 @@ import { useLanguage } from './i18n';
 import { ThemeContext } from './interface-preferences';
 import { CompletionProfileContext } from './completion-preferences';
 import { inlineCompletion } from './inline-completion';
-import type { ReviewRange } from '../shared/edit-review';
+import { changedCharacterCount, editorCharacterCount } from './manuscript-character-count';
+import type { ManuscriptEdit, OnManuscriptEdit } from './manuscript-edit';
 import { external, reviewHistory, trackedRanges } from './review-tracking';
 import type { MarkdownMode } from './workspace-layout';
 
@@ -109,6 +110,8 @@ function reviewChanges(before: string, after: string) {
 
 export function MarkdownEditor({
   value,
+  characters,
+  edit,
   onChange,
   onComposition,
   readOnly = false,
@@ -120,8 +123,10 @@ export function MarkdownEditor({
   preserveReadingPosition,
 }: {
   value: string;
+  characters: number;
+  edit?: ManuscriptEdit;
   onComposition?: (active: boolean) => void;
-  onChange: (s: string, ranges?: ReviewRange[]) => void;
+  onChange: OnManuscriptEdit;
   readOnly?: boolean;
   onApplied?: () => void;
   hidden?: boolean;
@@ -136,14 +141,22 @@ export function MarkdownEditor({
   const container = useRef<HTMLDivElement>(null);
   const ownView = useRef<EditorView | null>(null);
   const view = viewRef ?? ownView;
-  const callbacks = useRef({ value, onChange, onComposition });
-  callbacks.current = { value, onChange, onComposition };
+  const currentEdit = useRef<ManuscriptEdit>(undefined);
+  const callbacks = useRef({ value, characters, onChange, onComposition });
+  callbacks.current = { value, characters, onChange, onComposition };
   const mode = useRef(new Compartment());
   useLayoutEffect(() => {
     // Wait for the DOM transaction carrying the final candidate before unblocking a blur save.
     let composing = false,
       end: number | undefined;
     let before: EditorState | undefined;
+    let count: number;
+    let beforeCount: number;
+    function publish(state: EditorState, characters: number) {
+      const edit = { characters };
+      currentEdit.current = edit;
+      callbacks.current.onChange(state.doc.toString(), state.field(trackedRanges), edit);
+    }
     const finish = () => {
       before = undefined;
       end = undefined;
@@ -171,6 +184,7 @@ export function MarkdownEditor({
             window.clearTimeout(end);
             end = undefined;
             before = view.state;
+            beforeCount = count;
             composing = true;
             callbacks.current.onComposition?.(true);
           },
@@ -179,17 +193,29 @@ export function MarkdownEditor({
           },
         }),
         EditorView.updateListener.of((update) => {
-          if (update.docChanged && !update.transactions.some((t) => t.annotation(external)))
-            callbacks.current.onChange(update.state.doc.toString(), update.state.field(trackedRanges));
+          if (!update.docChanged) return;
+          const { startState, state, changes } = update;
+          if (update.transactions.some((t) => t.annotation(external))) {
+            currentEdit.current = undefined;
+            const { value, characters } = callbacks.current;
+            count = editorCharacterCount(value, characters, state.doc);
+          } else {
+            count = changedCharacterCount(count, startState.doc, state.doc, changes);
+            publish(state, count);
+          }
         }),
       ],
     });
+    const { value, characters } = callbacks.current;
+    count = editorCharacterCount(value, characters, editor.state.doc);
+    currentEdit.current = undefined;
     view.current = editor;
+    window.fw.readMetric?.('editorMounted');
     return () => {
       window.clearTimeout(end);
       // An editor detached before compositionend has no confirmed candidate to persist.
       if (composing && end === undefined && before && !before.doc.eq(editor.state.doc))
-        callbacks.current.onChange(before.doc.toString(), before.field(trackedRanges));
+        publish(before, beforeCount);
       finish();
       editor.destroy();
       view.current = null;
@@ -209,6 +235,10 @@ export function MarkdownEditor({
   useLayoutEffect(() => {
     const editor = view.current;
     if (!editor) return;
+    if (edit && edit === currentEdit.current) {
+      if (!hidden) onApplied?.();
+      return;
+    }
     const previous = editor.state.doc.toString();
     const next = preserveReadingPosition ? editor.state.toText(value).toString() : value;
     if (previous !== next) {
@@ -226,7 +256,7 @@ export function MarkdownEditor({
       });
     }
     if (!hidden) onApplied?.();
-  }, [value, hidden, onApplied, view, preserveReadingPosition]);
+  }, [value, edit, hidden, onApplied, view, preserveReadingPosition]);
   useLayoutEffect(() => {
     view.current?.dispatch({
       effects: mode.current.reconfigure([

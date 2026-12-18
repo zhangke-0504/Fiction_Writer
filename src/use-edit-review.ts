@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { DocRef, Manuscript } from '../shared/contracts';
-import type { UiRefreshContext } from '../shared/diagnostics';
 import type {
   EditReviewDecision,
   EditReviewDecisionResult,
@@ -14,6 +13,7 @@ import type {
 } from '../shared/edit-review';
 import { api } from './bridge';
 import { documentKey, type ManuscriptSaves } from './manuscript-saves';
+import { isReadCancelled, useViewReads, type ViewRefresh } from './view-reads';
 
 export type ReviewTarget = { doc: DocRef; hunkId: string; serial: number };
 
@@ -37,11 +37,71 @@ type ReviewResult = EditReviewRun & {
   advanceFromSerial?: number;
 };
 
-type LoadedDetail = { value: EditReviewDetail; version: number; refresh: UiRefreshContext };
 const emptyRuns: EditReviewRunSummary[] = [];
 
 function sameRun(a: EditReviewRun | undefined, b: EditReviewRun | undefined) {
   return !!a && !!b && a.bookId === b.bookId && a.sessionId === b.sessionId && a.runId === b.runId;
+}
+
+// Subscribe independently so the panel can move to another session without
+// restarting the editor's read. Both slots can consume the same physical request.
+function useReviewDetail(
+  reads: ReturnType<typeof useViewReads>,
+  run: EditReviewRun | undefined,
+  refresh: ViewRefresh,
+  cause: string,
+  document?: DocRef,
+) {
+  const [loaded, setLoaded] = useState<{
+    scope: EditReviewRun;
+    value: EditReviewDetail;
+    refresh: ViewRefresh;
+    cause: string;
+  }>();
+  const { bookId, sessionId, runId } = run ?? {};
+  // A foreground document RPC can reprioritize an in-flight batch. Merely switching
+  // chapters must not cancel a shared read or start the whole review again.
+  const priority = useRef(document);
+  useLayoutEffect(() => {
+    priority.current = document;
+  }, [document]);
+  const scope = useMemo(
+    () => (bookId && sessionId && runId ? { bookId, sessionId, runId } : undefined),
+    [reads, bookId, sessionId, runId],
+  );
+  useEffect(() => {
+    if (!scope) {
+      setLoaded(undefined);
+      return;
+    }
+    const ticket = reads.read<EditReviewDetail>(
+      'review.detail',
+      {
+        ...scope,
+        priority: priority.current && { type: priority.current.type, id: priority.current.id },
+      },
+      refresh,
+      {
+        key: `${scope.sessionId}/${scope.runId}`,
+        cause,
+      },
+    );
+    let active = true;
+    const apply = (value: EditReviewDetail) => {
+      if (active && sameRun(scope, value)) setLoaded({ scope, value, refresh, cause });
+    };
+    void ticket.result.then(apply, (error) => {
+      if (!isReadCancelled(error))
+        apply({ ...scope, documents: [], pending: 0, reviewVersion: '', unavailable: true });
+    });
+    return () => {
+      active = false;
+      ticket.release();
+    };
+  }, [reads, scope, refresh, cause]);
+  // A → B → A may release A before B responds. Only the current subscription can
+  // re-enable a decision, even if a previous subscription showed the same run.
+  return loaded?.scope === scope ? loaded : undefined;
 }
 
 function navigableHunks(detail: EditReviewDetail | undefined) {
@@ -71,31 +131,42 @@ export function useEditReview({
   activeRuns: string[];
   document?: DocRef;
   previewOnly: boolean;
-  refresh: UiRefreshContext;
+  refresh: ViewRefresh;
   saves: ManuscriptSaves;
 }) {
   const { drafts } = saves;
+  const reads = useViewReads(bookId, refresh);
   const [loaded, setLoaded] = useState<{
     bookId: string;
     snapshot: EditReviewSnapshot;
-    version: number;
-    refresh: UiRefreshContext;
+    cause: string;
+    refresh: ViewRefresh;
   }>();
-  const [details, setDetails] = useState(new Map<string, LoadedDetail>());
   const [requestedRun, setRequestedRun] = useState<EditReviewRun>();
   const [selection, setSelection] = useState<ReviewSelection>();
   const [result, setResult] = useState<ReviewResult>();
   const [busy, setBusy] = useState(false);
-  const [version, setVersion] = useState(0);
-  const reload = useCallback(() => setVersion((previous) => previous + 1), []);
+  const [versions, setVersions] = useState({ book: 0, all: 0, sessions: new Map<string, number>() });
+  const reload = useCallback((sessionId?: string) => {
+    setVersions((current) => {
+      const book = current.book + 1;
+      if (!sessionId) return { book, all: book, sessions: new Map() };
+      return { ...current, book, sessions: new Map(current.sessions).set(sessionId, book) };
+    });
+  }, []);
   const serial = useRef(0);
   const currentBook = useRef(bookId);
+  const currentRefresh = useRef(refresh);
+  useLayoutEffect(() => {
+    currentRefresh.current = refresh;
+  }, [refresh]);
   const pendingNavigation = useRef<{ run: EditReviewRun; doc: DocRef } | undefined>(undefined);
   const inFlight = useRef<
     { id: string; bookId: string; docs: DocRef[]; cancelled: boolean } | undefined
   >(undefined);
   const activeKey = [...activeRuns].sort().join(' ');
   const running = useMemo(() => new Set(activeKey.split(' ')), [activeKey]);
+  const snapshotCause = `${versions.book}/${activeKey}`;
   useLayoutEffect(() => {
     currentBook.current = bookId;
     pendingNavigation.current = undefined;
@@ -103,6 +174,7 @@ export function useEditReview({
     setRequestedRun(undefined);
     setSelection(undefined);
     setResult(undefined);
+    setVersions((current) => (current.book ? { book: 0, all: 0, sessions: new Map() } : current));
   }, [bookId]);
   const snapshot = loaded?.bookId === bookId ? loaded?.snapshot : undefined;
   const runs = snapshot?.runs ?? emptyRuns;
@@ -119,14 +191,26 @@ export function useEditReview({
   const panelRuns = runs.filter((run) => run.sessionId === panelSessionId);
   const panelRun = panelRuns.find((run) => sameRun(run, requestedRun)) ?? panelRuns[0];
 
+  function detailCause(scope?: EditReviewRun) {
+    if (!scope) return '';
+    const version = versions.sessions.get(scope.sessionId) ?? versions.all;
+    return `${version}/${running.has(scope.runId)}`;
+  }
+  const editorDetail = useReviewDetail(reads, run, refresh, detailCause(run), document);
+  const panelDetail = useReviewDetail(reads, panelRun, refresh, detailCause(panelRun), document);
   function detailFor(run: EditReviewRunSummary | undefined) {
-    const loadedDetail = run && details.get(run.runId);
-    const detail = sameRun(loadedDetail?.value, run) ? loadedDetail?.value : undefined;
-    const fresh = !!detail && loadedDetail?.version === version && loadedDetail?.refresh === refresh;
+    const loadedDetail = [editorDetail, panelDetail].find((item) => sameRun(item?.value, run));
+    const detail = loadedDetail?.value;
+    const samePublication = loadedDetail?.cause === detailCause(run);
+    const fresh = loadedDetail?.refresh === refresh && samePublication;
+    // A delayed watcher notification for the commit just displayed can land between
+    // pointerdown and click. Keep that click, then join the file check before dispatch.
+    const checkingFiles =
+      samePublication && refresh.reason === 'book_change' && !!detail?.memberRevisions;
     return {
       detail,
       fresh,
-      decisionDisabled: busy || !fresh || !detail?.reviewVersion || !detail.pending,
+      decisionDisabled: busy || (!fresh && !checkingFiles) || !detail?.reviewVersion || !detail.pending,
       unavailable: snapshot?.unavailable || detail?.unavailable,
       result: sameRun(run, result) ? result : undefined,
     };
@@ -150,47 +234,23 @@ export function useEditReview({
       : navigation.findIndex(({ doc }) => document && sameReviewDocument(doc, document));
   useEffect(() => {
     if (!bookId) return;
-    const context = { bookId, version, refresh };
+    const context = { bookId, cause: snapshotCause, refresh };
+    const ticket = reads.read<EditReviewSnapshot>('review.bookSnapshot', { bookId }, refresh, {
+      cause: snapshotCause,
+    });
     let active = true;
-    void api.request<EditReviewSnapshot>('review.bookSnapshot', { bookId }).then(
+    void ticket.result.then(
       (snapshot) => active && setLoaded({ ...context, snapshot }),
-      () => active && setLoaded({ ...context, snapshot: { runs: [], unavailable: true } }),
+      (error) => {
+        if (active && !isReadCancelled(error))
+          setLoaded({ ...context, snapshot: { runs: [], unavailable: true } });
+      },
     );
     return () => {
       active = false;
+      ticket.release();
     };
-  }, [bookId, activeKey, refresh, version]);
-
-  const runId = run?.runId;
-  const sessionId = run?.sessionId;
-  const panelRunId = panelRun?.runId;
-  useEffect(() => {
-    const scopes: EditReviewRun[] = [];
-    if (bookId && runId && sessionId) scopes.push({ bookId, runId, sessionId });
-    if (bookId && panelRunId && panelSessionId && panelRunId !== runId)
-      scopes.push({ bookId, runId: panelRunId, sessionId: panelSessionId });
-    setDetails((current) => {
-      const retained = [...current].filter(([, record]) =>
-        scopes.some((scope) => sameRun(scope, record.value)),
-      );
-      return retained.length === current.size ? current : new Map(retained);
-    });
-    let active = true;
-    for (const scope of scopes) {
-      const apply = (value: EditReviewDetail) => {
-        if (active && sameRun(scope, value))
-          setDetails((current) => new Map(current).set(scope.runId, { value, version, refresh }));
-      };
-      void api
-        .request<EditReviewDetail>('review.detail', scope)
-        .then(apply, () =>
-          apply({ ...scope, documents: [], pending: 0, reviewVersion: '', unavailable: true }),
-        );
-    }
-    return () => {
-      active = false;
-    };
-  }, [bookId, sessionId, runId, panelSessionId, panelRunId, refresh, version]);
+  }, [bookId, reads, refresh, snapshotCause]);
 
   useEffect(() => {
     if (
@@ -199,11 +259,11 @@ export function useEditReview({
       !running.has(requestedRun.runId) &&
       snapshot &&
       !snapshot.unavailable &&
-      loaded?.version === version &&
+      loaded?.cause === snapshotCause &&
       loaded?.refresh === refresh
     )
       setRequestedRun(undefined);
-  }, [requestedRun, pinned, running, snapshot, loaded, version, refresh]);
+  }, [requestedRun, pinned, running, snapshot, loaded, snapshotCause, refresh]);
 
   useLayoutEffect(() => {
     if (!fresh || !run || busy) return;
@@ -252,7 +312,12 @@ export function useEditReview({
   useEffect(() => {
     if (!bookId) return;
     return api.subscribe((event) => {
-      if (event.type === 'review-change' && event.bookId === bookId) reload();
+      if (
+        event.type === 'review-change' &&
+        typeof event.bookId === 'string' &&
+        event.bookId.toLowerCase() === bookId.toLowerCase()
+      )
+        reload(typeof event.sessionId === 'string' ? event.sessionId : undefined);
     });
   }, [bookId, reload]);
 
@@ -358,6 +423,16 @@ export function useEditReview({
         ),
     );
     const keys = members.map((m) => m.key);
+    const checking = presentation.fresh
+      ? undefined
+      : reads.read<EditReviewDetail>('review.detail', scope, refresh, {
+          key: `${sessionId}/${runId}`,
+          cause: detailCause(scope),
+        });
+    const generations =
+      checking && action === 'undo'
+        ? new Map(keys.map((key) => [key, drafts.get(key)?.generation]))
+        : undefined;
     const pause = saves.pause(keys);
     let unsafe = keys;
     inFlight.current = { id: decisionId, bookId, docs: [], cancelled: false };
@@ -366,7 +441,27 @@ export function useEditReview({
     const documents = detail.documents.map(({ doc, title }) => ({ doc, title }));
     try {
       // Do not snapshot before a preceding save has updated the draft baseline.
-      await pause.ready;
+      const [, checked] = await Promise.all([pause.ready, checking?.result]);
+      if (
+        checked &&
+        (currentRefresh.current !== refresh ||
+          !sameRun(checked, detail) ||
+          checked.reviewVersion !== reviewVersion ||
+          checked.running !== detail.running ||
+          members.some(({ doc, key: draftKey }) => {
+            const key = doc.type + '/' + doc.id;
+            const revision = detail.memberRevisions?.[key];
+            return (
+              !revision ||
+              checked.memberRevisions?.[key] !== revision ||
+              (generations && generations.get(draftKey) !== drafts.get(draftKey)?.generation)
+            );
+          }))
+      ) {
+        if (currentBook.current === bookId)
+          setResult({ ...scope, documents, outcomes: [], stale: true, showInEditor });
+        return;
+      }
       if (action === 'undo') {
         decision.drafts = drafts
           .snapshot(bookId)
@@ -414,10 +509,11 @@ export function useEditReview({
       if (currentBook.current === bookId)
         setResult({ ...scope, documents, outcomes: [], failed: true, showInEditor });
     } finally {
+      checking?.release();
       inFlight.current = undefined;
       pause.resume(unsafe);
       setBusy(false);
-      reload();
+      if (currentBook.current === bookId) reload(sessionId);
     }
   }
 
@@ -433,8 +529,8 @@ export function useEditReview({
   return {
     editorReview: {
       ...editor,
-      sessionId,
-      runId,
+      sessionId: run?.sessionId,
+      runId: run?.runId,
       target,
       navigation,
       position,
@@ -448,7 +544,7 @@ export function useEditReview({
     panelReview: {
       ...panel,
       sessionId: panelSessionId,
-      runId: panelRunId,
+      runId: panelRun?.runId,
       document,
       runs: panelRuns,
       chooseRun,

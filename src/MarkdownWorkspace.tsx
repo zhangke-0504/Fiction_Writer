@@ -1,23 +1,14 @@
-import {
-  createElement,
-  memo,
-  useDeferredValue,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-} from 'react';
+import { createElement, memo, useEffect, useLayoutEffect, useRef } from 'react';
 import type { ComponentPropsWithoutRef, CSSProperties } from 'react';
 import type { EditorView } from 'codemirror';
-import type { ReviewRange } from '../shared/edit-review';
+import type { ManuscriptEdit, OnManuscriptEdit } from './manuscript-edit';
 import Markdown, { type Components, type ExtraProps } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useLanguage } from './i18n';
 import { MarkdownEditor } from './MarkdownEditor';
 import { MarkdownReviewOverlay, type MarkdownReview } from './MarkdownReviewOverlay';
+import { useMarkdownPreview } from './markdown-preview';
 import { connectMarkdownScroll } from './markdown-scroll';
-import { outlinePreviewText } from './outline-preview';
-import { textLang } from './script-language';
 import type { MarkdownMode, WorkspaceLayout } from './workspace-layout';
 import './markdown-workspace.css';
 
@@ -58,16 +49,10 @@ const components: Components = {
   ),
 };
 
-const MarkdownContent = memo(function MarkdownContent({
-  value,
-  isOutline,
-}: {
-  value: string;
-  isOutline: boolean;
-}) {
+const MarkdownContent = memo(function MarkdownContent({ value }: { value: string }) {
   return (
     <Markdown components={components} remarkPlugins={remarkPlugins} skipHtml>
-      {isOutline ? outlinePreviewText(value) : value}
+      {value}
     </Markdown>
   );
 });
@@ -77,10 +62,13 @@ export function MarkdownWorkspace({
   scale,
   setScale,
   value,
+  characters,
+  edit,
   onChange,
   onComposition,
   isOutline = false,
   readOnly,
+  previewOrigin,
   onApplied,
   completionDisabled,
   review,
@@ -92,10 +80,13 @@ export function MarkdownWorkspace({
   scale: number;
   setScale: WorkspaceLayout['setScale'];
   value: string;
+  characters: number;
+  edit?: ManuscriptEdit;
   onComposition?: (active: boolean) => void;
-  onChange: (value: string, ranges?: ReviewRange[]) => void;
+  onChange: OnManuscriptEdit;
   isOutline?: boolean;
   readOnly?: boolean;
+  previewOrigin?: string;
   onApplied?: () => void;
   completionDisabled?: boolean;
   review?: MarkdownReview;
@@ -107,9 +98,13 @@ export function MarkdownWorkspace({
   const editor = useRef<EditorView | null>(null);
   const preview = useRef<HTMLDivElement>(null);
   const scroll = useRef<ReturnType<typeof connectMarkdownScroll> | null>(null);
-  const previewValue = useDeferredValue(value);
-  const previewCurrent = previewValue === value;
-  const lineCount = useMemo(() => previewValue.split(/\r\n?|\n/).length, [previewValue]);
+  const rendered = useMarkdownPreview(
+    mode,
+    value,
+    isOutline,
+    readOnly ? (previewOrigin ?? 'live') : undefined,
+  );
+  const previewCurrent = rendered?.source === value;
   const pendingRestore = useRef(initialLine);
   const lineChangeCallback = useRef(onLineChange);
   const lineRestoredCallback = useRef(onLineRestored);
@@ -150,18 +145,18 @@ export function MarkdownWorkspace({
   }, []);
 
   useLayoutEffect(() => {
-    scroll.current?.update(mode, previewCurrent, lineCount, scale);
+    scroll.current?.update(mode, previewCurrent, rendered, scale);
     if (pendingRestore.current !== undefined && (mode === 'source' || previewCurrent)) {
       const target = pendingRestore.current;
       pendingRestore.current = undefined;
       scroll.current?.restoreLine(target);
       lineRestoredCallback.current?.();
     }
-  }, [mode, previewCurrent, previewValue, lineCount, scale]);
+  }, [mode, previewCurrent, rendered, scale]);
 
   useEffect(() => {
     if (mode === 'preview' && previewCurrent) onApplied?.();
-  }, [mode, onApplied, previewCurrent, previewValue]);
+  }, [mode, onApplied, previewCurrent, rendered]);
 
   return (
     <div
@@ -170,6 +165,8 @@ export function MarkdownWorkspace({
     >
       <MarkdownEditor
         value={value}
+        characters={characters}
+        edit={edit}
         onChange={onChange}
         onComposition={onComposition}
         readOnly={readOnly}
@@ -188,9 +185,11 @@ export function MarkdownWorkspace({
         aria-label={workspace.markdownPreview}
         tabIndex={0}
       >
-        <div className="markdown-preview-body" lang={textLang(previewValue)}>
-          {mode !== 'source' && <MarkdownContent value={previewValue} isOutline={isOutline} />}
-        </div>
+        {rendered && (
+          <div className="markdown-preview-body" lang={rendered.language}>
+            <MarkdownContent value={rendered.markdown} />
+          </div>
+        )}
       </div>
       {review && mode !== 'preview' && (
         <MarkdownReviewOverlay editor={editor} review={review} value={value} />

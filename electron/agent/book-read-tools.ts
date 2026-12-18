@@ -1,8 +1,9 @@
-import { setImmediate as yieldToWorker } from 'node:timers/promises';
+import { literalHits, pageText } from './literal-search.js';
+import { DerivedCache } from '../batch-work.js';
 import type { DocRef, Manuscript, ToolResult } from '../../shared/contracts.js';
 import type { ReportDiagnostic } from '../../shared/diagnostics.js';
 import { digest, docKey, storyBeats } from '../documents.js';
-import type { WorkspaceService } from '../workspace.js';
+import type { BatchSource, WorkspaceService } from '../workspace.js';
 import { indexChapterParagraphs } from './chapter-patch.js';
 import type { RunContext } from './runs.js';
 import type { HumanizationStamp } from './tool-receipts.js';
@@ -240,8 +241,7 @@ const groupHitLimit = 12;
 const chapterHitDistributionLimit = 60;
 
 type Range = [number, number];
-type LiteralHit = NonNullable<BookHit['hits']>[number];
-type HitGroup = { range: Range; hits: LiteralHit[] };
+type HitGroup = { range: Range; hits: NonNullable<BookHit['hits']> };
 
 function searchTerms(query: string | undefined, queries: string[] | undefined) {
   if (queries !== undefined && !Array.isArray(queries))
@@ -301,21 +301,15 @@ function sourceRange(body: string, [start, end]: Range): Range {
   return [left, following < 0 ? ceiling : end + following];
 }
 
-function* literalGroups(body: string, terms: string[]): Generator<HitGroup> {
-  const positions = terms.map((term) => body.indexOf(term));
+function* literalGroups(body: string, terms: string[]): Generator<HitGroup | undefined> {
   let group: HitGroup | undefined;
-  for (;;) {
-    let next = -1;
-    for (const [i, at] of positions.entries()) {
-      if (at >= 0 && (next < 0 || at < positions[next])) next = i;
+  for (const hit of literalHits(body, terms)) {
+    if (!hit) {
+      yield undefined;
+      continue;
     }
-    if (next < 0) break;
-    const query = terms[next];
-    const start = positions[next];
-    const end = start + query.length;
-    positions[next] = body.indexOf(query, end);
+    const [start, end] = hit.range;
     if (charBoundary(body, start) !== start || charBoundary(body, end) !== end) continue;
-    const hit: LiteralHit = { query, range: [start, end] };
     const [left, right] = sourceRange(body, hit.range);
     if (group) {
       const [prevStart, prevEnd] = group.range;
@@ -343,11 +337,87 @@ function searchRow(document: Manuscript, { range, hits }: HitGroup): BookHit {
     id,
     revision,
     ...(type === 'chapter' && { order: fields.order }),
-    range: hits[0].range,
-    hits,
-    preview: body.slice(left, right),
-    excerpt: { range, text: body.slice(...range) },
+    range: [start, end],
+    hits: hits.map(({ query, range }) => ({ query, range: [...range] })),
+    preview: pageText(body, left, right),
+    excerpt: { range: [...range], text: pageText(body, ...range) },
   };
+}
+
+async function currentSource(
+  workspace: WorkspaceService,
+  bookId: string,
+  signal: AbortSignal,
+  source: BatchSource,
+) {
+  const current = await workspace.captureSource(bookId, signal);
+  if (current.location !== source.location)
+    throw new ToolFailure('conflict', '作品位置已变化，请重新检索。');
+  return current.version === source.version;
+}
+
+type SearchSummary = { count: number; hits: number; first: HitGroup[] };
+const searchCaches = new WeakMap<object, DerivedCache<SearchSummary>>();
+
+function searchCache({ batches }: WorkspaceService) {
+  let cache = searchCaches.get(batches.cacheOwner);
+  if (!cache) {
+    cache = new DerivedCache(batches.searchBytes, 'search', batches.probe);
+    searchCaches.set(batches.cacheOwner, cache);
+  }
+  return cache;
+}
+
+async function summarize(
+  workspace: WorkspaceService,
+  document: Manuscript,
+  terms: string[],
+  key: string,
+  signal: AbortSignal,
+) {
+  const { batches } = workspace;
+  const cache = searchCache(workspace);
+  const entry = cache.get(key);
+  if (entry) return entry;
+  const summary: SearchSummary = { count: 0, hits: 0, first: [] };
+  let payload = 64;
+  batches.probe?.add('batch.search.scanBytes', document.body.length * 2);
+  for (const group of literalGroups(document.body, terms)) {
+    if (!group) {
+      await batches.checkpoint('search', signal);
+      continue;
+    }
+    summary.count++;
+    summary.hits += group.hits.length;
+    if (summary.first.length < searchPageSize) {
+      summary.first.push(group);
+      payload += 160 + group.hits.length * 128;
+    }
+  }
+  cache.put(key, summary, payload);
+  return summary;
+}
+
+// The first r rounds contain sum(min(document groups, r)) rows. Skip whole rounds
+// without retaining their excerpts, even on an arbitrarily deep page.
+function pageSlots(counts: number[], offset: number, total: number) {
+  const slots: { index: number; round: number }[] = [];
+  if (offset >= total) return slots;
+  const through = (round: number) => counts.reduce((n, count) => n + Math.min(count, round), 0);
+  let lo = 0,
+    hi = offset + 1;
+  while (hi - lo > 1) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (through(mid) <= offset) lo = mid;
+    else hi = mid;
+  }
+  let seen = through(lo);
+  for (let round = lo; seen < total && slots.length < searchPageSize; round++) {
+    for (let index = 0; index < counts.length && slots.length < searchPageSize; index++) {
+      if (counts[index] > round && seen++ >= offset) slots.push({ index, round });
+    }
+  }
+  return slots;
 }
 
 async function searchBookExcerpts(
@@ -360,7 +430,8 @@ async function searchBookExcerpts(
 ): Promise<BookSearchPage> {
   const queries = searchTerms(query, terms);
   const scope = checkChapterScope(rawScope);
-  const navigation = await workspace.readNavigation(bookId, signal);
+  const source = await workspace.captureSource(bookId, signal);
+  const navigation = await workspace.readNavigation(bookId, signal, undefined, 'search');
   signal.throwIfAborted();
   const requested = (doc: DocRef) =>
     (!scope || doc.type === 'chapter') &&
@@ -377,63 +448,105 @@ async function searchBookExcerpts(
         state === 'unreadable' && (!scope || name === 'chapter') && (!type || name === type),
     );
   const sources: BookSearchSource[] = [];
-  let streams: {
-    document: Manuscript;
-    groups: Generator<HitGroup>;
-    stat?: BookChapterHitCount;
-  }[] = [];
-  for (const candidate of candidates) {
-    let document: Manuscript;
-    try {
-      document = await workspace.readDocument(bookId, candidate, signal);
-    } catch {
-      signal.throwIfAborted();
-      complete = false;
-      continue;
-    }
-    if (scope && candidate.fields.order !== document.fields.order) {
-      complete = false;
-      if (!inChapterScope(document.fields.order, scope)) continue;
-    }
-    const { id, type, revision, fields } = document;
-    sources.push({ id, type, revision, ...(type === 'chapter' && { order: fields.order }) });
-    streams.push({
-      document,
-      groups: literalGroups(document.body, queries),
-      ...(type === 'chapter' && {
-        stat: { id, ...(fields.order !== undefined && { order: fields.order }), count: 0 },
-      }),
-    });
-  }
-
   const chapterStats: BookChapterHitCount[] = [];
-  const matches: BookHit[] = [];
+  const counts: number[] = [];
+  const { batches } = workspace;
+  const head: { index: number; round: number; hit: BookHit }[] = [];
+  const prefix = JSON.stringify([source.location, queries, scope, type, documentId]);
   let matched = 0;
-  // Page in catalog order across documents before returning secondary passages from any one document.
-  while (streams.length) {
-    const remaining: typeof streams = [];
-    for (const stream of streams) {
-      const group = stream.groups.next();
-      if (group.done) continue;
-      if (stream.stat) {
-        if (stream.stat.count === 0) chapterStats.push(stream.stat);
-        stream.stat.count += group.value.hits.length;
+  for (let i = 0; i < candidates.length; i += batches.width) {
+    const batch = candidates.slice(i, i + batches.width);
+    const results = await Promise.all(
+      batch.map((candidate) =>
+        workspace.searchDocument(bookId, candidate, signal, async (document) => {
+          const { id, type, revision, fields } = document;
+          if (type === 'chapter' && candidate.fields.order !== fields.order) {
+            complete = false;
+            if (scope && !inChapterScope(fields.order, scope)) return;
+          }
+          const summary = await summarize(
+            workspace,
+            document,
+            queries,
+            prefix + docKey(document) + '/' + revision,
+            signal,
+          );
+          return {
+            ref: { id, type, revision, ...(type === 'chapter' && { order: fields.order }) },
+            count: summary.count,
+            hits: summary.hits,
+            rows:
+              offset === 0 && head[searchPageSize - 1]?.round !== 0
+                ? summary.first.map((group) => searchRow(document, group))
+                : [],
+          };
+        }),
+      ),
+    );
+    for (const result of results) {
+      if (!result) {
+        complete = false;
+        continue;
       }
-      if (matched >= offset && matches.length < searchPageSize)
-        matches.push(searchRow(stream.document, group.value));
-      remaining.push(stream);
-      if (++matched % 512 === 0) {
-        await yieldToWorker();
-        signal.throwIfAborted();
+      const { ref, count, hits, rows } = result;
+      const index = sources.push(ref) - 1;
+      counts.push(count);
+      matched += count;
+      if (ref.type === 'chapter' && hits)
+        chapterStats.push({
+          id: ref.id,
+          ...(ref.order !== undefined && { order: ref.order }),
+          count: hits,
+        });
+      if (rows.length) {
+        rows.forEach((hit, round) => head.push({ index, round, hit }));
+        head.sort((a, b) => a.round - b.round || a.index - b.index);
+        head.length = Math.min(head.length, searchPageSize);
       }
     }
-    streams = remaining;
+    await batches.checkpoint('search', signal);
   }
+  const matches: BookHit[] = head.map((row) => row.hit);
+  if (offset > 0) {
+    const slots = pageSlots(counts, offset, matched);
+    const rows = new Map<number, BookHit>();
+    for (const index of new Set(slots.map((slot) => slot.index))) {
+      const required = new Map<number, number>();
+      slots.forEach((slot, pos) => {
+        if (slot.index === index) required.set(slot.round, pos);
+      });
+      const ref = sources[index];
+      const valid = await workspace.searchDocument(bookId, ref, signal, async (doc) => {
+        if (doc.revision !== ref.revision) return false;
+        batches.probe?.add('batch.search.rescanBytes', doc.body.length * 2);
+        let round = 0;
+        for (const group of literalGroups(doc.body, queries)) {
+          if (!group) {
+            await batches.checkpoint('search', signal);
+            continue;
+          }
+          const pos = required.get(round++);
+          if (pos === undefined) continue;
+          rows.set(pos, searchRow(doc, group));
+          required.delete(round - 1);
+          if (!required.size) break;
+        }
+        return !required.size;
+      });
+      if (!valid) {
+        complete = false;
+        break;
+      }
+    }
+    for (let i = 0; rows.has(i); i++) matches.push(rows.get(i)!);
+  }
+  if (!(await currentSource(workspace, bookId, signal, source))) complete = false;
   signal.throwIfAborted();
   const chapterHits = chapterStats
     .sort((a, b) => (a.order ?? Number.MAX_SAFE_INTEGER) - (b.order ?? Number.MAX_SAFE_INTEGER))
     .slice(0, chapterHitDistributionLimit);
-  const nextOffset = offset + matches.length < matched ? offset + matches.length : null;
+  const nextOffset =
+    matches.length && offset + matches.length < matched ? offset + matches.length : null;
   const search: BookSearchScan = {
     queries,
     ...(scope && { scope }),
@@ -575,48 +688,75 @@ export function bookSearchTool(
         return searchBookExcerpts(workspace, bookId, args, offset, ctx, pageBudget);
       if (typeof query !== 'string' || !query.length)
         throw new ToolFailure('invalid_arguments', '请提供要搜索的非空文字。');
-      const { documents, diagnostics } = await workspace.readAll(bookId, signal);
-      const isSelected = (doc: DocRef) =>
+      const source = await workspace.captureSource(bookId, signal);
+      const cache = searchCache(workspace);
+      const prefix = JSON.stringify(['legacy', source.location, query]);
+      const keyOf = (doc: DocRef & { revision: string }) => prefix + docKey(doc) + '/' + doc.revision;
+      const selectedDoc = (doc: DocRef) =>
         (!type || doc.type === type) && (!documentId || doc.id === documentId);
-      const selected = documents.filter(isSelected);
+      const miss = { count: 0, hits: 0, first: [] };
+      const inventory = await workspace.searchInventory(bookId, signal, async (doc) => {
+        if (!selectedDoc(doc)) return true;
+        const key = keyOf(doc);
+        if (cache.get(key)) return false;
+        const release = workspace.batches.track(doc.body);
+        workspace.batches.probe?.add('batch.search.screenBytes', doc.body.length * 2);
+        try {
+          for (const hit of literalHits(doc.body, [query])) {
+            if (hit) return true;
+            await workspace.batches.checkpoint('search', signal);
+          }
+          cache.put(key, miss, 64);
+          return false;
+        } finally {
+          release?.();
+        }
+      });
+      const selected = inventory.documents.filter(selectedDoc);
       const matches: BookHit[] = [];
       let scanned = 0,
         seen = 0,
-        more = false;
-      for (const [i, doc] of documents.entries()) {
-        if (i && i % 16 === 0) await yieldToWorker();
-        signal.throwIfAborted();
-        if (!isSelected(doc)) continue;
-        for (
-          let at = doc.body.indexOf(query);
-          at !== -1;
-          at = doc.body.indexOf(query, at + query.length)
-        ) {
-          if (seen++ < offset) {
-            if (seen % 8192 === 0) {
-              await yieldToWorker();
-              signal.throwIfAborted();
-            }
-            continue;
-          }
-          if (matches.length === searchPageSize) {
-            more = true;
-            break;
-          }
-          const end = at + query.length;
-          const left = charBoundary(doc.body, Math.max(0, at - 56));
-          const right = charBoundary(doc.body, Math.min(doc.body.length, end + 56));
-          matches.push({
-            type: doc.type,
-            id: doc.id,
-            revision: doc.revision,
-            range: [at, end],
-            preview: doc.body.slice(left, right),
-          });
+        more = false,
+        incomplete = inventory.incomplete;
+      for (const candidate of selected) {
+        const key = keyOf(candidate);
+        if (candidate.matched === false || (candidate.matched === undefined && cache.get(key))) {
+          scanned++;
+          continue;
         }
+        const read = await workspace.searchDocument(bookId, candidate, signal, async (doc) => {
+          if (doc.revision !== candidate.revision) return false;
+          const before = seen;
+          workspace.batches.probe?.add('batch.search.scanBytes', doc.body.length * 2);
+          for (const hit of literalHits(doc.body, [query])) {
+            if (!hit) {
+              await workspace.batches.checkpoint('search', signal);
+              continue;
+            }
+            if (seen++ < offset) continue;
+            if (matches.length === searchPageSize) {
+              more = true;
+              break;
+            }
+            const [at, end] = hit.range;
+            const left = charBoundary(doc.body, Math.max(0, at - 56));
+            const right = charBoundary(doc.body, Math.min(doc.body.length, end + 56));
+            matches.push({
+              type: doc.type,
+              id: doc.id,
+              revision: doc.revision,
+              range: hit.range,
+              preview: pageText(doc.body, left, right),
+            });
+          }
+          if (before === seen) cache.put(key, miss, 64);
+          return true;
+        });
+        if (!read) incomplete = true;
         if (more) break;
-        scanned++;
+        if (read) scanned++;
       }
+      if (!(await currentSource(workspace, bookId, signal, source))) incomplete = true;
       signal.throwIfAborted();
       observeSearchDispatch(onToolResultDispatch, {
         mode: 'legacy',
@@ -625,7 +765,7 @@ export function bookSearchTool(
         scannedCount: scanned,
         selectedCount: selected.length,
         matchedCount: seen,
-        scanComplete: !more && !diagnostics.length,
+        scanComplete: !more && !incomplete,
         docType: type,
         documentScoped: !!documentId,
       });
@@ -636,7 +776,7 @@ export function bookSearchTool(
           matches,
           nextOffset: more ? offset + matches.length : null,
           pageState: more ? 'partial' : 'complete',
-          ...(diagnostics.length && { incomplete: true }),
+          ...(incomplete && { incomplete: true }),
           hint: '命中仅用于定位；需精确依据时在同一修订按范围回读。',
         },
         pageBudget,

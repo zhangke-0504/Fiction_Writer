@@ -1,5 +1,12 @@
 import {
   attachmentRevealMethod,
+  runtimeProjectMethod,
+  cancelReadMethod,
+  extendReadMethod,
+  type CancelViewRead,
+  type ViewRead,
+  type ViewReadMethod,
+  type ReadCoverage,
   displayThemeMethod,
   duplicateBookMethod,
   transferMethods,
@@ -9,6 +16,7 @@ import {
   type InterfaceTheme,
 } from '../shared/rpc';
 import type { FeedbackMessage } from '../shared/feedback';
+import type { RuntimeQuery, RuntimeProjection, RuntimeView } from '../shared/contracts';
 import type { PendingCopy, TransferSnapshot, TransferReply, TransferRequest } from '../shared/contracts';
 declare global {
   interface Window {
@@ -36,6 +44,11 @@ export const api = {
   closeState: window.fw.closeState,
   diagnostic: window.fw.diagnostic,
 };
+export const runtimeApi = {
+  project: (query: RuntimeQuery) => api.request<RuntimeProjection>(runtimeProjectMethod, query),
+  snapshot: (bookId: string | null) => api.request<RuntimeView>('runtime.snapshot', { bookId }),
+};
+
 export function duplicateBook(args: DuplicateBookArgs) {
   return api.request<PendingCopy>(duplicateBookMethod, args);
 }
@@ -52,4 +65,15 @@ export const transferApi = {
   start: (args: TransferRequest) => api.request<TransferReply>(transferMethods.start, args),
   list: () => api.request<TransferSnapshot>(transferMethods.list),
   cancel: (taskId: string) => api.request<boolean>(transferMethods.cancel, { taskId }),
+};
+
+export const viewReadApi = {
+  start(method: ViewReadMethod, args: object, read: ViewRead) {
+    return api.request<{ coverage: ReadCoverage }>(method, { ...args, read });
+  },
+  extend: (read: ViewRead) => api.request<ReadCoverage | boolean>(extendReadMethod, read),
+  cancel: (args: CancelViewRead) => api.request<void>(cancelReadMethod, args),
+  metric(event: 'demand' | 'shared' | 'followUp' | 'cancel') {
+    window.fw.readMetric?.(event);
+  },
 };

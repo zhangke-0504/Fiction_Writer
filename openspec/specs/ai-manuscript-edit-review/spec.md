@@ -330,6 +330,29 @@ Session 待审文件清单 SHALL 按文件显示当前 Run 仍待审的 Markdown
 - **WHEN** 一份文档有两个独立待审块，作者保留第一个块，随后该 Run 又发布一次正文改动
 - **THEN** 清单先移除已保留块的行数，再按新发布的待审差异更新。右下角按当前可定位的待审块更新跳转计数
 
+### Requirement: Show the author's text selection inside pending green lines
+
+在日间和夜间主题的源码模式及分屏源码侧，作者选中待审绿框内的可编辑正文时，编辑器 SHALL 用主题令牌提供的蓝色选区标出实际选中的文字。选区 SHALL 在当前与非当前绿框、行内 AI 变更片段及同一绿框行的其余正文上均清晰可辨。选区底色与同一位置未选中时的绿底对比度 SHALL 不低于 2.5:1，选中文字与实际选区底色的对比度 SHALL 不低于 4.5:1。
+
+选区 MUST NOT 扩大到未选中的文字、替代当前审阅块的强调或改变框外普通正文的选区样式。仅改变文字选择 MUST NOT 修改正文、待审范围、保留／撤回目标或撤销历史。红框旧文保持只读，审阅标记 MUST NOT 进入复制结果。
+
+#### Scenario: Select part of a wrapped green line in either theme
+
+- **WHEN** 作者分别在日间和夜间主题的源码及分屏源码侧，从当前绿框内一个视觉行的中部拖选到后续折行的中部
+- **THEN** 首尾两行上选区的起止位置均可辨认，中间被选中的文字连续高亮，两端未选中的文字仍显示原底色，当前块边框仍可见
+
+#### Scenario: Select across an inline change in a different green block
+
+- **WHEN** 作者在非当前绿框的一行中，用键盘从 AI 改过的词之前扩选到该词之后
+- **THEN** 改动词和两侧实际选中的正文都使用选区配色，不能只标出 AI 改过的词或改成整行高亮
+- **AND** 收起选区后，原有整行绿色和行内差异标记恢复，保留／撤回仍指向原目标
+
+#### Scenario: Cross the boundary between green and ordinary text
+
+- **WHEN** 作者从普通正文跨段选入绿框，或从绿框反向选回普通正文，然后复制
+- **THEN** 框内选中的文字使用审阅选区色，框外选中的文字沿用普通选区色，跨行范围没有遗漏或扩大
+- **AND** 复制结果只有实际选中的当前正文，不含增删符号或红框旧文，稿件和待审状态不变
+
 ### Requirement: Recover pending reviews without replaying manuscript writes
 
 后台 SHALL 持有并在本地持久化待审阅改动和处理结果，使作者可在关闭侧栏、切换页面、重载界面或重启后恢复。恢复 SHALL 按实际提交和当前修订核对状态。若提交状态缺乏可靠记录，SHALL 报告审阅信息不完整，保留实际稿件。恢复审阅记录 MUST NOT 自动重放 AI 写入或撤回。正文摘录及反向改动内容 MUST NOT 写入诊断日志。
@@ -357,3 +380,35 @@ Session 待审文件清单 SHALL 按文件显示当前 Run 仍待审的 Markdown
 
 - **WHEN** 打开旧版待审记录，或稿件已提交但未能持久化相应润色映射，或外部写入已覆盖目标
 - **THEN** 能可靠定位的独立项仍可处理，不能证明归属的重叠项报告冲突或信息不完整；不从相同文字猜测新位置，不重放写入或撤回
+
+### Requirement: Bound and share review detail reads by the effective revisions
+
+应用 SHALL 对并发审阅详情请求共用有上限的文档读取能力，在尚未开始的读取中优先安排当前文档。只有作品身份与位置、Session、Run、审阅版本、关联成员、映射和所需稿件修订仍匹配时，才可共享对应结果。应用 SHALL 复用有效的未变差异和定位，独立取消无消费者的读取，保持完整待审范围、原始行数、成员身份和导航顺序。
+
+#### Scenario: Share a large review across the editor and sidebar
+
+- **WHEN** 编辑区和侧栏请求同一 Run 的数百个待审块，跨多文档读取尚未结束，侧栏改选另一 Run
+- **THEN** 同版共享范围不重复读取，两个 Run 的总读取并发受限，当前文档优先，编辑区仍能取得原详情，已经无消费者的工作释放资源
+- **AND** 文档返回先后不改变清单、定位和跨文档导航顺序，部分读取不能冒充完整清单或缩小待审数
+
+#### Scenario: Change one document without changing the review version
+
+- **WHEN** 一份稿件被外部修改或变为不可读，Run 与审阅发布版本未变，其他文档仍含有已保存的原地润色
+- **THEN** 重新核对实际修订并更新受影响的关联单元，不能用旧定位允许误撤回，无法核实的成员按原规则标明冲突或不可用
+- **AND** 同版且独立的未变差异与映射可继续使用，已保存润色的身份、范围和原始行数保持正确
+
+### Requirement: Publish coherent review results across concurrent reads and decisions
+
+审阅 SHALL 仅在归属、发布版本、文档依据和运行状态仍适用时发布可操作的详情。跨文档关联决定 SHALL 按完整关联依据处理。共享、延迟或取消详情读取 MUST NOT 产生占用空档、合并不同阶段的提交证据或用旧结果恢复已失效的决定入口。
+
+#### Scenario: Interleave publication, a draft save and a linked decision
+
+- **WHEN** 旧详情在途时 AI 确认提交，发布前另一会话尝试写入同一文档，随后作者保存润色并请求单块或批量决定
+- **THEN** 在途及待审占用连续，异会话不能抢占，过期决定不套用到新稿，最新详情保留实际已保存的映射
+- **AND** 关联单元的部分成员尚未核实时不能将它作为完整可撤回单元处理，独立有效项仍可处理
+
+#### Scenario: Recover a partial undo without relying on cached details
+
+- **WHEN** 批量撤回中部分成员已确认、其余冲突或结果不确定，应用在详情刷新前重启
+- **THEN** 依据已持久化的分项事实与实际修订区分已结清、未决和不确定成员，仍占用相关未决文档，不凭相同文字推定提交或重放撤回
+- **AND** 待审作用域被硬删除后，迟到读取不会恢复相应记录、入口或占用

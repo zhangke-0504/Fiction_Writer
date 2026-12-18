@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { useLanguage } from './i18n';
 
 type Props = {
@@ -13,12 +13,26 @@ type Props = {
 
 export function PaneSeparator({ label, controls, edge, width, min, max, onResize }: Props) {
   const { shell } = useLanguage();
-  const drag = useRef<{ pointer: number; x: number; width: number }>(null);
+  const drag = useRef<{ pointer: number; x: number; width: number; latestX: number; frame?: number }>(
+    null,
+  );
   const [dragging, setDragging] = useState(false);
   const sign = edge === 'right' ? 1 : -1;
   const clamp = (value: number) => Math.min(max, Math.max(min, Math.round(value)));
+  const applyPosition = useRef((value: number) => onResize(clamp(value), false));
+  useLayoutEffect(() => {
+    applyPosition.current = (value: number) => onResize(clamp(value), false);
+  });
+  useLayoutEffect(
+    () => () => {
+      if (drag.current?.frame !== undefined) cancelAnimationFrame(drag.current.frame);
+      drag.current = null;
+    },
+    [],
+  );
 
   function finish(width?: number) {
+    if (drag.current?.frame !== undefined) cancelAnimationFrame(drag.current.frame);
     drag.current = null;
     setDragging(false);
     onResize(width, true);
@@ -42,13 +56,18 @@ export function PaneSeparator({ label, controls, edge, width, min, max, onResize
         event.preventDefault();
         event.currentTarget.focus();
         event.currentTarget.setPointerCapture(event.pointerId);
-        drag.current = { pointer: event.pointerId, x: event.clientX, width };
+        drag.current = { pointer: event.pointerId, x: event.clientX, latestX: event.clientX, width };
         setDragging(true);
       }}
       onPointerMove={(event) => {
         const start = drag.current;
         if (start?.pointer !== event.pointerId) return;
-        onResize(clamp(start.width + sign * (event.clientX - start.x)), false);
+        start.latestX = event.clientX;
+        start.frame ??= requestAnimationFrame(() => {
+          start.frame = undefined;
+          if (drag.current === start)
+            applyPosition.current(start.width + sign * (start.latestX - start.x));
+        });
       }}
       onPointerUp={(event) => {
         const start = drag.current;

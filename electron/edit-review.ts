@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import type { Change, DocRef, Fields, Manuscript, WriteReport } from '../shared/contracts.js';
 import type {
   EditReviewConflict,
@@ -36,6 +37,8 @@ import {
   type ReviewUnit,
 } from './edit-review-units.js';
 import type { ReviewBaseline, ReviewCommit, WorkspaceService } from './workspace.js';
+import type { ReadProbe } from './read-probe.js';
+import { ReviewReads } from './review-reads.js';
 
 interface InverseWrite {
   doc: DocRef;
@@ -58,6 +61,13 @@ interface SavedRun {
 interface ReviewProjection {
   cutoff?: string;
   epochs: ReviewUnit[][];
+}
+
+type SnapshotStage = 'prepare' | 'confirm' | 'finish' | 'saved' | 'recover' | 'decision' | 'undo';
+interface LocatedDocument {
+  revision: string;
+  mapping?: SavedRanges;
+  locations: ReturnType<typeof locateParts>;
 }
 
 const refOf = ({ type, id }: DocRef): DocRef => ({ type, id });
@@ -194,10 +204,16 @@ function isSavedRun(value: unknown, runId: string): value is SavedRun {
   );
 }
 
-async function currentDocument(workspace: WorkspaceService, bookId: string, ref: DocRef) {
+async function currentDocument(
+  workspace: WorkspaceService,
+  bookId: string,
+  ref: DocRef,
+  signal?: AbortSignal,
+) {
   try {
-    return await workspace.readDocument(bookId, ref);
+    return await workspace.readSavedDocument(bookId, ref, signal);
   } catch {
+    signal?.throwIfAborted();
     return undefined;
   }
 }
@@ -219,6 +235,11 @@ export class EditReviewStore {
   private readonly directory: string;
   private readonly states = new Map<string, SavedRun>();
   private readonly projections = new WeakMap<SavedRun, ReviewProjection>();
+  private readonly located = new WeakMap<
+    SavedRun,
+    { reviewVersion: string; location: string; docs: Map<string, LocatedDocument> }
+  >();
+  private readonly reads: ReviewReads;
   private readonly writes = new Map<string, Promise<void>>();
   private readonly decisions = new Map<string, Promise<unknown>>();
   private readonly generations = new Map<string, string>();
@@ -229,15 +250,18 @@ export class EditReviewStore {
     stateRoot: string,
     private readonly onChange: (bookId: string, sessionId: string) => void = () => {},
     private readonly occupancy?: DocumentOccupancy,
+    private readonly probe?: ReadProbe,
   ) {
+    this.reads = new ReviewReads(probe);
     this.directory = join(stateRoot, 'edit-review');
   }
 
-  async init() {
+  async init(signal?: AbortSignal) {
     try {
       await mkdir(this.directory, { recursive: true });
       const entries = await readdir(this.directory, { withFileTypes: true });
       for (const entry of entries) {
+        signal?.throwIfAborted();
         if (entry.isFile() && temporaryReview.test(entry.name)) {
           await unlink(join(this.directory, entry.name)).catch((error: unknown) => {
             if (!absent(error)) this.readFailure = true;
@@ -255,6 +279,7 @@ export class EditReviewStore {
         }
       }
     } catch {
+      signal?.throwIfAborted();
       this.readFailure = true;
     }
   }
@@ -276,7 +301,7 @@ export class EditReviewStore {
     return next;
   }
 
-  private async writeSnapshot(state: SavedRun) {
+  private async writeSnapshot(state: SavedRun, stage: SnapshotStage) {
     if (state.mappings) {
       const remaining = new Set(
         this.pendingUnits(state).flatMap(({ parts }) => parts.map(reviewSource)),
@@ -288,23 +313,30 @@ export class EditReviewStore {
         }),
       );
     }
+    const serialized = this.probe?.timer('review:serialize:' + stage);
     const content = JSON.stringify(state);
+    serialized?.();
+    const persisted = this.probe?.timer('review:persist:' + stage);
     await mkdir(this.directory, { recursive: true });
     const target = this.path(state.run.runId);
     const temporary = join(this.directory, `.${randomUUID()}.tmp`);
     try {
       await writeFile(temporary, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
       await rename(temporary, target);
+      persisted?.();
+      this.probe?.add('review:count:' + stage);
+      this.probe?.add('review:bytes:' + stage, Buffer.byteLength(content));
     } finally {
       await unlink(temporary).catch(() => undefined);
     }
   }
 
-  private persist(state: SavedRun) {
-    return this.queueWrite(state.run.runId, () => this.writeSnapshot(state));
+  private persist(state: SavedRun, stage: SnapshotStage) {
+    return this.queueWrite(state.run.runId, () => this.writeSnapshot(state, stage));
   }
 
   private publish(state: SavedRun) {
+    this.located.delete(state);
     this.syncOccupancy(state);
     const { bookId, sessionId } = state.run;
     this.onChange(bookId, sessionId);
@@ -375,7 +407,7 @@ export class EditReviewStore {
         state.mappings ??= {};
         state.mappings[key] = { revision: after.revision, body, members };
         try {
-          await this.writeSnapshot(state);
+          await this.writeSnapshot(state, 'saved');
         } catch {
           state.unavailable = true;
         }
@@ -407,7 +439,7 @@ export class EditReviewStore {
       })),
     });
     this.states.set(origin.runId, state);
-    await this.persist(state);
+    await this.persist(state, 'prepare');
   }
 
   interrupt(bookId: string, documents: DocRef[]) {
@@ -422,7 +454,7 @@ export class EditReviewStore {
     if (!state || !file) return;
     file.status = 'committed';
     file.afterIdentity = identity;
-    await this.persist(state);
+    await this.persist(state, 'confirm');
   }
 
   async finish(commit: ReviewCommit, committed: DocRef[]) {
@@ -430,6 +462,7 @@ export class EditReviewStore {
     if (!state) return;
     const recorded = state.commits.find((entry) => entry.changeId === commit.changeId);
     if (!recorded) return;
+    if (this.probe) await this.probe.pause('review-publish');
     const actual = new Set(committed.map(docKey));
     recorded.files = recorded.files.filter((file) => actual.has(docKey(file.after)));
     for (const file of recorded.files) file.status = 'committed';
@@ -437,15 +470,21 @@ export class EditReviewStore {
     state.commits = state.commits.filter(({ files }) => files.length > 0);
     this.projections.delete(state);
     try {
-      await this.persist(state);
+      await this.persist(state, 'finish');
     } catch {
       state.unavailable = true;
     }
     this.publish(state);
   }
 
-  async recover(_workspace: WorkspaceService) {
+  async recover(_workspace: WorkspaceService, signal?: AbortSignal) {
+    let deadline = performance.now() + 4;
     for (const state of this.states.values()) {
+      if (performance.now() >= deadline) {
+        await setImmediate();
+        deadline = performance.now() + 4;
+      }
+      signal?.throwIfAborted();
       let changed = false;
       for (const commit of state.commits) {
         const confirmed = commit.files.filter(({ status }) => status === 'committed');
@@ -472,7 +511,7 @@ export class EditReviewStore {
       }
       if (changed) {
         this.projections.delete(state);
-        await this.persist(state).catch(() => (state.unavailable = true));
+        await this.persist(state, 'recover').catch(() => (state.unavailable = true));
         this.publish(state);
       } else this.syncOccupancy(state);
     }
@@ -481,6 +520,7 @@ export class EditReviewStore {
   private projection(state: SavedRun): ReviewProjection {
     const cached = this.projections.get(state);
     if (cached) return cached;
+    const done = this.probe?.timer('review:diff');
     const published = state.commits.filter(({ published }) => published !== false);
     const boundaries = new Set(state.boundaries);
     const epochs: ReviewUnit[][] = [];
@@ -494,6 +534,7 @@ export class EditReviewStore {
     }
     if (batch.length) epochs.push(reviewUnits(batch));
     const result = { cutoff: published.at(-1)?.changeId, epochs };
+    done?.();
     this.projections.set(state, result);
     return result;
   }
@@ -571,40 +612,114 @@ export class EditReviewStore {
     return { runs, ...(unavailable && { unavailable }) };
   }
 
-  async detail(run: EditReviewRun, workspace: WorkspaceService): Promise<EditReviewDetail> {
-    const state = this.find(run);
-    const documents: EditReviewDocument[] = [];
-    if (!state)
-      return {
-        ...scopeOf(run),
-        pending: 0,
-        documents,
-        reviewVersion: digest(JSON.stringify(scopeOf(run))),
-        ...(this.readFailure && { unavailable: true }),
-      };
-    const byDoc = new Map<string, { document: EditReviewDocument; order: number }>();
-    const { pending: units, reviewVersion } = this.pendingProjection(state);
-    const grouped = new Map<string, ReviewPart[]>();
-    for (const { parts } of units)
-      for (const part of parts) {
-        const key = docKey(part.after);
-        const documentParts = grouped.get(key) ?? [];
-        documentParts.push(part);
-        grouped.set(key, documentParts);
+  prioritize(bookId: string, doc: DocRef) {
+    this.reads.prioritize(bookId, doc);
+  }
+
+  private locate(
+    state: SavedRun,
+    reviewVersion: string,
+    location: string,
+    grouped: Map<string, ReviewPart[]>,
+    current: Map<string, Manuscript | undefined>,
+  ) {
+    const cache = this.located.get(state);
+    const matching = cache?.reviewVersion === reviewVersion && cache.location === location;
+    const docs = new Map<string, LocatedDocument>();
+    const locations: ReturnType<typeof locateParts> = new Map();
+    for (const [key, parts] of grouped) {
+      const doc = current.get(key);
+      const mapping = state.mappings?.[key];
+      const previous = matching && cache.docs.get(key);
+      let resolved: ReturnType<typeof locateParts>;
+      if (
+        previous &&
+        doc?.revision === previous.revision &&
+        previous.mapping === mapping &&
+        parts.length === previous.locations.size &&
+        parts.every((part) => previous.locations.has(part))
+      ) {
+        resolved = previous.locations;
+        this.probe?.add('review:reused', parts.length);
+      } else {
+        const done = this.probe?.timer('review:locate');
+        resolved = locateParts(parts, doc, mapping);
+        done?.();
+        this.probe?.add('review:located', parts.length);
       }
-    const current = new Map(
-      await Promise.all(
-        [...grouped].map(
-          async ([key, parts]) =>
-            [key, await currentDocument(workspace, run.bookId, parts[0].after)] as const,
-        ),
-      ),
-    );
-    const locations = new Map(
-      [...grouped].flatMap(([key, parts]) => [
-        ...locateParts(parts, current.get(key), state.mappings?.[key]),
-      ]),
-    );
+      for (const [part, value] of resolved) locations.set(part, value);
+      if (doc) docs.set(key, { revision: doc.revision, mapping, locations: resolved });
+    }
+    // Cache only the latest locations per Run. Linked conflicts always use every member below.
+    this.located.set(state, { reviewVersion, location, docs });
+    return locations;
+  }
+
+  async detail(
+    run: EditReviewRun,
+    workspace: WorkspaceService,
+    signal?: AbortSignal,
+    priority?: DocRef,
+  ): Promise<EditReviewDetail> {
+    for (;;) {
+      signal?.throwIfAborted();
+      const state = this.find(run);
+      if (!state)
+        return {
+          ...scopeOf(run),
+          pending: 0,
+          documents: [],
+          reviewVersion: digest(JSON.stringify(scopeOf(run))),
+          ...(this.readFailure && { unavailable: true }),
+        };
+      const source = await workspace.captureSource(run.bookId, signal);
+      const { pending: units, reviewVersion } = this.pendingProjection(state);
+      const grouped = new Map<string, ReviewPart[]>();
+      for (const { parts } of units)
+        for (const part of parts) {
+          const key = docKey(part.after);
+          const documentParts = grouped.get(key) ?? [];
+          documentParts.push(part);
+          grouped.set(key, documentParts);
+        }
+      const current = new Map<string, Manuscript | undefined>();
+      await this.reads.run(
+        run.bookId,
+        grouped.keys(),
+        async (key) => {
+          current.set(
+            key,
+            await currentDocument(workspace, run.bookId, grouped.get(key)![0].after, signal),
+          );
+        },
+        signal,
+        priority,
+      );
+      const latest = await workspace.captureSource(run.bookId, signal);
+      signal?.throwIfAborted();
+      if (
+        this.find(run) !== state ||
+        source.location !== latest.location ||
+        source.version !== latest.version ||
+        reviewVersion !== this.pendingProjection(state).reviewVersion
+      ) {
+        this.probe?.add('review:obsolete');
+        continue;
+      }
+      const locations = this.locate(state, reviewVersion, source.location, grouped, current);
+      return this.describe(state, units, current, locations, reviewVersion);
+    }
+  }
+
+  private describe(
+    state: SavedRun,
+    units: ReturnType<EditReviewStore['pendingUnits']>,
+    current: Map<string, Manuscript | undefined>,
+    locations: ReturnType<typeof locateParts>,
+    reviewVersion: string,
+  ): EditReviewDetail {
+    const documents: EditReviewDocument[] = [];
+    const byDoc = new Map<string, { document: EditReviewDocument; order: number }>();
     for (const { unit, parts } of units) {
       const located = parts.map((part) => ({ part, location: locations.get(part)! }));
       const conflict =
@@ -680,6 +795,9 @@ export class EditReviewStore {
       startedAt: state.startedAt,
       pending: units.length,
       documents,
+      memberRevisions: Object.fromEntries(
+        [...current].map(([key, doc]) => [key, doc?.revision ?? null]),
+      ),
       reviewVersion,
       ...(state.unavailable && { unavailable: true }),
     };
@@ -738,7 +856,7 @@ export class EditReviewStore {
       // A failed admission must not appear in later publication/persistence of the shared state.
       try {
         const updated = { ...state, boundaries, decisions };
-        await this.writeSnapshot(updated);
+        await this.writeSnapshot(updated, 'decision');
         state.mappings = updated.mappings;
       } catch {
         for (const { unit } of selected)
@@ -850,7 +968,7 @@ export class EditReviewStore {
     decision.undo = [...previous, ...inverse];
     state.decisions[unitId] = decision;
     try {
-      await this.persist(state);
+      await this.persist(state, 'undo');
     } catch {
       decision.undo = previous;
       return { unitId, status: 'failed', reason: 'unavailable' };
@@ -870,14 +988,14 @@ export class EditReviewStore {
           if (!write) return;
           write.status = 'committed';
           if (write.after === revision) commits.get(docKey(document))?.();
-          await this.persist(state);
+          await this.persist(state, 'undo');
         },
       },
     );
     const committed = new Set(report.committed.map(docKey));
     decision.undo = [...previous, ...inverse.filter(({ doc }) => committed.has(docKey(doc)))];
     for (const write of decision.undo) write.status = 'committed';
-    await this.persist(state).catch(() => (state.unavailable = true));
+    await this.persist(state, 'undo').catch(() => (state.unavailable = true));
     const reason = report.error && writeConflict(report);
     if (!reason) return { unitId, status: 'undone', committed: report.committed };
     if (report.committed.length || previous.length)
@@ -909,7 +1027,19 @@ export class EditReviewStore {
     for (const state of this.states.values()) if (state.run.bookId === bookId) await this.remove(state);
   }
 
-  async pruneSessions(keep: (scope: EditReviewScope) => boolean | Promise<boolean>) {
-    for (const state of this.states.values()) if (!(await keep(state.run))) await this.remove(state);
+  async pruneSessions(
+    keep: (scope: EditReviewScope) => boolean | Promise<boolean>,
+    signal?: AbortSignal,
+  ) {
+    for (const state of this.states.values()) {
+      signal?.throwIfAborted();
+      if (await keep(state.run)) continue;
+      // A failed orphan cleanup must not skip recovery of other sessions' document claims.
+      try {
+        await this.remove(state);
+      } catch {
+        this.readFailure = true;
+      }
+    }
   }
 }

@@ -80,6 +80,34 @@ test('Harness keyboard and button share submission, protect IME and trace a Mess
         (e) => e.event === 'ui.operation.started' && e.fields.method === 'session.start',
       );
     await open();
+    const height = () => field.evaluate((el) => el.clientHeight);
+    const initial = await height();
+    const line = await field.evaluate((el) => parseFloat(getComputedStyle(el).lineHeight));
+    expect(initial).toBeGreaterThanOrEqual(3 * line);
+    expect(initial).toBeLessThan(4 * line);
+    await field.fill('没有模型时保留输入');
+    expect(await height()).toBe(initial);
+    await panel.locator('.composer-field').screenshot({ path: info.outputPath('composer-short.png') });
+    // Simulate the inline height Chromium leaves after dragging the resize handle.
+    await field.evaluate((el) => (el.style.height = '140px'));
+    await field.fill('春'.repeat(80)); // Four visual lines at the default sidebar width.
+    const wrapped = await height();
+    expect(wrapped).toBeGreaterThan(initial);
+    expect(wrapped).toBeLessThan(initial + 2 * line);
+    await field.press('End');
+    await field.press('Shift+Enter');
+    expect(await height()).toBeGreaterThan(wrapped);
+    await page.keyboard.insertText('长文粘贴。'.repeat(100));
+    const capped = await height();
+    expect(capped).toBeGreaterThanOrEqual(6 * line);
+    expect(capped).toBeLessThan(8 * line);
+    await page.keyboard.insertText('再追加一段'.repeat(50));
+    expect(await height()).toBe(capped);
+    expect(await field.evaluate((el) => el.scrollHeight)).toBeGreaterThan(capped);
+    await panel.locator('.composer-field').screenshot({ path: info.outputPath('composer-long.png') });
+    await field.press('Control+a');
+    await field.press('Backspace');
+    expect(await height()).toBe(initial);
     await field.fill('没有模型时保留输入');
     await expect(button('发送')).toBeEnabled();
     await field.press('Enter');
@@ -175,10 +203,13 @@ test('Harness keyboard and button share submission, protect IME and trace a Mess
     await button('添加参考文件').click();
     await expect(panel.getByText('composer-reference.md', { exact: true })).toBeVisible();
     await unlink(attachment);
-    await field.fill('IPC 失败时保留这份草稿');
+    const retryDraft = 'IPC 失败时保留这份草稿。'.repeat(15);
+    await field.fill(retryDraft);
+    expect(await height()).toBe(capped);
     await field.press('Enter');
     await expect(panel.getByText(/无法附加文件/)).toBeVisible();
-    await expect(field).toHaveValue('IPC 失败时保留这份草稿');
+    await expect(field).toHaveValue(retryDraft);
+    expect(await height()).toBe(capped);
     await expect(panel.getByText('composer-reference.md', { exact: true })).toBeVisible();
     expect(bodies).toHaveLength(3);
     await expect.poll(async () => (await starts()).length).toBe(3);
@@ -189,6 +220,11 @@ test('Harness keyboard and button share submission, protect IME and trace a Mess
             .length,
       )
       .toBe(1);
+    await writeFile(attachment, 'TEST_REFERENCE_ONLY', 'utf8');
+    await field.press('Enter');
+    await expect(field).toHaveValue('');
+    expect(await height()).toBe(initial);
+    await expect(panel.locator('.composer-attachments')).toHaveCount(0);
     for (const lane of ['frontend', 'backend'] as const) {
       const log = await diagnosticText(root, lane);
       for (const secret of [key, typed.split('\n')[0], broken, temporary, 'TEST_REFERENCE_ONLY'])

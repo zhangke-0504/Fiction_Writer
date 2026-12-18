@@ -1,18 +1,24 @@
 import { randomUUID } from 'node:crypto';
 import { promises as fs, type BigIntStats } from 'node:fs';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { directoryIdentity } from './book-indexes.js';
 import type { BookTimes } from '../shared/contracts.js';
 import { digest, isId, itemFolders, maxDocBytes } from './documents.js';
 import { documentStamp } from './document-stamp.js';
+import type { ReadProbe } from './read-probe.js';
 export { documentStamp };
 
 const missing = (error: unknown) => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
 export type FileRecord = { stamp: string; revision: string };
 type History = BookTimes & { version: 1; files: Record<string, FileRecord> };
 export type Inventory = Map<string, BigIntStats>;
+export type HistoryCheck = {
+  changed?: ReadonlySet<string>;
+  revision?: (name: string, stamp: string) => string | undefined;
+};
 
 /** Only ordinary manuscript files. A failed enumeration must never look like a deletion. */
-export async function manuscriptFiles(root: string): Promise<Inventory> {
+export async function manuscriptFiles(root: string, probe?: ReadProbe): Promise<Inventory> {
   const names = ['book.md', 'outline.md'];
   for (const folder of Object.values(itemFolders)) {
     const directory = join(root, folder);
@@ -21,6 +27,7 @@ export async function manuscriptFiles(root: string): Promise<Inventory> {
     });
     if (!stat) continue;
     if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Invalid manuscript folder');
+    probe?.io('enumerate');
     for (const name of await fs.readdir(directory)) {
       if (name.endsWith('.md') && isId(name.slice(0, -3))) names.push(folder + '/' + name);
     }
@@ -28,6 +35,7 @@ export async function manuscriptFiles(root: string): Promise<Inventory> {
   const files: Inventory = new Map();
   for (let i = 0; i < names.length; i += 12) {
     const batch = names.slice(i, i + 12);
+    probe?.io('stat', batch.length);
     const stats = await Promise.all(batch.map((name) => manuscriptStat(root, name)));
     batch.forEach((name, index) => files.set(name, stats[index]));
   }
@@ -82,9 +90,45 @@ async function saveHistory(root: string, history: History) {
   }
 }
 
-async function scan(root: string, previous?: History, createdAt?: string): Promise<History> {
-  const inventory = await manuscriptFiles(root);
-  const files: History['files'] = {};
+// A precise notice about an existing ordinary file can reuse the verified inventory.
+// Additions, disappearance, aliases and uncertain directories need a complete enumeration.
+async function changedFiles(
+  root: string,
+  previous: History,
+  changed: ReadonlySet<string>,
+  probe?: ReadProbe,
+) {
+  const inventory: Inventory = new Map();
+  for (const name of changed) {
+    if (!Object.hasOwn(previous.files, name)) return;
+    const path = join(root, name);
+    try {
+      if (dirname(path) !== root && !(await fs.lstat(dirname(path))).isDirectory()) return;
+      probe?.io('stat');
+      const info = await manuscriptStat(root, name);
+      if ((await fs.realpath(path)) !== path) return;
+      inventory.set(name, info);
+    } catch (error) {
+      if (missing(error)) return;
+      throw error;
+    }
+  }
+  return inventory;
+}
+
+async function scan(
+  root: string,
+  previous?: History,
+  createdAt?: string,
+  probe?: ReadProbe,
+  check?: HistoryCheck,
+): Promise<History> {
+  const partial =
+    previous && check?.changed?.size
+      ? await changedFiles(root, previous, check.changed, probe)
+      : undefined;
+  const inventory = partial ?? (await manuscriptFiles(root, probe));
+  const files: History['files'] = partial ? { ...previous!.files } : {};
   let earliest = Infinity,
     latest = 0,
     changedAt = 0;
@@ -98,18 +142,38 @@ async function scan(root: string, previous?: History, createdAt?: string): Promi
         earliest = Math.min(earliest, mtime);
         latest = Math.max(latest, mtime);
         const old = previous?.files[name];
-        if (old?.stamp === stamp) {
+        if (old?.stamp === stamp && !check?.changed?.has(name)) {
           files[name] = old;
           return;
         }
-        const revision = digest(await fs.readFile(join(root, name)));
-        files[name] = { stamp, revision };
+        let revision = check?.revision?.(name, stamp);
+        if (!revision) {
+          const bytes = await fs.readFile(join(root, name));
+          if (probe) {
+            const [folder, file] = name.split('/');
+            const type = Object.entries(itemFolders).find(([, value]) => value === folder)?.[0];
+            probe.file(
+              type
+                ? type + '/' + file.slice(0, -3)
+                : name === 'book.md'
+                  ? 'book/' + basename(root)
+                  : 'outline/outline',
+              bytes.length,
+              false,
+            );
+          }
+          probe?.io('stat');
+          if (documentStamp(await manuscriptStat(root, name)) !== stamp)
+            throw new Error('Manuscript changed while checking history');
+          revision = digest(bytes);
+        }
+        files[name] = old?.stamp === stamp && old.revision === revision ? old : { stamp, revision };
         if (previous && old?.revision !== revision) changedAt = Math.max(changedAt, mtime || Date.now());
       }),
     );
   }
   if (previous) {
-    const removed = Object.keys(previous.files).some((name) => !inventory.has(name));
+    const removed = !partial && Object.keys(previous.files).some((name) => !inventory.has(name));
     if (!removed && names.every((name) => files[name] === previous.files[name])) return previous;
     const prior = Date.parse(previous.lastEditedAt ?? previous.createdAt);
     if (removed || (changedAt && changedAt <= prior)) changedAt = Date.now();
@@ -140,19 +204,36 @@ export async function initializeHistory(root: string, createdAt: string) {
 /** Accessed on the workspace's per-book queue. Only stamps and content hashes are cached. */
 export class LibraryHistory {
   private history?: History;
+  private identity?: string;
   private retry = false;
   failed = false;
 
-  constructor(initial?: History) {
+  constructor(
+    initial?: History,
+    private readonly probe?: ReadProbe,
+  ) {
     this.history = initial;
   }
 
-  async read(root: string, mode: 'summary' | 'reconcile'): Promise<BookTimes> {
+  private async identify(root: string) {
+    const identity = await directoryIdentity(root);
+    if (this.identity && this.identity !== identity) {
+      this.history = undefined;
+      this.retry = false;
+    }
+    this.identity = identity;
+  }
+
+  async read(root: string, mode: 'summary' | 'reconcile', check?: HistoryCheck): Promise<BookTimes> {
+    await this.identify(root);
     if (!this.history || this.failed || mode === 'reconcile') {
       try {
         const previous = this.history ?? (await readHistory(root));
         this.history = previous;
-        const current = mode === 'summary' && !this.failed ? previous : await scan(root, previous);
+        const current =
+          mode === 'summary' && !this.failed
+            ? previous
+            : await scan(root, previous, undefined, this.probe, this.failed ? undefined : check);
         this.history = current;
         if (current && (current !== previous || this.retry)) await this.persist(root);
         this.failed = false;
@@ -176,7 +257,12 @@ export class LibraryHistory {
 
   async committed(root: string, revisions: Map<string, FileRecord | undefined>, edited: boolean) {
     try {
-      const history = this.history ?? (await readHistory(root)) ?? (await scan(root));
+      await this.identify(root);
+      const rebuild = () => scan(root, undefined, undefined, this.probe);
+      const history =
+        this.history ??
+        (await readHistory(root)) ??
+        (await (this.probe ? this.probe.run('history', rebuild) : rebuild()));
       this.history = history;
       if (edited) history.lastEditedAt = iso(Date.now());
       for (const [name, file] of revisions) {

@@ -102,7 +102,9 @@ async function seedBook(page: Page, title: string, prefix: string) {
 async function readStoredPosition(page: Page, bookId: string) {
   return page.evaluate((id) => {
     const raw = localStorage.getItem(`fiction-writer.reading-position.${id}`);
-    return raw ? (JSON.parse(raw) as { doc: { type: string; id: string }; viewportLine?: number }) : null;
+    return raw
+      ? (JSON.parse(raw) as { doc: { type: string; id: string }; viewportLine?: number })
+      : null;
   }, bookId);
 }
 
@@ -164,7 +166,9 @@ test('restores chapter and viewport line after returning to library and restarti
         if (h1?.textContent) seen.push(h1.textContent);
       });
       observer.observe(document.body, { childList: true, subtree: true, characterData: true });
-      (window as unknown as { __seenHeadings: string[]; __headingObserver: MutationObserver }).__seenHeadings = seen;
+      (
+        window as unknown as { __seenHeadings: string[]; __headingObserver: MutationObserver }
+      ).__seenHeadings = seen;
       (window as unknown as { __headingObserver: MutationObserver }).__headingObserver = observer;
     });
 
@@ -182,9 +186,7 @@ test('restores chapter and viewport line after returning to library and restarti
     await expect
       .poll(async () => Math.abs((await topVisiblePreviewLine(page)) - beforeTopLine))
       .toBeLessThanOrEqual(6);
-    await expect
-      .poll(() => editorScroller(page).evaluate((el) => el.scrollTop))
-      .toBeGreaterThan(200);
+    await expect.poll(() => editorScroller(page).evaluate((el) => el.scrollTop)).toBeGreaterThan(200);
     await expect(editorContent(page)).not.toBeFocused();
     expect((await readStoredPosition(page, bookId))?.viewportLine).toBeCloseTo(savedLine, 0);
   } finally {
@@ -193,6 +195,8 @@ test('restores chapter and viewport line after returning to library and restarti
 });
 
 test('restores asset details, list views, and outline independently per book across modes and window widths', async ({}, info) => {
+  // Hidden Windows desktops can throttle these repeated page transitions to one frame per second.
+  test.slow();
   const root = info.outputPath('app');
   const { app, page } = await launch(root);
   try {
@@ -270,9 +274,7 @@ test('restores asset details, list views, and outline independently per book acr
     // Reopen Book B -> restores clue detail in source mode.
     await button(page, '沧海余烬').click();
     await expect(heading(page, '沧海关键伏笔')).toBeVisible();
-    await expect
-      .poll(() => editorScroller(page).evaluate((el) => el.scrollTop))
-      .toBeGreaterThan(150);
+    await expect.poll(() => editorScroller(page).evaluate((el) => el.scrollTop)).toBeGreaterThan(150);
     await expect(editorContent(page)).not.toBeFocused();
   } finally {
     await app.close();
@@ -280,6 +282,7 @@ test('restores asset details, list views, and outline independently per book acr
 });
 
 test('clamps shortened documents, falls back when saved files are deleted, and clears position on permanent purge', async ({}, info) => {
+  test.slow();
   const root = info.outputPath('app');
   const { app, page } = await launch(root);
   try {
@@ -312,9 +315,7 @@ test('clamps shortened documents, falls back when saved files are deleted, and c
     await expect(heading(page, '回退第二章')).toBeVisible();
     await expect(previewPane(page)).toContainText('缩短后第二章 第 25 段');
     await expect
-      .poll(() =>
-        previewPane(page).evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop),
-      )
+      .poll(() => previewPane(page).evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop))
       .toBeLessThanOrEqual(4);
     await expect
       .poll(() =>

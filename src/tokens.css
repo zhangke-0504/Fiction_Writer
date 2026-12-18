@@ -103,6 +103,8 @@
   --review-removed-active-bg: #f6d0c8;
   --review-removed-ink: #9b2d22;
   --review-current-border: var(--focus);
+  --review-selection-bg: #195bab;
+  --review-selection-ink: var(--paper);
   --scrollbar-thumb: #bdbdbd;
   --scrollbar-track: var(--paper);
 }
@@ -152,5 +154,6 @@
   --review-removed-bg: #46231f;
   --review-removed-active-bg: #60332d;
   --review-removed-ink: #ffafa4;
+  --review-selection-bg: #91c5ff;
   --scrollbar-thumb: #3a3a3a;
 }

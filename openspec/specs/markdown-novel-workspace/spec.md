@@ -140,6 +140,25 @@
 - **THEN** 应用识别每次可检测的变化后更新该书的编辑时间并重排，其他书的时间保持不变
 - **AND** 对同一变化的再次通知或仅修改作品记忆文件不会重复计时
 
+### Requirement: Reuse verified file facts for library time reconciliation
+
+书库 SHALL 在确认文件清单、修订和核对范围有效时复用相同的读取结果，并沿用实际稿件变化的时间规则。目录枚举失败、局部解析失败或尚未检查的文件 MUST NOT 被当作已删除。时间记录缺失、损坏或写入失败不得阻止可读作品打开或改变已完成的提交结果。
+
+#### Scenario: Avoid counting a managed save twice
+
+- **WHEN** 一次保存改变了正文，随后收到重复通知，文件仅被触碰时间戳，又发生同内容保存及非稿件文件变化
+- **THEN** 只为实际变化更新一次编辑时间，已核实且适用的清单和修订可复用，其他作品的时间保持不变
+
+#### Scenario: Recover a missing or damaged history
+
+- **WHEN** 旧书缺少有效历史记录，或稿件提交后历史文件写入失败
+- **THEN** 旧书仍可打开，历史恢复时按已有文件和已确认的变更核对时间，不把读取时刻当成编辑时间，也不重放稿件写入
+
+#### Scenario: Reconcile an external change after a failed scan
+
+- **WHEN** 已有有效历史记录的作品在应用关闭期间被外部删除一章，重启后首次枚举失败，随后完整核对成功
+- **THEN** 失败扫描不产生虚假删除或编辑时间，成功核对后识别实际删除并更新排序，后续重复通知不再次计时
+
 ### Requirement: Duplicate only the saved Markdown manuscript
 
 作者 SHALL 能在未配置模型时一键复制个人作品。副本 SHALL 使用全新的作品 ID 和独立目录，原样保留书名、完整简介、已有作者、题材、文风和其余基本信息，以及所有已保存的主体、伏笔、全书大纲、章节目录、章序和正文。除作品本身的身份外，书内各文档和情节点的 ID 及其引用 SHALL 保持一致。书名 MUST NOT 自动附加后缀。副本 SHALL 以受理复制的时间作为创建时间，首次独立编辑前无编辑时间。
@@ -358,9 +377,11 @@
 
 ### Requirement: Chapter navigation is independent of body editing
 
-当章节目录数据快照、目录状态、搜索词、选中章和界面语言均保持不变时，正文内容、草稿、生成预览或编辑模式的单独更新 SHALL 不重新从目录筛选章节、不重新执行逐章搜索匹配，也不重新生成章节列表行。此保证不要求复用目录重新读取后得到的新快照。
+当章节目录数据快照、目录状态、搜索词、选中章和界面语言均保持不变时，正文内容、草稿、生成预览或编辑模式的单独更新 SHALL 不重新从目录筛选章节、不重新执行逐章搜索匹配，也不重新生成章节列表行。同次打开作品期间，连续有效回读的章节身份、顺序和行数据等价，且搜索词、选中章和界面语言未变时，应用 SHALL 复用章节行和筛选结果。目录完整性、不可读条目、诊断和操作可用性 SHALL 独立采用最新有效结果。
 
 章节导航 SHALL 响应搜索、选中项、界面语言及有效目录状态和数据变化。搜索 SHALL 沿用标题回退与全半角、大小写及首尾空白的处理方式，匹配后保留原目录章号与总章数。修改搜索词 SHALL 将列表滚动到顶部；同次打开作品期间切章或切到非章节区块 SHALL 保留搜索词，打开另一本作品 SHALL 不沿用上一作品的搜索词。
+
+工作区 SHALL 在有效目录元数据变化时更新文档的分类与定位结果。正文的单独更新 MUST NOT 重算主体、伏笔分类、文档和章序查找。搜索输入、标题来源和语言不变时，选中章变化 MUST NOT 重新匹配所有标题，也不得重建无关行。
 
 #### Scenario: Edit, undo, or switch modes without recalculating the list
 
@@ -376,6 +397,18 @@
 
 - **WHEN** 有效目录结果反映章节新建、改名、换序或删除，或目录读取状态发生变化
 - **THEN** 列表按最新有效目录更新，搜索词继续生效，并保留加载、局部错误、读取失败和已确认无章节的区分；切换界面语言时章节区文案也随之更新
+
+#### Scenario: Reuse equivalent chapter rows while updating file status
+
+- **WHEN** 作者在千章目录中搜索，回读后可读章节的身份、顺序和行数据未变，但多了一份不可读文件
+- **THEN** 不重复逐章匹配标题或生成列表行，搜索结果及原章号保留，局部错误和可执行的目录操作按最新结果更新
+- **AND** 随后该文件修复并成为可读章节时，列表、计数、搜索结果和错误提示随之更新
+
+#### Scenario: Change the selected chapter without repeating search matching
+
+- **WHEN** 作者在千章作品的搜索结果中切换选中章，目录、搜索词和语言均未变化
+- **THEN** 搜索结果、原章序、总数和列表滚动保持，选中状态仅在相应行更新
+- **AND** 编辑当前章不会重算其他文档分类或重复扫描目录以定位正文
 
 ### Requirement: Independent navigation and document loading on workspace open
 
@@ -420,6 +453,49 @@
 - **WHEN** 作者返回书库后打开另一本书，或在正文返回前改选章节，旧请求随后才完成
 - **THEN** 当前书名、目录、选中项、正文和文件诊断不会被已失效的请求覆盖
 
+### Requirement: Rebuild bounded manuscript views from saved files
+
+工作区 SHALL 从当前作品的 Markdown 按需建立有界、可丢弃的目录、修订、引用和正文缓存。目录元数据、全文可读性和引用检查进度 SHALL 分别判断。索引缺失、损坏或被淘汰 MUST NOT 阻止作者打开、编辑和按原规则保存可用文档，也不得要求先完成整书索引或改写原稿。
+
+#### Scenario: Open and save while the first scan is incomplete
+
+- **WHEN** 未配置模型的作者首次打开只有 Markdown 的旧书，目录已有可用条目，整书扫描尚未完成
+- **THEN** 作者可以选择、编辑和保存已有章节，目录和当前文档不等待其他普通正文的扫描
+- **AND** 未检查的文档不视为无引用，不可读的条目得到局部提示，尚未读全的目录不作为删除依据
+
+#### Scenario: Evict cached data while reading several large books
+
+- **WHEN** 作者连续打开多部大书，近期正文超出字节预算，部分正文或引用数据已被回收
+- **THEN** 缓存占用保持有界，仍能按需取得与直接读取一致的内容和诊断，缺失的依赖信息不用于放行提交
+- **AND** 既有稿件、草稿、审阅和编辑时间不因淘汰而改变
+
+### Requirement: Reuse only current manuscript revisions in the correct book
+
+索引结果 SHALL 绑定后台实例、作品身份及位置、文档类型和稳定 ID，并在适用时绑定已核实的内容修订。应用 SHALL 拒绝读取期间发生变化、已失效或在新结果之后才返回的旧结果。文件时间、标题、路径相同或收到连续通知本身 MUST NOT 取代必要的磁盘核对。
+
+#### Scenario: Discard a read that crosses a replacement
+
+- **WHEN** 后台正在读取某章，受管保存或外部程序替换该章，旧扫描随后才结束
+- **THEN** 旧结果不能覆盖新目录、正文、引用或错误，下一次有效核对以实际文件为准，即使文件大小和修改时间相同
+
+#### Scenario: Invalidate the correct scope after a missed change
+
+- **WHEN** 一批监听事件涉及两份文档，随后又发生无法定位的变更、监听失效、通知断序或后台重启
+- **THEN** 两份文档的变更都得到核对，作用域无法确认时扩大核对并补齐缺失结果
+- **AND** 聚焦或快照超前要求的新核对不会被尚未覆盖该变化的旧缓存抵消，当前正文与草稿按真实修订处理
+
+#### Scenario: Keep copies and new locations isolated from late scans
+
+- **WHEN** 旧扫描期间作品被复制、移入回收站并恢复，或永久删除后在相同路径重建
+- **THEN** 新位置不接受旧扫描的结果或错误，已删除文档不会复活，副本与原书中 ID 相同的文档独立
+- **AND** 复制和 TXT 导出仍核对一致的实际稿件，不发布旧缓存或草稿
+
+#### Scenario: Read derived data for a saved revision
+
+- **WHEN** 搜索、作品记忆或审阅请求某份稿件的已保存数据，缓存修订已过期，同时存在未保存草稿或生成预览
+- **THEN** 只提供与请求范围和有效修订相符的数据，无法核实时沿用原读取或不可用结果
+- **AND** 草稿、预览和过期内容不充当已保存的原文证据，取材范围与审阅归属保持不变
+
 ### Requirement: Workspace refresh is scoped to the current book when notification scope is known
 
 查看某部作品时，若受管提交或文件监听的作品变更通知可明确归属另一部作品，且是已建立序号基线的同一 Worker 的下一条连续事件，应用 MUST NOT 仅因该通知重读当前作品的目录、所选文档、整书诊断或审阅数据。Windows 上仅大小写不同的合法作品 ID MUST NOT 被据此判为另一作品。应用 SHALL 照常记录通知收据、消费全局序号并维持运行快照更新，不取消任何其他刷新触发。
@@ -461,6 +537,159 @@
 - **WHEN** 千章作品的同一次正文自动保存同时触发本地完成刷新和可归属该次提交的连续推送，目录数据未变，随后又出现独立的外部修改
 - **THEN** 不为同一次提交重复发起目录、正文或整书诊断回读，未变的目录不重复筛选和生成列表行；独立修改仍按实际文件刷新或提示冲突
 
+### Requirement: Coalesce library scans without losing reconciliation
+
+书库 SHALL 合并同一轮尚未开始的等价摘要读取，保留所有尚未满足的编辑时间核对和操作完成后的同步需求。较弱的请求 MUST NOT 抵消聚焦、推送断序或后台重启要求的核对。书库 SHALL 保留个人列表、回收站、复制和清理状态、错误、排序与分页语义。
+
+#### Scenario: Load and focus before the Worker is ready
+
+- **WHEN** 同一 Worker 就绪前先收到启动加载、再收到聚焦和普通刷新，期间书库没有新变化
+- **THEN** 个人作品摘要和回收站各只实际扫描一次，仍安排覆盖本次聚焦的编辑时间核对
+- **AND** 若核对发现关闭期间的稿件变化，书库最终反映正确时间和排序，允许为这次新发现的变化更新列表
+
+#### Scenario: A later focus requires a new check
+
+- **WHEN** 某书的旧核对开始后作者在外部修改其稿件，切回窗口，紧接着又触发普通列表刷新
+- **THEN** 即使没有文件通知，也完成覆盖本次聚焦的核对，显示正确的编辑时间，不因多次刷新重复计时
+
+#### Scenario: Keep a pending focus check across settings
+
+- **WHEN** 外部修改没有触发通知，作者聚焦书库后在摘要完成前进入设置，原扫描被取消，随后返回书库
+- **THEN** 即使没有新的聚焦或通知，仍完成该次编辑时间核对，返回的列表反映正确时间和顺序，旧页面结果不能覆盖它
+
+#### Scenario: Return to a library that changed during a scan
+
+- **WHEN** 作者从设置或工作区返回书库，较早的扫描跨过副本发布或失败、移入回收站、恢复或永久清理
+- **THEN** 书库取得覆盖操作结果的视图，作品只出现在正确位置，待处理状态和错误如实显示，只有确认永久清理才清除对应本机偏好和阅读位置
+- **AND** 旧扫描迟到的成功或失败不覆盖新列表、搜索结果或分页位置
+
+#### Scenario: Transfer progress leaves library search alone
+
+- **WHEN** 作者正按书名或作者搜索，导入任务连续更新进度，作品集合、占位信息和搜索词未变
+- **THEN** 只更新相应任务显示，不为进度重读书库、稿件或运行快照，也不重新规范化全部书名和作者
+- **AND** 正式发布后按作品身份将占位替换为唯一可打开的作品，排序和搜索结果正确
+
+### Requirement: Share ordinary reads only with proven coverage
+
+应用 SHALL 分别调度书库、目录、当前文档、整书诊断、审阅快照和审阅详情。在同一后台实例、页面与作品位置内，若资源、目标、读取目的相同，且已有读取可证明覆盖本轮所需变化，应用 SHALL 共享该次工作。每组常规读取最多保留一个有效在途请求和一份合并后的待处理需求。不同目标文档的前台读取 MUST NOT 因该调度相互等待。
+
+应用 SHALL 保留全局通知消费、运行快照更新、跨书判断与既有恢复路径。若不能确认覆盖，应用 SHALL 补读受影响的视图。仅凭触发时间接近、读取结束时的全局游标、相同目录元数据或快照中没有本书会话 MUST NOT 判定已经覆盖变化。
+
+#### Scenario: A single scan covers both open and recovery
+
+- **WHEN** 开书读取和快照超前引发的补读都已排队，同一 Worker 在所需变化之后才开始实际读取，期间没有新变化
+- **THEN** 每种已覆盖的资源只实际读取一次，作者看到对应磁盘结果，运行快照仍正常更新
+
+#### Scenario: A new demand does not cancel a valid reader
+
+- **WHEN** 一次读取仍有使用者需要其结果，另一使用者先后要求覆盖两个更新的变化
+- **THEN** 保留原读取，将两项新需求合为一次后续读取，分别按每位使用者的有效范围交付结果
+
+#### Scenario: The directory changes after enumeration
+
+- **WHEN** 已枚举章节的目录读取尚未完成，同书连续新增、删除或改名，相关通知在下一次扫描开始前到达
+- **THEN** 用一次涵盖这些变化的后续读取取得正确列表和章序，即使旧扫描返回时的游标已包含全部通知
+- **AND** 迟到的旧结果不能掩盖变化、误报删除或清除草稿
+
+#### Scenario: A gap or an advanced snapshot crosses an unseen edit
+
+- **WHEN** 当前书的正文变化未推送到界面，随后另一书的事件揭示断序，或运行快照游标超前，原读取无法证明已覆盖该变化
+- **THEN** 即使当前书没有会话也补读磁盘与所需视图，无草稿时显示新正文，有草稿时保留文字并报告冲突，无需再聚焦
+
+#### Scenario: A previous scope cannot satisfy a new one
+
+- **WHEN** 后台重启、作品移动后恢复，或作者离开后重开同一作品，上一作用域的结果此时才返回
+- **THEN** 新作用域独立取得所需视图，旧序号、旧结果和旧错误均不能满足或覆盖本轮读取，其他书中同 ID 的文档也保持隔离
+
+### Requirement: Release obsolete readers independently of commits
+
+应用 SHALL 分别核对每个使用者的当前页面、选择和读取代次。最后一个使用者退出后，应用 SHALL 撤销尚未启动的普通读取，在可中断处停止已失效的后台扫描并释放资源。已取消或过期的结果和错误 MUST NOT 改变有效数据、草稿基线、阅读位置或错误提示。仍有效的实际读取失败 SHALL 按原规则反馈。
+
+写入、保存确认、审阅决定和提交后的核对 SHALL 独立于普通界面读取。共享或取消读取 MUST NOT 中断这些操作，MUST NOT 用普通回读替代提交修订、提交时的草稿代次与磁盘内容的核对。
+
+#### Scenario: Release one reader and then the last
+
+- **WHEN** 两个使用者共享一次目录扫描，第一个退出，随后最后一个也在扫描批次之间退出
+- **THEN** 第一个退出不打断另一个，Worker 在批次间收到最后一位使用者的取消后不再开始后续批次，已打开的文件得到关闭
+- **AND** 新请求仍可完成，迟到的旧取消不影响它，也不产生取消错误弹窗
+
+#### Scenario: Cancel before execution and retry a real failure
+
+- **WHEN** 原页面的最后一位使用者在 Worker 等待初始化时取消读取，重开页面后的新请求发生真实读取错误
+- **THEN** Worker 在开始前收到取消的旧请求不执行扫描，新错误可见，后续有效刷新仍可成功
+
+#### Scenario: Switch from A to B to C while A is saving
+
+- **WHEN** 作者快速从 A 切到 B 再到 C，明确只改 A 正文的自动保存尚在进行，C 与此次写入无关，普通回读按 C、B、A 的顺序结束，其中包含过期失败
+- **THEN** C 不等待前两章即可编辑，仅应用 C 的有效结果，切章本身不重拉目录或重启整书诊断
+- **AND** A 的提交和实际读回继续，只更新 A 对应的保存状态，不丢失后续输入或改变 C 的选区和撤销记录
+
+#### Scenario: An external edit follows a matched autosave
+
+- **WHEN** 同一次自动保存有可匹配的连续受管通知，紧接着独立文件监听或窗口聚焦揭示仅正文发生的外部变化
+- **THEN** 同次提交不重复触发整套加载，保存确认仍读取实际文件，后一次变化仍被核对
+- **AND** 干净文档显示新修订，未解决的草稿保留并提示冲突，不能误报已保存
+
+### Requirement: Refresh diagnostics and review details at their own scope
+
+整书诊断 SHALL 在目录和当前页面就绪后延后执行，失效扫描不得覆盖新结果。审阅 SHALL 分别按作品和所需的会话、Run、审阅与稿件变化复用快照或详情。独立审阅事件、占用变化和决定后的更新 MUST NOT 因普通读取共享而丢失。
+
+#### Scenario: A new file change supersedes deferred diagnostics
+
+- **WHEN** 作者切章时已有整书诊断在执行，随后独立稿件变化引入断链
+- **THEN** 切章本身不新增诊断，失效扫描停止，下一次有效诊断包含该变化，目录和正文在诊断期间仍可操作
+
+#### Scenario: The editor and panel share one current review
+
+- **WHEN** 当前文档和侧栏需要同一版本的同一 Run 详情，随后只有侧栏换到另一 Run
+- **THEN** 原详情只读取一次，编辑区仍可使用有效详情，侧栏独立取得新目标
+
+#### Scenario: Review publication supersedes shared details
+
+- **WHEN** 旧详情尚未返回时，同书发布新审阅或完成保留、撤回决定
+- **THEN** 更新相关快照、详情和占用，过期详情不能恢复旧决定入口，仅审阅状态变化不重建正文编辑器
+- **AND** 若决定改变稿件，仍按提交回执与实际文件更新相应文档
+
+### Requirement: Refresh file diagnostics from changed dependencies
+
+工作区 SHALL 只重算可确定受影响的文档和依赖，保留指向缺失目标的来源。影响范围无法确认时 SHALL 通过可取消的延后扫描补齐，完成后与直接扫描得到一致的局部错误、断链和重复情节点诊断。未完成、取消或过期的结果 MUST NOT 宣告全书正常或覆盖有效结果。
+
+#### Scenario: Repair a broken link without an independent watcher event
+
+- **WHEN** 作者从正文中移除最后一处断链并自动保存，已匹配的本地提交通知未触发整套刷新，独立监听事件尚未到达
+- **THEN** 当前文档的旧断链提示得到清除，无关文档的提示保留，普通切章不触发全书重算
+
+#### Scenario: Restore a missing or unreadable target
+
+- **WHEN** 外部操作使一个被多份文档引用的目标消失、改 ID 或变得不可读，随后按原身份恢复可读
+- **THEN** 相关来源先显示断链，恢复后清除已修复的错误，重复目标按原规则去重，未改的无关正文无需重读
+
+#### Scenario: Reconcile changed and duplicate beats
+
+- **WHEN** 大纲中的情节点经历新增、重复、移除和恢复，期间旧诊断被取代或部分反向依赖已淘汰
+- **THEN** 正确更新重复 ID 和章节、伏笔字段的关联错误，覆盖不足时补扫，迟到的旧结果不能恢复已消失的错误
+- **AND** 补扫期间目录和正文保持可操作，取消后不妨碍有效提交
+
+### Requirement: Keep first-open resources independent of manuscript loading
+
+从书库打开作品时，应用 SHALL 独立启动目录与已知目标文档读取，按既有规则恢复页面与阅读位置，不自动聚焦编辑器。后台诊断、AI 历史或编辑器模块加载 MUST NOT 成为发起这些读取或使用已就绪目录的前置条件。若采用资源预热，预热自身 MUST NOT 读取稿件、创建编辑器、发起模型调用或使后续正常加载无法重试。
+
+#### Scenario: Open a remembered chapter before navigation completes
+
+- **WHEN** 作者未配置模型，以源码或分屏模式打开无索引的千章作品，记住的章节可编辑，目录很慢，整书诊断也未完成
+- **THEN** 直接读取该章，无需先读基本信息正文，文档和编辑器就绪即可编辑。若章节已缩短，恢复行号限制在有效范围内，不抢焦点或改变选区
+- **AND** 目录未确认时不显示伪空，局部不可读不触发删除，确认缺失后按原规则回退并保护可复制的草稿
+
+#### Scenario: Navigate before the editor is ready
+
+- **WHEN** 编辑器模块尚未就绪，目录已返回，作者搜索并改选章节
+- **THEN** 搜索与选章可用，正文就绪后只显示当前目标，不允许把上一章作为新章编辑
+
+#### Scenario: Recover from failed speculative loading
+
+- **WHEN** 启用预热后模块首次预取失败，作者随后正常打开作品且资源已可用
+- **THEN** 正常加载能重试并打开编辑器，预热没有引发额外稿件读取、提前挂载或模型请求，主题和本地字体的首次显示保护保持生效
+
 ### Requirement: Three Markdown workspace modes
 
 作品简介、章节正文、全书大纲、主体说明和伏笔说明 SHALL 在文档区域右上角提供「源码」「分屏」「预览」三个可用键盘操作的切换控件，并明确显示当前模式。源码模式 SHALL 允许编辑 Markdown。分屏模式 SHALL 将源码编辑器与实时渲染并排显示。预览模式 SHALL 只显示渲染内容，正文不可编辑，界面保存操作和 `Ctrl+S` 均不可在此模式提交正文。基本信息、主体和伏笔的属性编辑入口 SHALL 在三种模式中可用。
@@ -474,6 +703,10 @@
 稿件渲染 SHALL 支持标题、段落、强调、列表、引用、行内代码、围栏代码块和 GFM 表格。原始 HTML SHALL 保持惰性，大纲情节点注释 SHALL 保留在 Markdown 源码中并在渲染中隐藏。
 
 全书大纲的分屏预览和纯预览 SHALL 兼容以单行章节标记 `<!-- chapter:章节ID -->` 开头、且同一源码行随后有概要正文的无序列表项。预览 SHALL 隐藏该标记并把章号和概要渲染在原列表项内，不改写源码，不改变原始 HTML 的处理，也不丢失分屏所用的源行位置。代码中的字面标记不适用此兼容行为。
+
+实际显示源码模式时 SHALL 跳过隐藏 Markdown 预览的派生、解析和锚点测量。分屏可合并尚未渲染的中间版本，SHALL 在持续输入期间继续更新并在停止输入后渲染最新正文。预览 MUST NOT 倒退到已经取代的渲染版本，也不得在切换文档、模式或取消生成预览后采用已失效的结果。显式进入纯预览时 SHALL 优先渲染当前正文。
+
+分屏的预览锚点和行号 SHALL 对应实际显示的 Markdown 版本。两侧文档版本不匹配时 MUST NOT 用旧版锚点定位新版正文。跟进当前版本后 SHALL 恢复按逻辑源码位置双向滚动，保留主动滚动的方向、快速跳转校准和底部对齐。
 
 #### Scenario: Render the same unsaved draft across modes
 
@@ -522,6 +755,55 @@
 
 - **WHEN** 作者修改正文后在 2 秒内进入纯预览，并在预览按 `Ctrl+S`
 - **THEN** 离开编辑模式时只安排一次保存，预览立即显示当前文字，快捷键不发出新写入；回执不切回源码，返回编辑时保留光标和撤销历史
+
+#### Scenario: Keep the split preview moving during sustained editing
+
+- **WHEN** 作者在长章连续输入多批文字，产生比渲染更快的正文更新
+- **THEN** 编辑和保存可读取最新作者正文；预览在停笔前仍更新，已渲染版本不倒退，停笔后最终显示完整的最新正文
+- **AND** 预览仍在追赶时的滚动不使用旧版行号联动新版源码，就绪后恢复双向联动
+
+#### Scenario: Drop preview work when the document or mode changes
+
+- **WHEN** 分屏有待处理的旧章正文，作者切到新章、切为源码或取消生成预览
+- **THEN** 旧任务的结果不能闪现或用于滚动，实际显示源码时没有隐藏预览工作
+- **AND** 进入纯预览时显示当前符合条件的正文，按原有规则保持只读并处理已有的保存请求
+
+### Requirement: Apply author edits independently of derived workspace views
+
+五类 Markdown 正文的已确认作者输入 SHALL 在编辑事务中更新所属作品与文档的最新草稿和对应待审范围，无需等待 React 提交、预览或布局测量。提交、复制草稿及审阅决定 SHALL 各按既有规则取得对应草稿版本。提交所依据的文本、基线、草稿代次和适用的审阅映射 SHALL 来自同一快照。
+
+可确认来自同一编辑器实例、同一文档及当前本地编辑代次的文本回传 MUST NOT 再次提取或比较全文，也不得作为外部正文替换。修订就绪、审阅范围绑定和只读状态 SHALL 独立应用。相同文本本身不足以判断来源相同。
+
+#### Scenario: Keep the last input when leaving during a delayed preview and save
+
+- **WHEN** 保存快照 A 尚未核对，作者继续输入 B，分屏预览还停留在 A，随后立即切章或退出
+- **THEN** A 的在途快照不变，原文档的 B 及对应审阅位置在离开前已更新；A 的核对不能清除 B，后续写入和退出沿用现有保存规则
+- **AND** 关闭自动保存且没有显式保存请求时，切章或退出不提交这些输入
+
+#### Scenario: Apply a revision or review binding even when text is unchanged
+
+- **WHEN** 同文档的本地编辑回传后又收到正文相同的已确认修订或新的审阅绑定
+- **THEN** 本地回传无需重新提取全文或替换 CodeMirror 文档；后到的有效修订仍报告就绪，审阅范围按有效绑定更新，光标、选区和普通撤销保持
+
+#### Scenario: Keep only confirmed composition text
+
+- **WHEN** 作者组词期间触发保存或离开，候选最终确认或取消
+- **THEN** 候选中间文字不被写入磁盘，最终确认的事务按现有保存规则处理；取消或未确认即离开时仍保留组合前已确认的输入
+
+### Requirement: Count manuscript characters in Unicode code points
+
+五类正文的状态栏 SHALL 按当前稿件文本的 Unicode 码点计数，包含空白和换行。作者事务后 SHALL 与最新正文相符，即使分屏渲染尚在追赶。无草稿时使用当前文档，适用只读生成预览时使用其正文，未接受的行内建议及审阅装饰不进入计数。已保存正文的删除确认计数仍使用磁盘版本。
+
+#### Scenario: Count exact characters through mixed edits
+
+- **WHEN** 作者在含中文、英文、emoji 和 CRLF 的长章中多选替换、在 Unicode 边界粘贴，再撤销和重做
+- **THEN** 每次事务后的计数均等于对应正文按码点逐个统计的结果，行尾转换和代理对边界不会累积误差
+
+#### Scenario: Display the count for the relevant text source
+
+- **WHEN** 作者在分屏中编辑正文、撤销一条已接受的续写建议，再打开该章的删除确认
+- **THEN** 状态栏跟随每次实际正文编辑；删除确认始终显示已保存正文的字符数
+- **AND** 无草稿且章节进入或退出适用的只读生成预览时，状态栏改为对应正文的计数，不触发保存
 
 ### Requirement: Adjust manuscript font size from the editor status row or wheel
 
@@ -598,6 +880,28 @@
 
 - **WHEN** 作者编辑主体说明后立即返回列表，编辑伏笔后进入设置，编辑简介后回书库，或修改大纲后立即切换应用
 - **THEN** 每次离开均立即安排原文档的保存，未满 2 秒也不遗漏；卸载工作区不取消任务，恢复焦点不重复保存已提交文字
+
+### Requirement: Limit ordinary body saves to the affected documents
+
+对已有章节、主体说明、伏笔说明或作品简介，若可确认只改变单份正文且所需依据有效，自动与显式保存 SHALL 只收集目标及必要引用的依据。热索引下的普通对话修改 MUST NOT 读取、解码或解析无关正文，也不得为每次保存另排整书正文扫描。确定性错误 SHALL 按原规则返回。大纲、属性、结构变化、批次、AI 受管写入、关联撤回、附加守卫或无法证明等价的请求 SHALL 保留完整规划。
+
+#### Scenario: Save one ordinary chapter in a warm thousand-chapter book
+
+- **WHEN** 千章作品的目录、依赖和时间核对已就绪，作者仅修改第 537 章的一句对话，期间没有其他变化或独立恢复需求
+- **THEN** 自动保存及同等的显式保存只为该章收集正文依据，暂存后真实复核并在提交后读回该章
+- **AND** 包括随后由此引起的监听、诊断和时间核对在内，其余 999 章的正文读取和解析次数均为零，即使其正文缓存已淘汰
+
+#### Scenario: Distinguish body saves from property changes
+
+- **WHEN** 作者自动保存已有主体、伏笔或简介的普通正文，请求附带与磁盘不同的属性，随后又通过表单显式改名
+- **THEN** 自动保存只提交正文并保留原属性，表单请求按完整规划处理，不夹带尚未提交的正文
+- **AND** 普通显式正文保存与完整规划产生相同的 Markdown 字节和修订，显式清空、大小限制、自动暂缓和空白简介限制保持原有结果
+
+#### Scenario: Preserve full planning for a structural change
+
+- **WHEN** 大纲自动保存即将移除情节点，暂存期间外部编辑器为该情节点新增章节引用
+- **THEN** 替换前重新核实关联，返回需手动处理，大纲和新增引用均不被自动改写
+- **AND** 对排序、受管批量写入、审阅撤回或待审映射缺少等价依据的请求，保留相关守卫、占用、联动和分项结果
 
 ### Requirement: Keep editing and navigating during a save
 
@@ -796,6 +1100,21 @@ Writer SHALL 通过编辑区状态区分未保存、保存中、已保存、需�
 - **WHEN** 多文件操作中后续文件写入失败且此前已有提交
 - **THEN** 界面和调用方获得真实的部分写入结果，重新读取磁盘后显示实际内容，不报告整体成功
 
+### Requirement: Preserve reference decisions during local planning
+
+单份规划 SHALL 与同一磁盘基线下的完整规划使用相同的 Markdown 和结构化字段规则，按字段、目标类型和身份区分已有与新增无效引用，保留错误顺序及明细。仅凭文件存在、目录头部可读或缓存曾命中 MUST NOT 判断新增目标有效。
+
+#### Scenario: Preserve an old broken link while rejecting a new one
+
+- **WHEN** 作者改动已有断链的显示文字或重复同一正文链接，之后又在正文新增一条只曾在属性中出现的无效引用
+- **THEN** 首次编辑不因旧断链被拒绝，新增正文引用按新错误报告，拒绝该次提交且不改写其他文档
+
+#### Scenario: Resolve only the necessary targets
+
+- **WHEN** 作者新增到某主体的链接，目录中看似有该文件，但实际 ID 不匹配、全文不可解析或文件已经消失
+- **THEN** 核实必要目标，按完整规划给出相同的无效引用结果，不能以目录命中直接放行
+- **AND** 恢复可读且身份正确的目标后，新增有效链接可正常保存，删除链接不改写被引用文件
+
 ### Requirement: Check target revisions before replacing managed Markdown
 
 桌面工作区、Harness 和引用维护共用的受管 Markdown 提交 SHALL 在暂存每项新内容后、替换目标前，核对目标全文修订是否符合该项预期。预期创建时 SHALL 核对目标路径缺失。发现实际修订或存在状态与预期不符时，提交 SHALL 报告修订冲突、清理该项临时文件，并保持目标文件的当前内容或缺失状态。冲突项 SHALL 留在待提交结果中，不得产生该项提交修订或受管提交通知。
@@ -824,6 +1143,33 @@ Writer SHALL 通过编辑区状态区分未保存、保存中、已保存、需�
 
 - **WHEN** 替换前复核确认目标仍为预期修订或目标如预期缺失，文件替换成功
 - **THEN** 操作使用既有成功回执报告实际提交的文档
+
+### Requirement: Advance indexed state only from actual commit results
+
+两种规划 SHALL 共享同书写入顺序、既有前台读取边界、替换前目标全文修订或缺失检查、审阅与实际读回。仅可在正式执行前退回完整规划。系统 SHALL 按实际提交项更新或失效索引，分开记录本次提交修订与磁盘当前版本。索引失败 MUST NOT 引起重放、错误的成功通知、已提交项丢失或提前清除草稿。
+
+#### Scenario: Preserve a conflicting target despite a warm cache
+
+- **WHEN** 新内容已暂存，外部程序只修改原文件属性、删除目标或先创建预期缺失的同路径文件
+- **THEN** 替换前检查真实文件，冲突项保留外部内容或缺失状态，清理临时文件，不产生该项成功修订或提交通知，未确认文字仍可复制
+
+#### Scenario: Track the committed prefix without replay
+
+- **WHEN** 批次中第一项成功改变稿件，下一项冲突，或已提交项的索引更新失败
+- **THEN** 只按实际结果更新回执、通知、待审状态和编辑时间，未提交项不推进修订，已提交项不再次执行
+- **AND** 无法更新的索引从实际文件恢复，失败或未执行项不以计划内容进入索引
+
+#### Scenario: Observe a second replacement before readback
+
+- **WHEN** 受管替换刚成功，外部程序又覆盖目标，随后才取得路径指纹并完成保存读回
+- **THEN** 本次回执保留实际提交的修订，该修订不与外部文件指纹配对作为当前版本
+- **AND** 核对能发现外部修改，作者的最新输入与原基线保留，不显示已保存或自动覆盖外部文件
+
+#### Scenario: Keep editing while a local plan is executing
+
+- **WHEN** 第一章自动保存在实际替换前暂停，作者继续输入并切到第二章，随后发起退出
+- **THEN** 无关的第二章前台读取可继续，同目标和确认读回仍受保护。已排队的结构操作或显式保存不会因单份规划放宽等待边界
+- **AND** 旧提交只核对自己的快照，后续输入及待审范围保留，未解决的保存不能静默退出
 
 ### Requirement: Fixed application viewport and independent workspace scrolling
 
@@ -956,3 +1302,40 @@ The library SHALL search the full collection using the existing title and author
 
 - **WHEN** 离开作品后，外部编辑缩短了已记录章节的行数，或直接删除了已记录的章节或主体文件，作者随后重新打开该作品
 - **THEN** 行数缩短时视口平滑定位到该章末尾而不报错；目标文件已删除时工作区回退到「基本信息」或对应资产列表页并更新停留记录
+
+### Requirement: Make the library usable independently of unrelated conversation recovery
+
+应用 SHALL 在作品位置、待发布和待清理状态可可靠判断且文件变化能被核对后，提供可信的书库和可安全进行的目录、正文读取。与这些读取无关的会话历史扫描、AI 模块和显示准备 MUST NOT 阻塞首份可用结果。依赖会话归属、审阅映射、占用或删除恢复的操作 SHALL 继续等待对应的可靠状态。
+
+#### Scenario: Read a book while unrelated session recovery is paused
+
+- **WHEN** 未配置模型的应用正在启动，另一书的大量会话正文恢复被暂停，当前书已确认处于可用位置
+- **THEN** 书库能列出真实作品，作者能打开该书、选择章节并编辑，读取切换后可取消，聚焦与首开期间的外部修改仍被核对
+- **AND** 早期输入和保存需求保留最新草稿及修订，涉及待审映射的保存按恢复后的可靠状态处理，不会跳过确认或丢失润色范围
+
+#### Scenario: Keep pending publications and deletions isolated on startup
+
+- **WHEN** 存在未完成的副本、TXT 发布或来自个人书库及回收站的待删记录，其中一项会话清理受阻
+- **THEN** 半成品不可作为正式作品打开，已发布结果不重复发布，待删目标沿用对应来源的可见性、限制和失败重试，其他作品仍可正常使用
+- **AND** 归属不明确时不误删会话或稿件，重启不重放 AI 操作
+
+### Requirement: Preserve independent foreground operations and bounded background progress
+
+后台 SHALL 约束跨作品批量读取并发和连续计算量，分批让出执行，优先处理可独立执行的文档读取、保存、目录、文件变化、审阅决定、停止与退出核对。检索、作品记忆和全书诊断 SHALL 能检查取消并在持续前台负载下获得执行机会。调度 MUST NOT 改变同书提交顺序、关联读写保护、模型期限、工具调用配对或已受理任务的发布与结算语义。
+
+#### Scenario: Navigate and save before bulk work finishes
+
+- **WHEN** 同书双 Run、跨书检索、记忆召回、全书诊断和独立 TXT 传输正在推进，作者连续输入、切换到无关文档并保存
+- **THEN** 独立前台读取和保存能在批量工作结束前完成，含最后一次已确认输入的实际修订可读回，模型流与工具回执继续按序处理
+- **AND** 在途写入的同一目标、关联操作和确认读回仍按既有顺序执行，传输进度不触发稿件或运行快照刷新
+
+#### Scenario: Keep background work progressing during sustained editing
+
+- **WHEN** 多个作品同时有长时间扫描任务，前台持续有可独立处理的请求
+- **THEN** 后台在途读取总量保持在配置的上限内，前台有机会在批次之间执行，未取消且输入范围稳定的各任务均继续推进并最终完成
+
+#### Scenario: Cancel a long scan and close with unsettled work
+
+- **WHEN** 正在处理长章或大量匹配，作者停止一个 Run、取消过期读取或传输，随后在仍有未确认保存时请求退出
+- **THEN** 被取消的计算在可中断处停止，释放所占资源且不再发布迟到结果，独立消费者和已经提交的结果不受影响
+- **AND** 传输按原发布边界收口，作者保存单独完成核对或进入原有未解决流程，取消传输不代表放弃草稿

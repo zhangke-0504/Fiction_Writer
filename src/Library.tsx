@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useLanguage } from './i18n';
 import { api, duplicateBook, transferApi } from './bridge';
 import { useTransfer } from './TransferProvider';
@@ -11,10 +11,11 @@ import {
   canCancelTransfer,
   transferActive,
   type TransferProblem,
+  type TransferTask,
   type PersonalBook,
   bookFormats,
 } from '../shared/contracts';
-import type { UiRefreshContext } from '../shared/diagnostics';
+import { isReadCancelled, useViewReads, type ViewRefresh } from './view-reads';
 import { startReload } from './diagnostics';
 import { forgetBookReadingPosition } from './book-reading-position';
 import { forgetBookModelPreferences } from './session-model-preferences';
@@ -22,6 +23,36 @@ import { Dialog, ErrorText, Icon, errorDetails, norm, type DisplayFeedback } fro
 import './library-actions.css';
 
 export type LibraryPosition = { query: string; start: number; pageSize: number; firstBookId?: string };
+
+// Keep sorting and search independent of the progress counters in transfer snapshots.
+function useImportRows(active: TransferTask[]): PersonalBook[] {
+  const previous = useRef<PersonalBook[]>([]);
+  const imports = active.filter((task) => task.direction === 'import');
+  const rows =
+    imports.length === previous.current.length &&
+    imports.every((item, index) => {
+      const row = previous.current[index];
+      return (
+        row.id === item.bookId &&
+        row.title === item.title &&
+        row.author === item.author &&
+        row.createdAt === item.createdAt
+      );
+    })
+      ? previous.current
+      : imports.map(({ bookId: id, title, author, createdAt }) => ({
+          id,
+          title,
+          author,
+          createdAt,
+          summary: '',
+          lastEditedAt: null,
+        }));
+  useLayoutEffect(() => {
+    previous.current = rows;
+  }, [rows]);
+  return rows;
+}
 
 function isTrashedBook(book: BookSummary): book is TrashedBook {
   return 'pendingPurge' in book;
@@ -186,13 +217,15 @@ function BookActions({
 
 export function Library({
   saves,
+  checks,
   refresh,
   open,
   position: personalPosition,
   setPosition: setPersonalPosition,
   onLoaded,
 }: {
-  refresh: UiRefreshContext;
+  refresh: ViewRefresh;
+  checks: { requested: number; accepted: number };
   saves: import('./manuscript-saves').ManuscriptSaves;
   open: (book: BookSummary) => void;
   position: LibraryPosition;
@@ -220,7 +253,22 @@ export function Library({
   const [confirmPurge, setConfirmPurge] = useState<TrashedBook>();
   const [inProgress, setInProgress] = useState<string>();
   const [notice, setNotice] = useState('');
-  const requestSequence = useRef(0);
+  const reads = useViewReads('library', refresh);
+  const local = useRef(0);
+  const current = useRef<{ result: Promise<LibraryView>; release(): void } | undefined>(undefined);
+  const mounted = useRef(false);
+  const latest = useRef({ reads, refresh });
+  useLayoutEffect(() => {
+    latest.current = { reads, refresh };
+  }, [reads, refresh]);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      current.current?.release();
+      current.current = undefined;
+    };
+  }, [reads]);
   const copySequence = useRef(0);
   const tabId = useId();
   const position = tab === 'trash' ? trashPosition : personalPosition;
@@ -231,13 +279,17 @@ export function Library({
     [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [error, setError] = useState<string | DisplayFeedback>(),
     [busy, setBusy] = useState(false);
+  const [readError, setReadError] = useState<DisplayFeedback>();
   const results = useRef<HTMLDivElement>(null),
     list = useRef<HTMLElement>(null);
   const [capacity, setCapacity] = useState({ withFooter: 1, withoutFooter: 1 });
   const [createdId, setCreatedId] = useState<string>();
 
   useEffect(() => {
-    if (view) onLoaded(view);
+    if (view) {
+      window.fw.readMetric?.('libraryReady');
+      onLoaded(view);
+    }
   }, [view, onLoaded]);
 
   useLayoutEffect(() => {
@@ -262,57 +314,65 @@ export function Library({
     return () => observer.disconnect();
   }, [tab]);
 
-  const sync = async () => {
-    const sequence = ++requestSequence.current;
-    const reload = startReload('library', { reason: 'user' });
+  async function load(user = false) {
+    if (!mounted.current) return;
+    const { reads, refresh } = latest.current;
+    const requested = checks.requested;
+    const trigger = user ? { ...refresh, reason: 'user' as const } : refresh;
+    const reload = startReload('library', trigger);
+    if (user) local.current++;
+    const ticket = reads.read<LibraryView>(
+      'library.list',
+      {},
+      { ...trigger, reconcile: requested > checks.accepted },
+      { cause: local.current },
+    );
+    const previous = current.current;
+    current.current = ticket;
+    previous?.release();
     try {
-      const result = await api.request<LibraryView>('library.list');
-      result.completedBookDeletions?.forEach((id) => {
-        forgetBookModelPreferences(id);
-        forgetBookReadingPosition(id);
-      });
-      if (sequence === requestSequence.current) setView(result);
-      reload.finish(sequence === requestSequence.current ? 'ok' : 'superseded', {
+      const result = await ticket.result;
+      const valid = current.current === ticket && latest.current.refresh === refresh;
+      if (valid) {
+        checks.accepted = Math.max(checks.accepted, requested);
+        setReadError(undefined);
+        result.completedBookDeletions?.forEach((id) => {
+          forgetBookModelPreferences(id);
+          forgetBookReadingPosition(id);
+        });
+        setView(result);
+      }
+      reload.finish(valid ? 'ok' : 'superseded', {
         count: result.books.length,
         issueCount: result.diagnostics.length,
       });
     } catch (error) {
-      reload.finish('failed');
-      throw error;
+      const valid =
+        current.current === ticket && latest.current.refresh === refresh && !isReadCancelled(error);
+      reload.finish(valid ? 'failed' : 'superseded');
+      if (!valid) return;
+      if (user) throw error;
+      setReadError(errorDetails(error));
     }
-  };
+  }
+  async function sync() {
+    // A notification can supersede an action's reload. Wait for the replacement
+    // too so the pagination anchor is applied against the published list.
+    const operation = load(true);
+    let active = current.current;
+    await operation;
+    while (current.current && active !== current.current) {
+      active = current.current;
+      try {
+        await active.result;
+      } catch (error) {
+        if (current.current === active && !isReadCancelled(error)) throw error;
+      }
+    }
+  }
   useEffect(() => {
-    let active = true;
-    const sequence = ++requestSequence.current;
-    const current = () => active && sequence === requestSequence.current;
-    const reload = startReload('library', refresh);
-    void api
-      .request<LibraryView>('library.list', {
-        reconcile: ['focus', 'sequence_gap', 'backend_reset'].includes(refresh.reason ?? ''),
-      })
-      .then(
-        (v) => {
-          if (current()) {
-            v.completedBookDeletions?.forEach((id) => {
-              forgetBookModelPreferences(id);
-              forgetBookReadingPosition(id);
-            });
-            setView(v);
-          }
-          reload.finish(current() ? 'ok' : 'superseded', {
-            count: v.books.length,
-            issueCount: v.diagnostics.length,
-          });
-        },
-        (e) => {
-          if (current()) setError(errorDetails(e));
-          reload.finish(current() ? 'failed' : 'superseded');
-        },
-      );
-    return () => {
-      active = false;
-    };
-  }, [refresh]);
+    void load();
+  }, [reads, refresh]);
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const form = new FormData(e.currentTarget);
@@ -434,23 +494,23 @@ export function Library({
       ? shell.bookCopyConflict(failedCopy.title)
       : shell.bookCopyFailed(failedCopy.title)
     : undefined;
-  const imports: PersonalBook[] = active
-    .filter((t) => t.direction === 'import' && !view?.books.some((b) => b.id === t.bookId))
-    .map((t) => ({
-      id: t.bookId,
-      title: t.title,
-      author: t.author,
-      summary: '',
-      createdAt: t.createdAt,
-      lastEditedAt: null,
-    }));
-  const personal = [...(view?.books ?? []), ...(view?.pendingCopies ?? []), ...imports].sort(
-    compareBooks,
+  const imports = useImportRows(active);
+  const personal = useMemo(
+    () =>
+      [
+        ...(view?.books ?? []),
+        ...(view?.pendingCopies ?? []),
+        ...imports.filter((item) => !view?.books.some((book) => book.id === item.id)),
+      ].sort(compareBooks),
+    [view, imports],
   );
-  const books =
-    (tab === 'trash' ? view?.trash : personal)?.filter((book) =>
-      [book.title, book.author ?? ''].some((value) => norm(value).includes(normalizedQuery)),
-    ) ?? [];
+  const books = useMemo(
+    () =>
+      (tab === 'trash' ? view?.trash : personal)?.filter((book) =>
+        [book.title, book.author ?? ''].some((value) => norm(value).includes(normalizedQuery)),
+      ) ?? [],
+    [tab, view, personal, normalizedQuery],
+  );
   const diagnosticCount = view?.diagnostics.length ?? 0;
   const showFooter = diagnosticCount > 0 || books.length > capacity.withoutFooter;
   const pageSize = showFooter ? capacity.withFooter : capacity.withoutFooter;
@@ -560,7 +620,7 @@ export function Library({
           }}
         />
       </label>
-      {!create && <ErrorText text={error ?? copyError} />}
+      {!create && <ErrorText text={error ?? readError ?? copyError} />}
       {!create && transferError && (
         <div className="error transfer-error" role="alert">
           <span>{transferError}</span>

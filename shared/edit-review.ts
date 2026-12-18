@@ -89,6 +89,8 @@ export interface EditReviewDocument {
 
 export interface EditReviewDetail extends EditReviewRunSummary {
   documents: EditReviewDocument[];
+  /** Current saved revisions by type/id, including reference-only members of a linked unit. */
+  memberRevisions?: Record<string, string | null>;
   reviewVersion: string;
   unavailable?: boolean;
 }

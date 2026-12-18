@@ -80,6 +80,21 @@ async function fixture(
   };
 }
 
+test('cancelling a review detail read preserves pending changes and independent decisions', async (t) => {
+  const f = await fixture(t);
+  await f.write(outline, '旧大纲。');
+  await f.write(outline, '新大纲。', 'review');
+  const original = await f.detail();
+  const controller = new AbortController();
+  const reading = f.reviews.detail(f.run, f.workspace, controller.signal);
+  controller.abort();
+  await assert.rejects(reading, { name: 'AbortError' });
+  assert.deepEqual(await f.detail(), original);
+  const decision = await f.decide('keep', { reviewVersion: original.reviewVersion });
+  assert.equal(decision.outcomes[0]?.status, 'kept');
+  assert.equal((await f.read(outline)).body, '新大纲。');
+});
+
 test('review records actual existing body replacements, survives restart, and prunes a removed session', async (context) => {
   const f = await fixture(context);
   await f.write(outline, '第一次航行。');

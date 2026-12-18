@@ -1,4 +1,4 @@
-import { manualSaves } from './workspace-ipc';
+import { holdWorkspaceReply, manualSaves } from './workspace-ipc';
 import {
   _electron as electron,
   expect,
@@ -162,6 +162,7 @@ test('finds chapters before the synopsis and keeps the latest selection while di
     await expect(editor(page)).toHaveAttribute('contenteditable', 'true');
     await expect(button(page, '上移章节')).toBeDisabled();
     await expect.poll(() => reads.seen('diagnostics')).toBeGreaterThan(0);
+    const pending = await reads.seen('diagnostics');
     await expect(button(page, '文件读取提示 (1)')).toBeVisible();
     await editor(page).fill('诊断尚未返回时写下的草稿。');
     await reads.release('first');
@@ -172,16 +173,71 @@ test('finds chapters before the synopsis and keeps the latest selection while di
     await page.getByLabel('查找章节').fill('第二');
     await button(page, '选读第二章').click();
     await expect(editor(page)).toContainText('诊断尚未返回时写下的草稿。');
+    expect(await reads.seen('diagnostics')).toBe(pending);
+    // The superseded response contains only the original broken reference.
+    // Hold both deliveries until the newer scan has read a second broken link.
+    await writeFile(
+      join(book, 'chapters', 'first.md'),
+      chapterText('更新后的第一章', 1, '[新增断链](chapters/another.md)'),
+    );
+    await expect.poll(() => reads.seen('diagnostics')).toBeGreaterThan(pending);
     await reads.release('diagnostics');
-    await button(page, '文件读取提示 (2)').click();
+    await button(page, '文件读取提示 (3)').click();
     const dialog = page.getByRole('dialog');
     await expect(dialog.getByText(/chapter\/broken/)).toHaveCount(1);
     await expect(dialog.getByText(/chapter\/missing/)).toBeVisible();
+    await expect(dialog.getByText(/chapter\/another/)).toBeVisible();
     await dialog.getByRole('button', { name: '关闭', exact: true }).click();
     await expect(page.getByRole('heading', { name: '选读第二章' })).toBeVisible();
     await expect(editor(page)).toContainText('诊断尚未返回时写下的草稿。');
     expect(await readFile(join(book, 'chapters', 'second.md'), 'utf8')).toBe(second);
     expect(await readFile(join(book, 'chapters', 'broken.md'), 'utf8')).toBe(bad);
+  } finally {
+    await app.close();
+  }
+});
+
+test('a late read error cannot replace a newer selection and a current error can be retried', async ({}, info) => {
+  const root = info.outputPath('app');
+  const bookId = 'retry';
+  await seedBook(root, bookId, '选章重试', '简介', {
+    one: chapterText('第一章', 1, '正文甲'),
+    two: chapterText('第二章', 2, '正文乙'),
+  });
+  const app = await launch(root);
+  try {
+    const page = await firstWindowInChinese(app);
+    await button(page, '选章重试').click();
+    await expect(editor(page)).toHaveText('简介');
+    const failNext = () =>
+      holdWorkspaceReply(app, {
+        method: 'book.doc.read',
+        bookId,
+        docId: 'one',
+        phase: 'before',
+        beforeReply: { error: '读取重试夹具' },
+      });
+    const late = await failNext();
+    await button(page, '第一章').click();
+    await late.wait();
+    await button(page, '第二章').click();
+    await expect(editor(page)).toHaveText('正文乙');
+    const original = await editor(page).elementHandle();
+    await late.release();
+    await button(page, '第二章').click();
+    await expect(editor(page)).toHaveText('正文乙');
+    await expect(page.getByText('读取重试夹具')).toHaveCount(0);
+    expect(await original!.evaluate((element) => element.isConnected)).toBe(true);
+
+    const current = await failNext();
+    await button(page, '第一章').click();
+    await current.wait();
+    await current.release();
+    await expect(page.getByText('读取重试夹具')).toBeVisible();
+    await expect(editor(page)).toHaveCount(0);
+    await button(page, '第一章').click();
+    await expect(editor(page)).toHaveText('正文甲');
+    await expect(page.getByText('读取重试夹具')).toHaveCount(0);
   } finally {
     await app.close();
   }

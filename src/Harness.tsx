@@ -1,5 +1,7 @@
 import {
+  memo,
   useEffect,
+  useMemo,
   useId,
   useLayoutEffect,
   useRef,
@@ -9,6 +11,8 @@ import {
   type ReactNode,
 } from 'react';
 import { api, revealAttachment } from './bridge';
+import { useRuntimeView } from './runtime';
+import type { RuntimeReads } from './runtime-reads';
 import { ComposerModelPicker } from './ComposerModelPicker';
 import { EditReviewPanel } from './EditReviewPanel';
 import { HarnessMarkdown } from './HarnessMarkdown';
@@ -32,19 +36,15 @@ import type {
   ModelReference,
   ThinkingOptionId,
   RunInfo,
-  RuntimeView,
+  RuntimeScope,
   Session,
   StartRun,
 } from '../shared/contracts';
 const basename = (path: string) => path.split(/[\\/]/).at(-1) || path;
 
-function sessionTitle(session: Session, messages: ChatLine[] | undefined, newSessionTitle: string) {
+function sessionTitle(session: Session, authored: boolean | undefined, newSessionTitle: string) {
   // Book session creation stores this default until the first author message supplies a title.
-  return session.bookId &&
-    session.label === '新会话' &&
-    !messages?.some((line) => line.role === 'user' && line.text.trim())
-    ? newSessionTitle
-    : session.label;
+  return session.bookId && session.label === '新会话' && !authored ? newSessionTitle : session.label;
 }
 
 function runStatusLabel(run: RunInfo, messages: HarnessMessages) {
@@ -202,11 +202,34 @@ function ToolActivity({ lines }: { lines: ChatLine[] }) {
   );
 }
 
-function ChatTranscript({ messages, sessionId }: { messages: ChatLine[]; sessionId: string }) {
-  const entries: ReactNode[] = [];
-  let i = 0;
+// Published messages are immutable within a loaded session. Append to the last
+// group only, so React keeps the native disclosure state and the old Markdown nodes.
+const ChatTranscript = memo(function ChatTranscript({
+  messages,
+  sessionId,
+}: {
+  messages: ChatLine[];
+  sessionId: string;
+}) {
+  const [rendered, setRendered] = useState<{
+    messages: ChatLine[];
+    entries: ReactNode[];
+    tail: number;
+  }>();
+  if (rendered?.messages === messages) return rendered.entries;
+  const count = rendered?.messages.length ?? 0;
+  const append =
+    rendered &&
+    count > 0 &&
+    messages.length >= count &&
+    messages[count - 1] === rendered.messages[count - 1];
+  const extend = append && messages[count - 1].role === 'tool' && messages[count]?.role === 'tool';
+  const entries: ReactNode[] = append ? rendered.entries.slice(0, extend ? -1 : undefined) : [];
+  let i = extend ? rendered.tail : append ? count : 0;
+  let tail = i;
   while (i < messages.length) {
     const start = i;
+    tail = start;
     const line = messages[i++];
     if (line.role === 'tool') {
       while (messages[i]?.role === 'tool') i++;
@@ -215,8 +238,9 @@ function ChatTranscript({ messages, sessionId }: { messages: ChatLine[]; session
       entries.push(<ChatMessage key={start} line={line} sessionId={sessionId} />);
     }
   }
+  setRendered({ messages, entries, tail });
   return entries;
-}
+});
 
 function DiagnosticId({ id }: { id?: string }) {
   const { actions, harness } = useLanguage();
@@ -247,15 +271,13 @@ export function Harness({
   open,
   width,
   close,
-  view,
-  ready,
+  reads,
   bookId,
   chapter,
   activeConnection,
   catalogReady,
   catalogError,
   settings,
-  backendError,
   editReview,
   onReviewSession,
   onConfirmBookModel,
@@ -263,15 +285,13 @@ export function Harness({
   open: boolean;
   width: number;
   close: () => void;
-  view: RuntimeView;
-  ready: boolean;
+  reads: RuntimeReads;
   bookId: string;
   chapter?: ActiveChapter;
   activeConnection?: ModelCatalogConnection;
   catalogReady: boolean;
   catalogError?: DisplayFeedback;
   settings: () => void;
-  backendError?: DisplayFeedback;
   editReview?: EditReviewPanelController;
   onReviewSession?: (scope: EditReviewScope | undefined) => void;
   onConfirmBookModel?: (bookId: string, model: ModelReference) => void;
@@ -286,29 +306,45 @@ export function Harness({
     [error, setError] = useState<DisplayFeedback>(),
     [busy, setBusy] = useState(false);
   const [warnNoModel, setWarnNoModel] = useState(false);
+  const selection = typeof conversation === 'object' ? conversation : undefined;
+  const sessionId = historyOpen ? undefined : selection?.id;
+  const scope = useMemo<RuntimeScope>(
+    () => ({ scope: 'panel', bookId, sessionId }),
+    [bookId, sessionId],
+  );
+  const { view, ready, current: confirmed, error: backendError } = useRuntimeView(reads, scope, open);
   const failure = error ?? backendError;
   const feed = useRef<HTMLDivElement>(null),
     sticky = useRef(true);
   const submitting = useRef(false);
   const composing = useRef(false);
   const composerHint = useId();
-  const sessions = view.sessions.filter((s) => s.session.bookId === bookId);
-  const selection = typeof conversation === 'object' ? conversation : undefined;
-  const current = sessions.find((s) => s.session.id === selection?.id);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const sessions = view.sessions;
+  const current = selection && sessions.find((s) => s.session.id === selection.id);
+  const list = useRef<HTMLElement>(null);
+  const listPosition = useRef(0);
   const session = current?.session ?? selection?.pending;
   const title = session
-    ? sessionTitle(session, current?.messages, harness.newSessionTitle)
+    ? sessionTitle(session, current?.hasAuthorMessage, harness.newSessionTitle)
     : harness.newSessionTitle;
   const showList = historyOpen || (!session && conversation !== 'new' && sessions.length > 0);
-  const search = norm(query);
-  const rows = sessions
-    .sort((a, b) => b.session.updated.localeCompare(a.session.updated))
-    .map(({ session, run, messages }) => ({
-      session,
-      run,
-      title: sessionTitle(session, messages, harness.newSessionTitle),
-    }))
-    .filter((row) => norm(row.title).includes(search));
+  const rows = useMemo(() => {
+    if (!open || !showList) return [];
+    const search = norm(query);
+    return sessions
+      .slice()
+      .sort((a, b) => b.session.updated.localeCompare(a.session.updated))
+      .map(({ session, run, hasAuthorMessage }) => ({
+        session,
+        run,
+        title: sessionTitle(session, hasAuthorMessage, harness.newSessionTitle),
+      }))
+      .filter((row) => norm(row.title).includes(search));
+  }, [open, showList, sessions, query, harness.newSessionTitle]);
+  useLayoutEffect(() => {
+    if (open && showList && list.current) list.current.scrollTop = listPosition.current;
+  }, [open, showList, ready]);
   const preferences = useSyncExternalStore(subscribeModelPreferences, () =>
     readModelPreferences(bookId),
   );
@@ -321,7 +357,7 @@ export function Harness({
   const run = current?.run,
     running = run?.status === 'running';
   const reviewSession =
-    open && ready && !showList && !session?.missing ? current?.session.id : undefined;
+    open && confirmed && !showList && !session?.missing ? current?.session.id : undefined;
   useLayoutEffect(() => {
     if (!reviewSession) return;
     onReviewSession?.({ bookId, sessionId: reviewSession });
@@ -329,7 +365,7 @@ export function Harness({
   }, [bookId, reviewSession, onReviewSession]);
   const hasChapter = !!chapter && chapter.bookId === bookId;
   const canAttempt = !!(
-    ready &&
+    confirmed &&
     !showList &&
     catalogReady &&
     !catalogError &&
@@ -349,9 +385,19 @@ export function Harness({
       feed.current.scrollTop = feed.current.scrollHeight;
   }, [open, ready, showList, current]);
   useLayoutEffect(() => {
-    if (open && !showList && sticky.current && feed.current)
-      feed.current.scrollTop = feed.current.scrollHeight;
-  }, [open, showList, width]);
+    const node = feed.current;
+    if (!open || !node) return;
+    // Composer growth changes the viewport even when the transcript hasn't changed.
+    const observer = new ResizeObserver(() => {
+      if (sticky.current) node.scrollTop = node.scrollHeight;
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [open, ready, showList]);
+  useLayoutEffect(() => {
+    // A manual resize leaves an inline height that overrides content sizing.
+    input.current?.style.removeProperty('height');
+  }, [prompt, width, open]);
   async function perform(work: () => Promise<void>) {
     setBusy(true);
     setError(undefined);
@@ -438,7 +484,7 @@ export function Harness({
             title={actions.sessionHistory}
             aria-label={actions.sessionHistory}
             aria-pressed={ready && showList}
-            disabled={!ready || busy}
+            disabled={!confirmed || busy}
             onClick={() => setHistoryOpen(!showList)}
           >
             <Icon name="outline" />
@@ -451,7 +497,7 @@ export function Harness({
               setPrompt('');
               openConversation('new');
             }}
-            disabled={!ready || busy}
+            disabled={!confirmed || busy}
           >
             <Icon name="plus" />
           </button>
@@ -466,7 +512,7 @@ export function Harness({
         </div>
       </header>
       {!ready ? (
-        <div className="session-list">
+        <div className="session-loading">
           {backendError ? (
             <>
               <ErrorText text={backendError} />
@@ -479,7 +525,15 @@ export function Harness({
           )}
         </div>
       ) : showList ? (
-        <section className="session-list scroll-region" aria-label={harness.sessionList} tabIndex={0}>
+        <section
+          className="session-list scroll-region"
+          aria-label={harness.sessionList}
+          tabIndex={0}
+          ref={list}
+          onScroll={(e) => {
+            if (open && e.currentTarget.clientHeight) listPosition.current = e.currentTarget.scrollTop;
+          }}
+        >
           <h3>{actions.sessionHistory}</h3>
           <label className="search-box">
             <Icon name="search" />
@@ -494,6 +548,7 @@ export function Harness({
             <div className="session-row" key={session.id}>
               <button
                 className="session-link text-button"
+                disabled={!confirmed}
                 onClick={() => openConversation({ id: session.id })}
               >
                 <strong>{title}</strong>
@@ -510,7 +565,7 @@ export function Harness({
                 aria-label={actions.deleteSession(title)}
                 title={actions.deleteSession(title)}
                 onClick={() => void remove(session.id)}
-                disabled={busy}
+                disabled={!confirmed || busy}
               >
                 <Icon name="trash" size={15} />
               </button>
@@ -542,7 +597,7 @@ export function Harness({
                 aria-label={actions.deleteSession(title)}
                 title={actions.deleteSession(title)}
                 onClick={() => void remove(session.id)}
-                disabled={busy}
+                disabled={!confirmed || busy}
               >
                 <Icon name="trash" size={15} />
               </button>
@@ -553,6 +608,7 @@ export function Harness({
             ref={feed}
             onScroll={(e) => {
               const node = e.currentTarget;
+              if (!open || !node.clientHeight) return;
               sticky.current = node.scrollHeight - node.scrollTop - node.clientHeight < 90;
             }}
             aria-label={harness.transcript}
@@ -596,15 +652,15 @@ export function Harness({
               />
               <ErrorText text={catalogError} />
               {session?.missing && <p className="notice">{harness.unavailableWorkspaceHistory}</p>}
+              {warnNoModel && !resolvedModel && catalogReady && !catalogError && (
+                <p className="notice composer-model-warning" role="alert">
+                  {activeConnection ? harness.addModelBeforeSending : harness.enableProfileBeforeSending}{' '}
+                  <button type="button" className="text-button" onClick={settings}>
+                    {actions.goToSettings}
+                  </button>
+                </p>
+              )}
             </div>
-            {warnNoModel && !resolvedModel && catalogReady && !catalogError && (
-              <p className="notice composer-model-warning" role="alert">
-                {activeConnection ? harness.addModelBeforeSending : harness.enableProfileBeforeSending}{' '}
-                <button type="button" className="text-button" onClick={settings}>
-                  {actions.goToSettings}
-                </button>
-              </p>
-            )}
             <div className="composer-field">
               {!!attachments.length && (
                 <div className="attachment-list composer-attachments scroll-region">
@@ -623,6 +679,7 @@ export function Harness({
                 </div>
               )}
               <textarea
+                ref={input}
                 aria-label={harness.composer}
                 aria-describedby={composerHint}
                 rows={3}
@@ -656,7 +713,7 @@ export function Harness({
                   className="icon-button composer-attach"
                   aria-label={actions.addReferenceFile}
                   title={actions.addReferenceFile}
-                  disabled={busy}
+                  disabled={!confirmed || busy}
                   onClick={() =>
                     void perform(async () => {
                       const paths = await api.request<string[]>('picker.files');
@@ -685,7 +742,7 @@ export function Harness({
                         await api.request('session.stop', { id: session.id });
                       })
                     }
-                    disabled={busy}
+                    disabled={!confirmed || busy}
                   >
                     <Icon name="stop" size={15} />
                   </button>

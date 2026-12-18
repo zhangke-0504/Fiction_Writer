@@ -6,17 +6,18 @@ import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { WorkspaceService } from '../electron/workspace.js';
+import { ReadProbe } from '../electron/read-probe.js';
 import { BookTransferManager } from '../electron/book-transfers.js';
 import { Publication, recoverTransfers } from '../electron/transfer-publication.js';
 import { prepareTransfer } from '../electron/transfer-files.js';
 import { transferActive } from '../shared/contracts.js';
 import { parseTxt, decodeTxt } from '../electron/novel-txt.js';
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, probe?: ReadProbe) {
   const dir = await mkdtemp(join(tmpdir(), 'fw-transfer-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const libraryRoot = join(dir, 'library');
-  const workspace = new WorkspaceService({ libraryRoot });
+  const workspace = new WorkspaceService({ libraryRoot, probe });
   await workspace.init();
   const file = join(dir, 'Novel.txt');
   await writeFile(file, '第一章\n测试\n第二章\n结尾');
@@ -124,6 +125,33 @@ test('import is private until publication; source changes, queue dedup and cance
     events,
     events.map((_, i) => i + 1),
   );
+});
+
+test('a suspended index scan cannot publish a partial export or seed another import', async (t) => {
+  const probe = new ReadProbe();
+  const { dir, workspace, start, save, idle, last, until } = await setup(t, probe);
+  await start();
+  await idle();
+  const id = last().bookId;
+  probe.inspect({ hold: 'indexed' });
+  const pending = workspace.readDiagnostics(id, new AbortController().signal);
+  try {
+    await until(() => probe.inspect()['paused:indexed'] === 1);
+    const out = join(dir, 'export.txt');
+    await save(id, out);
+    await idle();
+    assert.equal(last().phase, 'completed');
+    assert.equal(parseTxt(decodeTxt(await readFile(out)), out).chapters[0].body, '测试');
+    await start(out);
+    await idle();
+    assert.equal(last().phase, 'completed');
+    assert.notEqual(last().bookId, id);
+    const copy = await workspace.readIndexed(last().bookId);
+    assert.equal(copy.documents.find((doc) => doc.type === 'chapter')?.body, '测试');
+  } finally {
+    probe.inspect({ release: 'indexed' });
+    await pending;
+  }
 });
 
 test('publish an independent snapshot; ignore drafts and refuse races at destination', async (t) => {

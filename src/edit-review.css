@@ -1,7 +1,8 @@
 .edit-review-panel {
   display: grid;
   gap: 5px;
-  flex: none;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
   min-inline-size: 0;
   padding: 8px 12px;
   border-block-start: 1px solid var(--border);
@@ -35,6 +36,7 @@
 }
 
 .edit-review-files {
+  min-block-size: 26px;
   max-block-size: min(108px, 16vh);
   padding: 0;
   margin: 0;
@@ -139,6 +141,13 @@
 
 .markdown-editor .cm-line.edit-review-added-line.edit-review-current {
   background: var(--review-added-active-bg);
+}
+
+/* CodeMirror hides native selection and draws its own layer behind the opaque green lines. */
+.markdown-editor .cm-line.edit-review-added-line::selection,
+.markdown-editor .cm-line.edit-review-added-line ::selection {
+  background-color: var(--review-selection-bg) !important;
+  color: var(--review-selection-ink);
 }
 
 .edit-review-inserted {

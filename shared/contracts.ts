@@ -322,11 +322,66 @@ export interface SessionView {
   messages: ChatLine[];
   streaming: string;
   run?: RunInfo;
+  /** Present in projections even when the author messages themselves are out of scope. */
+  hasAuthorMessage?: boolean;
 }
 export interface RuntimeView {
   workerId?: string;
   cursor: number;
   sessions: SessionView[];
+}
+export interface RuntimeScope {
+  bookId: string | null;
+  scope: 'book' | 'panel';
+  chapterId?: string;
+  sessionId?: string;
+}
+export interface RuntimeQuery extends RuntimeScope {
+  protocol: number;
+  workerId?: string;
+  /** Last applied publication in this exact scope, independent of the Journal cursor. */
+  base?: number;
+}
+export interface RuntimeRow extends SessionView {
+  /** Worker-local load order. Message indices are stable within one generation. */
+  generation: number;
+}
+export interface PublishedLine {
+  index: number;
+  line: ChatLine;
+}
+export type RuntimeOperation =
+  | { kind: 'create'; session: Session }
+  | { kind: 'remove' }
+  | { kind: 'title'; title: string }
+  | { kind: 'run'; session: Session; run: RunInfo; hasAuthorMessage: boolean; final?: PublishedLine }
+  | { kind: 'line'; title?: string; message: PublishedLine }
+  | { kind: 'activity'; run: RunInfo }
+  | { kind: 'stream'; offset: number; text: string | null }
+  | { kind: 'preview'; value: ChapterPreview | null }
+  | {
+      kind: 'splice';
+      chapterId: string;
+      base: string;
+      length: number;
+      from: number;
+      to: number;
+      text: string;
+    };
+export interface RuntimeChange {
+  version: number;
+  sessionId: string;
+  generation: number;
+  runId?: string;
+  operation: RuntimeOperation;
+}
+export interface RuntimeProjection extends RuntimeQuery {
+  cursor: number;
+  version: number;
+  sessions?: RuntimeRow[];
+  /** Scoped changes in publication order. Versions can skip other subscriptions. */
+  changes?: RuntimeChange[];
+  count?: number;
 }
 export interface StartRun {
   id: string;

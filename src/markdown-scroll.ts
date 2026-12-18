@@ -3,6 +3,7 @@ import type { MarkdownMode } from './workspace-layout';
 
 type Pane = 'source' | 'preview';
 type Anchor = { line: number; top: number };
+type RenderedPreview = { lines: number };
 
 function fraction(value: number) {
   return Math.max(0, Math.min(1, value));
@@ -87,61 +88,61 @@ export function connectMarkdownScroll(
   let mode: MarkdownMode | undefined;
   let scale: number | undefined;
   let previewCurrent = false;
-  let previewLineCount = 1;
+  let rendered: RenderedPreview | null = null;
   let anchors: Anchor[] | undefined;
   let line = 0;
   let frame = 0;
   let sourceCorrection = 0;
   let pendingOrigin: Pane | undefined;
+  let followPreview = false;
+  let restorePreview = false;
   let restoreSource = false;
   let size = viewportSize();
 
   const isVisible = (pane: Pane) => mode === 'split' || mode === pane;
-  const currentAnchors = () => (anchors ??= previewAnchors(preview, previewLineCount));
+  const canMovePreview = () => rendered !== null && (mode === 'preview' || previewCurrent);
+  const currentAnchors = () => (anchors ??= previewAnchors(preview, rendered!.lines));
 
-  function setTop(pane: Pane, top: number) {
+  function readMove(pane: Pane, top: number) {
     const viewport = panes[pane];
-    const previous = viewport.scrollTop;
-    viewport.scrollTop = top;
-    if (Math.abs(viewport.scrollTop - previous) > 0.5) expected[pane] = viewport.scrollTop;
+    const target = Math.max(0, Math.min(top, viewport.scrollHeight - viewport.clientHeight));
+    if (Math.abs(target - viewport.scrollTop) <= 0.5) return;
+    return () => {
+      expected[pane] = target;
+      viewport.scrollTop = target;
+    };
   }
 
-  function moveBottomSource() {
-    setTop('source', panes.source.scrollHeight);
-    editor.requestMeasure();
-    if (sourceCorrection) cancelAnimationFrame(sourceCorrection);
-    sourceCorrection = requestAnimationFrame(() => {
-      const top = isVisible('source') && line === Infinity ? panes.source.scrollHeight : undefined;
-      sourceCorrection = 0;
-      if (top !== undefined) setTop('source', top);
-    });
-  }
-
-  function move(pane: Pane, forceMeasure = false) {
-    if (line === Infinity) {
-      if (pane === 'source') moveBottomSource();
-      else setTop('preview', panes.preview.scrollHeight);
-    } else if (pane === 'source') moveSource(line, forceMeasure);
-    else setTop(pane, interpolate(currentAnchors(), line, 'line', 'top'));
-  }
-
-  function moveSource(target: number, forceMeasure = false) {
-    setTop('source', sourceTop(editor, target));
-    if (target < 1) return;
+  function measureMove(pane: Pane, forceMeasure = false) {
+    const target = line;
+    if (pane === 'preview')
+      return readMove(
+        'preview',
+        target === Infinity || target === 0
+          ? target
+          : interpolate(currentAnchors(), target, 'line', 'top'),
+      );
+    const move = readMove('source', target === Infinity ? Infinity : sourceTop(editor, target));
     const doc = editor.state.doc;
-    const position = doc.line(Math.min(doc.lines, Math.floor(target))).from;
-    if (!forceMeasure && position >= editor.viewport.from && position <= editor.viewport.to) return;
+    const position = target >= 1 ? doc.line(Math.min(doc.lines, Math.floor(target))).from : undefined;
+    if (
+      target !== Infinity &&
+      (position === undefined ||
+        (!forceMeasure && position >= editor.viewport.from && position <= editor.viewport.to))
+    )
+      return move;
 
-    // A large seek starts with estimated wrapped heights. Reapply the same source
-    // position after CodeMirror has measured the new viewport before following it back.
-    editor.requestMeasure();
-    if (sourceCorrection) cancelAnimationFrame(sourceCorrection);
-    sourceCorrection = requestAnimationFrame(() => {
-      // Read the layout while this frame still suppresses the intermediate scroll.
-      const top = isVisible('source') && line === target ? sourceTop(editor, target) : undefined;
-      sourceCorrection = 0;
-      if (top !== undefined) setTop('source', top);
-    });
+    return () => {
+      move?.();
+      // Estimate a far-away line once, then correct it after CodeMirror measures the new viewport.
+      editor.requestMeasure();
+      if (sourceCorrection) cancelAnimationFrame(sourceCorrection);
+      sourceCorrection = requestAnimationFrame(() => {
+        sourceCorrection = 0;
+        if (isVisible('source') && line === target && editor.state.doc === doc)
+          readMove('source', target === Infinity ? Infinity : sourceTop(editor, target))?.();
+      });
+    };
   }
 
   function synchronize() {
@@ -150,17 +151,28 @@ export function connectMarkdownScroll(
     pendingOrigin = undefined;
     if (!restoreSource && origin && isVisible(origin)) {
       const viewport = panes[origin];
+      // Remember which pane the author used. The positions of old preview blocks
+      // cannot locate text in the newer source.
+      followPreview = origin === 'preview' && mode === 'split' && !previewCurrent;
+      if (followPreview) {
+        restorePreview = false;
+        return;
+      }
       if (viewport.scrollTop <= 0) line = 0;
       else if (atBottom(viewport)) line = Infinity;
       else if (origin === 'source') line = sourceLine(editor);
       else line = interpolate(currentAnchors(), preview.scrollTop, 'top', 'line');
-      if (mode === 'split' && previewCurrent) move(origin === 'source' ? 'preview' : 'source');
+      if (mode === 'split' && previewCurrent)
+        measureMove(origin === 'source' ? 'preview' : 'source')?.();
       onLineChange?.(line);
-    } else {
-      if (restoreSource && isVisible('source')) move('source', true);
-      if (isVisible('preview') && (mode === 'preview' || previewCurrent)) move('preview');
+    } else if (restoreSource || restorePreview) {
+      const moveSource = restoreSource && isVisible('source') ? measureMove('source', true) : undefined;
+      const movePreview = canMovePreview() ? measureMove('preview') : undefined;
+      moveSource?.();
+      movePreview?.();
     }
     restoreSource = false;
+    restorePreview = false;
   }
 
   function schedule() {
@@ -183,32 +195,54 @@ export function connectMarkdownScroll(
   panes.source.addEventListener('scroll', sourceScrolled, { passive: true });
   preview.addEventListener('scroll', previewScrolled, { passive: true });
 
+  function layoutChanged() {
+    anchors = undefined;
+    restorePreview = true;
+    restoreSource = true;
+    if (isVisible('source')) editor.requestMeasure();
+    schedule();
+  }
+
   const resize = new ResizeObserver(() => {
     const nextSize = viewportSize();
     if (nextSize === size) return;
     size = nextSize;
-    anchors = undefined;
-    restoreSource = true;
-    if (isVisible('source')) editor.requestMeasure();
-    schedule();
+    layoutChanged();
   });
   resize.observe(panes.source);
   resize.observe(preview);
+  const fonts = preview.ownerDocument.fonts;
+  fonts.addEventListener('loadingdone', layoutChanged);
+  fonts.addEventListener('loadingerror', layoutChanged);
 
   return {
-    update(nextMode: MarkdownMode, current: boolean, lineCount: number, nextScale: number) {
-      // Changing font metrics rewraps both panes even when their outer sizes are unchanged.
-      if (nextMode !== mode || nextScale !== scale) {
+    update(
+      nextMode: MarkdownMode,
+      current: boolean,
+      nextRendered: RenderedPreview | null,
+      nextScale: number,
+    ) {
+      const reflow = nextMode !== mode || nextScale !== scale;
+      const changed = nextRendered !== rendered;
+      if (nextMode !== mode) followPreview = false;
+      if (reflow) {
         scale = nextScale;
         restoreSource ||= mode !== undefined;
         mode = nextMode;
         size = viewportSize();
         if (isVisible('source')) editor.requestMeasure();
       }
-      previewLineCount = lineCount;
+      rendered = nextRendered;
+      if (changed || reflow) anchors = undefined;
+      if (current && !previewCurrent && followPreview && !pendingOrigin && !restoreSource) {
+        // Read the author's position against the new committed view once it catches up.
+        pendingOrigin = 'preview';
+        followPreview = false;
+      }
+      const caughtUp = current && !previewCurrent;
       previewCurrent = current;
-      anchors = undefined;
-      schedule();
+      restorePreview ||= canMovePreview() && (changed || reflow || caughtUp);
+      if (restorePreview || restoreSource || pendingOrigin) schedule();
     },
     restoreLine(target: number) {
       if (!Number.isFinite(target) || target >= editor.state.doc.lines + 1) {
@@ -216,16 +250,21 @@ export function connectMarkdownScroll(
       } else {
         line = Math.max(0, target);
       }
-      anchors = undefined;
       pendingOrigin = undefined;
-      restoreSource = false;
-      if (isVisible('source')) move('source', true);
-      if (isVisible('preview') && (mode === 'preview' || previewCurrent)) move('preview');
+      followPreview = false;
+      restoreSource = true;
+      restorePreview = true;
+      // Restore once before the first paint. A throttled frame must not supersede
+      // a newer user scroll after the parent has consumed its saved position.
+      if (frame) cancelAnimationFrame(frame);
+      synchronize();
     },
     dispose() {
       if (frame) cancelAnimationFrame(frame);
       if (sourceCorrection) cancelAnimationFrame(sourceCorrection);
       resize.disconnect();
+      fonts.removeEventListener('loadingdone', layoutChanged);
+      fonts.removeEventListener('loadingerror', layoutChanged);
       panes.source.removeEventListener('scroll', sourceScrolled);
       preview.removeEventListener('scroll', previewScrolled);
     },

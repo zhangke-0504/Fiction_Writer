@@ -1,5 +1,18 @@
 import { diagnosticScope, noDiagnostic, type ReportDiagnostic } from '../shared/diagnostics.js';
 import { classified, elapsed, safeReporter } from './diagnostics/trace.js';
+import type { ReadProbe } from './read-probe.js';
+import { BookIndex, documentFacts, type DocumentFacts, type IndexBudgets } from './book-index.js';
+import { BatchWork, type BatchKind, type BatchOptions } from './batch-work.js';
+import { BookIndexes, directoryIdentity, type IndexedBook } from './book-indexes.js';
+import type { ViewReadContext } from './view-reads.js';
+import {
+  invalidPlanReferences,
+  invalidReferenceError,
+  planBody,
+  planChanges,
+  type PlanningOptions,
+} from './manuscript-plan.js';
+import { waitForRead } from './view-reads.js';
 import { randomUUID } from 'node:crypto';
 import { watch, promises as fs, type FSWatcher } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -46,8 +59,6 @@ import {
   parseDocumentMetadata,
   readFrontmatter,
   referenceErrors,
-  referenceIssues,
-  referenceKey,
   renderDocument,
   storyBeats,
   unlinkRemoved,
@@ -55,6 +66,11 @@ import {
 } from './documents.js';
 export { WorkspaceError } from './documents.js';
 export type Guard = DocRef & { revision: string };
+export interface BatchSource {
+  location: string;
+  version: string;
+  memoryRevision: number;
+}
 export type EditReviewOrigin = EditReviewRun & { callId: string };
 export type ReviewReferenceField = 'beatIds' | 'setupBeatId' | 'payoffBeatId';
 export type ReviewBaseline =
@@ -78,23 +94,21 @@ interface ReviewRecorder {
   saved?(bookId: string, before: Manuscript, after: Manuscript, mapping: ReviewMapping): Promise<void>;
   interrupt(bookId: string, documents: DocRef[]): void;
 }
-interface WorkspaceWriteOptions {
-  autosaveId?: string;
-  origin?: EditReviewOrigin;
-  writerSessionId?: string;
-  coupled?: boolean;
-  reviewUndo?: boolean;
-  reviewMapping?: ReviewMapping;
+interface WorkspaceWriteOptions extends PlanningOptions {
   onCommitted?: (document: DocRef, revision?: string) => Promise<void>;
 }
 interface WorkspaceOptions {
+  batch?: BatchOptions;
+  fullPlanning?: boolean;
+  indexBudgets?: Partial<IndexBudgets>;
+  directReads?: boolean;
+  probe?: ReadProbe;
   libraryRoot: string;
   onChange?: (bookId: string, docs: DocRef[], changeId: string, autosaveId?: string) => number | void;
   beforeReplace?: (path: string) => void | Promise<void>;
   review?: ReviewRecorder;
   occupancy?: DocumentOccupancy;
 }
-type IndexedDocument = { stamp: string; document: Manuscript };
 const itemTypes = Object.keys(itemFolders) as (keyof typeof itemFolders)[];
 const absent = (error: unknown) => (error as NodeJS.ErrnoException)?.code === 'ENOENT';
 const refOf = ({ type, id }: DocRef): DocRef => ({ type, id });
@@ -170,6 +184,7 @@ function beginCommit(
 }
 
 export class WorkspaceService {
+  readonly batches: BatchWork;
   readonly libraryRoot: string;
   private canonicalRoot: string;
   // Every queued operation participates, including lifecycle and unknown/multi-file writes.
@@ -177,7 +192,11 @@ export class WorkspaceService {
   private readonly writes = new Map<string, Promise<unknown>>();
   private readonly locationEpochs = new Map<string, number>();
   private readonly manuscriptVersions = new Map<string, number>();
-  private readonly indexedBooks = new Map<string, Map<string, IndexedDocument>>();
+  private readonly suppliedSources = new WeakMap<Manuscript[], BatchSource>();
+  private readonly externalVersions = new Map<string, number>();
+  private readonly memoryRevisions = new Map<string, number>();
+  private externalGeneration = 0;
+  private readonly indexes: BookIndexes;
   private readonly histories = new Map<string, LibraryHistory>();
   private readonly pendingChecks = new Set<string>();
   private checking = false;
@@ -185,13 +204,20 @@ export class WorkspaceService {
   private history(bookId: string) {
     let history = this.histories.get(bookId);
     if (!history) {
-      history = new LibraryHistory();
+      history = new LibraryHistory(undefined, this.options.probe);
       this.histories.set(bookId, history);
     }
     return history;
   }
   constructor(private readonly options: WorkspaceOptions) {
+    this.batches = new BatchWork(options.probe, options.batch, options.directReads);
+    this.indexes = new BookIndexes(options.probe, options.indexBudgets);
     this.canonicalRoot = this.libraryRoot = resolve(options.libraryRoot);
+  }
+  discardIndex(bodiesOnly = false) {
+    if (!bodiesOnly) this.batches.cacheOwner = {};
+    if (bodiesOnly) this.indexes.clearBodies();
+    else this.indexes.clear();
   }
   async init() {
     await fs.mkdir(this.libraryRoot, { recursive: true });
@@ -322,11 +348,16 @@ export class WorkspaceService {
       if (!absent(error)) throw error;
     }
   }
+  locationEpoch(bookId: string) {
+    return this.locationEpochs.get(this.locationKey(bookId)) ?? 0;
+  }
   private locationChanged(bookId: string) {
     const key = this.locationKey(bookId);
     this.locationEpochs.set(key, (this.locationEpochs.get(key) ?? 0) + 1);
-    this.indexedBooks.delete(bookId);
-    this.histories.delete(bookId);
+    this.externalVersions.delete(key);
+    this.memoryRevisions.delete(key);
+    this.indexes.drop(key);
+    for (const id of this.histories.keys()) if (this.locationKey(id) === key) this.histories.delete(id);
   }
   moveBookToTrash(bookId: string) {
     return this.enqueue(
@@ -381,7 +412,9 @@ export class WorkspaceService {
       throw error;
     }
   }
-  async listTrashedBooks(pending: ReadonlySet<string>) {
+  async listTrashedBooks(pending: ReadonlySet<string>, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    this.options.probe?.add('trash');
     const books: TrashedBook[] = [];
     const diagnostics: ReturnType<typeof readDiagnostic>[] = [];
     const ids = new Set(pending);
@@ -397,28 +430,46 @@ export class WorkspaceService {
             );
         }
     } catch {
+      signal?.throwIfAborted();
       diagnostics.push(readDiagnostic('.trash', '无法读取回收站', { id: 'bookTrashUnreadable' }));
     }
     for (const id of ids) {
+      signal?.throwIfAborted();
       const row: TrashedBook = { id, title: id, summary: '', pendingPurge: pending.has(id) };
       try {
         const meta = await this.trashMetadata(id);
         if (meta) Object.assign(row, meta);
         else if (!row.pendingPurge) throw this.unavailableBook();
       } catch {
+        signal?.throwIfAborted();
         diagnostics.push(readDiagnostic(id, '无法读取回收站作品信息', { id: 'bookTrashUnreadable' }));
       }
+      signal?.throwIfAborted();
       try {
         if (!row.pendingPurge || !(await this.trashDirectoryMissing(id))) {
-          const doc = await this.readAt(await this.checkedTrashBook(id), id, { type: 'book', id });
+          // On Windows a restore cannot rename the directory while its book.md
+          // is open. Keep the handle lifetime on the same queue as the move,
+          // even if the caller has stopped waiting for the list.
+          const summary = this.enqueue(
+            id,
+            async () => {
+              signal?.throwIfAborted();
+              return this.readAt(await this.checkedTrashBook(id), id, { type: 'book', id }, signal);
+            },
+            false,
+            'history',
+          );
+          const doc = await waitForRead(summary, signal);
           Object.assign(row, this.summaryOf(doc));
         }
       } catch {
+        signal?.throwIfAborted();
         if (!row.pendingPurge)
           diagnostics.push(readDiagnostic(id, '无法读取作品', { id: 'bookUnreadable' }));
       }
       books.push(row);
     }
+    signal?.throwIfAborted();
     books.sort(
       (a, b) => (b.trashedAt ?? '').localeCompare(a.trashedAt ?? '') || a.id.localeCompare(b.id),
     );
@@ -440,6 +491,7 @@ export class WorkspaceService {
   }
   private async checkedFile(root: string, path: string) {
     await this.checkFileParent(root, path);
+    this.options.probe?.io('stat');
     const info = await fs.lstat(path);
     if (!info.isFile() || info.isSymbolicLink())
       throw new WorkspaceError('不是普通 Markdown 文件', undefined, { id: 'documentNotRegularFile' });
@@ -450,6 +502,8 @@ export class WorkspaceService {
   private async readBytes(root: string, path: string, signal?: AbortSignal) {
     signal?.throwIfAborted();
     await this.checkedFile(root, path);
+    // Another member of this batch can trigger cancellation while metadata is in flight.
+    signal?.throwIfAborted();
     return fs.readFile(path, { signal });
   }
   private async readAt(
@@ -457,27 +511,41 @@ export class WorkspaceService {
     bookId: string,
     ref: DocRef,
     signal?: AbortSignal,
+    reuse?: IndexedBook,
   ): Promise<Manuscript> {
+    const read = this.options.probe?.timer('read');
     const bytes = await this.readBytes(root, docPath(root, bookId, ref), signal);
+    read?.();
     signal?.throwIfAborted();
-    return parseDocument(refOf(ref), bytes);
+    if (reuse && !reuse.retired) {
+      // A caller requesting the current saved source can only reuse a parse of these exact bytes.
+      const saved = reuse.use(() => reuse.index.atRevision(ref, digest(bytes)));
+      if (saved) {
+        this.options.probe?.file(docKey(ref), bytes.length, false);
+        return saved;
+      }
+    }
+    this.options.probe?.file(docKey(ref), bytes.length, true);
+    const parsed = this.options.probe?.timer('parse');
+    try {
+      return parseDocument(refOf(ref), bytes);
+    } finally {
+      parsed?.();
+    }
   }
   private async waitForWrites(bookId: string, signal?: AbortSignal) {
     signal?.throwIfAborted();
     const pending = this.writes.get(this.locationKey(bookId));
-    if (!pending || !signal) return pending;
-    // Cancellation can leave the wait, not a read we already started.
-    await new Promise<void>((resolve, reject) => {
-      const abort = () => reject(signal.reason);
-      signal.addEventListener('abort', abort, { once: true });
-      void pending.then(() => {
-        signal.removeEventListener('abort', abort);
-        resolve();
-      });
-    });
-    signal.throwIfAborted();
+    if (pending) await waitForRead(pending, signal);
   }
-  async readDocument(bookId: string, ref: DocRef, signal?: AbortSignal, foreground = false) {
+  async readDocument(
+    bookId: string,
+    ref: DocRef,
+    signal?: AbortSignal,
+    foreground = false,
+    begin?: () => void,
+    reuseParse = false,
+  ) {
     const key = this.locationKey(bookId);
     const scopes = this.writeScopes.get(key);
     const independent =
@@ -486,32 +554,131 @@ export class WorkspaceService {
       [...scopes].every(({ only }) => only && only !== docKey(ref).toLowerCase());
     if (!independent) await this.waitForWrites(bookId, signal);
     signal?.throwIfAborted();
+    begin?.();
+    this.options.probe?.add('document');
     const epoch = this.locationEpochs.get(key);
-    const doc = await this.readAt(await this.checkedRoot(bookId), bookId, ref, signal);
+    const root = await this.checkedRoot(bookId);
+    // Readback and foreground reads always consume actual bytes, even with a warm index.
+    const identity = await directoryIdentity(root);
+    const previous = this.indexes.get(key);
+    const book = previous?.identity === identity ? previous : undefined;
+    const doc = await this.readEntry(root, bookId, ref, book, 'body', true, signal, { reuseParse });
+    if ((await directoryIdentity(root)) !== identity) throw this.unavailableBook();
+    signal?.throwIfAborted();
     if (epoch !== this.locationEpochs.get(key)) throw this.unavailableBook();
     return doc;
   }
-  private async indexedDocument(
+
+  private async withIndex<T>(
+    bookId: string,
+    signal: AbortSignal | undefined,
+    work: (root: string, book: IndexedBook | undefined, identity: string) => Promise<T>,
+    diagnostics = false,
+  ) {
+    const key = this.locationKey(bookId);
+    const epoch = this.locationEpoch(bookId);
+    let direct = this.options.directReads;
+    for (;;) {
+      await this.waitForWrites(bookId, signal);
+      signal?.throwIfAborted();
+      if (epoch !== this.locationEpoch(bookId)) throw this.unavailableBook();
+      const root = await this.checkedRoot(bookId);
+      const identity = await directoryIdentity(root);
+      if (epoch !== this.locationEpoch(bookId)) throw this.unavailableBook();
+      const previous = this.indexes.get(key);
+      if (previous && previous.identity !== identity) {
+        this.indexes.drop(key);
+        this.histories.delete(bookId);
+      }
+      const book = direct ? undefined : this.indexes.open(key, identity);
+      const scan = diagnostics && book ? ++book.diagnostics : undefined;
+      const version = book?.generation;
+      const manuscript = this.manuscriptVersions.get(key);
+      const result = await work(root, book, identity);
+      signal?.throwIfAborted();
+      if (epoch !== this.locationEpoch(bookId)) throw this.unavailableBook();
+      if (identity !== (await directoryIdentity(root))) {
+        if (book === this.indexes.get(key)) this.locationChanged(bookId);
+        throw this.unavailableBook();
+      }
+      signal?.throwIfAborted();
+      if (epoch !== this.locationEpoch(bookId)) throw this.unavailableBook();
+      // Eviction cannot revive an old view. A displaced reader finishes directly
+      // without competing again with other books for a cache slot.
+      if (book && (book.retired || (scan !== undefined && scan !== book.diagnostics))) direct = true;
+      else if (version === book?.generation && manuscript === this.manuscriptVersions.get(key))
+        return result;
+      // Re-enumerate after an overlapping edit, retaining unaffected verified entries.
+      this.options.probe?.add('index.recheck');
+      await yieldToIo(undefined, { signal });
+    }
+  }
+
+  private async stamp(path: string) {
+    this.options.probe?.io('stat');
+    const stat = await fs.lstat(path, { bigint: true });
+    return stat.isFile() ? documentStamp(stat) : undefined;
+  }
+
+  private async readEntry<K extends 'metadata' | 'body' | 'dependencies'>(
     root: string,
     bookId: string,
     ref: DocRef,
-    index: Map<string, IndexedDocument>,
+    book: IndexedBook | undefined,
+    kind: K,
+    force: boolean,
     signal?: AbortSignal,
-  ) {
-    const key = docKey(ref);
+    options: { reuseParse?: boolean; inspect?: (document: Manuscript) => Promise<void> } = {},
+  ): Promise<{ metadata: DocMetadata; body: Manuscript; dependencies: DocumentFacts }[K]> {
+    type Result = { metadata: DocMetadata; body: Manuscript; dependencies: DocumentFacts }[K];
     const path = docPath(root, bookId, ref);
-    const stat = await fs.lstat(path, { bigint: true });
-    signal?.throwIfAborted();
-    const stamp = documentStamp(stat);
-    const cached = index.get(key);
-    if (stat.isFile() && cached?.stamp === stamp)
-      return { ...cached.document, fields: structuredClone(cached.document.fields) };
-    index.delete(key);
-    const document = await this.readAt(root, bookId, ref, signal);
-    const after = await fs.lstat(path, { bigint: true });
-    if (after.isFile() && documentStamp(after) === stamp)
-      index.set(key, { stamp, document: { ...document, fields: structuredClone(document.fields) } });
-    return document;
+    const load = async (publish?: (update: () => void) => void) => {
+      const index = book?.index;
+      const before = index && (await this.stamp(path));
+      signal?.throwIfAborted();
+      if (index && before && !force && !book.retired) {
+        const cached = book.use(() =>
+          kind === 'metadata'
+            ? index.metadata(ref, before)
+            : kind === 'body'
+              ? index.document(ref, before)
+              : index.facts(ref, before),
+        );
+        if (cached) return cached as Result;
+      }
+      const existing =
+        kind === 'dependencies' && !force && index && before && !book.retired
+          ? book.use(() => index.document(ref, before))
+          : undefined;
+      const doc =
+        kind === 'metadata'
+          ? undefined
+          : (existing ??
+            (await this.readAt(root, bookId, ref, signal, options.reuseParse ? book : undefined)));
+      if (doc && options.inspect) await options.inspect(doc);
+      const facts = kind === 'dependencies' && doc ? documentFacts(doc) : undefined;
+      const value = facts ?? doc ?? (await this.readMetadata(root, bookId, ref, signal));
+      if (index && before && publish) {
+        if (this.options.probe) await this.options.probe.pause('indexed', signal);
+        const after = await this.stamp(path);
+        signal?.throwIfAborted();
+        if (before !== after) {
+          publish(() => book.invalidate(ref));
+          // A file that changed under this reader is never proof of a saved revision.
+          throw new WorkspaceError('文档已变化，请重新读取', 'conflict', {
+            id: 'documentChanged',
+            params: { document: docKey(ref) },
+          });
+        }
+        publish(() => {
+          if (doc && !existing) index.putDocument(doc, before);
+          if (!doc) index.putMetadata(value, before);
+          if (facts) index.putFacts(facts, before);
+        });
+      }
+      return value as Result;
+    };
+    return book ? book.reading(ref, load) : load();
   }
   private async enumerate(
     root: string,
@@ -519,6 +686,7 @@ export class WorkspaceService {
     signal?: AbortSignal,
     includeUnreadable = false,
   ) {
+    const finish = this.options.probe?.timer('enumerate');
     const diagnostics: ReturnType<typeof readDiagnostic>[] = [];
     const directories: BookNavigationView['directories'] = {
       chapter: 'complete',
@@ -534,6 +702,7 @@ export class WorkspaceService {
       const dir = join(root, itemFolders[type]);
       try {
         await this.checkFileParent(root, join(dir, '_'));
+        this.options.probe?.io('enumerate');
         const files = await fs.readdir(dir, { withFileTypes: true });
         for (const entry of files)
           if ((entry.isFile() || includeUnreadable) && entry.name.endsWith('.md'))
@@ -548,86 +717,262 @@ export class WorkspaceService {
         }
       }
     }
+    finish?.();
     return { refs, directories, diagnostics };
   }
-  private async load(root: string, bookId: string, signal?: AbortSignal, background = false) {
-    const { refs, diagnostics } = await this.enumerate(root, bookId, signal);
-    const documents: Manuscript[] = [];
-    const index = background ? undefined : this.indexedBooks.get(bookId);
-    const read = async (ref: DocRef) => {
-      signal?.throwIfAborted();
-      try {
-        return {
-          document: index
-            ? await this.indexedDocument(root, bookId, ref, index, signal)
-            : await this.readAt(root, bookId, ref, signal),
-        };
-      } catch (e) {
-        signal?.throwIfAborted();
-        return { diagnostic: documentReadDiagnostic(ref, e) };
-      }
-    };
-    const width = background ? 2 : index ? 64 : 1;
+  private async scan<T extends DocMetadata>(
+    root: string,
+    bookId: string,
+    signal: AbortSignal | undefined,
+    read: (ref: DocRef) => Promise<T>,
+    width: number,
+    background?: BatchKind,
+  ) {
+    const list = () => this.enumerate(root, bookId, signal);
+    const { refs, diagnostics, directories } = await (background
+      ? this.batches.read(background, signal, list)
+      : list());
+    const documents: T[] = [];
     for (let offset = 0; offset < refs.length; offset += width) {
-      const entries = await Promise.all(refs.slice(offset, offset + width).map(read));
+      signal?.throwIfAborted();
+      const entries = await Promise.all(
+        refs.slice(offset, offset + width).map(async (ref) => {
+          try {
+            return {
+              document: await (background
+                ? this.batches.read(background, signal, () => read(ref))
+                : read(ref)),
+            };
+          } catch (e) {
+            if (signal?.aborted) return {};
+            return { diagnostic: documentReadDiagnostic(ref, e) };
+          }
+        }),
+      );
+      signal?.throwIfAborted();
       for (const { document, diagnostic } of entries) {
         if (document) documents.push(document);
         if (diagnostic) diagnostics.push(diagnostic);
       }
-      if (background) await yieldToIo(undefined, { signal });
-    }
-    if (index) {
-      const present = new Set(documents.map(docKey));
-      for (const key of index.keys()) if (!present.has(key)) index.delete(key);
+      if (background) await this.batches.checkpoint(background, signal);
     }
     documents.sort(compare);
-    return { documents, diagnostics };
+    return {
+      documents,
+      diagnostics,
+      refs,
+      complete: Object.values(directories).every((value) => value === 'complete'),
+    };
   }
+
+  // Structural planning and replacement guards always have a direct path to the full manuscript.
+  private load(root: string, bookId: string) {
+    return this.scan(root, bookId, undefined, (ref) => this.readAt(root, bookId, ref), 1);
+  }
+
   async readAll(bookId: string, signal?: AbortSignal) {
-    return this.inspect(bookId, signal);
+    return this.withIndex(bookId, signal, async (root, book, identity) => {
+      const source = this.batchSource(bookId, identity);
+      const { documents, diagnostics } = await this.scan(
+        root,
+        bookId,
+        signal,
+        (ref) => this.readEntry(root, bookId, ref, book, 'body', false, signal),
+        book ? 12 : 1,
+      );
+      this.suppliedSources.set(documents, source);
+      return { documents, ...this.fullDiagnostics(documents, diagnostics) };
+    });
   }
-  async readDiagnostics(bookId: string, signal: AbortSignal): Promise<FileDiagnostics> {
-    const { documents: _, ...diagnostics } = await this.inspect(bookId, signal, true);
-    return diagnostics;
-  }
-  private async inspect(bookId: string, signal?: AbortSignal, background = false) {
-    await this.waitForWrites(bookId, signal);
-    signal?.throwIfAborted();
-    const { documents, diagnostics } = await this.load(
-      await this.checkedRoot(bookId),
-      bookId,
-      signal,
-      background,
-    );
-    signal?.throwIfAborted();
+
+  private fullDiagnostics(documents: Manuscript[], diagnostics: ReturnType<typeof readDiagnostic>[]) {
     const keys = new Set(documents.map(docKey)),
       beats = storyBeats(documents.find((d) => d.type === 'outline')?.body ?? '');
     const beatIds = new Set(beats);
-    if (beatIds.size !== beats.length)
+    return this.diagnosticsView(
+      diagnostics,
+      beatIds.size !== beats.length,
+      documents.map((doc) => [docKey(doc), referenceErrors(doc, keys, beatIds)]),
+    );
+  }
+
+  private diagnosticsView(
+    diagnostics: ReturnType<typeof readDiagnostic>[],
+    duplicate: boolean,
+    errors: Iterable<[string, string[]]>,
+  ) {
+    if (duplicate)
       diagnostics.push(
         readDiagnostic('outline/outline', '大纲情节点 ID 重复', { id: 'outlineDuplicateBeatIds' }),
       );
-    for (const doc of documents) {
-      if (background) await yieldToIo(undefined, { signal });
-      const broken = referenceErrors(doc, keys, beatIds);
+    for (const [key, broken] of errors) {
       if (broken.length)
         diagnostics.push(
-          readDiagnostic(docKey(doc), `断开的引用 ${broken.join('、')}`, {
+          readDiagnostic(key, `断开的引用 ${broken.join('、')}`, {
             id: 'documentBrokenReferences',
             params: { references: broken },
           }),
         );
     }
-    return { documents, ...diagnosticView(diagnostics) };
+    return diagnosticView(diagnostics);
   }
-  /** Reuse unchanged files during long runs while checking the current directory and file identities. */
+
+  async readDiagnostics(
+    bookId: string,
+    signal: AbortSignal,
+    begin?: ViewReadContext['begin'],
+  ): Promise<FileDiagnostics> {
+    return this.withIndex(
+      bookId,
+      signal,
+      async (root, book) => {
+        const force = begin?.().reconcile === true;
+        this.options.probe?.add('diagnostics');
+        const generation = book?.generation;
+        const scan = book?.diagnostics;
+        const { documents, diagnostics, refs, complete } = await this.scan(
+          root,
+          bookId,
+          signal,
+          (ref) => this.readEntry(root, bookId, ref, book, 'dependencies', force, signal),
+          2,
+          'diagnostics',
+        );
+        signal.throwIfAborted();
+        if (!book) {
+          const { duplicateBeats, broken } = new BookIndex().diagnose(documents);
+          return this.diagnosticsView(diagnostics, duplicateBeats, broken);
+        }
+        if (generation !== book.generation || book.retired || scan !== book.diagnostics)
+          return diagnosticView(diagnostics);
+        const result = book.use(() => {
+          if (complete) book.index.prune(refs);
+          return book.index.diagnose(documents);
+        });
+        // A retired index is retried through the direct reader before leaving withIndex.
+        return result
+          ? this.diagnosticsView(diagnostics, result.duplicateBeats, result.broken)
+          : diagnosticView(diagnostics);
+      },
+      true,
+    );
+  }
+
+  /** Full context requests still receive the whole ordered inventory, including local failures. */
   async readIndexed(bookId: string, signal?: AbortSignal) {
-    signal?.throwIfAborted();
-    const index = this.indexedBooks.get(bookId) ?? new Map<string, IndexedDocument>();
-    this.indexedBooks.delete(bookId);
-    this.indexedBooks.set(bookId, index);
-    if (this.indexedBooks.size > 2) this.indexedBooks.delete(this.indexedBooks.keys().next().value!);
     return this.readAll(bookId, signal);
+  }
+
+  private batchSource(bookId: string, identity: string): BatchSource {
+    const key = this.locationKey(bookId);
+    return {
+      location: [bookId, this.locationEpoch(bookId), identity].join('/'),
+      version: [
+        this.manuscriptVersions.get(key),
+        this.externalVersions.get(key),
+        this.externalGeneration,
+      ].join('/'),
+      memoryRevision: this.memoryRevisions.get(key) ?? 0,
+    };
+  }
+
+  async captureSource(bookId: string, signal?: AbortSignal, supplied?: Manuscript[]) {
+    if (supplied) {
+      const original = this.suppliedSources.get(supplied);
+      if (original) return original;
+    }
+    const epoch = this.locationEpoch(bookId);
+    await this.waitForWrites(bookId, signal);
+    const identity = await directoryIdentity(await this.checkedRoot(bookId));
+    signal?.throwIfAborted();
+    if (epoch !== this.locationEpoch(bookId)) throw this.unavailableBook();
+    return this.batchSource(bookId, identity);
+  }
+
+  // Legacy search exposes a book-wide diagnostics bit, including broken references
+  // outside the filter. Keep only compact dependency facts while establishing it.
+  async searchInventory(
+    bookId: string,
+    signal: AbortSignal,
+    hasMatch: (document: Manuscript) => Promise<boolean>,
+  ) {
+    return this.withIndex(bookId, signal, async (root, book) => {
+      const { documents, diagnostics } = await this.scan(
+        root,
+        bookId,
+        signal,
+        async (ref) => {
+          // A cold dependency scan already has these bytes. A definitive miss saves
+          // another disk read. Cached facts alone say nothing about this query.
+          let matched: boolean | undefined;
+          const facts = await this.readEntry(root, bookId, ref, book, 'dependencies', false, signal, {
+            inspect: async (document) => {
+              matched = await hasMatch(document);
+            },
+          });
+          return { ...facts, matched };
+        },
+        this.batches.width,
+        'search',
+      );
+      const { duplicateBeats, broken } = new BookIndex().diagnose(documents);
+      return {
+        documents: documents.map(({ type, id, fields, revision, matched }) => ({
+          type,
+          id,
+          fields,
+          revision,
+          matched,
+        })),
+        incomplete: !!(diagnostics.length || duplicateBeats || broken.size),
+      };
+    });
+  }
+
+  // Keep the body inside the scheduled operation, returning only compact search results.
+  async searchDocument<T>(
+    bookId: string,
+    ref: DocRef,
+    signal: AbortSignal,
+    compute: (document: Manuscript) => Promise<T>,
+  ) {
+    await this.waitForWrites(bookId, signal);
+    return this.batches.read('search', signal, async () => {
+      let document: Manuscript;
+      try {
+        document = await this.readDocument(bookId, ref, signal, false, undefined, true);
+      } catch {
+        signal.throwIfAborted();
+        return;
+      }
+      const release = this.batches.track(document.body);
+      try {
+        return await compute(document);
+      } finally {
+        release?.();
+      }
+    });
+  }
+
+  async memoryDocuments(bookId: string, signal?: AbortSignal) {
+    return this.withIndex(bookId, signal, async (root, book) => {
+      const { documents, complete, diagnostics } = await this.scan(
+        root,
+        bookId,
+        signal,
+        (ref) => this.readEntry(root, bookId, ref, book, 'body', false, signal),
+        this.batches.width,
+        'memory',
+      );
+      return { documents, complete: complete && !diagnostics.length };
+    });
+  }
+
+  /** For revision-sensitive consumers. Never serves a draft or a superseded saved revision. */
+  async readSavedDocument(bookId: string, ref: DocRef, signal?: AbortSignal) {
+    return this.withIndex(bookId, signal, (root, book) =>
+      this.readEntry(root, bookId, ref, book, 'body', true, signal, { reuseParse: true }),
+    );
   }
   async readBook(bookId: string): Promise<BookView> {
     const { documents, ...diagnostics } = await this.readAll(bookId);
@@ -647,7 +992,14 @@ export class WorkspaceService {
     const file = await fs.open(path, 'r');
     let header: Uint8Array | undefined;
     try {
-      header = await readFrontmatter(file, info.size);
+      signal?.throwIfAborted();
+      const probe = this.options.probe;
+      probe?.io('header');
+      header = await readFrontmatter(
+        file,
+        info.size,
+        probe && ((bytes) => probe.io('headerBytes', bytes)),
+      );
     } finally {
       await file.close();
     }
@@ -657,68 +1009,92 @@ export class WorkspaceService {
       : (await this.readAt(root, bookId, ref, signal)).fields;
     return { ...ref, fields };
   }
-  async readNavigation(bookId: string, signal?: AbortSignal): Promise<BookNavigationView> {
-    await this.waitForWrites(bookId, signal);
-    signal?.throwIfAborted();
-    const root = await this.checkedRoot(bookId);
-    const { refs, directories, diagnostics } = await this.enumerate(root, bookId, signal, true);
-    const documents: DocMetadata[] = [],
-      unreadable: DocRef[] = [];
-    const width = 12;
-    for (let offset = 0; offset < refs.length; offset += width) {
-      const results = await Promise.all(
-        refs.slice(offset, offset + width).map(async (ref) => {
-          try {
-            return { document: await this.readMetadata(root, bookId, ref, signal) };
-          } catch (e) {
-            signal?.throwIfAborted();
-            // A disappearance after enumeration is not proof that the directory was complete.
-            const missingRootFile = (ref.type === 'book' || ref.type === 'outline') && absent(e);
-            return {
-              unreadable: missingRootFile ? undefined : ref,
-              diagnostic: documentReadDiagnostic(ref, e),
-            };
-          }
-        }),
-      );
-      for (const result of results) {
-        if (result.document) documents.push(result.document);
-        if (result.unreadable) unreadable.push(result.unreadable);
-        if (result.diagnostic) diagnostics.push(result.diagnostic);
+  async readNavigation(
+    bookId: string,
+    signal?: AbortSignal,
+    begin?: ViewReadContext['begin'],
+    background?: BatchKind,
+  ): Promise<BookNavigationView> {
+    return this.withIndex(bookId, signal, async (root, book) => {
+      const force = begin?.().reconcile === true;
+      this.options.probe?.add('navigation');
+      const list = () => this.enumerate(root, bookId, signal, true);
+      const { refs, directories, diagnostics } = await (background
+        ? this.batches.read(background, signal, list)
+        : list());
+      if (this.options.probe) await this.options.probe.pause('enumerated', signal);
+      const documents: DocMetadata[] = [],
+        unreadable: DocRef[] = [];
+      const width = background ? this.batches.width : 12;
+      for (let offset = 0; offset < refs.length; offset += width) {
+        if (offset && this.options.probe) await this.options.probe.pause('batch', signal);
+        signal?.throwIfAborted();
+        const results = await Promise.all(
+          refs.slice(offset, offset + width).map(async (ref) => {
+            try {
+              this.options.probe?.add('metadata');
+              const read = () => this.readEntry(root, bookId, ref, book, 'metadata', force, signal);
+              return {
+                document: await (background ? this.batches.read(background, signal, read) : read()),
+              };
+            } catch (e) {
+              // Let the rest of the batch close its handles before reporting cancellation.
+              if (signal?.aborted) return {};
+              // A disappearance after enumeration is not proof that the directory was complete.
+              const missingRootFile = (ref.type === 'book' || ref.type === 'outline') && absent(e);
+              return {
+                unreadable: missingRootFile ? undefined : ref,
+                diagnostic: documentReadDiagnostic(ref, e),
+              };
+            }
+          }),
+        );
+        signal?.throwIfAborted();
+        for (const result of results) {
+          if (result.document) documents.push(result.document);
+          if (result.unreadable) unreadable.push(result.unreadable);
+          if (result.diagnostic) diagnostics.push(result.diagnostic);
+        }
+        if (background) await this.batches.checkpoint(background, signal);
       }
-    }
-    signal?.throwIfAborted();
-    documents.sort(compare);
-    return { documents, unreadable, directories, ...diagnosticView(diagnostics) };
+      signal?.throwIfAborted();
+      documents.sort(compare);
+      return { documents, unreadable, directories, ...diagnosticView(diagnostics) };
+    });
   }
-  async listBooks(): Promise<LibraryView> {
+  async listBooks(signal?: AbortSignal, reconcile = false): Promise<LibraryView> {
+    signal?.throwIfAborted();
+    this.options.probe?.add('library');
+    if (this.options.probe) await this.options.probe.pause('library', signal);
     const books: PersonalBook[] = [],
       diagnostics: ReturnType<typeof readDiagnostic>[] = [];
     for (const dir of await fs.readdir(this.canonicalRoot, { withFileTypes: true })) {
+      signal?.throwIfAborted();
       if (!dir.isDirectory() || dir.isSymbolicLink() || !isId(dir.name)) continue;
       try {
         const id = dir.name;
-        books.push(
-          await this.enqueue(
-            id,
-            async () => {
-              const root = await this.checkedRoot(id);
-              const doc = await this.readAt(root, id, { type: 'book', id });
-              const first = !this.histories.has(id);
-              const history = this.history(id);
-              const times = await history.read(root, this.externalChange ? 'summary' : 'reconcile');
-              if (first && this.externalChange) this.pendingChecks.add(id);
-              if (history.failed)
-                diagnostics.push(
-                  readDiagnostic(id, '作品时间记录不可用', { id: 'bookTimeUnavailable' }),
-                );
-              return { ...this.summaryOf(doc), ...times };
-            },
-            false,
-            'history',
-          ),
+        const summary = this.enqueue(
+          id,
+          async () => {
+            signal?.throwIfAborted();
+            const root = await this.checkedRoot(id);
+            signal?.throwIfAborted();
+            this.options.probe?.add('libraryFiles');
+            const doc = await this.readAt(root, id, { type: 'book', id }, signal);
+            const first = !this.histories.has(id);
+            const history = this.history(id);
+            const times = await history.read(root, this.externalChange ? 'summary' : 'reconcile');
+            if ((first || reconcile) && this.externalChange) this.pendingChecks.add(id);
+            if (history.failed)
+              diagnostics.push(readDiagnostic(id, '作品时间记录不可用', { id: 'bookTimeUnavailable' }));
+            return { ...this.summaryOf(doc), ...times };
+          },
+          false,
+          'history',
         );
+        books.push(await waitForRead(summary, signal));
       } catch (e) {
+        signal?.throwIfAborted();
         diagnostics.push(
           readDiagnostic(
             dir.name,
@@ -728,6 +1104,7 @@ export class WorkspaceService {
         );
       }
     }
+    signal?.throwIfAborted();
     books.sort(compareBooks);
     if (this.pendingChecks.size) void this.checkLibraryTimes();
     return { books, trash: [], ...diagnosticView(diagnostics) };
@@ -755,7 +1132,7 @@ export class WorkspaceService {
         await fs.writeFile(join(staging, 'outline.md'), '', 'utf8');
         const initial = await initializeHistory(staging, new Date().toISOString());
         await fs.rename(staging, root);
-        this.histories.set(id, new LibraryHistory(initial));
+        this.histories.set(id, new LibraryHistory(initial, this.options.probe));
       } catch (error) {
         const actual = await fs.realpath(staging).catch(() => undefined);
         if (actual && beneath(this.canonicalRoot, actual) && !relative(actual, staging))
@@ -829,7 +1206,7 @@ export class WorkspaceService {
             await confirmSource(root, files);
             if (!(await this.trashDirectoryMissing(id))) throw this.trashConflict();
             await this.moveDirectory(staging, this.bookRoot(id));
-            this.histories.set(id, new LibraryHistory(initial));
+            this.histories.set(id, new LibraryHistory(initial, this.options.probe));
           });
         });
       return { book, publish };
@@ -906,7 +1283,7 @@ export class WorkspaceService {
   updateBookMemory<T>(
     bookId: string,
     edit: (source?: string) => { value: T; replacement?: string },
-    options: { signal?: AbortSignal; bestEffort?: boolean } = {},
+    options: { signal?: AbortSignal; bestEffort?: boolean; source?: BatchSource } = {},
   ): Promise<{ value: T; storage: 'unchanged' | 'created' | 'updated' | 'write_failed' }> {
     return this.enqueue(bookId, async () => {
       options.signal?.throwIfAborted();
@@ -925,13 +1302,26 @@ export class WorkspaceService {
       } catch (error) {
         if (!absent(error)) throw error;
       }
+      options.signal?.throwIfAborted();
       const { value, replacement } = edit(source);
       if (replacement !== undefined && replacement !== source) {
+        if (options.source) {
+          const actual = this.batchSource(bookId, await directoryIdentity(root));
+          // Index updates are disposable. Never replace a newer inventory or a moved book.
+          if (
+            actual.location !== options.source.location ||
+            actual.version !== options.source.version ||
+            actual.memoryRevision !== options.source.memoryRevision
+          )
+            return { value, storage: 'unchanged' };
+        }
         try {
           if (Buffer.byteLength(replacement) > limit)
             throw new WorkspaceError('作品记忆超过限制', undefined, { id: 'memoryTooLarge' });
           await this.checkFileParent(root, path, true);
           await this.replace(path, replacement, options.signal);
+          if (options.source)
+            this.memoryRevisions.set(this.locationKey(bookId), options.source.memoryRevision + 1);
           return { value, storage: source === undefined ? 'created' : 'updated' };
         } catch (error) {
           options.signal?.throwIfAborted();
@@ -944,7 +1334,9 @@ export class WorkspaceService {
   }
   private async revision(root: string, bookId: string, ref: DocRef) {
     try {
-      return digest(await this.readBytes(root, docPath(root, bookId, ref)));
+      const bytes = await this.readBytes(root, docPath(root, bookId, ref));
+      this.options.probe?.file(docKey(ref), bytes.length, false);
+      return digest(bytes);
     } catch (e) {
       if (absent(e)) return null;
       throw e;
@@ -958,12 +1350,18 @@ export class WorkspaceService {
   ) {
     const temp = join(dirname(path), `.${randomUUID()}.tmp`);
     try {
+      const staged = this.options.probe?.timer('stage');
       await fs.writeFile(temp, text, { encoding: 'utf8', flag: 'wx', signal });
+      staged?.();
       signal?.throwIfAborted();
       await this.options.beforeReplace?.(path);
-      await checkRevision?.();
+      if (this.options.probe) await this.options.probe.pause('beforeReplace', signal);
+      if (checkRevision && this.options.probe) await this.options.probe.run('verify', checkRevision);
+      else await checkRevision?.();
       signal?.throwIfAborted();
+      const replaced = this.options.probe?.timer('replace');
       await fs.rename(temp, path);
+      replaced?.();
     } finally {
       await fs.unlink(temp).catch(() => undefined);
     }
@@ -1040,19 +1438,25 @@ export class WorkspaceService {
       );
     }
     try {
+      const probe = this.options.probe;
+      const dequeued = probe?.timer('queue');
+      const write = () =>
+        this.commit(
+          bookId,
+          changes,
+          signal,
+          guards,
+          diagnostic,
+          bindNewClues,
+          expectedChapterPlacement,
+          options,
+        );
       return await this.enqueue(
         bookId,
-        () =>
-          this.commit(
-            bookId,
-            changes,
-            signal,
-            guards,
-            diagnostic,
-            bindNewClues,
-            expectedChapterPlacement,
-            options,
-          ),
+        () => {
+          dequeued?.();
+          return probe ? probe.run('planning', write) : write();
+        },
         false,
         options?.autosaveId && changes.length === 1 ? changes[0] : undefined,
       );
@@ -1091,8 +1495,9 @@ export class WorkspaceService {
       ref: DocRef,
       expected: string | null,
       step: 'guard' | 'plan' | 'replace',
+      observed?: string,
     ) => {
-      const actual = await this.revision(root, bookId, ref);
+      const actual = observed ?? (await this.revision(root, bookId, ref));
       if (actual === expected) return true;
       operation.trace('workspace.conflict', {
         ...traceDocument(ref),
@@ -1108,6 +1513,8 @@ export class WorkspaceService {
       const root = await this.checkedRoot(bookId);
       await fs.access(join(root, 'book.md'));
       const paths = changes.map((change) => docPath(root, bookId, change));
+      if (paths.some((path) => !beneath(root, path)))
+        throw new WorkspaceError('无效文件路径', undefined, { id: 'writeInvalidPath' });
       if (
         new Set(paths.map((path) => (process.platform === 'win32' ? path.toLowerCase() : path))).size !==
         changes.length
@@ -1121,170 +1528,69 @@ export class WorkspaceService {
             id: 'documentChanged',
             params: { document: docKey(guard) },
           });
-      const { documents, diagnostics } = await this.load(root, bookId);
-      if (expectedChapterPlacement !== undefined) {
-        const actualRevision = chapterPlacementFingerprint(documents);
-        if (actualRevision !== expectedChapterPlacement) {
-          operation.trace('workspace.conflict', {
-            ...traceDocument(refOf(changes[0])),
-            step: 'guard',
-            reason: 'conflict',
-            expectedRevision: expectedChapterPlacement,
-            actualRevision,
-          });
-          throw new WorkspaceError('章节顺序或前后已写状态已变化，请重新核对衔接。', 'conflict', {
-            id: 'writeChapterOrderChanged',
-          });
-        }
-      }
-      const original = new Map(documents.map((doc) => [docKey(doc), doc])),
-        projected = new Map(original);
-      const planned = new Map<string, { ref: DocRef; expect: string | null; text?: string }>();
-      const removed = new Set<string>();
-      for (const change of changes) {
-        const ref = refOf(change),
-          path = docPath(root, bookId, ref),
-          key = docKey(ref);
-        if (!(await matchesRevision(root, ref, change.expect, 'plan')))
-          throw new WorkspaceError(`${key} 的文件已变化，请重新读取`, 'conflict', {
-            id: 'documentFileChanged',
-            params: { document: key },
-          });
-        if (options?.autosaveId) {
-          const before = original.get(key);
+      const probe = this.options.probe;
+      const request = { changes, options, guards, bindNewClues, expectedChapterPlacement };
+      const checkPlan = (ref: DocRef, expected: string | null, observed?: string) =>
+        matchesRevision(root, ref, expected, 'plan', observed);
+      const readCurrent = async (ref: DocRef) => {
+        try {
+          const doc = await this.readAt(root, bookId, ref);
+          // A path can resolve even though the exact ID is absent from the full inventory.
+          const path = docPath(root, bookId, ref);
+          probe?.io('stat');
+          return basename(await fs.realpath(path)) === basename(path) ? doc : null;
+        } catch (error) {
           if (
-            changes.length !== 1 ||
-            'delete' in change ||
-            !before ||
-            !change.expect ||
-            before.revision !== change.expect
+            absent(error) ||
+            error instanceof WorkspaceError ||
+            (error as NodeJS.ErrnoException)?.code === 'ERR_ENCODING_INVALID_ENCODED_DATA'
           )
-            throw new WorkspaceError('自动保存目标已变化', 'conflict');
-          if (!change.body.trim() && (before.body.trim() || ref.type === 'book'))
-            throw new WorkspaceError('请手动保存', 'manual_required');
+            return null;
+          return undefined;
         }
-        if ('delete' in change) {
-          if (ref.type === 'book' || ref.type === 'outline')
-            throw new WorkspaceError('不能通过资产删除操作删除基本信息或大纲', undefined, {
-              id: 'writeProtectedDocument',
+      };
+      const local = this.options.fullPlanning
+        ? 'disabled'
+        : await planBody(request, readCurrent, checkPlan, () => probe?.timer('references'));
+      let references: (() => void) | undefined;
+      let plan: Awaited<ReturnType<typeof planChanges>>;
+      if (typeof local === 'string') {
+        probe?.add('plan:full');
+        probe?.add('plan:full:' + local);
+        const { documents, diagnostics } = await this.load(root, bookId);
+        if (expectedChapterPlacement !== undefined) {
+          const actualRevision = chapterPlacementFingerprint(documents);
+          if (actualRevision !== expectedChapterPlacement) {
+            operation.trace('workspace.conflict', {
+              ...traceDocument(refOf(changes[0])),
+              step: 'guard',
+              reason: 'conflict',
+              expectedRevision: expectedChapterPlacement,
+              actualRevision,
             });
-          projected.delete(key);
-          removed.add(key);
-          planned.set(key, { ref, expect: change.expect });
-        } else {
-          if (ref.type === 'book' && change.expect === null)
-            throw new WorkspaceError('请通过书库新建小说', undefined, { id: 'writeCreateFromLibrary' });
-          const text = renderDocument(
-            ref,
-            options?.autosaveId ? original.get(key)!.fields : change.fields,
-            change.body,
-          );
-          projected.set(key, parseDocument(ref, Buffer.from(text)));
-          planned.set(key, { ref, expect: change.expect, text });
-          if (!beneath(root, path))
-            throw new WorkspaceError('无效文件路径', undefined, { id: 'writeInvalidPath' });
-        }
-      }
-      const priorBeats = storyBeats(original.get('outline/outline')?.body ?? '');
-      const nextBeats = storyBeats(projected.get('outline/outline')?.body ?? '');
-      if (planned.has('outline/outline') && new Set(nextBeats).size !== nextBeats.length)
-        throw new WorkspaceError('大纲里存在重复的情节点 ID', undefined, { id: 'writeDuplicateBeats' });
-      const removedBeats = new Set(priorBeats.filter((id) => !nextBeats.includes(id)));
-      if (options?.autosaveId && removedBeats.size && diagnostics.length)
-        throw new WorkspaceError('无法核对关联，请手动保存', 'manual_required');
-      const addedBeats = new Set(nextBeats.filter((id) => !priorBeats.includes(id)));
-      const referenceFields = new Map<string, ReviewReferenceField[]>();
-      if (removed.size || removedBeats.size)
-        for (const [key, doc] of projected) {
-          const cleanup = unlinkRemoved(doc, removed, removedBeats);
-          if (cleanup.changed) {
-            // This contract also allows unrelated foreground reads to proceed during the write.
-            if (options?.autosaveId) throw new WorkspaceError('涉及关联，请手动保存', 'manual_required');
-            if (options?.reviewUndo)
-              throw new WorkspaceError('撤回会修改审阅范围外的关联。', 'invalid_references', {
-                id: 'documentInvalidReferences',
-                params: { document: key, references: [...removedBeats] },
-              });
-            if (options?.origin && removedBeats.size) {
-              const fields = (['beatIds', 'setupBeatId', 'payoffBeatId'] as const).filter(
-                (field) =>
-                  JSON.stringify(doc.fields[field]) !== JSON.stringify(cleanup.fields[field]) &&
-                  JSON.stringify(original.get(key)?.fields[field]) === JSON.stringify(doc.fields[field]),
-              );
-              if (fields.length) referenceFields.set(key, fields);
-            }
-            const ref = refOf(doc),
-              text = renderDocument(ref, cleanup.fields, cleanup.body);
-            projected.set(key, parseDocument(ref, Buffer.from(text)));
-            planned.set(key, {
-              ref,
-              expect: planned.get(key)?.expect ?? original.get(key)?.revision ?? null,
-              text,
+            throw new WorkspaceError('章节顺序或前后已写状态已变化，请重新核对衔接。', 'conflict', {
+              id: 'writeChapterOrderChanged',
             });
           }
         }
-      if (options?.origin && addedBeats.size)
-        for (const [key, doc] of projected) {
-          const before = original.get(key);
-          if (!before || !planned.has(key)) continue;
-          const fields = (['beatIds', 'setupBeatId', 'payoffBeatId'] as const).filter((field) => {
-            const value = doc.fields[field];
-            return (
-              JSON.stringify(value) !== JSON.stringify(before.fields[field]) &&
-              (typeof value === 'string'
-                ? addedBeats.has(value)
-                : value?.some((id) => addedBeats.has(id)))
-            );
-          });
-          if (fields.length)
-            referenceFields.set(key, [...new Set([...(referenceFields.get(key) ?? []), ...fields])]);
-        }
-      const ordered = [...planned.values()].sort(
-        (a, b) => Number(a.text === undefined) - Number(b.text === undefined),
-      );
+        plan = await planChanges(request, documents, diagnostics.length > 0, checkPlan, () => {
+          references = probe?.timer('references');
+        });
+      } else {
+        probe?.add('plan:local');
+        plan = local.plan;
+      }
+      const { original, projected, ordered, removed, removedBeats, planned, referenceFields } = plan;
       pending = ordered.map((item) => item.ref);
       releasePlanned = this.reserveDocuments(
         bookId,
         options?.writerSessionId ?? options?.origin?.sessionId,
         pending,
       );
-      const keys = new Set(projected.keys()),
-        previous = new Set(original.keys()),
-        beforeBeats = new Set(priorBeats),
-        afterBeats = new Set(nextBeats);
-      for (const [key, item] of planned)
-        if (item.text !== undefined) {
-          const old = original.get(key);
-          const broken = old && referenceIssues(old, previous, beforeBeats);
-          const invalid = [...referenceIssues(projected.get(key)!, keys, afterBeats)]
-            .filter(([identity]) => !broken?.has(identity))
-            .map(([, issue]) => ({ document: item.ref, ...issue }));
-          if (invalid.length) {
-            // Send a bounded set of concrete repairs; the next attempt is validated again.
-            invalidReferences = invalid.slice(0, 64);
-            const targets = [
-              ...new Set(invalidReferences.map((issue) => referenceKey(issue.target))),
-            ].slice(0, 6);
-            throw new WorkspaceError(`${key}：无效引用 ${targets.join('、')}`, 'invalid_references', {
-              id: 'documentInvalidReferences',
-              params: { document: key, references: targets },
-            });
-          }
-        }
-      if (bindNewClues)
-        for (const item of ordered) {
-          if (item.ref.type !== 'clue' || item.expect !== null || item.text === undefined) continue;
-          const { setupChapterId, payoffChapterId } = projected.get(docKey(item.ref))!.fields;
-          const missing = [setupChapterId, payoffChapterId].some(
-            (id) => !id || !previous.has(`chapter/${id}`),
-          );
-          if (missing)
-            throw new WorkspaceError(
-              `${docKey(item.ref)}：新增伏笔须用现有章节设置埋设和回收点（setupChapterId、payoffChapterId）`,
-              'unbound_foreshadowing',
-              { id: 'documentClueNeedsChapters', params: { document: docKey(item.ref) } },
-            );
-        }
+      invalidReferences =
+        typeof local === 'string' ? invalidPlanReferences(plan, bindNewClues) : local.invalid;
+      references?.();
+      if (invalidReferences) throw invalidReferenceError(invalidReferences);
       if (this.options.review && options?.origin?.bookId === bookId) {
         const requested = new Map(changes.map((change) => [docKey(change), change]));
         const eligible = ordered.flatMap<ReviewCommitFile>(({ ref, expect, text }) => {
@@ -1383,11 +1689,13 @@ export class WorkspaceService {
         }
         committed.push(item.ref);
         const revision = item.text === undefined ? undefined : projected.get(docKey(item.ref))?.revision;
-        // Capture the stamp before any later commit or callback can change the file again.
-        const stamp = revision && (await fs.lstat(path, { bigint: true }).then(documentStamp, () => ''));
+        // The receipt describes what was replaced. A subsequent stat can already refer to
+        // an external edit, so bind a fresh stamp only after a verified file read.
+        this.indexes.get(this.locationKey(bookId))?.invalidate(item.ref);
+        if (this.options.probe) await this.options.probe.pause('afterReplace');
         savedRevisions.set(
           relative(root, path).split(sep).join('/'),
-          revision ? { revision, stamp: stamp ?? '' } : undefined,
+          revision ? { revision, stamp: '' } : undefined,
         );
         if (item.text === undefined || revision !== item.expect) changedDocuments.push(item.ref);
         pending.shift();
@@ -1441,18 +1749,22 @@ export class WorkspaceService {
         const key = this.locationKey(bookId);
         if (changedDocuments.length)
           this.manuscriptVersions.set(key, (this.manuscriptVersions.get(key) ?? 0) + 1);
+        const updated = this.options.probe?.timer('historyUpdate');
         await this.history(bookId).committed(
           this.bookRoot(bookId),
           savedRevisions,
           changedDocuments.length > 0,
         );
+        updated?.();
       }
+      const reviewed = this.options.probe?.timer('review');
       if (review) await this.options.review?.finish(review, committed).catch(() => undefined);
       const captured = new Set(review?.files.map(({ after }) => docKey(after)));
       this.options.review?.interrupt(
         bookId,
         changedDocuments.filter((ref) => !captured.has(docKey(ref))),
       );
+      reviewed?.();
       const outcome = !failure
         ? 'ok'
         : committed.length
@@ -1462,7 +1774,9 @@ export class WorkspaceService {
             : 'failed';
       operation.finish(outcome, committed.length, pending.length, failure);
       try {
+        const notified = this.options.probe?.timer('notify');
         if (committed.length) this.changed(bookId, committed, operation, options?.autosaveId);
+        notified?.();
       } finally {
         releasePlanned?.();
       }
@@ -1530,6 +1844,7 @@ export class WorkspaceService {
       diagnostic,
       reviewMapping,
       autosaveId,
+      true,
     );
     const committedRevision = committedRevisions.find(
       ({ doc: target }) => docKey(target) === docKey(doc),
@@ -1542,6 +1857,7 @@ export class WorkspaceService {
     diagnostic = noDiagnostic,
     reviewMapping?: ReviewMapping,
     autosaveId?: string,
+    desktopDocument = false,
   ): Promise<DesktopChangesWriteReport> {
     const committedRevisions: DesktopChangesWriteReport['committedRevisions'] = [];
     const report = await this.writeChanges(
@@ -1553,6 +1869,7 @@ export class WorkspaceService {
       false,
       undefined,
       {
+        desktopDocument,
         reviewMapping,
         autosaveId,
         onCommitted: async (doc, revision) => {
@@ -1632,7 +1949,7 @@ export class WorkspaceService {
       throw new WorkspaceError(JSON.stringify(report), report.reason, report.errorFeedback);
     return report;
   }
-  async reconcileBookTime(id: string) {
+  async reconcileBookTime(id: string, changed?: ReadonlySet<string>) {
     return this.enqueue(
       id,
       async () => {
@@ -1640,7 +1957,17 @@ export class WorkspaceService {
         const history = this.history(id);
         const before = await history.read(root, 'summary');
         const failed = history.failed;
-        const after = await history.read(root, 'reconcile');
+        this.options.probe?.add('checks');
+        const book = this.indexes.get(this.locationKey(id));
+        const index = book && book.identity === (await directoryIdentity(root)) ? book.index : undefined;
+        const after = await history.read(root, 'reconcile', {
+          changed,
+          revision: (name, stamp) => {
+            const target = this.managedPath(join(root, name));
+            return target && index?.revision(target.doc, stamp);
+          },
+        });
+        if (this.options.probe) await this.options.probe.pause('checked');
         return (
           failed !== history.failed ||
           before.createdAt !== after.createdAt ||
@@ -1658,9 +1985,12 @@ export class WorkspaceService {
     try {
       // Scan one book at a time, yielding between books to keep desktop requests responsive.
       for (const id of this.pendingChecks) {
-        this.pendingChecks.delete(id);
         await yieldToIo();
-        if (await this.reconcileBookTime(id).catch(() => false)) this.externalChange?.(id);
+        if (!this.pendingChecks.delete(id)) continue;
+        const probe = this.options.probe;
+        const work = () => this.reconcileBookTime(id);
+        if (await (probe ? probe.run('history', work) : work()).catch(() => false))
+          this.externalChange?.(id);
       }
     } finally {
       this.checking = false;
@@ -1668,33 +1998,56 @@ export class WorkspaceService {
   }
   watchExternal(invalidate: (bookId?: string) => void) {
     let watcher: FSWatcher | undefined, debounce: ReturnType<typeof setTimeout> | undefined;
-    const books = new Set<string>();
+    const books = new Map<string, Set<string> | undefined>();
     try {
       watcher = watch(this.canonicalRoot, { recursive: true, persistent: false }, (_type, name) => {
+        if (this.options.probe?.suppressWatch) return;
         if (name?.endsWith('.tmp') || name?.startsWith('.pending-')) return;
         const parts = name?.split(/[\\/]/) ?? [];
         const [id, folder] = parts[0] === '.trash' ? parts.slice(1) : parts;
         if (folder === '.fiction-writer') return;
         if (id && !isId(id)) return;
-        books.add(id || '');
+        const probe = this.options.probe;
+        if (!books.size) probe?.add('active');
+        const bookId = id || '';
+        if (bookId) {
+          const key = this.locationKey(bookId);
+          this.externalVersions.set(key, (this.externalVersions.get(key) ?? 0) + 1);
+        } else this.externalGeneration++;
+        const path = name && join(this.canonicalRoot, name);
+        const target = path && this.managedPath(path);
+        if (target && target.bookId === id) {
+          this.indexes.get(this.locationKey(id))?.invalidate(target.doc);
+          if (!books.has(id)) books.set(id, new Set());
+          books.get(id)?.add(parts.slice(1).join('/'));
+        } else {
+          // A broad event dominates any file-specific events in the same batch.
+          books.set(bookId, undefined);
+          if (!bookId) this.indexes.clear();
+          else this.indexes.get(this.locationKey(bookId))?.recheck();
+        }
         clearTimeout(debounce);
         debounce = setTimeout(() => {
           const impacted = [...books];
           books.clear();
-          for (const bookId of impacted) {
+          probe?.add('active', -1);
+          for (const [bookId, changed] of impacted) {
             // Queue the time update before the existing notification. A library reread waits on
             // this same book queue, so the timestamp does not need a second journal entry.
             const affected = bookId ? [bookId] : [...this.histories.keys()];
             for (const id of affected) {
-              this.pendingChecks.delete(id);
-              void this.reconcileBookTime(id).catch(() => {});
+              const pending = this.pendingChecks.delete(id);
+              const work = () => this.reconcileBookTime(id, pending ? undefined : changed);
+              void (probe ? probe.run('watcher', work) : work()).catch(() => {});
             }
+            probe?.add('watch');
             invalidate(bookId || undefined);
           }
         }, 120);
       });
       this.externalChange = invalidate;
       watcher.on('error', () => {
+        this.indexes.clear();
         watcher?.close();
         watcher = undefined;
         this.externalChange = undefined;
@@ -1705,6 +2058,7 @@ export class WorkspaceService {
     }
     return () => {
       this.externalChange = undefined;
+      if (books.size) this.options.probe?.add('active', -1);
       clearTimeout(debounce);
       watcher?.close();
     };

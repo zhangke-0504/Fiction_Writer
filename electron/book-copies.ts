@@ -113,11 +113,13 @@ export class BookCopies {
     return book;
   }
 
-  async libraryView(read: () => Promise<LibraryView>): Promise<LibraryView> {
+  async libraryView(read: () => Promise<LibraryView>, signal?: AbortSignal): Promise<LibraryView> {
     // A publication may finish while the library directories are being enumerated.
     for (;;) {
+      signal?.throwIfAborted();
       const revision = this.revision;
       const view = await read();
+      signal?.throwIfAborted();
       if (revision !== this.revision) continue;
       const ready = new Set(view.books.map((book) => book.id));
       const pendingCopies = [...this.pending.values()].filter((book) => !ready.has(book.id));

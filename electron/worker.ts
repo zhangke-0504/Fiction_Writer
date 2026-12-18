@@ -4,7 +4,11 @@ import { dirname, join } from 'node:path';
 import { net } from 'electron';
 import {
   bookDreamsStartMethod,
+  runtimeProjectMethod,
+  cancelReadMethod,
   duplicateBookMethod,
+  extendReadMethod,
+  isViewReadMethod,
   transferMethods,
   type TransferEvent,
   type BookDreamProfileChoices,
@@ -34,39 +38,27 @@ import { WorkspaceService } from './workspace.js';
 import { BookDeletions } from './book-deletions.js';
 import { FeedbackError, feedbackOf } from './feedback.js';
 import { Journal } from './journal.js';
+import { ReadProbe } from './read-probe.js';
+import { ViewReads, waitForRead, type ViewReadContext } from './view-reads.js';
 import { EditReviewStore } from './edit-review.js';
 import { DocumentOccupancy } from './document-occupancy.js';
 import { RunManager } from './agent/runs.js';
 import { Gate, ScriptedProvider } from './agent/scripted.js';
-import { draftChapter } from './agent/draft.js';
 import { ProfileStore } from './agent/profiles.js';
 import { legacyThinkingOptions } from '../shared/thinking-capabilities.js';
-import { createHarnessProvider, createUtilityProvider, checkProvider } from './agent/provider.js';
-import { InlineCompletion } from './agent/inline-completion.js';
+import type { InlineCompletion } from './agent/inline-completion.js';
 import { FileTools } from './agent/files.js';
 import { readAttachmentTool, sessionAttachmentsTool } from './agent/session-attachments.js';
-import { runAgent } from './agent/loop.js';
-import { SkillCatalog } from './agent/skills.js';
+import type { SkillCatalog } from './agent/skills.js';
 import { isId } from './documents.js';
-import { bookReadTools } from './agent/book-read-tools.js';
 import { planModelBudget } from './agent/context-budget.js';
 import { planBookReadBudget } from './agent/tool-context.js';
-import { bookChapterTools } from './agent/book-chapter-tools.js';
-import { bookBatchHumanizerTool, bookHumanizerTool } from './agent/book-humanizer.js';
 import { BookWork } from './agent/book-work.js';
 import { BookMaintenance } from './agent/book-maintenance.js';
-import { bookConsistencyTool } from './agent/book-consistency.js';
-import { bookApplyChangesTool } from './agent/book-write-tools.js';
-import { taskReadTools } from './agent/task-read-tools.js';
-import { createTaskTools } from './agent/task-tools.js';
 import { WritingArtifacts } from './agent/writing-artifacts.js';
-import { bookMemoryTools } from './agent/book-memory.js';
-import { consolidateBookDreams } from './agent/book-dreams.js';
-import { webResearchTools } from './agent/web-research.js';
 import { AigcLocalModel } from './agent/aigc-local.js';
-import { createAigcApiScorer, loadAigcTokenizer, scoreAigcChapter } from './agent/aigc-scoring.js';
+import type { loadAigcTokenizer } from './agent/aigc-scoring.js';
 import { AigcSettings } from './agent/aigc-settings.js';
-import { aigcTool } from './agent/aigc-tool.js';
 import {
   diagnosticScope,
   isDiagnosticMethod,
@@ -85,6 +77,10 @@ if (!port) throw new Error('Missing Electron parent port');
 const [libraryRoot, stateRoot, userData, mode, skillsPath] = process.argv.slice(2);
 if (!libraryRoot || !stateRoot || !userData || !skillsPath) throw new Error('Missing worker roots');
 const test = mode === 'test';
+const probe = test && process.env.FW_E2E_READ_PROBE === '1' ? new ReadProbe() : undefined;
+if (test && process.env.FW_E2E_HOLD_READY === '1') probe?.inspect({ hold: 'ready' });
+if (test && process.env.FW_E2E_HOLD_HISTORY === '1') probe?.inspect({ hold: 'history' });
+probe?.set('startup:moduleReady', performance.now());
 function post(message: unknown) {
   port!.postMessage(message);
 }
@@ -99,9 +95,11 @@ const editReviews = new EditReviewStore(
     journal.emit({ type: 'review-change', bookId, sessionId });
   },
   occupancy,
+  probe,
 );
 let testSaveGate: { gate: Gate; reached: boolean } | undefined;
 const workspace = new WorkspaceService({
+  probe,
   beforeReplace: test
     ? async () => {
         const pending = testSaveGate;
@@ -123,7 +121,7 @@ const workspace = new WorkspaceService({
     }),
 });
 let workspaceDiagnostic: { scanId: string; controller: AbortController } | undefined;
-const skills = new SkillCatalog(skillsPath);
+let skillCatalog: SkillCatalog | undefined;
 const aigcAssets = join(dirname(skillsPath), 'resources', 'aigc');
 const fetchWithElectron: typeof fetch = (input, init) =>
   net.fetch(input instanceof URL ? input.href : input, init);
@@ -141,11 +139,12 @@ const aigcSettings = new AigcSettings(
   (update, signal) => aigcLocal.prepare(update, signal),
   diagnostic,
 );
-const aigcApi = createAigcApiScorer(fetchWithElectron);
 let aigcTokenizer: ReturnType<typeof loadAigcTokenizer> | undefined;
 async function aigcBackend() {
+  const { createAigcApiScorer, loadAigcTokenizer, scoreAigcChapter } =
+    await import('./agent/aigc-scoring.js');
   const { mode } = await aigcSettings.get();
-  const scoreChunk = mode === 'local' ? aigcLocal.score : aigcApi;
+  const scoreChunk = mode === 'local' ? aigcLocal.score : createAigcApiScorer(fetchWithElectron);
   return {
     mode,
     async score(body: string, signal: AbortSignal) {
@@ -246,26 +245,91 @@ const bookDeletions = new BookDeletions(
   },
 );
 let closeWatcher: (() => void) | undefined;
-const ready = workspace
-  .init()
-  .then(() => runs.init((bookId) => (isId(bookId) ? workspace.bookRoot(bookId) : '')))
-  .then(async () => {
-    try {
-      await editReviews.init();
-      await editReviews.pruneSessions(({ bookId, sessionId }) => runs.mayOwnReview(bookId, sessionId));
-      await editReviews.recover(workspace);
-    } catch {
-      reviewAvailable = false;
-    }
-  })
-  .then(() => transfers.init())
-  .then(() => bookDeletions.resume())
-  .then(() => {
-    closeWatcher = workspace.watchExternal((bookId) => invalidate('watcher', bookId));
-    void runs.cleanMissingBookSessions((bookId) => bookDeletions.confirmedMissing(bookId));
-    diagnostic('worker.ready', { pid: process.pid });
-  });
-void ready.catch(() => diagnostic('worker.initialization_failed', { reason: 'initialization_failed' }));
+let cleanup: Promise<void> | undefined;
+const startup = new AbortController();
+
+async function initializeLibrary() {
+  const done = probe?.timer('startup:library');
+  await workspace.init();
+  await transfers.init();
+  const identified = probe?.timer('startup:identifyDeletions');
+  const pending = await bookDeletions.identify();
+  identified?.();
+  if (probe) await probe.pause('ready', startup.signal);
+  startup.signal.throwIfAborted();
+  // The watcher also enables deferred library time reconciliation on the very first list.
+  closeWatcher = workspace.watchExternal((bookId) => invalidate('watcher', bookId));
+  done?.();
+  return pending;
+}
+
+async function recoverSessions(pending: Awaited<ReturnType<typeof initializeLibrary>>) {
+  if (probe) await probe.pause('history', startup.signal);
+  const history = probe?.timer('startup:history');
+  await runs.init((bookId) => (isId(bookId) ? workspace.bookRoot(bookId) : ''), startup.signal);
+  history?.();
+  startup.signal.throwIfAborted();
+  const review = probe?.timer('startup:review');
+  try {
+    await editReviews.init(startup.signal);
+    startup.signal.throwIfAborted();
+    await editReviews.pruneSessions(
+      ({ bookId, sessionId }) => runs.mayOwnReview(bookId, sessionId),
+      startup.signal,
+    );
+    await editReviews.recover(workspace, startup.signal);
+  } catch {
+    reviewAvailable = false;
+  }
+  review?.();
+  startup.signal.throwIfAborted();
+  const deletion = probe?.timer('startup:registerDeletions');
+  const finalized = probe?.timer('startup:finishDeletions');
+  await bookDeletions.resume(pending);
+  deletion?.();
+  cleanup = runs.cleanMissingBookSessions(
+    async (bookId) => !startup.signal.aborted && (await bookDeletions.confirmedMissing(bookId)),
+  );
+  if (finalized) void Promise.all([cleanup, bookDeletions.settle()]).then(finalized);
+  probe?.set('startup:ready', performance.now());
+  diagnostic('worker.ready', { pid: process.pid });
+}
+
+const libraryReady = initializeLibrary();
+const ready = libraryReady.then(recoverSessions);
+void ready.catch(() => {
+  if (!startup.signal.aborted)
+    diagnostic('worker.initialization_failed', { reason: 'initialization_failed' });
+});
+
+function readyFor(method: string, bookId?: string | null) {
+  switch (method) {
+    case 'library.list':
+    case 'book.navigation.read':
+    case 'book.doc.read':
+    case 'book.diagnostics.read':
+    case 'book.diagnostics.cancel':
+    case 'profiles.list':
+    case transferMethods.list:
+    case 'runtime.after':
+      return libraryReady;
+    case runtimeProjectMethod:
+    case 'runtime.snapshot':
+      return bookId === null ? libraryReady : ready;
+    default:
+      return ready;
+  }
+}
+
+function checkPendingRemoval(bookId?: string) {
+  if (isId(bookId) && bookDeletions.pendingPersonalRemoval(bookId))
+    throw new FeedbackError('作品已有待清理记录', { id: 'bookTrashPending' });
+}
+const viewReads = new ViewReads(
+  ready,
+  () => journal.cursor,
+  (id) => workspace.locationEpoch(id),
+);
 const profileInit = profiles.init().then(
   () => undefined,
   (error) => error as Error,
@@ -293,11 +357,15 @@ async function checkBookDreams(signal: AbortSignal) {
   const { books } = await workspace.listBooks();
   for (const { id } of books) {
     if (signal.aborted) return;
+    if (bookDeletions.pendingPersonalRemoval(id)) continue;
     const model = dreamProfiles
       .get(id)
       ?.find((candidate) => candidate.profileId === active.id && available.has(candidate.modelEntryId));
     if (!model) continue;
     try {
+      const { createUtilityProvider } = await import('./agent/provider.js');
+      const { consolidateBookDreams } = await import('./agent/book-dreams.js');
+      signal.throwIfAborted();
       const { profile, key } = await profiles.resolve(model);
       await consolidateBookDreams(
         workspace,
@@ -322,14 +390,19 @@ function runBookDreams() {
     });
 }
 
-const inlineCompletion = new InlineCompletion(async (model, requestId) => {
-  await ensureProfiles();
-  return profiles.resolve(model, requestId);
-});
+let inlineCompletion: Promise<InlineCompletion> | undefined;
+async function createInlineCompletion() {
+  const { InlineCompletion } = await import('./agent/inline-completion.js');
+  return new InlineCompletion(async (model, requestId) => {
+    await ensureProfiles();
+    return profiles.resolve(model, requestId);
+  });
+}
 
 async function startSession(args: StartRun, report: ReportDiagnostic, requestId?: string) {
   const { id, model, chapterId, attachments, effort: legacyEffort } = args;
   const view = runs.get(id);
+  checkPendingRemoval(view.session.bookId);
   const epoch = runs.targetEpoch(view.session);
   await ensureProfiles();
   if (!isModelReference(model))
@@ -373,6 +446,23 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
     throw new DiagnosticFailure('invalid_options', '所选模型不支持此思考选项', {
       feedback: { id: 'runOptionsInvalid' },
     });
+  const {
+    createHarnessProvider,
+    SkillCatalog,
+    runAgent,
+    bookReadTools,
+    bookChapterTools,
+    bookBatchHumanizerTool,
+    bookHumanizerTool,
+    bookConsistencyTool,
+    bookApplyChangesTool,
+    taskReadTools,
+    createTaskTools,
+    bookMemoryTools,
+    webResearchTools,
+    aigcTool,
+  } = await import('./agent/harness-execution.js');
+  const skills = (skillCatalog ??= new SkillCatalog(skillsPath));
   const provider = createHarnessProvider(profile, key, thinkingOption);
   const selectedChapterId =
     view.session.bookId && isId(chapterId)
@@ -392,6 +482,7 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
     text: prompt,
     attachments: references.map(({ attachment }) => attachment),
   };
+  startup.signal.throwIfAborted();
   assertCurrent();
   const started = runs.start(
     id,
@@ -593,7 +684,64 @@ async function handle(
   report: ReportDiagnostic,
   requestId?: string,
 ): Promise<unknown> {
-  await ready;
+  if (probe && method === 'test.readProbe') {
+    if (args?.evictBodies) workspace.discardIndex(true);
+    return probe.inspect(args);
+  }
+  const waiting = probe && performance.now();
+  probe?.add('ipc:' + method);
+  if (method === extendReadMethod) {
+    const accepted = viewReads.extend(args);
+    if (accepted === true) probe?.add('extended');
+    return accepted;
+  }
+  if (method === cancelReadMethod) {
+    if (viewReads.cancel(args.id)) probe?.add('cancelled');
+    return;
+  }
+  if (method === 'shutdown') {
+    startup.abort();
+    await ready.catch(() => {});
+    return handleReady(method, args, report, requestId);
+  }
+  const required = readyFor(method, args?.bookId);
+  const dispatch = (read?: ViewReadContext) => {
+    startup.signal.throwIfAborted();
+    checkPendingRemoval(method === 'internal.transferStart' ? args?.input?.bookId : args?.bookId);
+    if (waiting !== undefined) probe?.add('waitMs:' + method, performance.now() - waiting);
+    if (probe) {
+      const scope =
+        method === 'book.doc.read'
+          ? 'document'
+          : method === 'book.navigation.read'
+            ? 'navigation'
+            : method === 'book.diagnostics.read'
+              ? 'diagnostics'
+              : method === 'library.list'
+                ? 'library'
+                : undefined;
+      if (scope) return probe.run(scope, () => handleReady(method, args, report, requestId, read));
+    }
+    return handleReady(method, args, report, requestId, read);
+  };
+  if (isViewReadMethod(method) && args?.read)
+    return viewReads.run(
+      args.read,
+      method === 'library.list' ? undefined : args.bookId,
+      dispatch,
+      required,
+    );
+  await required;
+  return dispatch();
+}
+
+async function handleReady(
+  method: string,
+  args: any,
+  report: ReportDiagnostic,
+  requestId?: string,
+  read?: ViewReadContext,
+): Promise<unknown> {
   switch (method) {
     case 'ping':
       return { pid: process.pid, libraryRoot };
@@ -612,9 +760,11 @@ async function handle(
       return;
     }
     case 'library.list': {
-      const view = await bookCopies.libraryView(() => bookDeletions.libraryView());
-      if (args?.reconcile) void workspace.checkLibraryTimes(view.books.map((b) => b.id));
-      return view;
+      const reconcile = read?.begin().reconcile || args?.reconcile;
+      return bookCopies.libraryView(
+        () => bookDeletions.libraryView(read?.signal, reconcile),
+        read?.signal,
+      );
     }
     case bookDreamsStartMethod:
       for (const [id, choices] of Object.entries((args ?? {}) as BookDreamProfileChoices)) {
@@ -634,8 +784,9 @@ async function handle(
     case 'book.read':
       return workspace.readBook(args.bookId);
     case 'book.navigation.read':
-      return workspace.readNavigation(args.bookId);
+      return workspace.readNavigation(args.bookId, read?.signal, read?.begin);
     case 'book.diagnostics.read': {
+      if (read) return workspace.readDiagnostics(args.bookId, read.signal, read.begin);
       workspaceDiagnostic?.controller.abort();
       const scan = { scanId: args.scanId as string, controller: new AbortController() };
       workspaceDiagnostic = scan;
@@ -654,11 +805,13 @@ async function handle(
     case 'internal.attachmentPath':
       return runs.attachment(args?.sessionId, args?.attachmentId)?.path;
     case 'book.doc.read':
+      if (args.foreground === true) editReviews.prioritize(args.bookId, args.doc);
       return workspace.readDocument(
         args.bookId,
         args.doc as DocRef,
-        undefined,
+        read?.signal,
         args.foreground === true,
+        read?.begin,
       );
     case 'book.doc.write': {
       const { bookId, doc, review, autosaveId } = args as DesktopDocumentWrite;
@@ -674,6 +827,8 @@ async function handle(
       return bookDeletions.restore(args?.bookId, report);
     case 'book.purge':
       return bookDeletions.purge(args?.bookId, report);
+    case runtimeProjectMethod:
+      return runs.project(args);
     case 'runtime.snapshot':
       return runs.snapshot(args?.bookId);
     case 'runtime.after':
@@ -692,7 +847,9 @@ async function handle(
     case 'review.bookSnapshot': {
       const bookId: unknown = args?.bookId;
       if (!isId(bookId)) throw new DiagnosticFailure('input_validation', '无效作品 ID');
+      read?.begin();
       await workspace.checkedRoot(bookId);
+      read?.signal.throwIfAborted();
       if (!reviewAvailable) return { runs: [], unavailable: true };
       const snapshot = editReviews.snapshot({ bookId });
       const rows = snapshot.runs.flatMap((run) => {
@@ -707,13 +864,14 @@ async function handle(
     }
     case 'review.detail': {
       const run = args as EditReviewRun;
+      read?.begin();
       await workspace.checkedRoot(run.bookId);
-      const running = checkReviewAccess(run);
+      read?.signal.throwIfAborted();
+      checkReviewAccess(run);
       const hold = test && testReviewDetailGates.get(run.sessionId);
-      if (hold) await hold.promise;
-      const detail = await editReviews.detail(run, workspace);
-      runs.reviewAccess(run.bookId, run.sessionId);
-      return { ...detail, running };
+      if (hold) await waitForRead(hold.promise, read?.signal);
+      const detail = await editReviews.detail(run, workspace, read?.signal, args.priority);
+      return { ...detail, running: checkReviewAccess(run) };
     }
     case 'review.decide':
       return decideReview(args as EditReviewDecision);
@@ -729,10 +887,13 @@ async function handle(
         report('run.rejected', { reason: classified(error) });
         throw error;
       }
-    case inlineCompletionMethods.suggest:
-      return inlineCompletion.suggest(args as InlineCompletionRequest | undefined, report, requestId);
+    case inlineCompletionMethods.suggest: {
+      const service = await (inlineCompletion ??= createInlineCompletion());
+      startup.signal.throwIfAborted();
+      return service.suggest(args as InlineCompletionRequest | undefined, report, requestId);
+    }
     case inlineCompletionMethods.cancel:
-      if (typeof args?.id === 'string') inlineCompletion.cancel(args.id);
+      if (typeof args?.id === 'string') (await inlineCompletion)?.cancel(args.id);
       return;
     case aigcSettingsMethods.get:
       return aigcSettings.get();
@@ -759,6 +920,7 @@ async function handle(
       return profiles.snapshot();
     case 'profiles.check': {
       await ensureProfiles();
+      const { checkProvider } = await import('./agent/provider.js');
       if (args.profileId !== undefined) {
         const { profile, key } = await profiles.resolveFirstModel(args.profileId, requestId);
         const result = await checkProvider(profile, key, AbortSignal.timeout(58_000), report);
@@ -781,9 +943,11 @@ async function handle(
       workspaceDiagnostic?.controller.abort();
       clearTimeout(dreamTimer);
       closeWatcher?.();
-      inlineCompletion.cancel();
+      (await inlineCompletion?.catch(() => undefined))?.cancel();
       for (const { controller } of reviewDecisions.values()) controller.abort();
       await Promise.all([
+        bookDeletions.settle(),
+        cleanup,
         transfers.shutdown(),
         runs.stopAll(),
         aigcSettings.stop(),
@@ -814,6 +978,7 @@ async function handle(
     }
     case 'test.start': {
       if (!test) throw new Error('仅在 E2E 模式可用');
+      const { draftChapter } = await import('./agent/draft.js');
       const {
         bookId,
         chapterId,
@@ -893,6 +1058,10 @@ async function handle(
               );
             }
             const provider = new ScriptedProvider([
+              // The large-book fixture has earlier chapters eligible for a selection turn.
+              ...(args.plan
+                ? [() => ({ role: 'assistant' as const, text: '无需回读', calls: [] })]
+                : []),
               async ({ onText, signal }) => {
                 onText('海面亮了。');
                 await gate.wait(signal);
@@ -925,6 +1094,7 @@ async function handle(
               chapterId,
               'append',
               '续写一个潮汐场景',
+              { plan: args.plan },
             );
           } finally {
             releaseTestReviewDetail(session.id);
@@ -977,11 +1147,12 @@ port.on(
     let responseFields: DiagnosticFields = {};
     try {
       const result = await handle(data.method, data.args, report, data.requestId);
+      if (probe) await probe.pause('reply:' + data.method);
       if (tracked) responseFields = responseDiagnostic(data.method, result);
       post({ id: data.id, result });
     } catch (error) {
-      outcome = 'failed';
       reason = classified(error);
+      outcome = reason === 'cancelled' ? 'cancelled' : 'failed';
       const feedback = error instanceof Error ? feedbackOf(error) : ({ id: 'backendFailed' } as const);
       post({
         id: data.id,

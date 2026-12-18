@@ -1,10 +1,13 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { promises as fs } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, unlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { WorkspaceService } from '../electron/workspace.js';
+import { digest } from '../electron/documents.js';
+import type { FileRecord } from '../electron/library-history.js';
 
 const title = '同名';
 const chapter = { type: 'chapter', id: 'one' } as const;
@@ -152,4 +155,102 @@ test('external changes, touches, deletions and legacy books recover from manuscr
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse(last) + 1000 });
   assert.equal((await list(await open()))[0].lastEditedAt, new Date().toISOString());
   assert.deepEqual(await readFile(summary), old);
+});
+
+async function history(root: string) {
+  return JSON.parse(await readFile(join(root, '.fiction-writer', 'library.json'), 'utf8')) as {
+    createdAt: string;
+    lastEditedAt: string | null;
+    files: Record<string, FileRecord>;
+  };
+}
+
+test('precise history checks reuse a verified revision and reconcile every named edit', async (t) => {
+  const { service, create } = await fixture(t);
+  const id = await create();
+  const root = service.bookRoot(id);
+  const names = ['chapters/one.md', 'chapters/two.md', 'chapters/three.md'];
+  const paths = names.map((name) => join(root, name));
+  const text = (n: number, body: string) => '---\ntitle: 章节\norder: ' + n + '\n---\n' + body;
+  for (const [i, path] of paths.entries()) await writeFile(path, text(i + 1, '原文'));
+  await service.reconcileBookTime(id);
+  await service.readIndexed(id);
+  await writeFile(paths[0], text(1, '已核实'));
+  const known = await service.readDocument(id, chapter);
+  const reads = t.mock.method(fs, 'readFile');
+  const scans = t.mock.method(fs, 'readdir');
+  const bodies = () =>
+    reads.mock.calls
+      .map((call) => String(call.arguments[0]))
+      .filter((path) => paths.includes(path))
+      .sort();
+  await service.reconcileBookTime(id, new Set([names[0]]));
+  const first = await history(root);
+  assert.equal(first.files[names[0]].revision, known.revision);
+  assert.deepEqual(bodies(), []);
+
+  await writeFile(paths[0], text(1, '新版本'));
+  await writeFile(paths[1], text(2, '另一份新版本'));
+  const affected = new Set(names.slice(0, 2));
+  await service.reconcileBookTime(id, affected);
+  const updated = await history(root);
+  assert.equal(updated.files[names[0]].revision, digest(text(1, '新版本')));
+  assert.equal(updated.files[names[1]].revision, digest(text(2, '另一份新版本')));
+  assert.deepEqual(updated.files[names[2]], first.files[names[2]]);
+  assert.deepEqual(bodies(), paths.slice(0, 2).sort());
+  assert.ok(!scans.mock.calls.some((call) => call.arguments[0] === join(root, 'chapters')));
+  assert.equal(await service.reconcileBookTime(id, affected), false);
+  assert.equal((await history(root)).lastEditedAt, updated.lastEditedAt);
+});
+
+test('a failed inventory does not remove history and the next precise notice still retries it', async (t) => {
+  const { service, create } = await fixture(t);
+  const id = await create();
+  const root = service.bookRoot(id);
+  const name = 'chapters/one.md';
+  await writeFile(join(root, name), '---\ntitle: 章节\norder: 1\n---\n正文');
+  await service.reconcileBookTime(id);
+  const before = await history(root);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(before.lastEditedAt!) + 2000 });
+  await unlink(join(root, name));
+  const read = fs.readdir;
+  const blocked = t.mock.method(fs, 'readdir', async (...args: Parameters<typeof read>) => {
+    if (args[0] === join(root, 'chapters')) throw new Error('Directory unavailable');
+    return read(...args);
+  });
+  await service.reconcileBookTime(id);
+  assert.deepEqual(await history(root), before);
+  blocked.mock.restore();
+  await service.reconcileBookTime(id, new Set(['outline.md']));
+  const after = await history(root);
+  assert.equal(after.files[name], undefined);
+  assert.equal(after.lastEditedAt, new Date().toISOString());
+  assert.equal(await service.reconcileBookTime(id), false);
+});
+
+test('a new folder at the same book path rebuilds its own history', async (t) => {
+  const { service, create } = await fixture(t);
+  const id = await create();
+  const root = service.bookRoot(id);
+  await writeFile(join(root, 'chapters', 'one.md'), '---\ntitle: 旧章\norder: 1\n---\n旧文');
+  await service.reconcileBookTime(id);
+  await service.readIndexed(id);
+  await fs.rename(root, root + '-previous');
+  await mkdir(root);
+  const legacy = new Date('2020-03-02T12:00:00Z');
+  const fresh = '---\ntitle: 新作品\n---\n简介';
+  for (const [name, text] of [
+    ['book.md', fresh],
+    ['outline.md', ''],
+  ]) {
+    const path = join(root, name);
+    await writeFile(path, text);
+    await utimes(path, legacy, legacy);
+  }
+  await service.reconcileBookTime(id, new Set(['outline.md']));
+  const rebuilt = await history(root);
+  assert.equal(rebuilt.createdAt, legacy.toISOString());
+  assert.equal(rebuilt.lastEditedAt, null);
+  assert.equal(rebuilt.files['book.md'].revision, digest(fresh));
+  assert.equal(rebuilt.files['chapters/one.md'], undefined);
 });

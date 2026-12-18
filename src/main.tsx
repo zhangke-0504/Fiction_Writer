@@ -26,6 +26,7 @@ import {
   type InterfacePreferences,
 } from './interface-preferences';
 import { Library, type LibraryPosition } from './Library';
+import { markdownWorkspace } from './markdown-workspace-loader';
 import { SaveBeforeClose } from './SaveBeforeClose';
 import { TransferProvider, useTransfer } from './TransferProvider';
 import { transferActive } from '../shared/contracts';
@@ -51,6 +52,9 @@ import {
 import '@fontsource-variable/noto-sans-sc';
 import './tokens.css';
 import './styles.css';
+
+// Only the desktop performance fixture can schedule the idle preload experiment.
+if (window.fw.readMetric) Object.assign(window, { fwWarmEditor: markdownWorkspace.preload });
 
 const noProfiles: ModelCatalogConnection[] = [];
 type CompletionVisit = { bookId: string; model?: ModelReference; initialized: boolean };
@@ -144,7 +148,11 @@ function App({
   const aiWidth = Math.min(bounds.ai.max, sizing?.side === 'ai' ? sizing.width : preferences.ai);
   const [autosave, setAutosave] = useState(readAutosave);
   const [saves] = useState(() => new ManuscriptSaves(new Drafts(), api, autosave));
-  const { view, ready, refresh, error } = useRuntime(editorBook, saves);
+  const { reads, view, refresh, localCommit, checks } = useRuntime(
+    editorBook,
+    saves,
+    chapter?.bookId === editorBook ? chapter?.chapterId : undefined,
+  );
   const [reviewSession, setReviewSession] = useState<EditReviewScope>();
   const [reviewDocument, setReviewDocument] = useState<ActiveDocument>();
   const panelSessionId =
@@ -263,6 +271,7 @@ function App({
   }, [reviewDocument, saves]);
   const [recovery, setRecovery] = useState<DocRef>();
   function openBook({ id, title }: Pick<BookSummary, 'id' | 'title'>, target?: DocRef) {
+    if (!window.fw.readMetric || !('fwLoadOnDemand' in window)) markdownWorkspace.preload();
     leaveEditor();
     setSettings(undefined);
     setRecovery(target);
@@ -385,6 +394,7 @@ function App({
                 bookId={openedBook.id}
                 bookTitle={openedBook.title}
                 refresh={refresh}
+                localCommit={localCommit}
                 previews={previews}
                 back={back}
                 saves={saves}
@@ -406,6 +416,7 @@ function App({
             </CompletionProfileContext.Provider>
           ) : (
             <Library
+              checks={checks}
               saves={saves}
               refresh={refresh}
               position={libraryPosition}
@@ -432,15 +443,13 @@ function App({
             open={aiOpen}
             width={aiWidth}
             close={() => setOpen(false)}
-            view={view}
-            ready={ready}
+            reads={reads}
             bookId={bookId}
             chapter={chapter}
             activeConnection={activeConnection}
             catalogReady={!!catalog}
             catalogError={catalogError}
             settings={() => showSettings('models')}
-            backendError={error}
             editReview={panelReview}
             onReviewSession={setReviewSession}
             onConfirmBookModel={onConfirmBookModel}

@@ -12,12 +12,13 @@ import type { IpcMainEvent, IpcMainInvokeEvent, UtilityProcess } from 'electron'
 import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join } from 'node:path';
 import { selectTransfer } from './transfer-dialog.js';
-import type { TransferRequest } from '../shared/contracts.js';
+import type { RuntimeQuery, TransferRequest } from '../shared/contracts.js';
 import { stat } from 'node:fs/promises';
 import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
   attachmentRevealMethod,
+  runtimeProjectMethod,
   transferMethods,
   displayThemeMethod,
   type AttachmentRevealArgs,
@@ -35,6 +36,7 @@ import {
 } from '../shared/diagnostics.js';
 import { DailyDiagnosticWriter } from './diagnostics/daily.js';
 import { DiagnosticFailure, classified, elapsed, responseDiagnostic } from './diagnostics/trace.js';
+import { WorkerRequests } from './worker-requests.js';
 import { feedbackOf } from './feedback.js';
 import {
   isProfileMigrationArgument,
@@ -94,13 +96,9 @@ let workerId: string | undefined, rendererId: string | undefined;
 let journalSeq = 0;
 let previousWorker: { id: string; journalSeq: number } | undefined;
 const published = new Map<number, { changeId: string; workspaceRef?: string }>();
-let serial = 0;
 let quitting = false,
   stopped = false;
-const pending = new Map<
-  number,
-  { resolve: (v: unknown) => void; reject: (e: Error) => void; timeout: NodeJS.Timeout }
->();
+let requests: WorkerRequests | undefined;
 const report = (event: string, fields?: DiagnosticFields) => logger?.accept('main', { event, fields });
 function validSender(event: IpcMainEvent | IpcMainInvokeEvent) {
   return event.sender === window?.webContents && event.senderFrame === event.sender.mainFrame;
@@ -125,6 +123,8 @@ function startNode(paths: ReturnType<typeof workspacePaths>) {
     ],
     { serviceName: 'Fiction Writer Background' },
   );
+  const connection = new WorkerRequests(currentId, (message) => child.postMessage(message));
+  requests = connection;
   child.on('spawn', () => report('worker.spawned', { workerId: currentId, pid: child.pid }));
   child.on(
     'message',
@@ -188,17 +188,7 @@ function startNode(paths: ReturnType<typeof workspacePaths>) {
         push({ ...item, workerId: currentId });
         return;
       }
-      const current = pending.get(message.id);
-      if (!current) return;
-      clearTimeout(current.timeout);
-      pending.delete(message.id);
-      if ('error' in message)
-        current.reject(
-          new DiagnosticFailure(message.reason ?? 'unknown', message.error, {
-            feedback: message.feedback,
-          }),
-        );
-      else current.resolve(message.result);
+      connection.receive(message);
     },
   );
   child.on('exit', (code) => {
@@ -207,17 +197,12 @@ function startNode(paths: ReturnType<typeof workspacePaths>) {
       workerId: currentId,
       code,
       expected: quitting,
-      pending: pending.size,
+      pending: connection.size,
       reason: quitting ? 'application_exit' : 'backend_exit',
     });
     node = undefined;
-    for (const current of pending.values()) {
-      clearTimeout(current.timeout);
-      current.reject(
-        new DiagnosticFailure('backend_exit', '后台进程已退出', { feedback: { id: 'backendExited' } }),
-      );
-    }
-    pending.clear();
+    requests = undefined;
+    connection.exit();
     if (!quitting) {
       report('worker.restarting', { workerId: currentId, reason: 'backend_exit' });
       node = startNode(paths);
@@ -227,27 +212,11 @@ function startNode(paths: ReturnType<typeof workspacePaths>) {
   return child;
 }
 function request(method: string, args: unknown, requestId?: string) {
-  return new Promise<unknown>((resolve, reject) => {
-    const id = ++serial;
-    if (!node) {
-      reject(
-        new DiagnosticFailure('unavailable', '后台不可用', { feedback: { id: 'backendUnavailable' } }),
-      );
-      return;
-    }
-    const timeout = setTimeout(() => {
-      pending.delete(id);
-      reject(new DiagnosticFailure('timeout', '后台请求超时', { feedback: { id: 'backendTimeout' } }));
-    }, 90_000);
-    pending.set(id, { resolve, reject, timeout });
-    try {
-      node.postMessage({ id, method, args, requestId });
-    } catch (error) {
-      clearTimeout(timeout);
-      pending.delete(id);
-      reject(error);
-    }
-  });
+  if (!requests)
+    return Promise.reject(
+      new DiagnosticFailure('unavailable', '后台不可用', { feedback: { id: 'backendUnavailable' } }),
+    );
+  return requests.request(method, args, requestId);
 }
 // The saved theme lives in the renderer; until it reports, guess the material from the system appearance.
 function initialTheme(): InterfaceTheme {
@@ -327,6 +296,10 @@ function createWindow() {
     }),
     webPreferences: {
       preload: join(here, 'preload.cjs'),
+      ...(testRoot &&
+        process.env.FW_E2E_READ_PROBE === '1' && {
+          additionalArguments: ['--fw-refresh-test'],
+        }),
       contextIsolation: true,
       nodeIntegration: false,
       // Playwright still drives the actual renderer while the test window is hidden.
@@ -361,6 +334,7 @@ function createWindow() {
   };
   win.webContents.on('did-start-navigation', (event) => {
     if (event.isMainFrame && !event.isSameDocument) {
+      requests?.releaseViews();
       resetClose();
       startRenderer();
       loadFailed = false;
@@ -370,9 +344,11 @@ function createWindow() {
     if (mainFrame && code !== -3) reportLoad(code);
   });
   win.webContents.on('preload-error', () => reportLoad(undefined, 'preload_error'));
-  win.webContents.on('render-process-gone', (_event, details) =>
-    report('window.renderer_gone', { rendererId, code: details.exitCode, reason: details.reason }),
-  );
+  win.webContents.on('render-process-gone', (_event, details) => {
+    requests?.releaseViews();
+    report('window.renderer_gone', { rendererId, code: details.exitCode, reason: details.reason });
+  });
+  win.webContents.on('destroyed', () => requests?.releaseViews());
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event) => event.preventDefault());
   win.on('focus', () => push({ type: 'focus' }));
@@ -542,8 +518,13 @@ async function invoke(method: string, args: unknown, requestId?: string) {
     const directoryToken = 'directoryToken' in input ? input.directoryToken : undefined;
     return request(method, { ...profile, models, directoryToken }, requestId);
   }
-  if (method === 'runtime.snapshot') {
+  if (method === 'runtime.snapshot' || method === runtimeProjectMethod) {
     const selectedWorker = workerId;
+    if (method === runtimeProjectMethod) {
+      const query = args as RuntimeQuery;
+      // A Worker-local publication number can coincide after a restart.
+      if (!selectedWorker || query.workerId !== selectedWorker) args = { ...query, base: undefined };
+    }
     const snapshot = await request(method, args, requestId);
     return { ...(snapshot as object), workerId: selectedWorker };
   }
@@ -688,7 +669,7 @@ if (!testRoot && !app.requestSingleInstanceLock()) {
         return { result };
       } catch (error) {
         reason = classified(error);
-        outcome = reason === 'timeout' ? 'timeout' : 'failed';
+        outcome = reason === 'timeout' || reason === 'cancelled' ? reason : 'failed';
         const feedback = error instanceof Error ? feedbackOf(error) : ({ id: 'backendFailed' } as const);
         return {
           error: error instanceof Error ? error.message : '后台请求失败',

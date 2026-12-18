@@ -7,13 +7,14 @@ import {
 } from '@playwright/test';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { initializeHistory } from '../../electron/library-history';
 import type {
   DesktopChangesWriteReport,
   DesktopDocumentWriteReport,
   Manuscript,
   RuntimeView,
 } from '../../shared/contracts';
-import type { Push } from '../../shared/rpc';
+import type { Push, ReadCoverage, ViewRead } from '../../shared/rpc';
 import { readDiagnostics } from './diagnostic-files';
 import { firstWindowInChinese } from './interface-language';
 import { holdWorkspaceReply, manualSaves } from './workspace-ipc';
@@ -41,7 +42,7 @@ const workspaceReads = [
 ];
 
 type Notice = Push & { seq: number; workerId: string; changeId: string; bookId: string };
-type Read = { method: string; cursor?: number };
+type Read = { method: string; cursor?: number; workerId?: string; request?: ViewRead };
 type Probe = {
   pushes: Push[];
   reads: Read[];
@@ -83,17 +84,24 @@ async function instrument(app: ElectronApplication) {
         ipcMain as typeof ipcMain & { _invokeHandlers: Map<string, Handler> }
       )._invokeHandlers.get(channel)!;
       ipcMain.removeHandler(channel);
-      ipcMain.handle(channel, async (event, method: string, args?: { bookId?: string }) => {
-        if (args?.bookId !== bookId || !methods.includes(method)) return original(event, method, args);
-        const observation: Read = { method };
-        state.reads.push(observation);
-        if (method === 'runtime.snapshot') await state.snapshotGate?.promise;
-        const reply = await original(event, method, args);
-        if (method === 'runtime.snapshot') observation.cursor = reply.result?.cursor;
-        return reply;
-      });
+      ipcMain.handle(
+        channel,
+        async (event, method: string, args?: { bookId?: string; read?: ViewRead }) => {
+          if (args?.bookId !== bookId || !methods.includes(method)) return original(event, method, args);
+          const observation: Read = { method, request: args.read };
+          state.reads.push(observation);
+          const runtime = method === 'runtime.snapshot' || method === 'runtime.project';
+          if (runtime) await state.snapshotGate?.promise;
+          const reply = await original(event, method, args);
+          if (runtime) {
+            observation.cursor = reply.result?.cursor;
+            observation.workerId = reply.result?.workerId;
+          }
+          return reply;
+        },
+      );
     },
-    { bookId: b, methods: [...workspaceReads, 'runtime.snapshot'] },
+    { bookId: b, methods: [...workspaceReads, 'runtime.snapshot', 'runtime.project'] },
   );
 
   return {
@@ -136,6 +144,8 @@ async function launch(root: string, sortOrders?: readonly [number, number]) {
         chapterText('相邻章节。', nextChapterTitle, sortOrders[1]),
       );
     }
+    // Keep creation of the initial history out of the measured watcher sequence.
+    await initializeHistory(dir, '2024-01-01T00:00:00.000Z');
   }
   return electron.launch({
     args: ['.'],
@@ -198,6 +208,17 @@ async function ready(page: Page, probe: Instrument, section: string, expected: s
       .poll(async () => (await probe.reads()).map(({ method }) => method))
       .toContain('review.detail');
   await idle(page);
+  // The initial snapshot may have finished before already delivered startup
+  // pushes. Replaying one as the next test event would correctly be ignored.
+  await expect
+    .poll(async () => {
+      const pushed = (await probe.pushes()).reduce(
+        (max, event) => (typeof event.seq === 'number' ? Math.max(max, event.seq) : max),
+        0,
+      );
+      return (await cursor(probe)) >= pushed;
+    })
+    .toBe(true);
 }
 
 const sameJournal = (fields: Record<string, unknown>, e: Notice) =>
@@ -613,6 +634,46 @@ test('reorder preserves the draft when its planning read sees external changes',
   }
 });
 
+test('snapshot recovery after an autosave confirmation keeps matching document diagnostics ready', async ({}, info) => {
+  const root = info.outputPath('app');
+  const app = await launch(root);
+  try {
+    const page = await firstWindowInChinese(app);
+    const probe = await instrument(app);
+    await ready(page, probe, chapterTitle, '初始正文。');
+    await probe.holdBookChanges();
+    await probe.pauseSnapshots();
+    const before = await cursor(probe);
+    const write = await holdWorkspaceReply(app, { method: 'book.doc.write', bookId: b, docId: chapter });
+    await editor(page).fill(chapterDraft);
+    const report = await write.wait<DesktopDocumentWriteReport>();
+    expect(report?.committedRevision).toBeTruthy();
+    const commit = await notice(probe, b, before);
+    expect(commit.autosaveId).toBeTruthy();
+    const watcher = await notice(probe, b, commit.seq);
+    await writeFile(join(root, 'library', b, 'outline.md'), '[断链](chapters/missing.md)');
+    const changed = await notice(probe, b, watcher.seq);
+
+    // Focus reads the already saved revision before its independent confirmation.
+    // The later snapshot covers these same events and can share that foreground read.
+    await probe.send({ type: 'focus' });
+    const issues = button(page, '文件读取提示 (1)');
+    await expect(issues).toBeVisible();
+    await write.release();
+    await expect(page.locator('.editor-meta [role=status]')).toHaveText('已保存');
+    const readsBeforeRecovery = (await probe.reads()).length;
+    await probe.resumeSnapshots();
+    await expectReload(root, changed, 'snapshot_advanced');
+    await expect(issues).toBeVisible();
+    await expect(editor(page)).toHaveText(chapterDraft);
+    const recovery = (await probe.reads()).slice(readsBeforeRecovery);
+    expect(recovery.filter((read) => read.method === 'book.doc.read')).toEqual([]);
+    expect(recovery.filter((read) => read.method === 'book.diagnostics.read')).toEqual([]);
+  } finally {
+    await app.close();
+  }
+});
+
 test('a late save readback cannot replace an accepted external revision or clear the draft', async ({}, info) => {
   const root = info.outputPath('app');
   const app = await launch(root);
@@ -655,13 +716,22 @@ test('a late save readback cannot replace an accepted external revision or clear
     await expectChapterConflict(root, page, baseline);
 
     // Keep the refresh after the save from correcting a stale update before we can see it.
+    const beforeRefresh = await probe.reads();
+    const snapshot = beforeRefresh.findLast((read) => read.workerId && read.cursor !== undefined)!;
     const refresh = await holdWorkspaceReply(app, {
       method: 'book.doc.read',
       bookId: b,
       docId: chapter,
     });
     await saveRead.release();
-    expect(await refresh.wait<Manuscript>()).toEqual(external);
+    const { coverage, ...reloaded } = (await refresh.wait<Manuscript & { coverage: ReadCoverage }>())!;
+    const request = (await probe.reads())
+      .slice(beforeRefresh.length)
+      .find((read) => read.method === 'book.doc.read')?.request;
+    expect(request?.id).toBeTruthy();
+    expect(coverage).toMatchObject({ id: request!.id, workerId: snapshot.workerId });
+    expect(coverage.startSeq).toBeGreaterThanOrEqual(snapshot.cursor!);
+    expect(reloaded).toEqual(external);
     await expectChapterConflict(root, page, baseline);
     await refresh.release();
 
