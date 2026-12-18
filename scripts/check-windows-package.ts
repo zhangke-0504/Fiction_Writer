@@ -7,6 +7,7 @@ import asar from '@electron/asar';
 const appResources = [
   'package.json',
   'dist/index.html',
+  'dist/cc-switch-vendor-logos-license.txt',
   'dist-electron/electron/main.js',
   'dist-electron/electron/worker.js',
   'dist-electron/electron/preload.cjs',
