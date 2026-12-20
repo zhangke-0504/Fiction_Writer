@@ -34,7 +34,14 @@ test('settings defaults to the first category, keeps the model draft, and scroll
     await resize(app, page, 760, 540);
     await button(page, '设置').click();
     const nav = categories(page);
-    await expect(nav.getByRole('button')).toHaveText(['常规', '模型配置', '语言', '主题', '关于']);
+    await expect(nav.getByRole('button')).toHaveText([
+      '常规',
+      '模型配置',
+      '写作指南',
+      '语言',
+      '主题',
+      '关于',
+    ]);
     const general = nav.getByRole('button', { name: '常规' });
     const models = nav.getByRole('button', { name: '模型配置' });
     await expect(general).toHaveAttribute('aria-current', 'page');
@@ -49,6 +56,8 @@ test('settings defaults to the first category, keeps the model draft, and scroll
     await button(page, '添加模型').click();
     const model = page.getByLabel('请求模型');
     await model.fill('unsaved-model');
+    await nav.getByRole('button', { name: '写作指南' }).click();
+    await expect(model).toBeHidden();
     await nav.getByRole('button', { name: '常规' }).click();
     await expect(page.getByRole('checkbox', { name: '自动续写' })).toBeChecked();
     await nav.getByRole('button', { name: '语言' }).click();
@@ -273,6 +282,7 @@ test('Writer starts in English and restores changed language and theme preferenc
     await expect(categories(page).getByRole('button')).toHaveText([
       'General',
       'Model Configuration',
+      'Writing Guides',
       'Language',
       'Theme',
       'About',

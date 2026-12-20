@@ -10,6 +10,19 @@ Fiction Writer 是一款专为中文小说创作打造的 AI Harness 写作工�
 - **章节编辑**：按章编写 Markdown 正文，稿件以本地文件保存。
 - **AI 写作助手（Harness）**：讨论剧情、整理设定、起草章节或整本小说。会话和记忆按作品隔离。
 
+## 自定义写作指南
+
+在 **设置 → 写作指南** 中选择文件，切换源码、分屏或预览。用「保存」或 Ctrl+S 保存当前篇。右上角的「恢复本篇默认」会立即用当前版本的内置原文替换该篇的自定义内容和草稿，没有撤销按钮。文件栏的「⋯」菜单可在确认后恢复全部六篇。两种恢复都保留勾选状态。
+
+**设置 → 常规 → 写作指南** 默认开启。可以逐篇取消勾选，或关闭总开关以减少上下文占用。整书、素材和章节生成仍可用。选择和已保存文本对同一数据目录下的所有作品生效，从下一次新请求起使用。编辑指南无需配置模型，启用时适用的内容会随创作请求发送给你选用的模型。
+
+文件列表显示每篇指南的 Token 估算，编辑区右下角的数值随当前草稿实时更新。关闭指南后仍可查看估算，生成时只使用已启用且已保存的内容。
+
+- **正文创作** 使用前五篇。起草、续写、增补或重写时，Writer 先为稿件上下文和输出留足空间，再优先尝试勾选的自定义指南，放不下的整篇跳过。
+- **大纲规划** 使用第六篇「大纲与设定词典模板」。助手在规划整书或单独生成、扩写、重拟大纲时可选用它。模板放不下时跳过。后续写章仍可参考已保存的本书大纲，不会逐章附上模板。
+
+关闭写作指南后，Writer 仍会按章读取作品资料。章节表可在「章节」格链接真实章节，旧表只有在章号与唯一章名都匹配时才会临时关联。伏笔卡可用 `## 可见线索` 写初始表象，用 `## 回收真相` 写谜底与回收方式。把中途进展放到对应章的计划中。详见[章节关联和伏笔示例](docs/architecture.md#章节关联和伏笔)。
+
 ## 安装（Windows x64）
 
 双击 `Fiction-Writer-Setup-V1.0.7-x64.exe`，选择可写的安装根，例如 `D:\FictionWriter`。程序安装到根目录的 `app\`，从桌面或开始菜单快捷方式启动。用户不用安装 Node.js 或启动 Web 服务。
@@ -49,7 +62,7 @@ https://github.com/user-attachments/assets/70d46307-ff01-495a-a059-740134504a61
 - [CC Switch](https://github.com/farion1231/cc-switch)：模型配置界面参考了它的厂商预设、启用状态和模型目录交互；复用的厂商图标随应用打包，见 [图标归属与许可](public/cc-switch-vendor-logos-license.txt)。
 - [VS Code](https://github.com/microsoft/vscode)：Writer 参考了它的 Markdown 并排预览、按源码行同步源码与预览滚动的做法，以及拖动分隔条调整侧栏宽度的交互。AI 改动审阅也参考了它的聊天编辑器：逐处跳转，以及在助手继续生成时保留或撤回已经写入的改动。
 - [GitHub Copilot](https://code.visualstudio.com/docs/editing/ai-powered-suggestions)：Writer 的行内续写参考了 Copilot 将光标前后的文本纳入补全请求的做法。
-- [chinese-novelist-skill](https://github.com/PenglongHuang/chinese-novelist-skill)：Writer 随附该项目的五份中文写作指南，作为章节开篇与结构、对话、内容扩展、悬念设置和人物塑造的参考。采用 [MIT 许可](skills/write-chapter/LICENSE)。
+- [chinese-novelist-skill](https://github.com/PenglongHuang/chinese-novelist-skill) 提供了 Writer 随附的五篇正文指南和大纲与设定词典模板。见[来源说明](skills/write-chapter/NOTICE.md)和 [MIT 许可](skills/write-chapter/LICENSE)。
 - [Humanizer](https://github.com/blader/humanizer)：Writer 的内置章节润色 Skill 改编自该项目，用于减少小说正文的模板化表达，同时保留原剧情和人物口吻。采用 [MIT 许可](skills/humanizer/LICENSE)。
 - [AIGC Text Detector](https://github.com/YuchuanTian/AIGC_text_detector)：Writer 的章节 AI 文本检测使用该项目的中文 V3 模型和公开推理 API。采用 [Apache 2.0 许可](resources/aigc/LICENSE)。
 

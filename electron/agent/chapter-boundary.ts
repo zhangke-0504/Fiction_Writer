@@ -144,30 +144,38 @@ export function activeCluePhase(clue: Manuscript, chapters: Manuscript[], target
   const p = payoff ? chapters.indexOf(payoff) : undefined;
   const setupHere = s === index;
   const payoffHere = p === index;
+  const { setupChapterId, setupBeatId, payoffChapterId, payoffBeatId } = clue.fields;
+  const unresolvedSetup = !setup && !!(setupChapterId || setupBeatId);
+  const unresolvedPayoff = !payoff && !!(payoffChapterId || payoffBeatId);
   const ambiguous =
-    (!setup &&
-      !!clue.fields.setupBeatId &&
-      !!target.fields.beatIds?.includes(clue.fields.setupBeatId)) ||
-    (!payoff &&
-      !!clue.fields.payoffBeatId &&
-      !!target.fields.beatIds?.includes(clue.fields.payoffBeatId));
+    (unresolvedSetup && !!setupBeatId && !!target.fields.beatIds?.includes(setupBeatId)) ||
+    (unresolvedPayoff && !!payoffBeatId && !!target.fields.beatIds?.includes(payoffBeatId));
+  const reversed = s !== undefined && p !== undefined && s > p;
+  const beforeSetup = s !== undefined && s > index;
+  const invalid = index < 0 || unresolvedSetup || unresolvedPayoff || reversed;
   return {
     due: setupHere || payoffHere || ambiguous,
     ambiguous,
     setup,
     payoff,
-    revealAllowed: payoffHere,
-    hidden: !payoffHere && (p === undefined || p > index),
-    phase: payoffHere
-      ? setupHere
-        ? '本章计划埋设并回收'
-        : '本章计划回收'
-      : setupHere
-        ? '本章计划埋设'
-        : s !== undefined && s > index
-          ? '未到计划埋设点，不得提前埋设或揭露'
-          : p !== undefined && p < index
-            ? '已过计划回收点，实际发生以现稿为准'
-            : '回收前可见线索，是否已埋设以现稿为准',
+    setupOrdinal: s === undefined ? undefined : s + 1,
+    ordinal: index + 1,
+    invalid,
+    beforeSetup,
+    surfaceAllowed: index >= 0 && !unresolvedSetup && !beforeSetup && !reversed,
+    revealAllowed: payoffHere && !invalid,
+    hidden: invalid || p === undefined || p > index,
+    phase:
+      payoffHere && !invalid
+        ? setupHere
+          ? '本章计划埋设并回收'
+          : '本章计划回收'
+        : setupHere
+          ? '本章计划埋设'
+          : beforeSetup
+            ? '未到计划埋设点，不得提前埋设或揭露'
+            : p !== undefined && p < index
+              ? '已过计划回收点，实际发生以现稿为准'
+              : '回收前可见线索，是否已埋设以现稿为准',
   };
 }

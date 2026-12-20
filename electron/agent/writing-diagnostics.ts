@@ -6,6 +6,7 @@ import {
   type WritingBlock,
   type WritingRequest,
   type WritingIssue,
+  type PlanSkip,
   type WritingScope,
 } from './writing-request.js';
 
@@ -74,12 +75,38 @@ export function reportWritingOutputLimit(
   ]);
 }
 
+/** One event per category, independent of the number of rows or clue cards. */
+export function preparePlanDispatch(
+  report: ReportDiagnostic,
+  compiled: WritingRequest,
+  spanId: string,
+  skipped: ReadonlyMap<PlanSkip, number>,
+) {
+  const safe = safeReporter(report);
+  const revision = compiled.included.find(({ group }) => group === 'target')?.sources?.[0]?.revision;
+  const emit = (id: string, stage: 'selected' | 'dispatched' | 'budget', blocks: WritingBlock[]) => {
+    const counts = new Map<NonNullable<WritingBlock['planKind']>, number>();
+    for (const { planKind } of blocks)
+      if (planKind) counts.set(planKind, (counts.get(planKind) ?? 0) + 1);
+    for (const [kind, count] of counts)
+      safe('writing.context.plan', { spanId: id, revision, stage, kind, count });
+  };
+  for (const [kind, count] of skipped)
+    safe('writing.context.plan', { spanId, revision, stage: 'skipped', kind, count });
+  emit(spanId, 'selected', [...compiled.included, ...compiled.omitted]);
+  return (id: string) => {
+    emit(id, 'dispatched', compiled.included);
+    emit(id, 'budget', compiled.omitted);
+  };
+}
+
 /** Observe the final wire projection, never the larger selection before filtering or fitting. */
 export function prepareWritingDispatch(
   report: ReportDiagnostic,
   scope: WritingScope,
   compiled: WritingRequest,
   spanId: string,
+  skipped?: ReadonlyMap<PlanSkip, number>,
 ) {
   const base = safeReporter(report);
   const fields = {
@@ -93,8 +120,10 @@ export function prepareWritingDispatch(
     omittedOptional: omitted.length,
   });
   const summary = { ...fields, ...counts(compiled.included, compiled.omitted) };
+  const reportPlan = skipped && preparePlanDispatch(base, compiled, spanId, skipped);
   diagnosticScope(base, { spanId })('writing.context.prepared', summary);
   return (dispatchedSpanId: string) => {
+    reportPlan?.(dispatchedSpanId);
     const dispatched = diagnosticScope(base, { spanId: dispatchedSpanId });
     dispatched('writing.context.dispatched', summary);
     const groups = new Set([...compiled.included, ...compiled.omitted].map(({ group }) => group));

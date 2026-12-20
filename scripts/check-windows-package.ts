@@ -3,6 +3,7 @@ import { lstat, readdir, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import asar from '@electron/asar';
+import { guideIds } from '../shared/writing-guides.js';
 
 const appResources = [
   'package.json',
@@ -30,13 +31,7 @@ const appResources = [
   'skills/write-chapter/PROSE.md',
   'skills/write-chapter/NOTICE.md',
   'skills/write-chapter/LICENSE',
-  ...[
-    'chapter-guide',
-    'dialogue-writing',
-    'content-expansion',
-    'hook-techniques',
-    'character-building',
-  ].map((guide) => `skills/write-chapter/references/${guide}.md`),
+  ...guideIds.map((guide) => `skills/write-chapter/references/${guide}.md`),
 ];
 const licenses = ['licenses/fonts/LICENSE-Inter.txt', 'licenses/fonts/LICENSE-NotoSansSC.txt'];
 const electronFiles = new Set([
@@ -125,6 +120,11 @@ async function checkWindowsPackage(root: string) {
       assert.ok(files.has(`resources/app.asar.unpacked/${name}`), `Missing unpacked app file: ${name}`);
   }
   for (const name of appResources) assert.ok(entries.has(name), `Missing ${name}`);
+  for (const name of appResources.filter((path) => path.startsWith('skills/'))) {
+    const original = await readFile(new URL('../' + name, import.meta.url));
+    const bundled = asar.extractFile(archive, join(...name.split('/')));
+    assert.ok(bundled.equals(original), `Modified bundled resource: ${name}`);
+  }
   for (const family of ['inter-latin', 'noto-sans-sc'])
     assert.ok(
       [...entries].some((name) => name.startsWith(`dist/assets/${family}`) && name.endsWith('.woff2')),

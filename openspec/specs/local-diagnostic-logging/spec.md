@@ -403,3 +403,50 @@ GenAI 请求诊断 SHALL 在可观察时区分 EOF、`[DONE]` 和读取异常，
 
 - **WHEN** 一个请求已派发后服务端拒绝或连接中断，另一个请求在派发前被拒绝
 - **THEN** 前者各自保留实际派发和终态，后者只记录拒绝。日志不含请求、响应或其它内容
+
+### Requirement: Distinguish optional guide selection from dispatch
+
+默认诊断 SHALL 能区分工作流 Skill 与可选指南，按 Run、适用的工具调用和实际模型请求标识关联选用、关闭、空白、不可用、预算跳过和随请求派发。新事件只允许五篇正文指南及 `outline-template` 的固定 ID、来源类别、指纹、有界估算和数量、状态枚举及既有安全关联。区分总开关关闭与单篇停用，关闭时不为诊断读取或计算指南正文指纹。旧版五类素材 ID 不作为当前模板派发的证据。不得记录指南正文、草稿、任意文件名与路径、完整提示、作品内容、模型回复或凭据。
+
+只有请求实际交给传输层时 SHALL 记录该次随请求派发的篇目，区分首发与补发。读取、试装、编辑预估、短 Skill 已应用或工具成功不证明指南送达。派发不能证明供应商接收、模型遵循或稿件提交。
+
+#### Scenario: Trace partial inclusion and a retry
+
+- **WHEN** 某次写章只附加了一篇自定义指南，另有关闭、空白、不可用与预算跳过的篇目，且发生连接补发
+- **THEN** 通过实际请求标识分别核对两次派发的一篇及其来源和指纹，跳过项原因可辨。记录不含原文，补发不产生重复业务提交
+
+#### Scenario: Distinguish disabled and unsent attempts
+
+- **WHEN** 总开关关闭后仍使用工作流 Skill，或预算试算后在出站前取消请求
+- **THEN** 可区分总开关关闭和正常工作流派发，两种情形均无指南实际派发证据
+
+#### Scenario: Trace one template from two eligible calls
+
+- **WHEN** 同批既加载整书 Skill 又显式请求大纲模板，两个来源均有效，下一主请求实际发出且模板装得下
+- **THEN** 该请求按实际 `spanId` 只有一条 `outline-template` 派发记录，可通过 `runId` 和有效的 `callId` 核对来源。后续写章请求没有该模板的派发记录。若原请求补发则按新的实际请求标识另记一次
+
+#### Scenario: Distinguish a missing template from an omitted tool result
+
+- **WHEN** 仅有的大纲读取被省略，或读取实际保留但模板单独停用、不可用或预算不足
+- **THEN** 前者沿用工具省略记录，不产生模板派发记录。后者可按实际请求区分相应跳过原因，不记录模板正文，不把大纲读取或提交当作模板派发
+
+### Requirement: Trace chapter plan matches and disclosure without exposing manuscript text
+
+Writer SHALL 通过本地脱敏诊断按 Run、工具调用、目标文档、适用修订和实际模型请求区分大纲取材方式、伏笔与词典阶段、准备、过滤、预算省略和派发。至少能分辨章节标记或链接、情节点、章号与唯一章名临时匹配、普通摘要、未命中、歧义或失效，以及可见线索、适用推进、计划回收、无可见分段或未到披露时机。编排和写章可选指南的派发仍独立核对。
+
+仅实际交给传输层的输入 SHALL 计入相应请求的派发结果。重试按不同的实际请求标识记录，保留原调用和恢复关联。继续使用现有白名单、有界枚举、计数、允许的指纹与脱敏引用，不记录用户原文、章名、词典条目、秘密、工具参数、原始路径、配置、凭据或请求体。记录失败不影响原任务。缺少证据时不能推断没有派发，实际派发也不能证明模型采用或稿件提交。
+
+#### Scenario: Distinguish a match from the content sent
+
+- **WHEN** 本章规划成功定位，三项可选资料分别因未到披露点、卡片无法分段和预算不足被跳过
+- **THEN** 可核对规划的匹配方式和各项跳过原因。仅实际装入且派发的部分具有对应出站证据，不能将隐藏、缺段和预算省略统一报为没有资料
+
+#### Scenario: Explain a missing match without exposing the candidate
+
+- **WHEN** 旧表章号与章名冲突，或当前章节只有已经失效的关联
+- **THEN** 可区分冲突、失效与没有规划。没有整段兜底派发的虚假记录，日志不含候选内容、原始 ID、标题或秘密
+
+#### Scenario: Account for cancellation, retries and actual saves
+
+- **WHEN** 某次准备后在出站前取消，另一次写章从网络补发或分段恢复中完成并提交
+- **THEN** 取消的准备没有对应的派发记录。每次实际交接按独立 `spanId` 与预算、来源及指南状态核对，按 `runId`、`callId` 与提交事件关联。多次交接不能算成多个已交付章节

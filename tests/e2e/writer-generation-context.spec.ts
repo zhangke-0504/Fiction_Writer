@@ -12,8 +12,23 @@ import type {
   Session,
 } from '../../shared/contracts.js';
 import { modelFixtureRpc as rpc } from './model-fixtures.js';
+import { guideMethods } from '../../shared/guide-rpc.js';
+import {
+  guideIds,
+  outlineTemplateId,
+  proseGuideIds,
+  type GuideId,
+} from '../../shared/writing-guides.js';
+
+const marker = (id: GuideId) => 'GUIDE_FIXTURE_' + id + '_END';
 
 const outline = 'Neri follows the tide map from the harbor to the east gate.';
+const expansion = 'Expand only the existing outline with a second route.';
+const secondRoute = 'The fog closes the route home.';
+const plan: Step = {
+  name: 'book_get_context',
+  args: { type: 'outline', documentId: 'outline', includeOutlineTemplate: true },
+};
 const subject = 'Neri navigates using a copper compass.';
 const clue = 'A broken notch points toward the east gate.';
 const clueBody = `## 可见线索\n\n${clue}`;
@@ -106,10 +121,19 @@ for (const mode of ['staged', 'direct'] as const) {
         let raw = '';
         for await (const chunk of request) raw += chunk;
         const wire = JSON.parse(raw) as Wire;
+        const expectGuides = (ids: readonly GuideId[]) => {
+          for (const id of guideIds) {
+            expect(raw.split(marker(id)).length - 1, id).toBe(Number(ids.includes(id)));
+          }
+        };
         const authorIndex = wire.messages.findLastIndex(({ role }) => role === 'user');
         const author = wire.messages[authorIndex]?.content ?? '';
         if (!wire.tools?.length) {
-          if (author.startsWith('已有梦记：')) return send({ content: '[]' }, 'stop');
+          if (author.startsWith('已有梦记：')) {
+            expectGuides([]);
+            return send({ content: '[]' }, 'stop');
+          }
+          expectGuides(mode === 'direct' ? proseGuideIds : []);
           const index = chapterTitles.findIndex((title) => author.includes(`${title}-scene`));
           expect(index).toBeGreaterThanOrEqual(0);
           expect(author).toContain(outline);
@@ -120,7 +144,7 @@ for (const mode of ['staged', 'direct'] as const) {
           return send({ content: chapterBodies[index] }, 'stop');
         }
         const phase = stages.indexOf(author);
-        expect(phase >= 0 || author === direct).toBe(true);
+        expect(phase >= 0 || author === direct || author === expansion).toBe(true);
         if (phase > 0) {
           expect(wire.messages.slice(0, authorIndex)).toContainEqual({
             role: 'user',
@@ -128,9 +152,55 @@ for (const mode of ['staged', 'direct'] as const) {
           });
         }
         const steps = delivery(outlineRevision);
-        const step = (author === direct ? steps.flat() : steps[phase])[positions.get(author) ?? 0];
+        const position = positions.get(author) ?? 0;
+        const load: Step = { name: 'skill_load', args: { name: 'generate-novel' } };
+        const extend: Step = {
+          name: 'book_apply_changes',
+          args: {
+            operations: [
+              {
+                type: 'outline',
+                id: 'outline',
+                action: 'update',
+                revision: outlineRevision,
+                append: secondRoute,
+              },
+            ],
+          },
+        };
+        const sequence =
+          author === direct
+            ? [load, ...steps.flat()]
+            : author === expansion
+              ? [plan, extend]
+              : phase === 0
+                ? [plan, ...steps[0]]
+                : steps[phase];
+        const step = sequence[position];
+        const planning = position === 1 && (author === direct || author === expansion || phase === 0);
+        expectGuides(planning ? [outlineTemplateId] : []);
+        if (planning) {
+          expect(wire.messages.find((row) => row.role === 'system')?.content).toContain(
+            marker(outlineTemplateId),
+          );
+          expect(JSON.stringify(wire.messages.filter((row) => row.role !== 'system'))).not.toContain(
+            'GUIDE_FIXTURE_',
+          );
+        }
         const result = wire.messages.slice(authorIndex + 1).findLast(({ role }) => role === 'tool');
         if (result) expect(JSON.parse(result.content)).toMatchObject({ ok: true });
+        if (planning && author !== direct) {
+          expect(JSON.parse(result!.content)).toMatchObject({
+            value: {
+              document: {
+                type: 'outline',
+                id: 'outline',
+                revision: outlineRevision,
+                body: author === expansion ? outline : '',
+              },
+            },
+          });
+        }
         if (!step) return send({ content: 'The requested material has been saved.' }, 'stop');
         expect(wire.tools.map(({ function: tool }) => tool.name)).toContain(step.name);
         positions.set(author, (positions.get(author) ?? 0) + 1);
@@ -160,6 +230,7 @@ for (const mode of ['staged', 'direct'] as const) {
         env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root, FW_E2E_SHOW_WINDOW: '0' },
       });
       const page = await app.firstWindow();
+      for (const id of guideIds) await rpc(page, guideMethods.save, { id, text: marker(id) });
       const profile = await rpc<ModelProfile>(page, 'profiles.save', {
         name: 'Local generation fixture',
         model: 'fixture',
@@ -218,13 +289,25 @@ for (const mode of ['staged', 'direct'] as const) {
             index === 3 ? chapterIds.map((id) => [id, '']) : [],
           );
           expect(proseRequests).toEqual([]);
+          if (index === 0) {
+            outlineRevision = saved.find((doc) => doc.type === 'outline')!.revision;
+            await run(expansion);
+            const updated = await documents();
+            expect(updated.filter(content).map((doc) => doc.type)).toEqual(['outline']);
+            expect(updated.find((doc) => doc.type === 'outline')!.body).toContain(secondRoute);
+            expect(chapters(updated)).toEqual([]);
+          }
         }
+        await rpc(page, guideMethods.toggle, { enabled: false });
         await run(stages[4]);
       } else {
         await run(direct);
       }
       const saved = await documents();
-      expect(saved.find(({ type }) => type === 'outline')?.body).toBe(outline);
+      const savedOutline = saved.find(({ type }) => type === 'outline')!.body;
+      expect(savedOutline).toContain(outline);
+      if (mode === 'staged') expect(savedOutline).toContain(secondRoute);
+      else expect(savedOutline).toBe(outline);
       expect(saved.find(({ type }) => type === 'subject')?.body).toBe(subject);
       expect(saved.find(({ type }) => type === 'clue')?.body).toBe(clueBody);
       expect(chapters(saved).map(({ id, body, fields }) => [id, body, fields.subjectIds])).toEqual(
@@ -232,6 +315,7 @@ for (const mode of ['staged', 'direct'] as const) {
       );
       expect(proseRequests).toEqual(chapterIds);
       const history = await readFile(join(root, 'state', 'sessions', `${sessionId}.jsonl`), 'utf8');
+      expect(history).not.toContain('GUIDE_FIXTURE_');
       const receipts = history
         .split('\n')
         .filter((line) => line.trim())
@@ -242,7 +326,7 @@ for (const mode of ['staged', 'direct'] as const) {
       for (const { type, id, revision } of saved.filter(content)) {
         expect(commits).toContainEqual({ type, id, operation: 'write', revision });
       }
-      expect(commits).toHaveLength(7);
+      expect(commits).toHaveLength(mode === 'staged' ? 8 : 7);
     } finally {
       await app?.close();
       server.closeAllConnections();

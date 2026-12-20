@@ -16,6 +16,7 @@ import {
   type InterfaceTheme,
 } from '../shared/rpc';
 import type { FeedbackMessage } from '../shared/feedback';
+import { guideMethods, type GuideApi } from '../shared/guide-rpc';
 import type { RuntimeQuery, RuntimeProjection, RuntimeView } from '../shared/contracts';
 import type { PendingCopy, TransferSnapshot, TransferReply, TransferRequest } from '../shared/contracts';
 declare global {
@@ -47,6 +48,14 @@ export const api = {
 export const runtimeApi = {
   project: (query: RuntimeQuery) => api.request<RuntimeProjection>(runtimeProjectMethod, query),
   snapshot: (bookId: string | null) => api.request<RuntimeView>('runtime.snapshot', { bookId }),
+};
+
+export const guideApi: GuideApi = {
+  settings: () => api.request(guideMethods.settings),
+  list: () => api.request(guideMethods.list),
+  toggle: (enabled, id) => api.request(guideMethods.toggle, { enabled, id }),
+  save: (id, text) => api.request(guideMethods.save, { id, text }),
+  restore: (ids) => api.request(guideMethods.restore, { ids }),
 };
 
 export function duplicateBook(args: DuplicateBookArgs) {

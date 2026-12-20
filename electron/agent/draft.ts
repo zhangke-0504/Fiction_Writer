@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { diagnosticScope, noDiagnostic } from '../../shared/diagnostics.js';
 import { classified, DiagnosticFailure, elapsed, safeReporter } from '../diagnostics/trace.js';
 import { applySkill } from './skills.js';
+import { proseGuideIds } from '../../shared/writing-guides.js';
+import type { GuideReader, GuideSnapshot } from '../writing-guide-store.js';
 import type { InsertedScene } from './edit-proposal.js';
 import type { Change, Manuscript, WriteReport } from '../../shared/contracts.js';
 import { chapterPlacementFingerprint, digest, docKey, renderDocument } from '../documents.js';
@@ -24,6 +26,7 @@ import {
   type ChapterInsertion,
 } from './chapter-insertion.js';
 import {
+  preparePlanDispatch,
   prepareWritingDispatch,
   reportWritingBlock,
   reportWritingOutputLimit,
@@ -50,6 +53,8 @@ import {
 } from './provider.js';
 import {
   buildWritingRequest,
+  withChapterGuides,
+  type WritingRequest,
   WritingContextFailure,
   type ChapterAction,
   type WritingBlock,
@@ -76,7 +81,7 @@ type DraftRecovery = { spanId: string; maxTokens: number } & (
 
 type DraftChapterOptions = {
   skill?: string;
-  proseReference?: string;
+  guides?: GuideReader;
   agentDirected?: boolean;
   expectedRevision?: string;
   guard?: Guard[];
@@ -136,7 +141,6 @@ async function generateChapter(
     action: mode,
     whole: options.whole,
     chapterSkill: options.skill,
-    proseReference: options.proseReference,
   };
   let attempted = false,
     previewed = false,
@@ -290,7 +294,14 @@ async function generateChapter(
     };
     let reportAttachedMemory: ReportMemoryDispatch | undefined;
     const memory = await recallBookMemory(workspace, bookId, {
-      query: chapterMemoryQuery(view.documents, doc, writingDirection(scopedIntent)),
+      query: chapterMemoryQuery(
+        view.documents,
+        doc,
+        writingDirection(scopedIntent),
+        context.memorySelection,
+      ),
+      storyOnly: true,
+      selection: context.memorySelection,
       chapterId,
       documents: view.documents,
       signal: ctx.signal,
@@ -390,7 +401,7 @@ async function generateChapter(
     let attemptSpan: string = spanId;
     let dispatchedSpan: string | undefined;
     const generate = (
-      request: typeof compiled,
+      request: WritingRequest,
       dispatchBudget: ModelDispatchBudget,
       used: readonly Guard[],
       origin?: DraftRecovery,
@@ -399,7 +410,7 @@ async function generateChapter(
       attempted = true;
       let sizeFailure: DiagnosticFailure | undefined;
       const attached = projectChapter(request.included);
-      const reportDispatch = prepareWritingDispatch(trace, scope, request, requestSpan);
+      const reportDispatch = prepareWritingDispatch(trace, scope, request, requestSpan, context.skipped);
       return model
         .turn({
           ...request.request,
@@ -421,6 +432,7 @@ async function generateChapter(
             options.onAttachmentDispatch?.(attached.attachmentReferences?.excerpts ?? []);
             const dispatchedTrace = diagnosticScope(trace, { spanId: dispatchedSpanId });
             reportAttachedMemory?.(dispatchedTrace, attached.memory);
+            request.reportGuides?.(dispatchedTrace);
             if (request.chapterSkill)
               applySkill(dispatchedTrace, 'write-chapter', request.chapterSkill, mode);
           },
@@ -470,13 +482,25 @@ async function generateChapter(
         ctx.preview({ bookId, chapterId, content: compose(acceptedText), base: doc.revision });
       }
     };
+    // A minimum-unit retry can re-enter getProse. Keep its snapshot until the next unit.
+    let guideAttempt: { budget: ModelDispatchBudget; snapshot: GuideSnapshot } | undefined;
     const getProse = async (
-      request: typeof compiled,
+      request: WritingRequest,
       dispatchBudget: ModelDispatchBudget,
       used: readonly Guard[],
       origin?: DraftRecovery,
       retried = false,
     ) => {
+      if (options.guides) {
+        if (guideAttempt?.budget !== dispatchBudget) {
+          guideAttempt = {
+            budget: dispatchBudget,
+            snapshot: await options.guides.readGuides(proseGuideIds),
+          };
+        }
+        ctx.signal.throwIfAborted();
+        request = withChapterGuides(request, guideAttempt.snapshot);
+      }
       try {
         return await generate(request, dispatchBudget, used, origin);
       } catch (error) {
@@ -563,7 +587,7 @@ async function generateChapter(
           runId: ctx.id,
           base: doc.revision,
           placement,
-          arrangement: intent.arrangement,
+          arrangement: scopedIntent.arrangement,
           fragments: [],
           pending: [firstChapterUnit(length)],
         };
@@ -575,16 +599,18 @@ async function generateChapter(
       const split = async (unit: ChapterUnit, origin?: DraftRecovery) => {
         const plan = compile(supplement);
         const planSpanId = randomUUID();
+        const planTrace = diagnosticScope(trace, { lane: 'readback' });
         const beats = await chapterBeats(
           model,
           {
             history: plan.request.history,
             signal: ctx.signal,
-            diagnostic: diagnosticScope(trace, { lane: 'readback' }),
+            diagnostic: planTrace,
             spanId: planSpanId,
+            onDispatch: preparePlanDispatch(planTrace, plan, planSpanId, context.skipped),
           },
           unit,
-          acceptedText,
+          context.visible(acceptedText),
         );
         const planSources = beats
           ? [
@@ -602,14 +628,14 @@ async function generateChapter(
             id: randomUUID(),
             length: firstLength,
             path: unit.path + '0',
-            beat: beats?.[0],
+            beat: beats && context.visible(beats[0]),
             sources: planSources,
           },
           {
             id: randomUUID(),
             length: unit.length - firstLength,
             path: unit.path + '1',
-            beat: beats?.[1],
+            beat: beats && context.visible(beats[1]),
             sources: planSources,
           },
         ];
@@ -622,9 +648,10 @@ async function generateChapter(
       };
       while (state.pending.length) {
         ctx.signal.throwIfAborted();
-        const unit = state.pending[0];
+        const pending = state.pending[0];
+        const unit = pending.beat ? { ...pending, beat: context.visible(pending.beat) } : pending;
         const request = unit.path
-          ? compile(supplement, proseUnitTask(unit, acceptedText), unit.length)
+          ? compile(supplement, proseUnitTask(unit, context.visible(acceptedText)), unit.length)
           : compiled;
         const allowance = planModelBudget(model, budgetPurpose, request.request.outputTarget).maxTokens;
         if (

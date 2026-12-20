@@ -1,5 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { thinkingOptionIds } from '../../shared/contracts.js';
+import { guideIds } from '../../shared/writing-guides.js';
 import { diagnosticMethods, requestIdPattern, type DiagnosticSource } from '../../shared/diagnostics.js';
 
 type Scalar = string | number | boolean;
@@ -963,7 +964,46 @@ const diag = new Map<string, Definition>(
     'skill.loaded': worker({ skill, fingerprint: revision }),
     'skill.failed': worker({ skill, reason }, 'warn'),
     'skill.applied': worker({ skill, fingerprint: revision, reason }),
+    'writing.guide': worker(
+      {
+        guide: one(...guideIds),
+        status: one('dispatched', 'global_disabled', 'disabled', 'unavailable', 'empty', 'budget'),
+        source: one('custom', 'default'),
+        estimatedInput: count,
+        fingerprint: revision,
+      },
+      'info',
+      ['guide', 'status', 'spanId'],
+    ),
     'writing.context.blocked': writingFailure,
+    'writing.context.plan': worker(
+      {
+        revision,
+        stage: one('selected', 'skipped', 'budget', 'dispatched'),
+        kind: one(
+          'chapter',
+          'link',
+          'beat',
+          'legacy',
+          'summary',
+          'dictionary',
+          'common',
+          'visible',
+          'progress',
+          'payoff',
+          'after_payoff',
+          'missing',
+          'conflict',
+          'invalid',
+          'filtered',
+          'before_setup',
+          'no_section',
+        ),
+        count,
+      },
+      'info',
+      ['runId', 'spanId', 'workspaceRef', 'documentRef', 'revision', 'stage', 'kind', 'count'],
+    ),
     'writing.context.rejected_result': writingFailure,
     'writing.context.issue': worker(
       {

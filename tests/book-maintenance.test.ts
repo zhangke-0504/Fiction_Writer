@@ -17,7 +17,11 @@ import { Journal } from '../electron/journal.js';
 import { WorkspaceService } from '../electron/workspace.js';
 import { collectDiagnostics } from './diagnostic-fixture.js';
 
-const skills = new SkillCatalog('skills');
+const skills = new SkillCatalog('skills', {
+  async readGuides() {
+    assert.fail('Consistency and Humanizer must not read creative writing guides');
+  },
+});
 const chapter = (n: number) => ({ type: 'chapter', id: 'chapter-' + n }) as const;
 const draft = (n: number) =>
   'Scene ' + n + ' began in the harbor; beyond the door, rain fell in regular sheets.\n\n';

@@ -24,6 +24,7 @@ import { useEditReviewMessages } from './EditReviewPanel';
 import { useLanguage } from './i18n';
 import { ManuscriptZoom } from './ManuscriptZoom';
 import { markdownWorkspace } from './markdown-workspace-loader';
+import { MarkdownModes, useMarkdownMode } from './MarkdownModes';
 import { PaneSeparator } from './PaneSeparator';
 import { mergeFileDiagnostics, useBookDiagnostics } from './use-book-diagnostics';
 import { sameReviewDocument, type EditReview } from './use-edit-review';
@@ -49,9 +50,7 @@ import type {
   WriteReport,
 } from '../shared/contracts';
 const MarkdownWorkspace = lazy(markdownWorkspace.load);
-const modes = ['source', 'split', 'preview'] as const;
 const subjectKinds = ['character', 'item', 'scene'] as const satisfies readonly SubjectKind[];
-const splitWidth = 600;
 type EditingProperties =
   { type: 'book'; item: Manuscript } | { type: 'subject' | 'clue' | 'chapter'; item?: Manuscript };
 export type ActiveChapter = { bookId: string; chapterId: string };
@@ -167,8 +166,6 @@ export function Workspace({
     [, redraw] = useState(0);
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [appliedRead, setAppliedRead] = useState<string>();
-  const [wideEditor, setWideEditor] = useState(true);
-  const writingArea = useRef<HTMLDivElement>(null);
   const propertiesFormElement = useRef<HTMLFormElement>(null);
   const bookEditButton = useRef<HTMLButtonElement>(null);
 
@@ -264,17 +261,7 @@ export function Workspace({
           ? 'empty'
           : undefined;
   const markdown = !!manuscript;
-  const narrowSplit = layout.mode === 'split' && !wideEditor;
-  const mode = narrowSplit ? 'source' : layout.mode;
-  useLayoutEffect(() => {
-    const area = writingArea.current;
-    if (!area) return;
-    const measure = () => setWideEditor(area.clientWidth >= splitWidth);
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(area);
-    return () => observer.disconnect();
-  }, [markdown]);
+  const { writingArea, mode, narrowSplit } = useMarkdownMode(layout.mode, markdown);
   const assetType =
     selection.type === 'subject' || selection.type === 'clue' ? selection.type : undefined;
   const listType = selection.id ? undefined : assetType;
@@ -1117,20 +1104,7 @@ export function Workspace({
                   </>
                 )}
               </div>
-              {markdown && (
-                <div className="markdown-modes" role="group" aria-label={workspace.markdownModes}>
-                  {modes.map((item) => (
-                    <button
-                      key={item}
-                      type="button"
-                      aria-pressed={mode === item}
-                      onClick={() => changeMode(item)}
-                    >
-                      {actions.markdownModes[item]}
-                    </button>
-                  ))}
-                </div>
-              )}
+              {markdown && <MarkdownModes mode={mode} setMode={changeMode} />}
             </div>
           </div>
           {assetType && selectionId && (

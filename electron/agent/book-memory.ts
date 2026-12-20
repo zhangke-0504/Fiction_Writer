@@ -11,6 +11,9 @@ import {
 import { classified, DiagnosticFailure, elapsed, safeReporter } from '../diagnostics/trace.js';
 import type { WorkspaceService } from '../workspace.js';
 import { object, str, type LocalTool } from './loop.js';
+import { indexOutline } from './outline-index.js';
+import { storyLabel as title, storyPart, type NoteExcerpt } from './story-notes.js';
+import { storyVisibility } from './story-visibility.js';
 
 type Range = [start: number, end: number];
 type Indexed = { revision: string; passages: Range[] };
@@ -171,35 +174,91 @@ function extractor(workspace: WorkspaceService) {
     return words;
   };
 }
-const title = (doc: Manuscript) => doc.fields.title ?? doc.fields.name ?? doc.id;
+const chapterList = (documents: Manuscript[]) =>
+  documents
+    .filter((doc) => doc.type === 'chapter')
+    .sort((a, b) => (a.fields.order ?? 0) - (b.fields.order ?? 0));
+type Visibility = ReturnType<typeof storyVisibility>;
+type Selection = { visibility: Visibility; parts: readonly NoteExcerpt[] };
 
-/** Enrich the query with the target's outline beats and explicitly linked clues. */
-export function chapterMemoryQuery(documents: Manuscript[], target: Manuscript, prompt: string) {
-  const beats = new Set(target.fields.beatIds ?? []);
-  const outline = documents.find((doc) => doc.type === 'outline')?.body ?? '';
-  const related: string[] = [];
-  for (const match of outline.matchAll(/<!--\s*beat:([\w-]+)\s*-->/gu)) {
-    if (beats.has(match[1]))
-      related.push(
-        outline
-          .slice(match.index + match[0].length, match.index + match[0].length + 200)
-          .split('<!--')[0],
-      );
-    if (related.length >= 3) break;
+function clueParts(doc: Manuscript, visibility: Visibility) {
+  const phase = visibility.phases.get(doc.id);
+  if (!phase?.surfaceAllowed) return [];
+  const select = visibility.ranges(doc.body);
+  const parts = [...visibility.surface(doc).parts];
+  const reveal = phase.revealAllowed && storyPart(doc.body, 'reveal');
+  if (reveal) parts.unshift(reveal);
+  return parts.flatMap((part) => select(part.range));
+}
+
+function planParts(
+  outline: Manuscript | undefined,
+  chapters: Manuscript[],
+  target: Manuscript,
+  visibility: Visibility,
+  direction: string,
+): NoteExcerpt[] {
+  if (!outline) return [];
+  const position = chapters.findIndex((doc) => doc.id === target.id);
+  const prior = chapters
+    .slice(0, Math.max(position, 0))
+    .reverse()
+    .find((doc) => doc.body.trim());
+  const cues = [
+    direction,
+    visibility.visible(target.body),
+    visibility
+      .proseSpans(prior?.body ?? '')
+      .map((part) => part.text)
+      .join('\n\n')
+      .slice(-2400),
+  ].join('\n');
+  return indexOutline(outline.body, chapters, outline).forChapter(target, visibility, cues).parts;
+}
+
+/** Reuse the chapter's selected plan. Never extract terms from unfiltered prefixes. */
+export function chapterMemoryQuery(
+  documents: Manuscript[],
+  target: Manuscript,
+  prompt: string,
+  selection?: Selection,
+) {
+  const chapters = chapterList(documents);
+  const clues = documents.filter((doc) => doc.type === 'clue');
+  const visibility = selection?.visibility ?? storyVisibility(clues, chapters, target);
+  const direction = visibility.visible(prompt);
+  const related =
+    selection?.parts ??
+    planParts(
+      documents.find((doc) => doc.type === 'outline'),
+      chapters,
+      target,
+      visibility,
+      direction,
+    );
+  const due: string[] = [];
+  for (const doc of clues) {
+    const phase = visibility.phases.get(doc.id);
+    if (!phase?.due) continue;
+    const parts = clueParts(doc, visibility);
+    if (!parts.length) continue;
+    const label =
+      visibility.safe(title(doc)) && (phase.revealAllowed || !visibility.surface(doc).staged)
+        ? title(doc)
+        : '';
+    due.push(
+      `${label} ${parts
+        .map((part) => part.text)
+        .join(' ')
+        .slice(0, 100)}`,
+    );
+    if (due.length === 4) break;
   }
-  const clues = documents.filter(
-    (doc) =>
-      doc.type === 'clue' &&
-      (doc.fields.setupChapterId === target.id ||
-        doc.fields.payoffChapterId === target.id ||
-        beats.has(doc.fields.setupBeatId ?? '') ||
-        beats.has(doc.fields.payoffBeatId ?? '')),
-  );
   return [
-    prompt.length > 640 ? `${prompt.slice(0, 360)} ${prompt.slice(-280)}` : prompt,
-    title(target),
-    ...clues.slice(0, 4).map((doc) => `${title(doc)} ${doc.body.slice(0, 100)}`),
-    ...related,
+    direction.length > 640 ? `${direction.slice(0, 360)} ${direction.slice(-280)}` : direction,
+    visibility.safe(title(target)) ? title(target) : '',
+    ...due,
+    ...related.slice(0, 3).map(({ text }) => text.slice(0, 200)),
   ].join('\n');
 }
 
@@ -208,6 +267,10 @@ export type ReportMemoryDispatch = (report: ReportDiagnostic, included?: BookRec
 type RecallOptions = {
   query: string;
   includeDreamNotes?: boolean;
+  /** Prose receives plans and references from its dedicated, separately budgeted blocks. */
+  storyOnly?: boolean;
+  /** Supplied by the caller for the lifetime of just this immutable draft snapshot. */
+  selection?: Selection & { documents: Manuscript[]; target: Manuscript };
   chapterId?: string;
   documents?: Manuscript[];
   signal?: AbortSignal;
@@ -218,6 +281,54 @@ type RecallOptions = {
     captureDispatch?: (dispatch: ReportMemoryDispatch) => void;
   };
 };
+
+/** Keep the on-disk offsets target-neutral. Derive this query's eligible windows from the current snapshot. */
+function chapterRecall(
+  documents: Manuscript[],
+  chapters: Manuscript[],
+  target: Manuscript,
+  options: RecallOptions,
+) {
+  const visibility =
+    options.selection?.documents === documents && options.selection.target === target
+      ? options.selection.visibility
+      : storyVisibility(
+          documents.filter((doc) => doc.type === 'clue'),
+          chapters,
+          target,
+        );
+  const query = visibility.visible(options.query);
+  function parts(doc: Manuscript): NoteExcerpt[] {
+    if (doc.type === 'chapter') return visibility.proseSpans(doc.body);
+    if (options.storyOnly) return [];
+    if (doc.type === 'outline') return planParts(doc, chapters, target, visibility, query);
+    if (doc.type === 'clue') return clueParts(doc, visibility);
+    if (doc.type === 'subject') {
+      const stable = storyPart(doc.body, 'stable');
+      return stable ? visibility.ranges(doc.body)(stable.range) : [];
+    }
+    return visibility.spans(doc.body);
+  }
+  return {
+    query,
+    safe: visibility.safe,
+    visibleTitle(doc: Manuscript) {
+      return (
+        visibility.safe(title(doc)) &&
+        (doc.type !== 'clue' ||
+          visibility.phases.get(doc.id)?.revealAllowed ||
+          !visibility.surface(doc).staged)
+      );
+    },
+    ranges(doc: Manuscript, cached: Range[]): Range[] {
+      const selected = parts(doc);
+      if (selected.length === 1 && selected[0].text === doc.body) return cached;
+      return selected.flatMap(({ text, range: [offset] }) =>
+        passages(text).map(([start, end]): Range => [offset + start, offset + end]),
+      );
+    },
+  };
+}
 
 const memoryCounts = (result: BookRecall) => ({
   storyCount: result.earlierStory.length,
@@ -321,7 +432,7 @@ async function recall(
   const { documents, complete } = options.documents
     ? { documents: options.documents, complete: false }
     : await workspace.memoryDocuments(bookId, signal);
-  const chapters = documents.filter((doc) => doc.type === 'chapter');
+  const chapters = chapterList(documents);
   const target = chapterId === undefined ? 0 : chapters.findIndex((doc) => doc.id === chapterId);
   if (target < 0) throw new DiagnosticFailure('missing', '记忆查询的目标章节不存在');
   const allowed = new Set(chapters.slice(0, target).map((doc) => doc.id));
@@ -421,17 +532,30 @@ async function recall(
     );
   signal?.throwIfAborted();
 
-  const query = terms(options.query.slice(0, 1400));
+  const scope =
+    chapterId !== undefined ? chapterRecall(documents, chapters, chapters[target], options) : undefined;
+  const query = terms((scope?.query ?? options.query).slice(0, 1400));
   const extract = extractor(workspace);
   const frequencies = new Map<string, number>();
-  const candidates: { doc: Manuscript; range: Range; hits: string[]; cue: number; score: number }[] = [];
+  const candidates: {
+    doc: Manuscript;
+    label: string;
+    range: Range;
+    hits: string[];
+    cue: number;
+    score: number;
+  }[] = [];
   let population = 0;
   let work = 0;
-  for (const { doc, ranges } of rows) {
+  for (const { doc, ranges: original } of rows) {
     if (!query.size || (doc.type === 'chapter' && !allowed.has(doc.id))) continue;
+    const ranges = scope ? scope.ranges(doc, original) : original;
+    if (!ranges.length) continue;
     // v1 identifies the passage and extraction rules. Rank and query matches are never cached.
     const prefix = `v1/${source.location}/${docKey(doc)}/${doc.revision}/`;
-    const meta = extract(prefix + 'title', `${title(doc)} ${doc.id}`);
+    const hiddenTitle = scope && !scope.visibleTitle(doc);
+    const label = hiddenTitle ? doc.id : title(doc);
+    const meta = extract(prefix + (hiddenTitle ? 'id' : 'title'), `${label} ${doc.id}`);
     const cue = meta.filter((word) => query.has(word)).length;
     population += ranges.length;
     for (const range of ranges) {
@@ -442,7 +566,7 @@ async function recall(
       for (const word of hits) frequencies.set(word, (frequencies.get(word) ?? 0) + 1);
       // Title-only matches need one excerpt, not all of the document's passages.
       if (hits.length || (cue && range === ranges[0]))
-        candidates.push({ doc, range, hits, cue, score: 0 });
+        candidates.push({ doc, label, range, hits, cue, score: 0 });
     }
   }
   for (const row of candidates) {
@@ -454,16 +578,17 @@ async function recall(
     );
   }
   candidates.sort((a, b) => b.score - a.score);
+  const dreamNotes = options.includeDreamNotes && !options.storyOnly ? next.dreams?.notes : undefined;
   const result: BookRecall = {
-    conventions: next.conventions,
-    ...(options.includeDreamNotes && next.dreams?.notes.length && { dreamNotes: next.dreams.notes }),
+    conventions: scope ? next.conventions.filter(({ text }) => scope.safe(text)) : next.conventions,
+    ...(dreamNotes?.length && { dreamNotes: scope ? dreamNotes.filter(scope.safe) : dreamNotes }),
     earlierStory: [],
     plans: [],
     reference: [],
   };
   const chosen = new Map<string, Range[]>();
   let count = 0;
-  for (const { doc, range } of candidates) {
+  for (const { doc, label, range } of candidates) {
     if (++work % 512 === 0) await batches.checkpoint('memory', signal);
     const key = docKey(doc);
     const used = chosen.get(key) ?? [];
@@ -476,7 +601,7 @@ async function recall(
       type: doc.type,
       id: doc.id,
       revision: doc.revision,
-      title: title(doc).slice(0, 120),
+      title: label.slice(0, 120),
       range,
       excerpt: doc.body.slice(...range),
       chapterOrder: doc.fields.order,

@@ -32,6 +32,8 @@ import { ModelDirectoryPicker } from './ModelDirectoryPicker';
 import { languageRegistry, useLanguage } from './i18n';
 import { api } from './bridge';
 import { GeneralSettings } from './GeneralSettings';
+import { WritingGuides } from './WritingGuides';
+import type { GuideDrafts } from './guide-drafts';
 import type { InterfacePreferences } from './interface-preferences';
 import type { CompletionPreferences } from './completion-preferences';
 import { ErrorText, Icon, errorDetails, type DisplayFeedback } from './ui';
@@ -40,6 +42,7 @@ import './settings-navigation.css';
 const categories = [
   { id: 'general', icon: 'outline', label: 'general' },
   { id: 'models', icon: 'sliders', label: 'modelConfiguration' },
+  { id: 'guides', icon: 'book', label: 'writingGuides' },
   { id: 'language', icon: 'language', label: 'language' },
   { id: 'theme', icon: 'moon', label: 'theme' },
   { id: 'about', icon: 'info', label: 'about' },
@@ -51,6 +54,7 @@ export const defaultSettingsCategory = categories[0].id;
 export function Settings({
   category,
   setCategory,
+  guideDrafts,
   profiles,
   activeProfileId,
   onCatalogChanged,
@@ -63,6 +67,7 @@ export function Settings({
 }: {
   category: SettingsCategory;
   setCategory: (category: SettingsCategory) => void;
+  guideDrafts: GuideDrafts;
   profiles: ModelCatalogConnection[];
   activeProfileId: string | null;
   onCatalogChanged: (catalog: ModelCatalog) => void;
@@ -75,6 +80,7 @@ export function Settings({
 }) {
   const { actions, shell } = useLanguage();
   const content = useRef<HTMLElement>(null);
+  const hasOwnScroll = category === 'models' || category === 'guides';
 
   useLayoutEffect(() => {
     content.current?.scrollTo(0, 0);
@@ -98,12 +104,10 @@ export function Settings({
       <section
         ref={content}
         className={
-          category === 'models'
-            ? 'settings-content model-settings-content'
-            : 'settings-content scroll-region'
+          hasOwnScroll ? 'settings-content model-settings-content' : 'settings-content scroll-region'
         }
         aria-label={shell.settingsDetails}
-        tabIndex={category === 'models' ? undefined : 0}
+        tabIndex={hasOwnScroll ? undefined : 0}
       >
         <div className="model-settings-host" hidden={category !== 'models'}>
           <ModelSettings
@@ -114,12 +118,15 @@ export function Settings({
         </div>
         {category === 'general' && (
           <GeneralSettings
+            guideDrafts={guideDrafts}
+            editGuides={() => setCategory('guides')}
             autosave={autosave}
             setAutosave={setAutosave}
             completion={completion}
             setCompletion={setCompletion}
           />
         )}
+        {category === 'guides' && <WritingGuides drafts={guideDrafts} />}
         {category === 'language' && (
           <div className="settings-page page-container">
             <div className="page-heading">

@@ -4,6 +4,7 @@ import type { DocRef, Manuscript, ToolResult } from '../../shared/contracts.js';
 import type { ReportDiagnostic } from '../../shared/diagnostics.js';
 import { digest, docKey, storyBeats } from '../documents.js';
 import type { BatchSource, WorkspaceService } from '../workspace.js';
+import type { GuideReader } from '../writing-guide-store.js';
 import { indexChapterParagraphs } from './chapter-patch.js';
 import type { RunContext } from './runs.js';
 import type { HumanizationStamp } from './tool-receipts.js';
@@ -50,6 +51,11 @@ export const bookContextProperties = {
     type: 'boolean',
     description: '显式请求目录页中能装下的完整短资料；章节正文仍按 ID 读。',
   },
+  includeOutlineTemplate: {
+    type: 'boolean',
+    description:
+      '单独生成、扩写或重拟大纲前，按 type=outline、documentId=outline 定向读取时可设为 true，为下一轮选用大纲模板。普通查看时省略。',
+  },
   revision: bookRevisionSchema,
   index: {
     type: 'string',
@@ -72,6 +78,7 @@ export type BookContextArgs = BookQuery & {
   length?: number;
   index?: ReferenceIndex | 'summary';
   includeBodies?: boolean;
+  includeOutlineTemplate?: boolean;
   revision?: string;
 };
 
@@ -797,6 +804,7 @@ export function bookReadTools(
   bookId: string,
   humanization?: HumanizationLookup,
   pageBudget: number = bookReadBudget.single,
+  guides?: GuideReader,
 ): LocalTool<ReadToolContext>[] {
   return [
     {
@@ -804,6 +812,24 @@ export function bookReadTools(
       description: bookContextDescription,
       discovery: bookContextDiscovery,
       schema: object(bookContextProperties, []),
+      readGuides: guides && ((ids) => guides.readGuides(ids)),
+      selectsOutlineTemplate(args, value) {
+        if (
+          args.includeOutlineTemplate !== true ||
+          args.index !== undefined ||
+          args.type !== 'outline' ||
+          args.documentId !== 'outline'
+        )
+          return false;
+        const { document, pageState } = (value ?? {}) as Partial<DocumentPage>;
+        if (document?.type !== 'outline' || document.id !== 'outline') return false;
+        // A new book has a real empty outline. A deferred or stale page may only carry its revision.
+        return (
+          (pageState === 'complete' || pageState === 'partial') &&
+          typeof document.body === 'string' &&
+          (document.body.length > 0 || (pageState === 'complete' && document.bodyLength === 0))
+        );
+      },
       async execute(args, { signal }) {
         return (await readBookContext(workspace, bookId, args, signal, humanization, pageBudget)).value;
       },

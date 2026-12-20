@@ -28,6 +28,7 @@ import {
 import { Library, type LibraryPosition } from './Library';
 import { markdownWorkspace } from './markdown-workspace-loader';
 import { SaveBeforeClose } from './SaveBeforeClose';
+import { GuideDrafts } from './guide-drafts';
 import { TransferProvider, useTransfer } from './TransferProvider';
 import { transferActive } from '../shared/contracts';
 import { SaveIssues } from './SaveIssues';
@@ -148,6 +149,7 @@ function App({
   const aiWidth = Math.min(bounds.ai.max, sizing?.side === 'ai' ? sizing.width : preferences.ai);
   const [autosave, setAutosave] = useState(readAutosave);
   const [saves] = useState(() => new ManuscriptSaves(new Drafts(), api, autosave));
+  const [guideDrafts] = useState(() => new GuideDrafts());
   const { reads, view, refresh, localCommit, checks } = useRuntime(
     editorBook,
     saves,
@@ -311,7 +313,12 @@ function App({
   }, [editorBook]);
   return (
     <div className="app">
-      <SaveBeforeClose language={display.language} saves={saves} />
+      <SaveBeforeClose
+        language={display.language}
+        saves={saves}
+        guideDrafts={guideDrafts}
+        onGuideReview={() => showSettings('guides')}
+      />
       <header className="topbar">
         <button className="brand text-button" onClick={back}>
           <img
@@ -371,6 +378,7 @@ function App({
         <main aria-label={settingsOpen ? shell.settingsContent : undefined}>
           {settings ? (
             <Settings
+              guideDrafts={guideDrafts}
               category={settings}
               setCategory={setSettings}
               profiles={profiles}

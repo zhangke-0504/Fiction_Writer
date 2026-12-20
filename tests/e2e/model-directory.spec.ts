@@ -150,12 +150,13 @@ test('vendor logos and presets load locally and the model picker adds, refreshes
     await page.keyboard.press('Escape');
     await expect(output).toHaveValue('2048');
     await button('保存').click();
+    // The click starts an asynchronous save. Wait for the saved row before reading the catalog.
+    const summary = page.getByRole('listitem').filter({ hasText: 'Gateway' });
+    await expect(summary.locator('.settings-profile-summary')).toHaveText('Gateway');
     const saved = (await catalogRpc<ModelCatalog>(page, 'profiles.list')).profiles[0];
     expect(saved.models[0].thinking.defaultOption).toBe('max');
     expect(saved.models[0].thinking.options).toEqual(['medium', 'high', 'xhigh', 'max']);
     expect(saved.models[0].baseLimits.contextWindow).toBe(140_000);
-    const summary = page.getByRole('listitem').filter({ hasText: 'Gateway' });
-    await expect(summary.locator('.settings-profile-summary')).toHaveText('Gateway');
     await summary.screenshot({ path: info.outputPath('profile-wide-dark.png') });
     await button('编辑配置 Gateway').click();
     await first.getByRole('button', { name: '从列表替换模型' }).click();

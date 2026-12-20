@@ -3,6 +3,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { firstWindowInChinese } from './interface-language';
 import { holdWorkspaceReply } from './workspace-ipc';
+import { guideMethods } from '../../shared/guide-rpc';
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true });
 const click = (page: Page, name: string) => button(page, name).dispatchEvent('click');
@@ -98,6 +99,37 @@ for (const alreadySaving of [true, false])
       }
     },
   );
+
+test('closing waits for a pending guide save and flushes manuscript edits made during that wait', async ({}, info) => {
+  const root = info.outputPath('app');
+  await seed(root);
+  const { app, page } = await start(root);
+  const guide = await holdWorkspaceReply(app, { method: guideMethods.save });
+  try {
+    await click(page, '设置');
+    await click(page, '写作指南');
+    await editor(page).fill('只在指南中保存');
+    await button(page, '保存').click();
+    await guide.wait();
+    await click(page, '返回小说');
+    await expect(editor(page)).toHaveText('原稿1');
+    const win = await app.browserWindow(page);
+    await win.evaluate((window) => window.close());
+    await editor(page).fill('在等待期间继续写作');
+    const closed = app.waitForEvent('close');
+    await guide.release();
+    await closed;
+    expect(await readFile(file(root, 'alpha', 1), 'utf8')).toContain('在等待期间继续写作');
+    expect(
+      await readFile(join(root, 'state', 'writing-guides', 'overrides', 'chapter-guide.md'), 'utf8'),
+    ).toBe('只在指南中保存');
+  } finally {
+    if (!page.isClosed()) {
+      await guide.release();
+      await app.close();
+    }
+  }
+});
 
 test('a canceled composition keeps confirmed text and a final candidate survives immediate navigation', async ({}, info) => {
   const root = info.outputPath('app');

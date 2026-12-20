@@ -2,6 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { diagnosticScope, noDiagnostic, type ReportDiagnostic } from '../../shared/diagnostics.js';
 import { classified, DiagnosticFailure, elapsed, safeReporter } from '../diagnostics/trace.js';
 import type { FeedbackMessage } from '../../shared/feedback.js';
+import { outlineTemplateId } from '../../shared/writing-guides.js';
+import type { GuideSnapshot } from '../writing-guide-store.js';
+import { fitOutlineTemplate } from './guide-context.js';
 import { feedbackOf } from '../feedback.js';
 import { DocumentBusyError } from '../document-occupancy.js';
 import { runAgentLoop, type AgentTool, type StreamFn } from '@earendil-works/pi-agent-core';
@@ -89,6 +92,7 @@ interface Candidate {
   callId: string;
   report: ReportDiagnostic;
   context: ReportDiagnostic;
+  selectsOutlineTemplate?: (value: unknown) => boolean;
   fieldCount?: number;
   parseFailure?: string;
   notDispatched?: boolean;
@@ -236,6 +240,9 @@ async function runLoop<Context extends ReadToolContext>(
   let receiptFailure = false;
   let previousRemoved = 0;
   const registered = new Map(registry.map((tool) => [tool.name, tool]));
+  const readGuides = parent?.session.bookId
+    ? (registered.get('book_get_context')?.readGuides ?? registered.get('skill_load')?.readGuides)
+    : undefined;
   const outbound: {
     id: string;
     candidate: Candidate;
@@ -291,7 +298,8 @@ async function runLoop<Context extends ReadToolContext>(
         call.report('tool.started');
       }
       try {
-        const value = await tool.execute(params as Record<string, unknown>, {
+        const args = params as Record<string, unknown>;
+        const value = await tool.execute(args, {
           ...ctx,
           ...(parent && {
             callId: call?.callId,
@@ -321,6 +329,8 @@ async function runLoop<Context extends ReadToolContext>(
             report?.(event, fields);
           },
         });
+        if (call && readGuides && tool.selectsOutlineTemplate)
+          call.selectsOutlineTemplate = tool.selectsOutlineTemplate.bind(tool, args);
         context.observeBookRead(tool.name, value, id);
         if (tool.name === 'run_command') {
           const command = commandOutcome(value);
@@ -462,7 +472,12 @@ async function runLoop<Context extends ReadToolContext>(
           return wire;
         };
         let firstWire: ReturnType<ActiveContext['fit']> | undefined;
-        const send = (attemptId: string, replayDeadline?: number, onReplayDispatch?: () => void) => {
+        let guideSnapshot: GuideSnapshot | undefined;
+        const send = async (
+          attemptId: string,
+          replayDeadline?: number,
+          onReplayDispatch?: () => void,
+        ) => {
           task?.beforeRequest();
           dispatchedTools = (catalog?.visible() ?? tools).map(toToolSpec);
           dispatchedNames = new Set(dispatchedTools.map(({ name }) => name));
@@ -472,10 +487,28 @@ async function runLoop<Context extends ReadToolContext>(
             ? prepareWire(compactRecovery, turnBudget)
             : (firstWire ??= prepareWire(false, turnBudget));
           history = wire.history;
+          // Check the actual page after projection. Only this batch can supply a planning signal.
+          const source =
+            readGuides &&
+            results.find(({ id, candidate, answer }) => {
+              if (!answer || !candidate.selectsOutlineTemplate) return false;
+              const actual = wire.handoffs.get(answer)?.get(id);
+              return actual?.ok && candidate.selectsOutlineTemplate(actual.value);
+            });
+          let template: ReturnType<typeof fitOutlineTemplate> | undefined;
+          if (source && readGuides) {
+            guideSnapshot ??= await readGuides([outlineTemplateId]);
+            ctx.signal.throwIfAborted();
+            template = fitOutlineTemplate(
+              guideSnapshot,
+              { system: wire.system, history, tools: dispatchedTools },
+              turnBudget.inputTokens,
+            );
+          }
           answeredSpanId = attemptId;
           let firstDispatch = true;
           return provider.turn({
-            system: wire.system,
+            system: template?.system ?? wire.system,
             history,
             tools: dispatchedTools,
             ...(recovery?.reason === 'output_limit' && { budgetPurpose: 'output-limit-recovery' }),
@@ -511,6 +544,7 @@ async function runLoop<Context extends ReadToolContext>(
               if (firstDispatch) onReplayDispatch?.();
               firstDispatch = false;
               eventTrace('context.projected', wire.projection);
+              template?.report(eventTrace, source?.candidate.callId);
               const first = !transferred;
               transferred = true;
               if (first) outbound.splice(0, results.length);

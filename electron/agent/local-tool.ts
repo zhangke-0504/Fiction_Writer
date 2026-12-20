@@ -2,6 +2,7 @@ import type { Session, ToolResult } from '../../shared/contracts.js';
 import type { ReportDiagnostic } from '../../shared/diagnostics.js';
 import type { FeedbackMessage } from '../../shared/feedback.js';
 import { DiagnosticFailure } from '../diagnostics/trace.js';
+import type { GuideReader } from '../writing-guide-store.js';
 import type { ToolSpec } from './model.js';
 import type { RunContext } from './runs.js';
 
@@ -13,6 +14,9 @@ export interface ReadToolContext {
 
 export interface LocalTool<Context extends ReadToolContext = RunContext> extends ToolSpec {
   discovery?: { purpose: string; aliases?: readonly string[] };
+  /** Only a retained planning handoff can select the template. The reference stays outside the result. */
+  selectsOutlineTemplate?: (args: Record<string, unknown>, value: unknown) => boolean;
+  readGuides?: GuideReader['readGuides'];
   execute: (args: Record<string, any>, ctx: Context) => Promise<unknown>;
   /** Report evidence for each actual handoff of this result. */
   onResultDispatched?: (result: ToolResult, report: ReportDiagnostic) => void;

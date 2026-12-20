@@ -10,6 +10,19 @@ Fiction Writer is an AI Harness writing tool designed for authors of Chinese-lan
 - **Chapter editor:** Write in Markdown one chapter at a time. Your manuscript is saved as local files.
 - **AI writing assistant (Harness):** Discuss plot ideas, organize story details, or draft chapters and entire novels. Each novel has its own sessions and memory.
 
+## Customize writing guides
+
+Open **Settings → Writing Guides**, select a file, and choose source, split, or preview mode. Save the current guide with **Save** or Ctrl+S. **Restore Default** immediately replaces that guide’s saved edits and draft with the bundled version. There is no undo button for this action. To restore all six guides, open the file list’s **⋯** menu and confirm. Both actions keep your selections.
+
+Guides are on by default. Uncheck individual files or turn off **Settings → General → Writing Guides** to reduce context use. You can still generate novels, story materials, and chapters. Changes apply to new requests across all books in the same data directory. You can edit offline without a model. When enabled, relevant guide text can be sent to your selected model.
+
+Each file shows its own token estimate. The estimate at the bottom right of the editor updates as you type, even when guides are off. Generation uses saved versions of enabled guides.
+
+- **Chapter Prose** covers the first five guides. Writer reserves space for the manuscript and output, gives priority to selected custom guides, and skips files that cannot fit in full.
+- **Outline Planning** covers the sixth guide, **Outline & Setting Glossary Template**. The assistant can use it when planning a novel or drafting, expanding, or revising an outline. Writer skips the template if it cannot fit. Chapters can still draw on the book’s saved outline without receiving the template again.
+
+Chapter selection and disclosure rules also work with guides off. Link the chapter in its table cell, or keep the chapter number and a unique title in sync with the catalog. Use `## 可见线索` for an initial clue and `## 回收真相` for the payoff. Put later developments in the plan for the chapter where they should appear. See the [examples in Chinese](docs/architecture.md#章节关联和伏笔).
+
 ## Install on Windows x64
 
 Open `Fiction-Writer-Setup-V1.0.7-x64.exe` and choose a writable installation root, for example `D:\FictionWriter`. Writer is installed under `app\` and starts from the desktop or Start menu shortcut. You do not need Node.js or a local web server.
@@ -49,7 +62,7 @@ Thanks to the maintainers and contributors of the projects Fiction Writer uses o
 - [CC Switch](https://github.com/farion1231/cc-switch): Its vendor presets, activation, and model catalog informed our model settings. The reused vendor icons are bundled with Writer; see the [credits and license](public/cc-switch-vendor-logos-license.txt).
 - [VS Code](https://github.com/microsoft/vscode): Writer took cues from its side-by-side Markdown preview, source-line mapping for synchronized scrolling, and draggable dividers for resizing sidebars. Its chat editor also inspired how Writer lets authors jump between AI edits and keep or undo finished changes while the assistant is still working.
 - [GitHub Copilot](https://code.visualstudio.com/docs/editing/ai-powered-suggestions): Writer's inline writing suggestions took cues from how Copilot includes the text before and after the cursor in completion requests.
-- [chinese-novelist-skill](https://github.com/PenglongHuang/chinese-novelist-skill): Writer includes five Chinese-language guides on chapter openings and structure, dialogue, scene development, suspense, and characterization. See the [MIT license](skills/write-chapter/LICENSE).
+- [chinese-novelist-skill](https://github.com/PenglongHuang/chinese-novelist-skill) provides the five Chinese prose guides and the outline and setting glossary template. See the [source notice](skills/write-chapter/NOTICE.md) and [MIT license](skills/write-chapter/LICENSE).
 - [Humanizer](https://github.com/blader/humanizer): Writer’s built-in chapter-polishing Skill adapts Humanizer’s approach to revising formulaic prose while preserving the original story and character voices. See the [MIT license](skills/humanizer/LICENSE).
 - [AIGC Text Detector](https://github.com/YuchuanTian/AIGC_text_detector): Writer uses its Chinese V3 model and public inference API to detect AI-generated text in chapters. See the [Apache 2.0 license](resources/aigc/LICENSE).
 

@@ -19,7 +19,8 @@
     "typecheck": "tsc -p tsconfig.electron.json --noEmit && tsc -p tsconfig.json --noEmit",
     "test": "tsx --test tests/*.test.ts",
     "test:e2e": "npm run build && playwright test",
-    "test:deepseek": "tsx scripts/deepseek-smoke.ts"
+    "test:deepseek": "tsx scripts/deepseek-smoke.ts",
+    "test:outline": "tsx scripts/outline-live.ts"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.1",

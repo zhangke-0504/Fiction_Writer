@@ -2,6 +2,8 @@ import type { DocRef } from '../../shared/contracts.js';
 import { docKey, digest } from '../documents.js';
 import { DiagnosticFailure } from '../diagnostics/trace.js';
 import { inputEstimate, planModelBudget } from './context-budget.js';
+import { fitGuides } from './guide-context.js';
+import type { GuideSnapshot } from '../writing-guide-store.js';
 import type { ModelProvider, ModelRequest, ToolSpec, Turn } from './model.js';
 
 export type AssetKind = 'subject' | 'clue';
@@ -32,14 +34,27 @@ export type WritingBlock = {
   value: unknown;
   required?: boolean;
   sources?: readonly WritingTarget[];
+  /** Selection metadata stays outside the wire projection. */
+  planKind?:
+    | 'chapter'
+    | 'link'
+    | 'beat'
+    | 'legacy'
+    | 'summary'
+    | 'dictionary'
+    | 'common'
+    | 'visible'
+    | 'progress'
+    | 'payoff'
+    | 'after_payoff';
 };
+export type PlanSkip = 'missing' | 'conflict' | 'invalid' | 'filtered' | 'before_setup' | 'no_section';
 export type WritingScope =
   | {
       kind: 'chapter';
       action: ChapterAction;
       whole?: boolean;
       chapterSkill?: string;
-      proseReference?: string;
     }
   | { kind: AssetKind; action: AssetAction };
 
@@ -211,23 +226,20 @@ export function buildWritingRequest(
         ? 'write-subject'
         : 'write-clue';
   const fragmentTask = scope.kind === 'chapter' ? options.chapterFragmentTask : undefined;
-  const systemFor = (chapterSkill?: string) =>
-    [
-      sharedRules,
-      templates[scope.kind],
-      chapterSkill,
-      scope.kind === 'chapter'
-        ? (fragmentTask ?? chapterActions[scope.action])
-        : assetActions[scope.action],
-      scope.kind === 'chapter' && scope.whole && !fragmentTask ? wholeLength : undefined,
-      scope.kind === 'chapter'
-        ? '本次交付仅为作品资料中 target 对应章节的指定正文。作者原话只用于保留适用的叙事、语言、文风、篇幅和资料要求，明确的新要求优先。整书章数、资料准备、规划、进度解释和向作者确认不属于正文任务。earlierStory 是已保存的前文，plans 是尚未发生的安排，后接条件不是已发生事实。'
-        : '按 targetId 为各目标分别使用对应资料；仅 book 是共用的。未提供可用说明时不把猜测写成已有事实。只用 submit_story_descriptions 返回候选，不输出分析、整章正文或其他调用。',
-    ]
-      .filter(Boolean)
-      .join('\n\n');
-  let chapterSkill = scope.kind === 'chapter' ? scope.chapterSkill : undefined;
-  let system = systemFor(chapterSkill);
+  const chapterSkill = scope.kind === 'chapter' ? scope.chapterSkill : undefined;
+  const instructions = [sharedRules, templates[scope.kind], chapterSkill].filter(Boolean).join('\n\n');
+  const system = [
+    instructions,
+    scope.kind === 'chapter'
+      ? (fragmentTask ?? chapterActions[scope.action])
+      : assetActions[scope.action],
+    scope.kind === 'chapter' && scope.whole && !fragmentTask ? wholeLength : undefined,
+    scope.kind === 'chapter'
+      ? '本次交付仅为作品资料中 target 对应章节的指定正文。作者原话只用于保留适用的叙事、语言、文风、篇幅和资料要求，明确的新要求优先。整书章数、资料准备、规划、进度解释和向作者确认不属于正文任务。earlierStory 是已保存的前文，plans 是尚未发生的安排，后接条件不是已发生事实。'
+      : '按 targetId 为各目标分别使用对应资料；仅 book 是共用的。未提供可用说明时不把猜测写成已有事实。只用 submit_story_descriptions 返回候选，不输出分析、整章正文或其他调用。',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
   const tools: ToolSpec[] = scope.kind === 'chapter' ? [] : [assetResultTool];
   const direction =
     scope.kind === 'chapter'
@@ -272,15 +284,6 @@ export function buildWritingRequest(
       omitted.push(block);
     }
   }
-  // Prose craft is optional; do not trade evidence or output allowance for the reference.
-  if (scope.kind === 'chapter' && scope.proseReference) {
-    const completeSkill = [chapterSkill, scope.proseReference].filter(Boolean).join('\n\n');
-    const fullSystem = systemFor(completeSkill);
-    if (inputEstimate(fullSystem, history, tools) <= limit) {
-      system = fullSystem;
-      chapterSkill = completeSkill;
-    }
-  }
   const request: RequestParts = {
     system,
     history,
@@ -294,7 +297,24 @@ export function buildWritingRequest(
     omitted,
     template,
     chapterSkill,
+    guideOffset: instructions.length,
+    limit,
     fingerprint: digest(system).slice(0, 16),
   };
 }
-export type WritingRequest = ReturnType<typeof buildWritingRequest>;
+export type WritingRequest = ReturnType<typeof buildWritingRequest> & {
+  reportGuides?: ReturnType<typeof fitGuides>['report'];
+};
+
+/** Insert only at prose dispatch, ahead of the fixed task and delivery boundaries. */
+export function withChapterGuides(base: WritingRequest, snapshot: GuideSnapshot): WritingRequest {
+  const { system, reference, report } = fitGuides(snapshot, base.request, base.limit, base.guideOffset);
+  if (!reference) return { ...base, reportGuides: report };
+  return {
+    ...base,
+    request: { ...base.request, system },
+    fingerprint: digest(system).slice(0, 16),
+    chapterSkill: [base.chapterSkill, reference].filter(Boolean).join('\n\n'),
+    reportGuides: report,
+  };
+}

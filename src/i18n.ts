@@ -2,6 +2,7 @@ import { createContext, useContext } from 'react';
 import type { FeedbackMessage, FeedbackResource } from '../shared/feedback';
 import { actionsEn, actionsZh } from './i18n/actions';
 import { feedbackEn, feedbackZh } from './i18n/feedback';
+import { guidesEn, guidesZh } from './i18n/guides';
 import { harnessEn, harnessZh } from './i18n/harness';
 import { transfersZh, transfersEn } from './i18n/transfers';
 import { shellEn, shellZh } from './i18n/shell';
@@ -11,6 +12,7 @@ type LanguageResource = {
   name: string;
   dir: 'ltr' | 'rtl';
   actions: typeof actionsZh;
+  guides: typeof guidesZh;
   shell: typeof shellZh;
   transfers: typeof transfersZh;
   workspace: typeof workspaceZh;
@@ -23,6 +25,7 @@ export const languageResources = {
     name: '简体中文',
     dir: 'ltr',
     actions: actionsZh,
+    guides: guidesZh,
     shell: shellZh,
     transfers: transfersZh,
     workspace: workspaceZh,
@@ -33,6 +36,7 @@ export const languageResources = {
     name: 'English',
     dir: 'ltr',
     actions: actionsEn,
+    guides: guidesEn,
     shell: shellEn,
     transfers: transfersEn,
     workspace: workspaceEn,

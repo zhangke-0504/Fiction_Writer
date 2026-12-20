@@ -1,13 +1,13 @@
-import { parser } from '@lezer/markdown';
+import { indexOutline, markedSpans } from './outline-index.js';
 import type { DocRef, Manuscript } from '../../shared/contracts.js';
-import { docKey, isId, storyLinks } from '../documents.js';
+import { docKey, storyLinks } from '../documents.js';
 import type { BookRecall } from './book-memory.js';
 import type { AttachmentExcerpt } from './session-attachments.js';
 import { storyVisibility } from './story-visibility.js';
 import { explicitlyRequiresEvidence, mentionsSource } from './writing-evidence.js';
-import { activeCluePhase, nextChapterBoundary, type ChapterPlan } from './chapter-boundary.js';
+import { charBoundary } from './tool-context.js';
+import { nextChapterBoundary, type ChapterPlan } from './chapter-boundary.js';
 import {
-  clueAnchors,
   hasStoryDescription,
   noteExcerpt,
   noteSections,
@@ -21,6 +21,7 @@ import {
   type ChapterAction,
   type WritingBlock,
   type WritingIssue,
+  type PlanSkip,
   type WritingTarget,
 } from './writing-request.js';
 
@@ -33,55 +34,6 @@ const source = (doc: Manuscript, range?: [number, number]): WritingTarget => ({
 const chapterOrder = (doc: Manuscript) => doc.fields.order ?? 0;
 const chaptersOf = (documents: Manuscript[]) =>
   documents.filter((doc) => doc.type === 'chapter').sort((a, b) => chapterOrder(a) - chapterOrder(b));
-function markedSpans(body: string) {
-  const markers: { type?: 'chapter' | 'beat'; id?: string; from: number; to: number }[] = [];
-  parser.parse(body).iterate({
-    enter(node) {
-      if (node.name === 'CommentBlock' || node.name === 'Comment') {
-        const match = /^<!--\s*(beat|chapter):([A-Za-z0-9_-]+)\s*-->\s*$/u.exec(
-          body.slice(node.from, node.to),
-        );
-        if (match && isId(match[2]))
-          markers.push({
-            type: match[1] as 'chapter' | 'beat',
-            id: match[2],
-            from: node.from,
-            to: node.to,
-          });
-      } else if (node.node.parent?.name === 'Document' && /^ATXHeading[12]$/u.test(node.name)) {
-        markers.push({ from: node.from, to: node.to });
-      }
-    },
-  });
-  return markers.map((marker, index) => ({
-    ...marker,
-    span: noteExcerpt(body, marker.to, markers[index + 1]?.from),
-  }));
-}
-
-function indexOutline(body: string) {
-  const sections = new Map<string, NoteExcerpt[]>();
-  let marked = false;
-  for (const { type, id, span } of markedSpans(body)) {
-    if (!type) continue;
-    marked = true;
-    if (!span) continue;
-    const key = `${type}/${id}`;
-    const entries = sections.get(key);
-    if (entries) entries.push(span);
-    else sections.set(key, [span]);
-  }
-  return { sections, marked };
-}
-function chapterOutline(
-  { sections }: ReturnType<typeof indexOutline>,
-  target: Manuscript,
-): readonly NoteExcerpt[] {
-  const chapters = sections.get(`chapter/${target.id}`) ?? [];
-  if (!target.fields.beatIds?.length) return chapters;
-  const beats = [...new Set(target.fields.beatIds)].flatMap((id) => sections.get(`beat/${id}`) ?? []);
-  return [...chapters, ...beats].sort((a, b) => a.range[0] - b.range[0]);
-}
 function assetLinks(body: string) {
   return /subjects\/|foreshadowing\//u.test(body)
     ? storyLinks(body)
@@ -90,42 +42,70 @@ function assetLinks(body: string) {
     : [];
 }
 
-/** Reuse outline indexing when reconciling a whole-book catalog. */
-export function chapterAssetRequirements(
-  documents: Manuscript[],
-  outline = indexOutline(documents.find((doc) => doc.type === 'outline')?.body ?? ''),
-) {
+/** One directory and one parsed outline per immutable snapshot. */
+function chapterSelector(documents: Manuscript[]) {
   const chapters = chaptersOf(documents);
-  const clues = documents
-    .filter((entry) => entry.type === 'clue')
-    .map((doc) => ({ doc, key: docKey(doc), ...clueAnchors(doc, chapters) }));
+  const clues = documents.filter((doc) => doc.type === 'clue');
+  const outline = documents.find((doc) => doc.type === 'outline');
+  const index = indexOutline(outline?.body ?? '', chapters, outline);
+  return (target: Manuscript, plan: ChapterPlan, direction?: string) => {
+    const visibility = storyVisibility(clues, chapters, target);
+    const position = chapters.findIndex((doc) => doc.id === target.id);
+    const prior = chapters.slice(0, position).filter((doc) => doc.body.trim());
+    const titleBody = visibility.visible(target.body);
+    const prompt = [
+      visibility.visible(direction ?? ''),
+      titleBody,
+      visibility
+        .proseSpans(prior.at(-1)?.body ?? '')
+        .map(({ text }) => text)
+        .join('\n\n')
+        .slice(-2400),
+    ].join('\n');
+    const selection = index.forChapter(target, visibility, prompt);
+    const refs = new Map<string, DocRef>();
+    const add = ({ type, id }: DocRef) => refs.set(docKey({ type, id }), { type, id });
+    for (const id of plan.subjectIds ?? []) add({ type: 'subject', id });
+    for (const id of plan.clueIds ?? []) add({ type: 'clue', id });
+    for (const id of target.fields.subjectIds ?? []) add({ type: 'subject', id });
+    for (const part of [...visibility.spans(target.body), ...selection.parts])
+      assetLinks(part.text).forEach(add);
+    const { phases } = visibility;
+    for (const doc of clues) if (phases.get(doc.id)?.due) add(doc);
+    return {
+      outline,
+      chapters,
+      clues,
+      phases,
+      position,
+      prior,
+      visibility,
+      selection,
+      titleBody,
+      prompt,
+      refs,
+      add,
+    };
+  };
+}
+
+export function chapterAssetRequirements(documents: Manuscript[]) {
+  const select = chapterSelector(documents);
   return (target: Manuscript, plan: ChapterPlan = {}, includeClueSubjects = true) => {
-    const planned = chapterOutline(outline, target);
-    const direct: DocRef[] = [
-      ...(plan.subjectIds ?? []).map((id): DocRef => ({ type: 'subject', id })),
-      ...(plan.clueIds ?? []).map((id): DocRef => ({ type: 'clue', id })),
-      ...(target.fields.subjectIds ?? []).map((id): DocRef => ({ type: 'subject', id })),
-      ...assetLinks(target.body),
-      ...planned.flatMap(({ text }) => assetLinks(text)),
-    ];
-    const refs = new Map(direct.map((ref) => [docKey(ref), ref]));
-    for (const { doc, key, setup, payoff } of clues) {
-      const ambiguousSetup =
-        !setup && doc.fields.setupBeatId && target.fields.beatIds?.includes(doc.fields.setupBeatId);
-      const ambiguousPayoff =
-        !payoff && doc.fields.payoffBeatId && target.fields.beatIds?.includes(doc.fields.payoffBeatId);
-      if (
-        refs.has(key) ||
-        setup?.id === target.id ||
-        payoff?.id === target.id ||
-        ambiguousSetup ||
-        ambiguousPayoff
-      ) {
-        refs.set(key, { type: 'clue', id: doc.id });
-        if (includeClueSubjects)
-          for (const id of doc.fields.subjectIds ?? [])
-            refs.set(`subject/${id}`, { type: 'subject', id });
+    const { refs, clues, phases, add, visibility } = select(target, plan);
+    for (const doc of clues) {
+      if (!refs.has(docKey(doc))) continue;
+      const phase = phases.get(doc.id)!;
+      const notes = phase.revealAllowed
+        ? [storyPart(doc.body, 'reveal')]
+        : visibility.surface(doc).parts;
+      const ranges = visibility.ranges(doc.body);
+      if (!phase.surfaceAllowed || !notes.some((note) => note && ranges(note.range).length)) {
+        refs.delete(docKey(doc));
+        continue;
       }
+      if (includeClueSubjects)
+        for (const id of doc.fields.subjectIds ?? []) add({ type: 'subject', id });
     }
     return [...refs.values()];
   };
@@ -205,46 +185,48 @@ export function chapterContext(
   } = {},
 ) {
   const plan = options.plan ?? {};
-  const chapters = chaptersOf(documents);
-  // Only this exact snapshot supplies sources; callers must not include the later body as memory.
-  const index = chapters.findIndex((chapter) => chapter.id === target.id);
-  const prior = chapters.slice(0, index).filter((doc) => doc.body.trim());
-  const successor = chapters.slice(index + 1).find((doc) => doc.body.trim());
-  const clues = documents.filter((doc) => doc.type === 'clue');
+  const {
+    outline,
+    chapters,
+    clues,
+    phases,
+    position,
+    prior,
+    visibility,
+    selection,
+    titleBody,
+    prompt,
+    refs: direct,
+    add,
+  } = chapterSelector(documents)(
+    target,
+    plan,
+    [options.author, options.direction].filter(Boolean).join('\n'),
+  );
+  const successor = chapters.slice(position + 1).find((doc) => doc.body.trim());
   const byKey = new Map(documents.map((doc) => [docKey(doc), doc]));
-  const outline = documents.find((doc) => doc.type === 'outline');
-  const outlineIndex = indexOutline(outline?.body ?? '');
-  const planned = chapterOutline(outlineIndex, target);
-  // An outline written before the catalog may not contain chapter markers yet.
-  const openingPlan = !outlineIndex.marked && outline ? noteExcerpt(outline.body, 0, 2400) : undefined;
-  const visibility = storyVisibility(clues, chapters, target);
   const { safe, visible } = visibility;
-  const direction = [
-    options.author,
-    options.direction,
-    target.body,
-    prior.at(-1)?.body.slice(-2400),
-    ...planned.map(({ text }) => text),
-    openingPlan?.text,
-  ]
-    .filter(Boolean)
-    .join('\n');
-  const cues = visible(direction).normalize('NFKC').toLowerCase();
+  const planned = selection.parts;
+  const skipped = new Map<PlanSkip, number>();
+  const skip = (reason: PlanSkip, count = 1) => skipped.set(reason, (skipped.get(reason) ?? 0) + count);
+  if (selection.reason) skip(selection.reason);
+  if (selection.filtered) skip('filtered', selection.filtered);
+  const cues = [prompt, ...planned.map(({ text }) => text)].join('\n').normalize('NFKC').toLowerCase();
   const assetDocs = documents.filter((doc) => doc.type === 'subject' || doc.type === 'clue');
   const isRequired = (ref: DocRef) =>
     explicitlyRequiresEvidence(options.author, ref, byKey.get(docKey(ref)));
-  const direct = new Map<string, DocRef>();
-  const add = ({ type, id }: DocRef) => direct.set(docKey({ type, id }), { type, id });
-  chapterAssetRequirements(documents, outlineIndex)(target, plan, false).forEach(add);
-  if (options.author) assetLinks(options.author).forEach(add);
-  if (openingPlan) assetLinks(visible(openingPlan.text)).forEach(add);
-  for (const doc of assetDocs) if (isRequired(doc) || mentionsSource(cues, storyLabel(doc))) add(doc);
+  if (options.author) assetLinks(visible(options.author)).forEach(add);
+  const visibleLabel = (doc: Manuscript) =>
+    safe(storyLabel(doc)) &&
+    (doc.type !== 'clue' || phases.get(doc.id)?.revealAllowed || !visibility.surface(doc).staged);
+  for (const doc of assetDocs)
+    if (isRequired(doc) || (mentionsSource(cues, storyLabel(doc)) && visibleLabel(doc))) add(doc);
   const refs = [...direct.values()];
   const chapterSpans = new Map<string, NoteExcerpt[]>();
   const chapterRange = (doc: Manuscript, from: number, to: number, focus?: [number, number]) => {
     let spans = chapterSpans.get(doc.id);
     if (!spans) {
-      spans = visibility.spans(doc.body);
+      spans = doc.id === target.id ? visibility.spans(doc.body) : visibility.proseSpans(doc.body);
       chapterSpans.set(doc.id, spans);
     }
     const candidates = spans
@@ -257,8 +239,7 @@ export function chapterContext(
   };
   const missing: WritingIssue[] = [];
   const material: WritingBlock[] = [];
-  const safeTitle = (doc: Manuscript) => (safe(storyLabel(doc)) ? storyLabel(doc) : doc.id);
-  const titleBody = visible(target.body);
+  const safeTitle = (doc: Manuscript) => (visibleLabel(doc) ? storyLabel(doc) : doc.id);
   const targetValue: Target = {
     id: target.id,
     title: safeTitle(target),
@@ -278,59 +259,63 @@ export function chapterContext(
     revision: target.revision,
   };
   material.push({ group: 'target', value: targetValue, required: true, sources: [source(target)] });
-  const boundary = nextChapterBoundary(
-    successor,
-    documents,
-    refs.flatMap((ref) => [
-      ref,
-      ...(ref.type === 'clue'
-        ? (byKey.get(docKey(ref))?.fields.subjectIds ?? []).map((id): DocRef => ({
-            type: 'subject',
-            id,
-          }))
-        : []),
-    ]),
-    plan,
-    options.agentDirected ? '' : (options.direction ?? ''),
-    !options.agentDirected &&
-      options.mode !== undefined &&
-      (!options.insertion || !target.body.slice(options.insertion.offset).trim()),
-    (text) => (safe(text) && text ? text : undefined),
-    options.agentDirected,
-  );
-  if (boundary) material.push(boundary);
   const book = documents.find((doc) => doc.type === 'book');
-  if (book)
+  if (book) {
+    let summary = '';
+    const sources: WritingTarget[] = [];
+    for (const {
+      range: [start, end],
+    } of visibility.spans(book.body)) {
+      const join = summary ? '\n\n' : '';
+      const available = 4000 - summary.length - join.length;
+      if (available <= 0) break;
+      const to = charBoundary(book.body, Math.min(end, start + available));
+      if (to <= start) break;
+      summary += join + book.body.slice(start, to);
+      sources.push(source(book, [start, to]));
+      if (to < end) break;
+    }
     material.push({
       group: 'book',
       value: {
         title: safeTitle(book),
         genre: book.fields.genre && visible(book.fields.genre),
         style: book.fields.style && visible(book.fields.style),
-        summary: visible(book.body).slice(0, 4000),
+        summary,
       },
-      sources: [source(book, [0, Math.min(book.body.length, 4000)])],
+      sources: sources.length ? sources : [source(book)],
     });
-  for (const span of openingPlan ? [openingPlan] : planned) {
-    const text = visible(span.text);
-    if (outline && text)
-      material.push({
-        group: 'outline',
-        value: {
-          text,
-          source: source(outline, span.range),
-          status: openingPlan ? '作品大纲（计划）' : '本章计划',
-        },
-        sources: [source(outline, span.range)],
-      });
+  }
+  for (const { text, range, kind, label } of planned) {
+    if (!outline) continue;
+    const origin = source(outline, range);
+    material.push({
+      group: 'outline',
+      planKind: kind,
+      value: {
+        text,
+        source: origin,
+        status:
+          kind === 'summary'
+            ? '作品大纲（计划）'
+            : kind === 'dictionary'
+              ? '截至本章的设定'
+              : kind === 'common'
+                ? '公共设定'
+                : '本章计划',
+        ...(label && { label }),
+      },
+      sources: [origin],
+    });
   }
 
   // Read complete mandatory notes or a specifically marked, usable section. Do not scale them away.
   const subjectBlock = (doc: Manuscript, must: boolean) => {
     const sections = noteSections(doc.body);
     const note = storyPart(doc.body, 'stable');
-    const text = note && visible(note.text);
-    if (!note || !text || !hasStoryDescription(text)) return;
+    const parts = note && visibility.ranges(doc.body)(note.range);
+    const text = parts?.map((part) => part.text).join('\n\n');
+    if (!parts || !text || !hasStoryDescription(text)) return;
     const state = sections.get('已发生变化');
     const earlierState = (state ? markedSpans(state.text) : []).flatMap(({ type, id, span }) => {
       if (type !== 'chapter' || !id || !span || !safe(span.text)) return [];
@@ -343,12 +328,19 @@ export function chapterContext(
           .replace(/^[「“]|[」”]$/gu, '') ?? span.text.trim();
       if (quote.length < 4 || quote.length > 400) return [];
       const offset = chapter.body.indexOf(quote);
-      if (offset < 0) return [];
+      if (
+        offset < 0 ||
+        !chapterRange(chapter, offset, offset + quote.length, [offset, offset + quote.length])
+      )
+        return [];
       return [
         { chapterId: id, text: span.text, source: source(chapter, [offset, offset + quote.length]) },
       ];
     });
-    const sources = [source(doc, note.range), ...earlierState.map((row) => row.source)];
+    const sources = [
+      ...parts.map((part) => source(doc, part.range)),
+      ...earlierState.map((row) => row.source),
+    ];
     return {
       group: 'subject',
       required: must,
@@ -373,28 +365,43 @@ export function chapterContext(
           explicitlyRequiresEvidence(clause, ref, doc),
       );
   const clueBlock = (doc: Manuscript, must: boolean) => {
-    const phase = activeCluePhase(doc, chapters, target);
-    if (
-      phase.ambiguous ||
-      (must && !phase.revealAllowed && requestsPayoff(doc, doc)) ||
-      (doc.fields.setupChapterId && !phase.setup) ||
-      (doc.fields.payoffChapterId && !phase.payoff) ||
-      (phase.setup && phase.payoff && chapterOrder(phase.setup) > chapterOrder(phase.payoff))
-    )
+    const phase = phases.get(doc.id)!;
+    if (phase.invalid) skip('invalid');
+    if (!phase.surfaceAllowed || (must && !phase.revealAllowed && requestsPayoff(doc, doc))) {
+      if (phase.beforeSetup) skip('before_setup');
       return;
-    const surface = storyPart(doc.body, 'visible');
-    const use = phase.revealAllowed ? storyPart(doc.body, 'reveal') : surface;
-    const text = use && visible(use.text);
-    if (!use || !text || !hasStoryDescription(text)) return;
+    }
+    const surface = visibility.surface(doc);
+    const reveal = phase.revealAllowed && storyPart(doc.body, 'reveal');
+    if (surface.staged) skip('filtered');
+    if (phase.revealAllowed ? !reveal : !surface.parts.length) {
+      if (phase.revealAllowed || !surface.staged) skip('no_section');
+      return;
+    }
+    const ranges = visibility.ranges(doc.body);
+    const visibleParts = surface.parts.flatMap((part) => ranges(part.range));
+    const parts = reveal ? ranges(reveal.range) : visibleParts;
+    const text = parts.map((part) => part.text).join('\n\n');
+    if (!text || !hasStoryDescription(text)) {
+      skip('filtered');
+      return;
+    }
+    const setup = phase.revealAllowed ? visibleParts : [];
     const sources = [
-      source(doc, use.range),
+      ...[...parts, ...setup].map((part) => source(doc, part.range)),
       ...[phase.setup, phase.payoff]
         .filter((chapter): chapter is Manuscript => !!chapter)
         .map((chapter) => source(chapter)),
     ];
-    const setup = phase.revealAllowed && surface && safe(surface.text) ? surface : undefined;
     return {
       group: 'clue',
+      planKind: phase.revealAllowed
+        ? 'payoff'
+        : !phase.hidden
+          ? 'after_payoff'
+          : phase.setup && phase.setup.id !== target.id
+            ? 'progress'
+            : 'visible',
       required: must,
       sources,
       value: {
@@ -405,7 +412,10 @@ export function chapterContext(
         setupChapterId: phase.setup?.id,
         payoffChapterId: phase.payoff?.id,
         ...(phase.revealAllowed
-          ? { payoff: text, ...(setup && { visible: setup.text }) }
+          ? {
+              payoff: text,
+              ...(setup.length && { visible: setup.map((part) => part.text).join('\n\n') }),
+            }
           : { visible: must ? text : excerpt(text, 1600) }),
         source: sources[0],
       },
@@ -414,12 +424,12 @@ export function chapterContext(
   const partFor = (doc: Manuscript) =>
     doc.type === 'subject'
       ? ('stable' as const)
-      : activeCluePhase(doc, chapters, target).revealAllowed
+      : phases.get(doc.id)?.revealAllowed
         ? ('reveal' as const)
         : ('visible' as const);
   const issueFor = (ref: DocRef, doc?: Manuscript): WritingIssue => {
     if (!doc) return { kind: 'missing_asset', ref, chapterId: target.id };
-    const phase = doc.type === 'clue' ? activeCluePhase(doc, chapters, target) : undefined;
+    const phase = doc.type === 'clue' ? phases.get(doc.id) : undefined;
     if (phase && !phase.revealAllowed && requestsPayoff(ref, doc))
       return {
         kind: 'no_visible_evidence',
@@ -429,14 +439,8 @@ export function chapterContext(
         revision: doc.revision,
       };
     const part = partFor(doc);
-    const invalid =
-      phase &&
-      (phase.ambiguous ||
-        (doc.fields.setupChapterId && !phase.setup) ||
-        (doc.fields.payoffChapterId && !phase.payoff) ||
-        (phase.setup && phase.payoff && chapterOrder(phase.setup) > chapterOrder(phase.payoff)));
     return {
-      kind: invalid
+      kind: phase?.invalid
         ? 'invalid_anchor'
         : !hasStoryDescription(doc.body)
           ? 'empty_description'
@@ -465,20 +469,41 @@ export function chapterContext(
       subjectRefs.set(`subject/${id}`, { type: 'subject', id });
   };
   for (const ref of refs) if (ref.type === 'clue') takeClue(ref);
-  for (const doc of clues.filter((entry) => !direct.has(docKey(entry))).slice(0, 16)) {
-    const phase = activeCluePhase(doc, chapters, target);
-    if (phase.setup && chapterOrder(phase.setup) <= chapterOrder(target) && phase.hidden) takeClue(doc);
+  let extras = 0;
+  for (const doc of clues) {
+    if (direct.has(docKey(doc))) continue;
+    const phase = phases.get(doc.id)!;
+    if (phase.beforeSetup) skip('before_setup');
+    else if (phase.setup && phase.hidden && extras < 16) {
+      takeClue(doc);
+      extras++;
+    }
   }
   if (options.insertion) {
     // A single hop through the new character's declared stable relationships keeps its linked actors in the actual scene prompt.
     for (const ref of [...subjectRefs.values()]) {
       const doc = byKey.get(docKey(ref));
       if (!doc) continue;
-      const relations = noteSections(doc.body).get('关联主体')?.text ?? '';
-      for (const { ref: linked } of storyLinks(visible(relations)))
-        if (linked.type === 'subject') subjectRefs.set(docKey(linked), linked);
+      const relations = noteSections(doc.body).get('关联主体');
+      if (!relations) continue;
+      for (const { text } of visibility.ranges(doc.body)(relations.range))
+        for (const linked of assetLinks(text))
+          if (linked.type === 'subject') subjectRefs.set(docKey(linked), linked);
     }
   }
+  const boundary = nextChapterBoundary(
+    successor,
+    documents,
+    [...subjectRefs.values()],
+    plan,
+    options.agentDirected ? '' : visible(options.direction ?? ''),
+    !options.agentDirected &&
+      options.mode !== undefined &&
+      (!options.insertion || !target.body.slice(options.insertion.offset).trim()),
+    (text) => (safe(text) && text ? text : undefined),
+    options.agentDirected,
+  );
+  if (boundary) material.push(boundary);
   for (const ref of subjectRefs.values()) {
     const must = isRequired(ref);
     const doc = byKey.get(docKey(ref));
@@ -513,7 +538,10 @@ export function chapterContext(
   const recentStart = Math.max(0, prior.length - 24);
   for (let i = prior.length - 1; i >= recentStart; i--) {
     const doc = prior[i];
-    const established = visible(doc.body);
+    const established = visibility
+      .proseSpans(doc.body)
+      .map(({ text }) => text)
+      .join('\n\n');
     if (!established) continue;
     const reserved = Math.min(i * 310, Math.floor(precedingBudget / 5));
     const available = Math.max(0, budget - reserved);
@@ -539,6 +567,8 @@ export function chapterContext(
   }
   return {
     blocks: material,
+    skipped,
+    memorySelection: { visibility, parts: planned, documents, target },
     refs,
     previous,
     visible,
@@ -554,7 +584,7 @@ export function chapterContext(
         ...result.earlierStory.flatMap((row) => {
           const doc = prior.find((entry) => entry.id === row.id && entry.revision === row.revision);
           const part = doc && chapterRange(doc, row.range[0], row.range[1]);
-          return part
+          return part && doc
             ? [
                 memoryPiece(
                   'earlierStory',
@@ -564,7 +594,7 @@ export function chapterContext(
                     excerpt: part.text,
                     title: safe(row.title) ? row.title : row.id,
                   },
-                  [row],
+                  [source(doc, part.range)],
                 ),
               ]
             : [];
