@@ -17,6 +17,8 @@ import {
 import { BookTransferManager } from './book-transfers.js';
 import { BookCopies } from './book-copies.js';
 import { aigcSettingsMethods } from '../shared/aigc.js';
+import { guideMethods } from '../shared/guide-rpc.js';
+import { WritingGuideStore } from './writing-guide-store.js';
 import { inlineCompletionMethods, type InlineCompletionRequest } from '../shared/inline-completion.js';
 import type {
   Change,
@@ -122,6 +124,7 @@ const workspace = new WorkspaceService({
 });
 let workspaceDiagnostic: { scanId: string; controller: AbortController } | undefined;
 let skillCatalog: SkillCatalog | undefined;
+const guideStore = new WritingGuideStore(skillsPath, stateRoot);
 const aigcAssets = join(dirname(skillsPath), 'resources', 'aigc');
 const fetchWithElectron: typeof fetch = (input, init) =>
   net.fetch(input instanceof URL ? input.href : input, init);
@@ -310,6 +313,11 @@ function readyFor(method: string, bookId?: string | null) {
     case 'book.diagnostics.read':
     case 'book.diagnostics.cancel':
     case 'profiles.list':
+    case guideMethods.settings:
+    case guideMethods.list:
+    case guideMethods.save:
+    case guideMethods.restore:
+    case guideMethods.toggle:
     case transferMethods.list:
     case 'runtime.after':
       return libraryReady;
@@ -462,7 +470,7 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
     webResearchTools,
     aigcTool,
   } = await import('./agent/harness-execution.js');
-  const skills = (skillCatalog ??= new SkillCatalog(skillsPath));
+  const skills = (skillCatalog ??= new SkillCatalog(skillsPath, guideStore));
   const provider = createHarnessProvider(profile, key, thinkingOption);
   const selectedChapterId =
     view.session.bookId && isId(chapterId)
@@ -523,7 +531,7 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
           '多章或整书人性化润色使用 book_humanize_chapters，一次调用处理全范围；明确继续时可用 book_maintenance_progress 找到任务 ID。作者指定文风样文时使用 sample（会话粘贴原文、现有章节或已附参考文件）。单章历史回执可在目录查看。',
           '查询已有正文的 AI 率时，可发现 aigc_text_detector 一次检测作者指定的范围。最终回复逐行列出工具返回的章号与百分比，并说明空章与未完成状态。整书结果可用紧凑两列 Markdown 表格。',
           '作者要求根据官方资料时，搜索摘要只用于定位。用 web_fetch 打开相关原文；采用时把返回的 citation 放进对应稿件的 Markdown，同次保存，不留到收尾。未使用该来源的稿件可独立保存。',
-          '长篇目标是交付目标，不是写前登记。联网取材和保存可以交错：只要已有一份可靠、能独立交付的短稿，就直接保存，不等待所有资料查完或全书规划结束。未核实的事实不当作来源，目录或计划不算正文。按需加载 generate-novel 或其他 Skill。',
+          '新书整书规划时优先用 skill_load 加载 generate-novel，单独写大纲可定向读大纲并选用模板。仅续写已有正文时无需重载。按真实章节或情节点关联分章大纲，伏笔分写「## 可见线索」「## 回收真相」，只传本章可见的安排。联网取材与保存可交错，能独立交付的短稿无需等全部规划结束。未核实的事实不当作来源，目录或计划不算正文。',
           '同会话继续时对照作者原指令、当前稿件和回执；不重复写已完成项。收尾用 book_get_context 的 index=summary 一次核对现有产物数量，必要时只查可定位的缺项。无需反复翻页核对未变化的稿件，达成作者要求后直接总结。书内约定、计划和未来事实须与已发生正文区分。',
         ].join('\n');
         const note = ctx.bookWorkNote;
@@ -555,7 +563,7 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
         tools = [
           ...tools.filter(({ name }) => ['list_files', 'search_text', 'read_file'].includes(name)),
           ...skills.tools(),
-          ...bookReadTools(workspace, bookId, ctx.humanization, readPageBudget),
+          ...bookReadTools(workspace, bookId, ctx.humanization, readPageBudget, guideStore),
           aigcTool(workspace, bookId, aigcBackend),
           ...[
             bookApplyChangesTool(workspace, bookId),
@@ -899,6 +907,16 @@ async function handleReady(
       return aigcSettings.get();
     case aigcSettingsMethods.choose:
       return aigcSettings.choose(args?.mode);
+    case guideMethods.settings:
+      return guideStore.settings();
+    case guideMethods.list:
+      return guideStore.list();
+    case guideMethods.toggle:
+      return guideStore.toggle(args?.enabled, args?.id);
+    case guideMethods.save:
+      return guideStore.save(args?.id, args?.text);
+    case guideMethods.restore:
+      return guideStore.restore(args?.ids);
     case 'profiles.list':
       await ensureProfiles();
       return profiles.snapshot();
@@ -951,6 +969,7 @@ async function handleReady(
         transfers.shutdown(),
         runs.stopAll(),
         aigcSettings.stop(),
+        guideStore.settle(),
         Promise.allSettled([...reviewDecisions.values()].map((entry) => entry.result)),
       ]);
       return;

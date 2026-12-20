@@ -27,6 +27,12 @@ npm run check:win -- 'D:\FictionWriter Acceptance\app'
 3. Save a fixture model profile and restart. Confirm the profile is in `data/state/profiles.json`, the fixture plaintext is absent from that file, and a separate root has no profiles by default. Before startup on an empty root, explicitly migrate a synthetic workspace and profile (in that order); verify the old profile is retained, the copy is byte-identical, and a second explicit migration cannot overwrite it.
 4. Install two different versions with the same `appId` into the non-default root. Check upgrade, uninstall, and reinstall into the same root preserve all synthetic `data/` and other files outside `app/`, along with Electron preferences. Check an unowned or redirected `app/` is not removed. Record versions, tested environment and results; only share screenshots that contain no private paths, manuscripts or credentials.
 
+### Writing guide checks
+
+In a disposable installation root, open Settings → Writing Guides offline. Verify the six files appear in order and each file shows its own token estimate. In wide and narrow windows, check that the file selector has no usage totals and the footer shows only the current estimate at the right edge. Check the template tables in split view. Save an edit, disable a guide and the global switch, and restart. Verify the edit and both choices persist. Restore the current guide and check the bundled text appears immediately without a confirmation or undo banner. Confirm restoring all defaults leaves both switches unchanged.
+
+Check that `skills/write-chapter/references/` contains the six originals, with the source notice and MIT license in the parent directory. The archive must exclude `skills/writing-guides/`, developer checkouts and user settings. In `data/state/writing-guides/overrides/`, a legacy `outline.md` must remain separate from `outline-template.md` and survive both restore actions.
+
 ## Candidate signing and hash
 
 A local unsigned installer is an internal test artifact. For a signed release, provide signing material outside the repository, then verify the signatures of both the application EXE and Setup EXE. Hash the final Setup _after_ signing. For every distributed candidate record the exact version, x64 architecture, signature status and SHA-256; never mark an unsigned file as signed.

@@ -142,3 +142,52 @@ export function clueAnchors(clue: Pick<Manuscript, 'fields'>, chapters: readonly
   };
   return { setup: at(setupChapterId, setupBeatId), payoff: at(payoffChapterId, payoffBeatId) };
 }
+
+export function chapterOrdinal(text: string) {
+  const match = /^(?:第)?(\d+|[一二三四五六七八九十百零]+)(?:章|回)?$/u.exec(
+    text.normalize('NFKC').replace(/[\s*]/gu, ''),
+  );
+  if (!match) return;
+  if (/^\d+$/u.test(match[1])) return Number(match[1]);
+  const digits = '零一二三四五六七八九';
+  const chinese =
+    /^(?:([一二三四五六七八九])百(?=零[一二三四五六七八九]$|[一二三四五六七八九]十|$)零?)?(?:([一二三四五六七八九]?)十)?([一二三四五六七八九])?$/u.exec(
+      match[1],
+    );
+  if (!chinese) return;
+  return (
+    (chinese[1] ? digits.indexOf(chinese[1]) * 100 : 0) +
+    (chinese[2] === undefined ? 0 : (digits.indexOf(chinese[2]) || 1) * 10) +
+    (chinese[3] ? digits.indexOf(chinese[3]) : 0)
+  );
+}
+
+/** A scheduled surface can contain several chapter-prefixed directions. Numbers
+ * restrict the use of a direction. They never bind a card or authorize a payoff. */
+export function stagedSurface(body: string, ordinal: number, setupOrdinal?: number) {
+  const surface = storyPart(body, 'visible');
+  if (!surface) return { parts: [], staged: false };
+  const labels = [
+    ...surface.text.matchAll(
+      /(?:^|[。！？；;\n])([ \t]*(?:[-*+]\s+)?(?:\*\*)?第\s*[0-9０-９零一二三四五六七八九十百]+\s*章)/gu,
+    ),
+  ];
+  if (!labels.length) return { parts: [surface], staged: false };
+  const stages = labels.map((label) => ({
+    start: surface.range[0] + label.index + label[0].length - label[1].length,
+    number: chapterOrdinal(label[1].replace(/^[ \t]*[-*+]\s+/u, '')),
+  }));
+  const initial = noteExcerpt(body, surface.range[0], stages[0].start);
+  const parts = initial ? [initial] : [];
+  let staged = false;
+  for (const [index, { start, number }] of stages.entries()) {
+    const setup = index === 0 && number === setupOrdinal;
+    if (!setup && number !== ordinal) {
+      staged = true;
+      continue;
+    }
+    const part = noteExcerpt(body, start, stages[index + 1]?.start ?? surface.range[1]);
+    if (part) parts.push(part);
+  }
+  return { parts, staged };
+}

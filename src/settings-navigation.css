@@ -68,6 +68,17 @@
 .general-settings-group small {
   color: var(--muted);
 }
+.guide-preference {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.guide-preference button {
+  color: var(--accent-dark);
+  font-size: var(--text-sm);
+}
 .model-download progress {
   accent-color: var(--accent);
   margin-inline-end: 8px;

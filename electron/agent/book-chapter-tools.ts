@@ -166,7 +166,7 @@ export function bookChapterTools(
           chapterId: id,
           mode: { type: 'string', enum: ['draft', 'append', 'replace', 'insert'] },
           direction: str(
-            '只给本章要写的情节变化、人物选择、视角、适用的作者约束、起点与停点及本章篇幅；不要转发整书任务或粘贴整本大纲。',
+            '只给本章要写的情节变化、人物选择、视角、适用的作者约束、起点与停点及本章篇幅。后章真相即使作为禁止事项也不要转述。不要转发整书任务或粘贴整本大纲。',
             16_000,
           ),
           revision,
@@ -226,7 +226,7 @@ export function bookChapterTools(
             {
               agentDirected: true,
               skill: await skills.load('write-chapter', ctx.diagnostic),
-              proseReference: await skills.loadChapterProseReference(ctx.diagnostic),
+              guides: skills.guides,
               expectedRevision: current?.revision,
               plan: { subjectIds, clueIds },
               insertion,

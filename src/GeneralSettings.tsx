@@ -3,20 +3,26 @@ import { aigcSettingsMethods, type AigcMode, type AigcSettingsView } from '../sh
 import { api } from './bridge';
 import type { CompletionPreferences } from './completion-preferences';
 import { useLanguage } from './i18n';
-import { ErrorText, errorDetails, type DisplayFeedback } from './ui';
+import { ErrorText, Icon, errorDetails, type DisplayFeedback } from './ui';
+import { useGuideDrafts, type GuideDrafts } from './guide-drafts';
 
 export function GeneralSettings({
+  guideDrafts,
+  editGuides,
   completion,
   setCompletion,
   autosave,
   setAutosave,
 }: {
+  guideDrafts: GuideDrafts;
+  editGuides: () => void;
   completion: CompletionPreferences;
   setCompletion: (preferences: CompletionPreferences) => void;
   autosave: boolean;
   setAutosave: (value: boolean) => void;
 }) {
-  const { actions, shell, feedback } = useLanguage();
+  const { actions, shell, feedback, guides } = useLanguage();
+  useGuideDrafts(guideDrafts, false);
   const [detector, setDetector] = useState<AigcSettingsView>();
   const [changing, setChanging] = useState(false);
   const [error, setError] = useState<DisplayFeedback>();
@@ -79,6 +85,33 @@ export function GeneralSettings({
           {shell.inlineCompletion}
         </label>
         <small>{shell.inlineCompletionHelp}</small>
+      </div>
+      <div className="general-settings-group surface">
+        <div className="guide-preference">
+          <label>
+            <input
+              type="checkbox"
+              checked={guideDrafts.settings?.enabled ?? false}
+              disabled={!guideDrafts.settings || guideDrafts.busy || guideDrafts.settingsError}
+              onChange={(e) => guideDrafts.toggle(e.target.checked)}
+            />
+            {actions.writingGuides}
+          </label>
+          <button type="button" className="text-button" onClick={editGuides}>
+            {guides.edit}
+            <Icon name="right" size={14} />
+          </button>
+        </div>
+        <small>{guides.help}</small>
+        <ErrorText
+          text={
+            guideDrafts.settingsError
+              ? guides.loadError
+              : guideDrafts.error?.kind === 'toggleError'
+                ? guides.toggleError
+                : undefined
+          }
+        />
       </div>
       <section className="general-settings-group surface" aria-label={shell.aigcDetection}>
         <h2>{shell.aigcDetection}</h2>

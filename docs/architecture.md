@@ -66,7 +66,51 @@ Electron 主进程（管理窗口、转发请求）
 | [`generate-novel`](../skills/generate-novel/SKILL.md)       | 从头写或补完一整部小说，沿用已有稿件，按实际保存的章节继续推进。不用于只写点名的一章或只讨论方案。       |
 | [`humanizer`](../skills/humanizer/SKILL.md)                 | 润色已有章节，减少模板化表达，保留原剧情和人物口吻。由本轮润色工具完整加载，不自动应用到普通写章。       |
 
-`skill_search` 找的是名称和简介，`skill_load` 才把指南正文交给模型。应用内置的指南在 [`skills/`](../skills/)；`.codex/skills/` 是开发这个仓库时用的，Harness 不读取它。
+`skill_search` 查找名称和简介，`skill_load` 返回已注册 Skill 的工作流指令。内置资源位于 [`skills/`](../skills/) 下。开发用的 `.codex/skills/` 不参与 Harness 运行。
+
+### 可编辑的写作指南
+
+在「设置 → 写作指南」中调整创作技法。后台的 [WritingGuideStore](../electron/writing-guide-store.ts) 将总开关与单篇选择保存到数据根的 `state/writing-guides/settings.json`，将作者保存的 Markdown 放在同目录的 `overrides/`。没有覆盖时读取随包默认文件。主动清空会保留空文件，恢复默认才移除覆盖。切换开关不会删除内容。
+
+- 六篇使用同一个文件栏。恢复本篇会直接清除当前覆盖和当时的草稿，恢复全部需确认。第六篇使用独立的 `outline-template.md`，旧版素材指南的覆盖文件留在磁盘，不参与读取或恢复。文件项和编辑区右下角只估算单篇文本，随草稿实时更新，不受开关影响。实际装配还要计算适用说明等开销。
+- 主 Agent 规划整书时可以用 `skill_load(name=generate-novel)`。单独生成、扩写或重拟大纲时，可以用 `book_get_context(type=outline, documentId=outline, includeOutlineTemplate=true)` 取得现稿和修订，无需先加载整书 Skill。成功交接工作流或有效大纲页（含新书空大纲）后，只在下一次主请求按余量附加一份模板和规划说明。两入口同批去重。普通查询和直接保存不主动附加，未选用时不为此补发请求。
+- 写章工具在起草、续写、插入和重写的正文请求中只选择前五篇。工作流、取材与输出额度确定后，[按篇装配](../electron/agent/guide-context.ts) 在剩余预算中优先选择完整的自定义指南。开关或保存从下一次新请求生效，原样补发沿用同一快照。
+- 指南正文不进入 Skill 结果、工具历史、摘要或记忆。按实际请求的 `spanId` 检查 `writing.guide` 的篇目及状态。`dispatched` 表明已交给传输层，模型是否采纳与稿件是否保存要分别核对。
+
+### 章节关联和伏笔
+
+写章时使用作品已保存的大纲。已有目录时，在章节格写 `[第2章](chapters/真实章节ID.md)` 或 `<!-- chapter:真实章节ID -->`，也可在章节小节下单独放置标记。先写大纲时可以放一个唯一的 `<!-- beat:check-ticket -->`，建章时将 `check-ticket` 加入该章的 `beatIds`。旧表按目录序号和唯一的章名临时取用。改名、重排或同名造成歧义时，检查真实关联，读取不会替作者改稿。
+
+例如把车票伏笔关联到第 2 章和第 8 章。卡片可按下面的格式写。
+
+```markdown
+## 可见线索
+
+验票员把票角举到灯前。
+
+## 回收真相
+
+揭示事实：票角的压痕标出了站台。
+```
+
+把第 5 章才发现的压痕安排在第 5 章规划中。其他资料引用真相时，可在该独立段落前加 `<!-- reveal:真实伏笔ID -->`。分段与完整命题标注能保护对应内容，无法识别任意改写、暗示或未标记的结局。旧卡可继续保存，混写表象和谜底的卡在回收前不会整段送入正文。写完后重写早章时，词典的「读者已知」可能已更新，须按当时的实际前文判断。
+
+排查时按 `runId`、`callId`、`spanId` 和目标文档指纹核对 `writing.context.plan`。查看 `kind` 区分章节标记、链接、情节点、旧表、词典和伏笔阶段。`selected` 是准备的资料，`skipped` 表示未命中、冲突、缺段或尚不可见。按每次交接的 `dispatched` 和 `budget` 区分实际采用的输入与预算省略。计数按资料片段汇总，独立核对 `writing.context.source` 和 `workspace.document.committed` 的修订，不能把补发次数、计划回收或提交次数当成已完成章数。
+
+### 两组十章整书验收
+
+使用 Node.js 24 先执行 `npm run build`，再运行 `npm run test:outline -- --preflight`。预检在独立 Electron 实例核对本机唯一的 `ds_for_test` 连接、其中的 `deepseek-flash` 模型行和默认指南，不请求模型。常规测试仅使用本地服务，`npm run test:outline` 无参数时跳过。
+
+以下两条命令每条都会产生一次真实整书任务的费用。仅在明确要执行对应试次时使用。两次之间保持构建、配置与指南默认文件不变。
+
+```powershell
+npm run test:outline -- --live off
+npm run test:outline -- --live on
+```
+
+两次使用相同的[合成指令和验收规则](../scripts/outline-trial.ts)。每次都会在 `data/state/outline-live/` 下新建独立书库和会话，终端会显示试次代号。用 `npm run test:outline -- --audit <试次代号>` 离线复核已有结果，无需再生成。只保留经审阅的脱敏结论，勿分享本地书库、配置、原始日志或会话。
+
+核对两份 `report.json` 中的 `build` 和 `conditions` 是否一致，检查每组的单次运行、模型路由、指南派发、章节计划、伏笔阶段、写入回执和最终修订。关闭组的 `coverage` 统计明确关闭的次数，开启组统计实际发送的完整篇目。每篇全程缺少对应证据就保留缺口。第 5 章的推进可能来自本章计划，`progress` 只能证明有回收前的线索可用。逐章验读叙事是否完整，核对第 2 章埋设、第 5 章推进、第 8 章首次揭示和第 10 章主线收束。
 
 ## 想自己做一个？
 
@@ -74,7 +118,7 @@ Electron 主进程（管理窗口、转发请求）
 
 ### 改写作方法：从 Skill 开始
 
-如果只是想调整写章指导，可以直接改已有的 [`write-chapter/SKILL.md`](../skills/write-chapter/SKILL.md)，不用另起名字。如果想做一份需要时才调出来的指南，比如专门检查小说有没有突然换视角，就新建一个 Skill。先不用造新工具，写一份指南，让模型用已有的阅读能力检查即可。在 `skills/pov-check/SKILL.md` 写：
+如果想扩展工作流，比如让模型专门检查小说有没有突然换视角，可以新增一个 Skill 并复用现有的阅读能力。下面是 `skills/pov-check/SKILL.md` 的例子。
 
 ```markdown
 ---

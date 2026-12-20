@@ -4,7 +4,7 @@ import type { DesktopReply } from '../../shared/rpc';
 
 type WorkspaceGate = {
   method: string;
-  bookId: string;
+  bookId?: string;
   docId?: string;
   runtimeScope?: 'panel' | 'book';
   phase?: 'before' | 'after';

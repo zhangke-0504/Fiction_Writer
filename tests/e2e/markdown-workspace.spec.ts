@@ -25,6 +25,8 @@ import type {
   WriteReport,
 } from '../../shared/contracts';
 import type { ReportableUiEvents } from '../../shared/diagnostics';
+import { guideMethods } from '../../shared/guide-rpc';
+import { guideIds } from '../../shared/writing-guides';
 import { readDiagnostics } from './diagnostic-files';
 import { composerModelTrigger, expectComposerSelection, selectComposerModel } from './composer-controls';
 import { contrast, dragSelection, sampleBackgrounds, spaceRows } from './selection-paint';
@@ -505,6 +507,8 @@ test('inline writing stays transient until accepted in each of the four document
     await manualSaves(page);
     const profile = await saveCompletionProfile(page, fixture.url);
     await checkCompletionDefault(page);
+    const guideMarker = 'PRIVATE_WRITING_GUIDE';
+    for (const id of guideIds) await rpc(page, guideMethods.save, { id, text: guideMarker });
     const outlineBody = '# 原始大纲\n\n最后一幕发生在夜里。';
     const bookId = await seedBook(page, outlineBody);
     await initializeCompletion(page, bookId, profile.models[0]);
@@ -530,6 +534,7 @@ test('inline writing stays transient until accepted in each of the four document
       const before = body.slice(0, lineStart) + marker;
       const after = body.slice(lineStart);
       const request = fixture.requests[index];
+      expect(JSON.stringify(request.wire)).not.toContain(guideMarker);
       expect(request.context).toEqual({ before, after });
       expect(request.wire.model).toBe('inline-fixture');
       expect(request.wire.tools).toBeUndefined();

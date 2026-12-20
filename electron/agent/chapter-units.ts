@@ -83,7 +83,7 @@ const planTool = {
 
 export async function chapterBeats(
   model: ModelProvider,
-  request: Pick<ModelRequest, 'history' | 'signal' | 'diagnostic' | 'spanId'>,
+  request: Pick<ModelRequest, 'history' | 'signal' | 'diagnostic' | 'spanId' | 'onDispatch'>,
   unit: ChapterUnit,
   accepted: string,
 ) {

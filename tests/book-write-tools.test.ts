@@ -10,7 +10,13 @@ import { readBookContext } from '../electron/agent/book-read-tools.js';
 import { bookChapterTools } from '../electron/agent/book-chapter-tools.js';
 import { BookWork } from '../electron/agent/book-work.js';
 import type { ModelProvider } from '../electron/agent/model.js';
-import { buildWritingRequest, type WritingBlock } from '../electron/agent/writing-request.js';
+import {
+  buildWritingRequest,
+  withChapterGuides,
+  type WritingBlock,
+} from '../electron/agent/writing-request.js';
+import { proseGuideIds } from '../shared/writing-guides.js';
+import { WritingGuideStore } from '../electron/writing-guide-store.js';
 import { ProviderOutputLimit, ProviderWholeBookDeadline } from '../electron/agent/provider.js';
 import { SkillCatalog } from '../electron/agent/skills.js';
 import { runAgent } from '../electron/agent/loop.js';
@@ -21,6 +27,7 @@ import { webResearchTools, webSourceFingerprint } from '../electron/agent/web-re
 import { Journal } from '../electron/journal.js';
 import { WorkspaceService } from '../electron/workspace.js';
 import { collectDiagnostics } from './diagnostic-fixture.js';
+import { DiagnosticFailure } from '../electron/diagnostics/trace.js';
 
 async function fixture(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), 'fw-book-write-'));
@@ -316,84 +323,189 @@ const guideFiles = [
 const fingerprint = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16);
 
 for (const mode of ['draft', 'append', 'insert', 'replace'] as const) {
-  test(`the ${mode} chapter request includes all five complete prose guides`, async (t) => {
-    const { id, session, runs, workspace } = await fixture(t);
-    const ref = { type: 'chapter', id: 'one' } as const;
-    const left = '阿连低头，把灯笼搁到台阶上。';
-    const right = '天已经亮了。';
-    const original = `${left}\n\n${right}`;
-    const next = '铜扣从他的手指间滑落，碰在石面上。';
-    const author = mode === 'replace' ? '明确重写第一章。' : '只处理第一章。';
-    await workspace.writeChanges(id, [
-      {
-        ...ref,
-        expect: null,
-        fields: { title: '灯笼', order: 1 },
-        body: mode === 'draft' ? '' : original,
-      },
-    ]);
-    const { revision } = await workspace.readDocument(id, ref);
-    const short = await skills.load('write-chapter');
-    const preface = (await readFile(join(skillsPath, 'write-chapter', 'PROSE.md'), 'utf8')).trim();
-    const fullGuides = await Promise.all(
-      guideFiles.map(async (name) =>
-        (await readFile(join(skillsPath, 'write-chapter', 'references', name), 'utf8')).trim(),
-      ),
-    );
-    const complete = [short, [preface, ...fullGuides].join('\n\n---\n\n')].join('\n\n');
-    assert.ok(fullGuides.every((text) => text.length > 1000));
-    assert.ok(!short.includes(preface));
-    let turns = 0;
-    const model: ModelProvider = new ScriptedProvider([
-      ({ system, history, tools }) => {
-        turns++;
-        assert.ok(system.includes(complete));
-        assert.ok(JSON.stringify(history).includes(author));
-        assert.deepEqual(tools, []);
-        return { role: 'assistant', text: next, calls: [] };
-      },
-    ]);
-    model.capabilities = { contextWindow: 128_000, maxOutputTokens: 8192, source: 'manual' };
-    const { report, rows } = collectDiagnostics();
-    const tool = bookChapterTools(workspace, id, model, skills, author).find(
-      ({ name }) => name === 'book_generate_chapter',
-    )!;
-    runs.start(session.id, author, async (ctx) => {
-      const saved = await tool.execute(
+  for (const selection of ['default', 'custom', 'off'] as const) {
+    test(`the ${mode} chapter request respects the ${selection} guide selection`, async (t) => {
+      const { id, session, runs, workspace, root } = await fixture(t);
+      const store = new WritingGuideStore(skillsPath, join(root, 'state'));
+      const catalog = new SkillCatalog(skillsPath, store);
+      const marker = 'CUSTOM_DIALOGUE_SENT_ONCE';
+      await store.save('outline-template', 'NEVER_IN_PROSE');
+      if (selection !== 'default') {
+        await store.save('dialogue-writing', marker);
+        await store.save('character-building', '  ');
+        for (const id of ['chapter-guide', 'content-expansion', 'hook-techniques'] as const)
+          await store.toggle(false, id);
+        if (selection === 'off') await store.toggle(false);
+      }
+      const ref = { type: 'chapter', id: 'one' } as const;
+      const left = '阿连低头，把灯笼搁到台阶上。';
+      const right = '天已经亮了。';
+      const original = `${left}\n\n${right}`;
+      const next = '铜扣从他的手指间滑落，碰在石面上。';
+      const author = mode === 'replace' ? '明确重写第一章。' : '只处理第一章。';
+      await workspace.writeChanges(id, [
         {
-          chapterId: ref.id,
-          mode,
-          ...(mode === 'replace' && { revision }),
-          ...(mode === 'insert' && { insertion: { revision, quote: left, place: 'after' } }),
+          ...ref,
+          expect: null,
+          fields: { title: '灯笼', order: 1 },
+          body: mode === 'draft' ? '' : original,
         },
-        { ...ctx, diagnostic: report },
+      ]);
+      const { revision } = await workspace.readDocument(id, ref);
+      const short = await skills.load('write-chapter');
+      const preface = (await readFile(join(skillsPath, 'write-chapter', 'PROSE.md'), 'utf8')).trim();
+      const fullGuides = await Promise.all(
+        guideFiles.map(async (name) =>
+          (await readFile(join(skillsPath, 'write-chapter', 'references', name), 'utf8')).trim(),
+        ),
       );
-      assert.equal(saved.revision, (await workspace.readDocument(id, ref)).revision);
+      const expected = selection === 'default' ? fullGuides : selection === 'custom' ? [marker] : [];
+      const complete = expected.length
+        ? [short, [preface, ...expected].join('\n\n---\n\n')].join('\n\n')
+        : short;
+      assert.ok(fullGuides.every((text) => text.length > 1000));
+      assert.ok(!short.includes(preface));
+      let turns = 0;
+      const model: ModelProvider = new ScriptedProvider([
+        ({ system, history, tools }) => {
+          turns++;
+          assert.ok(system.includes(complete));
+          assert.doesNotMatch(
+            JSON.stringify([system, history]),
+            /NEVER_IN_PROSE|大纲与设定词典模板仅供/,
+          );
+          assert.equal(system.includes(preface), selection !== 'off');
+          assert.equal(system.split(marker).length - 1, Number(selection === 'custom'));
+          assert.ok(!JSON.stringify(history).includes(marker));
+          for (const guide of fullGuides) assert.equal(system.includes(guide), selection === 'default');
+          assert.ok(JSON.stringify(history).includes(author));
+          assert.deepEqual(tools, []);
+          return { role: 'assistant', text: next, calls: [] };
+        },
+      ]);
+      model.capabilities = { contextWindow: 128_000, maxOutputTokens: 8192, source: 'manual' };
+      const { report, rows } = collectDiagnostics();
+      const tool = bookChapterTools(workspace, id, model, catalog, author).find(
+        ({ name }) => name === 'book_generate_chapter',
+      )!;
+      runs.start(session.id, author, async (ctx) => {
+        const saved = await tool.execute(
+          {
+            chapterId: ref.id,
+            mode,
+            ...(mode === 'replace' && { revision }),
+            ...(mode === 'insert' && { insertion: { revision, quote: left, place: 'after' } }),
+          },
+          { ...ctx, diagnostic: report },
+        );
+        assert.equal(saved.revision, (await workspace.readDocument(id, ref)).revision);
+      });
+      await runs.wait(session.id);
+      assert.equal(runs.get(session.id)?.run?.status, 'completed', runs.get(session.id)?.run?.error);
+      assert.equal(turns, 1);
+      assert.equal(
+        (await workspace.readDocument(id, ref)).body,
+        mode === 'append'
+          ? `${original}\n\n${next}`
+          : mode === 'insert'
+            ? `${left}\n\n${next}\n\n${right}`
+            : next,
+      );
+      const dispatch = rows.find(({ event }) => event === 'skill.applied');
+      assert.equal(dispatch?.fields.reason, mode);
+      assert.equal(dispatch?.fields.fingerprint, fingerprint(complete));
+      assert.ok(dispatch?.fields.spanId);
+      const sent = rows.filter(
+        (row) => row.event === 'writing.guide' && row.fields.status === 'dispatched',
+      );
+      assert.deepEqual(
+        sent.map((row) => row.fields.guide),
+        selection === 'default' ? proseGuideIds : selection === 'custom' ? ['dialogue-writing'] : [],
+      );
+      assert.ok(sent.every((row) => row.fields.spanId === dispatch.fields.spanId));
+      assert.ok(!JSON.stringify(rows).includes(marker));
     });
-    await runs.wait(session.id);
-    assert.equal(runs.get(session.id)?.run?.status, 'completed', runs.get(session.id)?.run?.error);
-    assert.equal(turns, 1);
-    assert.equal(
-      (await workspace.readDocument(id, ref)).body,
-      mode === 'append'
-        ? `${original}\n\n${next}`
-        : mode === 'insert'
-          ? `${left}\n\n${next}\n\n${right}`
-          : next,
-    );
-    const dispatch = rows.find(({ event }) => event === 'skill.applied');
-    assert.equal(dispatch?.fields.reason, mode);
-    assert.equal(dispatch?.fields.fingerprint, fingerprint(complete));
-    assert.ok(dispatch?.fields.spanId);
-  });
+  }
 }
+
+test('prose fragments refresh settings between units, preserving an in-flight retry and excluding planning', async (t) => {
+  const { id, session, runs, workspace, root } = await fixture(t);
+  const store = new WritingGuideStore(skillsPath, join(root, 'state'));
+  const ref = { type: 'chapter', id: 'one' } as const;
+  await workspace.writeChanges(id, [
+    { ...ref, expect: null, fields: { title: '一', order: 1 }, body: '' },
+  ]);
+  const marker = 'UNIT_ONLY_GUIDE';
+  await store.save('chapter-guide', marker);
+  let retriedSystem = '';
+  let planSeen = false;
+  const model = new ScriptedProvider([
+    ({ system }) => {
+      assert.ok(system.includes(marker));
+      throw new ProviderOutputLimit('chat_length');
+    },
+    ({ system, history, budgetPurpose }) => {
+      planSeen = budgetPurpose === 'readback' && !JSON.stringify([system, history]).includes(marker);
+      return { role: 'assistant', text: '', calls: [] };
+    },
+    async ({ system }) => {
+      retriedSystem = system;
+      assert.ok(system.includes(marker));
+      await store.toggle(false);
+      throw new DiagnosticFailure('incomplete_stream', 'fixture');
+    },
+    ({ system }) => {
+      assert.equal(system, retriedSystem);
+      return { role: 'assistant', text: '第一段。', calls: [] };
+    },
+    ({ system, history }) => {
+      assert.ok(!JSON.stringify([system, history]).includes(marker));
+      assert.ok(!system.includes('## 中文小说正文写作参考'));
+      return { role: 'assistant', text: '第二段。', calls: [] };
+    },
+  ]);
+  const author = '起草500字。';
+  const tool = bookChapterTools(workspace, id, model, new SkillCatalog(skillsPath, store), author).find(
+    ({ name }) => name === 'book_generate_chapter',
+  )!;
+  const snapshots: string[] = [];
+  runs.start(session.id, author, async (ctx) => {
+    const drafts = ctx.chapterDrafts!;
+    await tool.execute(
+      { chapterId: ref.id, mode: 'draft' },
+      {
+        ...ctx,
+        chapterDrafts: {
+          ...drafts,
+          save(value) {
+            snapshots.push(JSON.stringify(value));
+            return drafts.save(value);
+          },
+        },
+      },
+    );
+  });
+  await runs.wait(session.id);
+  assert.equal(runs.get(session.id)?.run?.status, 'completed', runs.get(session.id)?.run?.error);
+  assert.equal(planSeen, true);
+  assert.ok(snapshots.some((text) => text.includes('第一段。')));
+  assert.ok(snapshots.every((text) => !text.includes(marker)));
+  const memory = await readFile(
+    join(workspace.bookRoot(id), '.fiction-writer', 'memory.json'),
+    'utf8',
+  ).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return '';
+  });
+  assert.ok(!memory.includes(marker));
+  assert.equal((await workspace.readDocument(id, ref)).body, '第一段。\n\n第二段。');
+});
 
 test('a reference that does not fit does not displace evidence or output in the chapter request', async () => {
   const provider: ModelProvider = new ScriptedProvider([]);
   provider.inputTokenBudget = 4096;
   const short = await skills.load('write-chapter');
-  const proseReference = await skills.loadChapterProseReference();
-  assert.ok(proseReference);
+  const guides = await skills.guides.readGuides(proseGuideIds);
   const scope = { kind: 'chapter', action: 'draft', chapterSkill: short } as const;
   const intent = { author: '起草新章。' };
   const blocks: WritingBlock[] = [
@@ -402,16 +514,11 @@ test('a reference that does not fit does not displace evidence or output in the 
   ];
   const options = { budgetPurpose: 'chapter-writing', outputTarget: 3000 } as const;
   const baseline = buildWritingRequest(provider, scope, intent, blocks, options);
-  const withReference = buildWritingRequest(
-    provider,
-    { ...scope, proseReference },
-    intent,
-    blocks,
-    options,
-  );
+  const withReference = withChapterGuides(baseline, guides);
   assert.deepEqual(baseline.included, blocks);
   assert.equal(baseline.request.outputTarget, options.outputTarget);
-  assert.deepEqual(withReference, baseline);
+  assert.deepEqual(withReference.request, baseline.request);
+  assert.equal(withReference.included, baseline.included);
   assert.equal(withReference.chapterSkill, short);
 });
 
@@ -447,7 +554,10 @@ test('the chapter tool writes with the short skill if optional prose assets are 
   await runs.wait(session.id);
   assert.equal(runs.get(session.id)?.run?.status, 'completed', runs.get(session.id)?.run?.error);
   assert.equal((await workspace.readDocument(id, ref)).body, text);
-  assert.equal(rows.find(({ event }) => event === 'skill.failed')?.fields.skill, 'write-chapter');
+  assert.equal(
+    rows.filter((row) => row.event === 'writing.guide' && row.fields.status === 'unavailable').length,
+    5,
+  );
   assert.equal(
     rows.find(({ event }) => event === 'skill.applied')?.fields.fingerprint,
     fingerprint(short),

@@ -259,6 +259,7 @@ export function storyBeats(body: string) {
   if (!body.includes('beat:')) return ids;
   parser.parse(body).iterate({
     enter: (node) => {
+      if (node.name === 'Blockquote') return false;
       if (node.name !== 'CommentBlock' && node.name !== 'Comment') return;
       const match = /^<!--\s*beat:([A-Za-z0-9_-]+)\s*-->\s*$/.exec(body.slice(node.from, node.to));
       if (match && isId(match[1])) ids.push(match[1]);

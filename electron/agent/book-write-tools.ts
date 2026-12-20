@@ -70,7 +70,12 @@ export function bookApplyChangesTool(workspace: WorkspaceService, bookId: string
             action: { type: 'string', enum: ['create', 'fill', 'update'] },
             revision: bookRevisionSchema,
             fields: fieldSchema,
-            body: { type: 'string', maxLength: 110_000 },
+            body: {
+              type: 'string',
+              description:
+                '大纲按章用真实 <!-- chapter:章节ID -->，先写大纲可用唯一 <!-- beat:情节点ID --> 并在后建章节的 beatIds 引用。伏笔用「## 可见线索」写初始表象，「## 回收真相」写揭晓方式，用「揭示事实：」标明需保密的完整命题。中途推进写在对应章计划。',
+              maxLength: 110_000,
+            },
             append: str('在已有大纲末尾追加 Markdown，可按卷分批保存。', 12_000),
           },
           ['type', 'id', 'action'],
