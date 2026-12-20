@@ -1158,6 +1158,9 @@ export class WorkspaceService {
       throw error;
     }
   }
+  get busyWithManuscripts() {
+    return this.writes.size > 0 || this.batches.busy;
+  }
   // Only sample the version under the queue. Snapshot file I/O happens on the transfer thread.
   exportVersion(bookId: string) {
     return this.enqueue(bookId, async () => {

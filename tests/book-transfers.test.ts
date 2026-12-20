@@ -214,7 +214,23 @@ test('recovery only removes owned temporary data, never deletes a published book
   await exp.init();
   await writeFile(out, 'external');
   await assert.rejects(exp.publish());
-  assert.equal((await recoverTransfers(workspace)).length, 1);
+  const zip = new Publication(workspace, {
+    ...record(),
+    format: 'zip',
+    destination: join(dir, 'file.ZIP'),
+  });
+  await zip.init();
+  const imported = new Publication(workspace, { ...record(), format: 'zip' });
+  await imported.init();
+  await mkdir(imported.staging);
+  await imported.publish();
+  assert.throws(
+    () => new Publication(workspace, { ...record(), format: 'txt', destination: zip.target }),
+  );
+  const recovered = await recoverTransfers(workspace);
+  assert.deepEqual(recovered.map((r) => r.format).sort(), ['txt', 'zip']);
+  await access(imported.target);
+  await assert.rejects(access(zip.staging));
   assert.equal(await readFile(out, 'utf8'), 'external');
   await access(other);
   await access(first.target);
@@ -236,6 +252,10 @@ test('selection state, active paths and publish boundary are checked independent
   await held();
   assert.deepEqual(await start(file), { problem: 'busy' });
   assert.deepEqual(await save(id, join(dir, 'different.txt')), { problem: 'busy' });
+  assert.deepEqual(await manager.start({ ...args, format: 'zip' }, join(dir, 'same.zip')), {
+    problem: 'busy',
+  });
+  assert.deepEqual(await manager.start({ ...args, format: 'zip' }, file), { problem: 'invalid' });
   release();
   await idle();
   assert.equal(manager.cancel(last().taskId), false);
@@ -244,12 +264,21 @@ test('selection state, active paths and publish boundary are checked independent
 
 test('shutdown cancels pending work and releases the queue without publishing', async (t) => {
   const { dir, manager, start, idle, hold, held, last, workspace } = await setup(t);
-  const extra = join(dir, 'other.txt');
-  await writeFile(extra, 'second');
   hold();
   await start();
   await held();
-  await start(extra);
+  const zip = join(dir, 'queued.zip');
+  await writeFile(zip, 'queued');
+  const input = {
+    direction: 'import',
+    format: 'zip',
+    requestKey: randomUUID(),
+    target: 'personal',
+  } as const;
+  const accepted = await manager.start(input, zip);
+  assert.deepEqual(await manager.start(input, zip), accepted);
+  assert.equal(last().format, 'zip');
+  assert.equal(last().title, 'queued');
   assert.equal(last().phase, 'queued');
   await manager.shutdown();
   await idle();

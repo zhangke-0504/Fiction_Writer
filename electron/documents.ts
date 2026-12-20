@@ -126,7 +126,7 @@ const missingFrontmatter = () =>
     id: 'documentFrontmatterMissing',
   });
 
-function frontmatterFields(ref: DocRef, header: string, body?: string): Fields {
+function parseFields(type: DocType, header: string, body?: string): Fields {
   let fields: Fields;
   try {
     fields = yaml(header) as Fields;
@@ -135,12 +135,28 @@ function frontmatterFields(ref: DocRef, header: string, body?: string): Fields {
       id: 'documentFrontmatterInvalid',
     });
   }
-  validateDocument(ref.type, fields, body);
+  validateDocument(type, fields, body);
+  return fields;
+}
+
+function frontmatterFields(ref: DocRef, header: string, body?: string): Fields {
+  const fields = parseFields(ref.type, header, body);
   if (fields.id !== undefined && fields.id !== ref.id)
     throw new WorkspaceError('元数据 ID 与文件身份不同', 'invalid_frontmatter', {
       id: 'documentIdMismatch',
     });
   return { ...fields, id: ref.id };
+}
+
+/** An archive supplies the document identity in the header, not in the filename. */
+export function readArchiveMarkdown(type: DocType, text: string) {
+  if (type === 'outline' || !/^---(?:\r?\n|$)/.test(text)) return { body: text };
+  const match = frontmatter.exec(text);
+  if (!match) throw missingFrontmatter();
+  const body = text.slice(match[0].length);
+  const fields = parseFields(type, match[1], body);
+  if (fields.id !== undefined && !isId(fields.id)) throw invalidFormat();
+  return { fields, body };
 }
 
 /** Stop at the closing line without decoding any body bytes from the same block. */

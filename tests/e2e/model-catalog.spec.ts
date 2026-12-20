@@ -109,6 +109,8 @@ test('composer warns on submit, keeps the draft through settings, and sends the 
         return reply;
       });
     });
+    // Returning from settings restores the selection before the panel projection is current.
+    await expect(button('发送')).toBeEnabled();
     await draft.press('Enter');
     await expect
       .poll(() => app.evaluate(() => (globalThis as CreationGate).modelTestCreation.returned))

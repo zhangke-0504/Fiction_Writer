@@ -13,13 +13,14 @@ import {
   type TransferProblem,
   type TransferTask,
   type PersonalBook,
-  bookFormats,
+  type BookFormat,
 } from '../shared/contracts';
 import { isReadCancelled, useViewReads, type ViewRefresh } from './view-reads';
 import { startReload } from './diagnostics';
 import { forgetBookReadingPosition } from './book-reading-position';
 import { forgetBookModelPreferences } from './session-model-preferences';
 import { Dialog, ErrorText, Icon, errorDetails, norm, type DisplayFeedback } from './ui';
+import { moveMenuFocus, TransferFormatMenu } from './TransferFormatMenu';
 import './library-actions.css';
 
 export type LibraryPosition = { query: string; start: number; pageSize: number; firstBookId?: string };
@@ -72,13 +73,10 @@ function BookActions({
   duplicate: () => void;
   remove: () => void;
   openDirectory: () => void;
-  exportBook: () => void;
+  exportBook: (format: BookFormat) => void;
   exporting: boolean;
 }) {
-  const { actions, transfers } = useLanguage();
-  const formats = useId();
-  const submenu = useRef<HTMLDivElement>(null);
-  const trigger = useRef<HTMLButtonElement>(null);
+  const { actions } = useLanguage();
   const id = useId();
   const menu = useRef<HTMLDivElement>(null);
   const name = actions.bookActions(title);
@@ -108,34 +106,19 @@ function BookActions({
         role="menu"
         aria-label={name}
         onToggle={(e) => {
-          if (e.newState === 'open') e.currentTarget.querySelector('button')?.focus();
+          if (
+            e.target === e.currentTarget &&
+            e.newState === 'open' &&
+            !e.currentTarget.contains(document.activeElement)
+          )
+            e.currentTarget.querySelector('button')?.focus();
         }}
         onKeyDown={(e) => {
           if (e.key === 'Tab') {
             e.currentTarget.hidePopover();
             return;
           }
-          const items = Array.from(
-            e.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'),
-          );
-          const index = items.findIndex((item) => item === e.target);
-          switch (e.key) {
-            case 'ArrowDown':
-              items[(index + 1) % items.length]?.focus();
-              break;
-            case 'ArrowUp':
-              items[(index + items.length - 1) % items.length]?.focus();
-              break;
-            case 'Home':
-              items[0]?.focus();
-              break;
-            case 'End':
-              items.at(-1)?.focus();
-              break;
-            default:
-              return;
-          }
-          e.preventDefault();
+          moveMenuFocus(e);
         }}
       >
         {entries.map(({ label, icon, run }) => (
@@ -154,62 +137,7 @@ function BookActions({
             {label}
           </button>
         ))}
-        <button
-          type="button"
-          role="menuitem"
-          tabIndex={-1}
-          popoverTarget={formats}
-          aria-haspopup="menu"
-          ref={trigger}
-          disabled={exporting}
-          onKeyDown={(e) => {
-            if (e.key === 'ArrowRight') {
-              e.preventDefault();
-              trigger.current?.click();
-            }
-          }}
-        >
-          <Icon name="export" size={15} />
-          {transfers.export}
-        </button>
-      </div>
-      <div
-        ref={submenu}
-        id={formats}
-        popover="auto"
-        role="menu"
-        aria-label={transfers.export}
-        className="book-actions-menu book-formats"
-        onToggle={(e) => {
-          if (e.newState === 'open') e.currentTarget.querySelector('button')?.focus();
-        }}
-        onKeyDown={(e) => {
-          if (e.key === 'ArrowLeft' || e.key === 'Escape') {
-            e.preventDefault();
-            e.currentTarget.hidePopover();
-            trigger.current?.focus();
-          }
-          if (e.key === 'Tab') {
-            e.currentTarget.hidePopover();
-            menu.current?.hidePopover();
-          }
-        }}
-      >
-        {bookFormats.map((format) => (
-          <button
-            key={format}
-            type="button"
-            role="menuitem"
-            tabIndex={-1}
-            onClick={() => {
-              submenu.current?.hidePopover();
-              menu.current?.hidePopover();
-              exportBook();
-            }}
-          >
-            {format.toUpperCase()}
-          </button>
-        ))}
+        <TransferFormatMenu parent={menu} disabled={exporting} onSelect={exportBook} />
       </div>
     </>
   );
@@ -243,7 +171,6 @@ export function Library({
     : failed?.problem
       ? failed.title + ' · ' + transfers.problem[failed.problem]
       : undefined;
-  const tooltip = useId();
   const [tab, setTab] = useState<'personal' | 'trash'>('personal');
   const [trashPosition, setTrashPosition] = useState<LibraryPosition>({
     query: '',
@@ -472,15 +399,15 @@ export function Library({
     }
   }
   const target = importTarget(tab);
-  async function startTransfer(bookId?: string) {
+  async function startTransfer(format: BookFormat, bookId?: string) {
     if (!target) return;
     setProblem(undefined);
     const requestKey = crypto.randomUUID();
     try {
       const result = await transferApi.start(
         bookId
-          ? { direction: 'export', bookId, format: 'txt', requestKey }
-          : { direction: 'import', target, format: 'txt', requestKey },
+          ? { direction: 'export', bookId, format, requestKey }
+          : { direction: 'import', target, format, requestKey },
       );
       if (result && 'problem' in result) setProblem(result.problem);
     } catch {
@@ -549,17 +476,7 @@ export function Library({
           <p className="muted">{shell.libraryDescription}</p>
         </div>
         <div className="library-heading-actions">
-          {target && (
-            <span className="import-trigger">
-              <button type="button" aria-describedby={tooltip} onClick={() => void startTransfer()}>
-                <Icon name="import" />
-                {transfers.import}
-              </button>
-              <span role="tooltip" id={tooltip}>
-                {transfers.formats}
-              </span>
-            </span>
-          )}
+          {target && <TransferFormatMenu onSelect={(format) => void startTransfer(format)} />}
           <button
             className="primary"
             onClick={() => {
@@ -669,7 +586,8 @@ export function Library({
                   )}
                   {task ? (
                     <p className="book-summary" role="status">
-                      {transfers[task.direction]} · {transfers.phase[task.phase]}
+                      {transfers[task.direction]} {task.format.toUpperCase()} ·{' '}
+                      {transfers.phase[task.phase]}
                       {task.total !== undefined && task.total > 0
                         ? ' ' + task.done + ' / ' + task.total
                         : ''}
@@ -746,7 +664,7 @@ export function Library({
                     remove={() => void mutate('book.delete', b.id)}
                     openDirectory={() => void openDirectory(b.id)}
                     exporting={!!task}
-                    exportBook={() => void startTransfer(b.id)}
+                    exportBook={(format) => void startTransfer(format, b.id)}
                   />
                 )}
               </article>

@@ -2,7 +2,6 @@ import type { TransferPhase, TransferProblem, TransferTask } from '../../shared/
 
 export const transfersZh = {
   import: '导入',
-  formats: '支持导入格式：TXT',
   export: '导出',
   cancel: '取消任务',
   active: '后台文件任务',
@@ -14,6 +13,8 @@ export const transfersZh = {
     queued: '排队中',
     preparing: '准备中',
     processing: '处理中',
+    compressing: '压缩中',
+    extracting: '解压中',
     checking: '校验中',
     publishing: '正在完成',
     completed: '已完成',
@@ -21,7 +22,11 @@ export const transfersZh = {
     failed: '失败',
   } satisfies Record<TransferPhase, string>,
   problem: {
-    invalid: '请选择有效的 TXT 文件',
+    invalid: '请选择与所选格式匹配的文件',
+    archive: 'ZIP 文件损坏、已加密或无法读取',
+    layout: 'ZIP 目录或文件类型不符合小说格式要求',
+    limit: 'ZIP 内容超过导入导出限制',
+    markdown: '稿件的 Markdown 内容、属性或文档 ID 无效',
     encoding: '无法识别文本编码，请将文件另存为 UTF-8 后重试',
     empty: '没有可导入的正文',
     changed: '来源发生变化，请重试',
@@ -31,17 +36,18 @@ export const transfersZh = {
     busy: '该作品或路径已有文件任务',
   } satisfies Record<TransferProblem, string>,
   importSuccess: (task: TransferTask) =>
-    '《' +
-    task.title +
-    '》导入成功，' +
-    (task.automatic ? '已自动分段，' : '') +
-    '共 ' +
-    task.total +
-    ' 章',
+    task.counts
+      ? `《${task.title}》导入成功，共 ${task.counts.chapters} 章、${task.counts.subjects} 个主体、${task.counts.clues} 条伏笔`
+      : '《' +
+        task.title +
+        '》导入成功，' +
+        (task.automatic ? '已自动分段，' : '') +
+        '共 ' +
+        task.total +
+        ' 章',
 };
 export const transfersEn: typeof transfersZh = {
   import: 'Import',
-  formats: 'Supported import format: TXT',
   export: 'Export',
   cancel: 'Cancel transfer',
   active: 'Background file transfers',
@@ -53,6 +59,8 @@ export const transfersEn: typeof transfersZh = {
     queued: 'Queued',
     preparing: 'Preparing',
     processing: 'Processing',
+    compressing: 'Compressing',
+    extracting: 'Extracting',
     checking: 'Checking',
     publishing: 'Finishing',
     completed: 'Completed',
@@ -60,7 +68,11 @@ export const transfersEn: typeof transfersZh = {
     failed: 'Failed',
   },
   problem: {
-    invalid: 'Choose a valid TXT file.',
+    invalid: 'Choose a file matching the selected format.',
+    archive: 'The ZIP is damaged, encrypted or unreadable.',
+    layout: 'The ZIP contains unexpected paths or file types.',
+    limit: 'The ZIP exceeds transfer limits.',
+    markdown: 'Invalid manuscript content, metadata or document ID.',
     encoding: 'Unknown text encoding. Save as UTF-8 and try again.',
     empty: 'No text to import.',
     changed: 'The source changed. Try again.',
@@ -70,10 +82,12 @@ export const transfersEn: typeof transfersZh = {
     busy: 'A transfer is already using this book or path.',
   },
   importSuccess: (task) =>
-    'Imported “' +
-    task.title +
-    '”: ' +
-    task.total +
-    ' chapters' +
-    (task.automatic ? ' (automatically divided)' : ''),
+    task.counts
+      ? `Imported “${task.title}” · ${task.counts.chapters} chapters, ${task.counts.subjects} subjects, ${task.counts.clues} clues`
+      : 'Imported “' +
+        task.title +
+        '”: ' +
+        task.total +
+        ' chapters' +
+        (task.automatic ? ' (automatically divided)' : ''),
 };

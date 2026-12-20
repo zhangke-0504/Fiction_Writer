@@ -13,9 +13,14 @@ export interface TransferWork {
   stamp?: string;
   root: string;
   staging: string;
+  folder: string;
+  pressure: Int32Array;
   tempId?: string;
 }
-export type Progress = Pick<TransferTask, 'phase' | 'done' | 'total' | 'title' | 'author' | 'automatic'>;
+export type Progress = Pick<
+  TransferTask,
+  'phase' | 'done' | 'total' | 'author' | 'automatic' | 'counts'
+> & { title?: string };
 async function batches<T>(items: T[], work: (item: T, i: number) => Promise<void>) {
   for (let i = 0; i < items.length; i += 2) {
     const batch = await Promise.allSettled(items.slice(i, i + 2).map((item, j) => work(item, i + j)));
@@ -118,6 +123,10 @@ export async function prepareTransfer(
   progress: (p: Progress) => void,
   confirm: () => Promise<void>,
 ) {
+  if (work.task.format === 'zip') {
+    const { prepareZip } = await import('./novel-zip.js');
+    return prepareZip(work, progress, confirm);
+  }
   if (work.task.direction === 'import') return stageImport(work, progress);
   const { title, chapters } = await snapshot(work, progress);
   // The live book is no longer consulted once the coordinator accepts this snapshot.

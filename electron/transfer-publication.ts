@@ -2,12 +2,13 @@ import { promises as fs } from 'node:fs';
 import { join, dirname, isAbsolute, extname, relative } from 'node:path';
 import { TransferError, identity, fileStamp } from './transfer-path.js';
 import type { WorkspaceService } from './workspace.js';
-import type { TransferTask } from '../shared/contracts.js';
+import { bookFormats, type BookFormat, type TransferTask } from '../shared/contracts.js';
 import { isId } from '../shared/workspace-id.js';
 
 // Recovery records contain no manuscript. Never accept a temporary path from a record;
 // derive it from the operation UUID and check ownership before removing anything.
 interface Receipt {
+  format?: BookFormat;
   taskId: string;
   bookId: string;
   createdAt: string;
@@ -27,12 +28,13 @@ export class Publication {
   ) {
     const { taskId, bookId, destination } = record;
     if (
+      (record.format !== undefined && !bookFormats.includes(record.format)) ||
       !uuid.test(taskId) ||
       !isId(bookId) ||
       (destination !== undefined &&
         (typeof destination !== 'string' ||
           !isAbsolute(destination) ||
-          extname(destination).toLowerCase() !== '.txt'))
+          extname(destination).toLowerCase() !== '.' + (record.format ?? 'txt')))
     )
       throw new TransferError('target');
     this.target = destination ?? workspace.bookRoot(bookId);
@@ -101,7 +103,8 @@ export async function recoverTransfers(workspace: WorkspaceService) {
           taskId: record.taskId,
           bookId: record.bookId,
           createdAt: record.createdAt,
-          title: 'TXT',
+          format: record.format ?? 'txt',
+          title: (record.format ?? 'txt').toUpperCase(),
           direction: record.destination ? 'export' : 'import',
           phase: 'failed',
           problem: 'interrupted',

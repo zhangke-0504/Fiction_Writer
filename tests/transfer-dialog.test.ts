@@ -65,3 +65,43 @@ test('suggest safe file names and confirm the final destination', async (t) => {
     {},
   );
 });
+test('ZIP filters and final path confirmation follow the selected format', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'zip-picker-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'draft');
+  await writeFile(file + '.zip', 'existing');
+  const calls: unknown[] = [];
+  const submit = async (method: string, data: unknown) => {
+    if (method === 'internal.exportTitle') return 'con.ZIP.zip';
+    calls.push(data);
+    return { taskId: 'zip' };
+  };
+  let paths = ['novel.ZIP'];
+  const filters = [{ name: 'ZIP', extensions: ['zip'] }];
+  const dialog = {
+    showOpenDialog: async (_win: unknown, opts: unknown) => {
+      assert.deepEqual(opts, { properties: ['openFile'], filters });
+      return { filePaths: paths };
+    },
+    showSaveDialog: async (_win: unknown, opts: unknown) => {
+      assert.deepEqual(opts, { defaultPath: '_con.zip', filters });
+      return { filePath: file };
+    },
+    showMessageBox: async (_win: unknown, opts: { detail: string }) => {
+      assert.equal(opts.detail, file + '.zip');
+      return { response: 0 };
+    },
+  } as unknown as Dialog;
+  const input = { ...args, format: 'zip' } as const;
+  assert.deepEqual(await selectTransfer(win, dialog, input, submit, true), { taskId: 'zip' });
+  paths = ['a.zip', 'b.zip'];
+  assert.deepEqual(await selectTransfer(win, dialog, input, submit, true), { problem: 'invalid' });
+  paths = ['a.txt'];
+  assert.deepEqual(await selectTransfer(win, dialog, input, submit, true), { problem: 'invalid' });
+  const output = { ...input, direction: 'export', bookId: 'b' } as const;
+  assert.equal(await selectTransfer(win, dialog, output, submit, true), null);
+  assert.equal(calls.length, 1);
+  dialog.showMessageBox = async () => ({ response: 1, checkboxChecked: false });
+  assert.deepEqual(await selectTransfer(win, dialog, output, submit, true), { taskId: 'zip' });
+  assert.equal((calls[1] as { file: string }).file, file + '.zip');
+});
