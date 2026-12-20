@@ -18,7 +18,11 @@ export type HistoryCheck = {
 };
 
 /** Only ordinary manuscript files. A failed enumeration must never look like a deletion. */
-export async function manuscriptFiles(root: string, probe?: ReadProbe): Promise<Inventory> {
+export async function manuscriptFiles(
+  root: string,
+  probe?: ReadProbe,
+  batchSize = 12,
+): Promise<Inventory> {
   const names = ['book.md', 'outline.md'];
   for (const folder of Object.values(itemFolders)) {
     const directory = join(root, folder);
@@ -33,8 +37,8 @@ export async function manuscriptFiles(root: string, probe?: ReadProbe): Promise<
     }
   }
   const files: Inventory = new Map();
-  for (let i = 0; i < names.length; i += 12) {
-    const batch = names.slice(i, i + 12);
+  for (let i = 0; i < names.length; i += batchSize) {
+    const batch = names.slice(i, i + batchSize);
     probe?.io('stat', batch.length);
     const stats = await Promise.all(batch.map((name) => manuscriptStat(root, name)));
     batch.forEach((name, index) => files.set(name, stats[index]));
@@ -122,20 +126,21 @@ async function scan(
   createdAt?: string,
   probe?: ReadProbe,
   check?: HistoryCheck,
+  batchSize?: number,
 ): Promise<History> {
   const partial =
     previous && check?.changed?.size
       ? await changedFiles(root, previous, check.changed, probe)
       : undefined;
-  const inventory = partial ?? (await manuscriptFiles(root, probe));
+  const inventory = partial ?? (await manuscriptFiles(root, probe, batchSize));
   const files: History['files'] = partial ? { ...previous!.files } : {};
   let earliest = Infinity,
     latest = 0,
     changedAt = 0;
   const names = [...inventory.keys()];
-  for (let i = 0; i < names.length; i += 8) {
+  for (let i = 0; i < names.length; i += batchSize ?? 8) {
     await Promise.all(
-      names.slice(i, i + 8).map(async (name) => {
+      names.slice(i, i + (batchSize ?? 8)).map(async (name) => {
         const stat = inventory.get(name)!;
         const stamp = documentStamp(stat);
         const mtime = Number(stat.mtimeMs);
@@ -195,8 +200,8 @@ async function scan(
   };
 }
 
-export async function initializeHistory(root: string, createdAt: string) {
-  const history = await scan(root, undefined, createdAt);
+export async function initializeHistory(root: string, createdAt: string, batchSize?: number) {
+  const history = await scan(root, undefined, createdAt, undefined, undefined, batchSize);
   await saveHistory(root, history);
   return history;
 }

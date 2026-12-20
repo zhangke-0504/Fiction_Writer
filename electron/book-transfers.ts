@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { join, basename, dirname, extname, isAbsolute } from 'node:path';
 import {
+  bookFormats,
   canCancelTransfer,
   importTarget,
   type TransferRequest,
@@ -80,6 +81,14 @@ export class BookTransferManager {
   private history: TransferTask[] = [];
   private requests = new Map<string, string>();
   private closing = false;
+  // Sample workspace demand at the normal progress cadence. This never queues
+  // foreground work behind a transfer or sends manuscript data across threads.
+  private readonly pressure = new Int32Array(new SharedArrayBuffer(4));
+  private updatePressure() {
+    const simultaneous =
+      this.jobs.size > 1 && Array.from(this.jobs.values()).filter((j) => j.running).length > 1;
+    Atomics.store(this.pressure, 0, Number(simultaneous || this.workspace.busyWithManuscripts));
+  }
   constructor(
     private workspace: WorkspaceService,
     private notify: (s: TransferSnapshot) => void,
@@ -107,10 +116,10 @@ export class BookTransferManager {
     selectedStamp?: string | null,
   ): Promise<TransferReply> {
     if (
-      input.format !== 'txt' ||
+      !bookFormats.includes(input.format) ||
       !isId(input.requestKey) ||
       !isAbsolute(file) ||
-      extname(file).toLowerCase() !== '.txt'
+      extname(file).toLowerCase() !== '.' + input.format
     )
       return { problem: 'invalid' };
     const importing = input.direction === 'import';
@@ -121,7 +130,9 @@ export class BookTransferManager {
       if (selectedStamp !== undefined && selectedStamp !== (stamp ?? null)) return { problem: 'target' };
       const bookId = importing ? randomUUID() : input.bookId;
       const info = importing
-        ? fileInfo(file)
+        ? input.format === 'zip'
+          ? { title: basename(file).slice(0, -4), author: undefined }
+          : fileInfo(file)
         : (await this.workspace.readDocument(bookId, { type: 'book', id: bookId })).fields;
       if (importing && !stamp) return { problem: 'io' };
       const canonical = join(await realpath(dirname(file)), basename(file));
@@ -136,6 +147,7 @@ export class BookTransferManager {
       const taskId = randomUUID(),
         createdAt = new Date().toISOString();
       const task: TransferTask = {
+        format: input.format,
         taskId,
         bookId,
         createdAt,
@@ -145,6 +157,7 @@ export class BookTransferManager {
         author: info.author,
       };
       const pub = new Publication(this.workspace, {
+        format: input.format,
         taskId,
         bookId,
         createdAt,
@@ -202,6 +215,7 @@ export class BookTransferManager {
       stop: { signal },
     } = job;
     const update = (p: Partial<TransferTask>) => {
+      this.updatePressure();
       Object.assign(task, p);
       this.changed();
     };
@@ -221,6 +235,8 @@ export class BookTransferManager {
           task,
           root: before?.root ?? '',
           staging: pub.staging,
+          folder: pub.folder,
+          pressure: this.pressure,
           file,
           stamp,
           tempId: pub.record.tempId,

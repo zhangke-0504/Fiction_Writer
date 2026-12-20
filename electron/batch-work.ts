@@ -68,6 +68,10 @@ export class BatchWork {
     this.memoryBytes = direct ? 0 : (options.memoryBytes ?? 24 * 1024 * 1024);
   }
 
+  get busy() {
+    return this.active > 0;
+  }
+
   private async acquire(signal?: AbortSignal) {
     signal?.throwIfAborted();
     if (this.active < this.width) {

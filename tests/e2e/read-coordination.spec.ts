@@ -265,6 +265,7 @@ test('progress-only transfer snapshots do not normalize the library again or req
               bookId: 'pending',
               title: '测试导入',
               direction: 'import',
+              format: 'txt',
               createdAt,
               phase: 'checking',
               done,

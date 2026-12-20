@@ -138,10 +138,6 @@
 .library-heading-actions button {
   min-height: 38px;
 }
-.import-trigger {
-  position: relative;
-}
-.import-trigger [role='tooltip'],
 .transfer-toast {
   background: var(--raise);
   color: var(--ink);
@@ -151,21 +147,16 @@
   padding: 8px 12px;
   font-size: var(--text-sm);
 }
-.import-trigger [role='tooltip'] {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  white-space: nowrap;
-  z-index: 2;
-  visibility: hidden;
-  pointer-events: none;
-}
-.import-trigger:is(:hover, :focus-within) [role='tooltip'] {
-  visibility: visible;
-}
 .book-actions-menu.book-formats {
   position-area: left center;
-  position-try-fallbacks: flip-inline;
+  position-try-fallbacks:
+    flip-inline,
+    left span-top,
+    left span-bottom,
+    right span-top,
+    right span-bottom,
+    bottom center,
+    top center;
   margin: 0 6px;
   min-width: 105px;
 }

@@ -7,8 +7,13 @@ import asar from '@electron/asar';
 const appResources = [
   'package.json',
   'dist/index.html',
+  'dist/cc-switch-vendor-logos-license.txt',
   'dist-electron/electron/main.js',
   'dist-electron/electron/worker.js',
+  'dist-electron/electron/transfer-thread.js',
+  'dist-electron/electron/novel-zip.js',
+  'dist-electron/electron/zip-archive.js',
+  'dist-electron/electron/zip-layout.js',
   'dist-electron/electron/preload.cjs',
   'dist-electron/electron/profile-migration.js',
   'dist-electron/shared/rpc.js',

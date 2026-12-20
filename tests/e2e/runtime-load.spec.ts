@@ -165,6 +165,7 @@ test('S2/S4-S7 edit a long chapter during concurrent runs, review, file change a
       (await rpc<TransferSnapshot>(page, 'book.transfer.list')).tasks.map((t) => t.phase);
     await rpc(page, 'test.holdTransfer', { hold: true });
     await button(page, '导入').click();
+    await page.getByRole('menuitem', { name: 'TXT', exact: true }).click();
     await button(page, 'atlas 的操作').click();
     await page.getByRole('menuitem', { name: '导出', exact: true }).click();
     await page.getByRole('menuitem', { name: 'TXT', exact: true }).click();

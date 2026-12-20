@@ -35,8 +35,13 @@ test('native TXT selections, non-blocking parallel import/export, same-book save
     );
     const imp = button(page, '导入');
     await imp.focus();
-    await expect(page.getByRole('tooltip')).toContainText('TXT');
+    await imp.press('Enter');
+    await expect(item(page, 'TXT')).toBeFocused();
+    await expect(item(page, 'ZIP')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(imp).toBeFocused();
     await imp.click();
+    await item(page, 'TXT').click();
     expect((await tasks(page)).tasks).toHaveLength(0);
     const id = await page.evaluate(async () => {
       const { id } = await window.fw.request<{ id: string }>('book.create', {
@@ -57,6 +62,7 @@ test('native TXT selections, non-blocking parallel import/export, same-book save
       return id;
     });
     await imp.click();
+    await item(page, 'TXT').click();
     await expect(page.locator('.book-copy-spinner')).toHaveCount(1);
     await expect(button(page, '新书')).toHaveCount(0);
     await button(page, '原书 的操作').click();
@@ -120,14 +126,140 @@ test('native TXT selections, non-blocking parallel import/export, same-book save
     await expect(button(page, '新书')).toHaveCount(1);
     await page.evaluate(() => window.fw.request('test.holdTransfer', { hold: true }));
     await imp.click();
+    await item(page, 'TXT').click();
     await button(page, '取消任务').click();
     await expect.poll(async () => (await tasks(page)).tasks.at(-1)?.phase).toBe('cancelled');
     await expect(button(page, '新书')).toHaveCount(1);
     await imp.click();
+    await item(page, 'TXT').click();
     await expect(button(page, '取消任务')).toBeVisible();
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
     await button(page, '返回 Writer').click();
     await expect(button(page, '取消任务')).toBeVisible();
+  } finally {
+    await app
+      .evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.destroy())
+      .catch(() => {});
+    await app.close().catch(() => {});
+  }
+});
+test('hover menus stay reachable, keep focus and round-trip the selected same-title ZIP', async ({}, info) => {
+  test.setTimeout(90000);
+  const output = info.outputPath('chosen.ZIP');
+  const app = await electron.launch({
+    args: ['.'],
+    env: {
+      ...process.env,
+      FW_TEST_ROOT: info.outputPath('app'),
+      FW_E2E: '1',
+      FW_E2E_SHOW_WINDOW: '0',
+      FW_E2E_UNTHROTTLED: '1',
+    },
+  });
+  try {
+    const page = await firstWindowInChinese(app);
+    const win = await app.browserWindow(page);
+    await win.evaluate((w) => w.setSize(760, 540));
+    await app.evaluate(({ dialog }, file) => {
+      let saves = 0,
+        opens = 0;
+      dialog.showSaveDialog = async () => {
+        saves++;
+        return { canceled: false, filePath: file };
+      };
+      dialog.showOpenDialog = async () => {
+        opens++;
+        return { canceled: false, filePaths: [file] };
+      };
+      Object.assign(dialog, { counts: () => [saves, opens] });
+    }, output);
+    const counts = () =>
+      app.evaluate(({ dialog }) => (dialog as unknown as { counts: () => number[] }).counts());
+    const create = (summary: string) =>
+      page.evaluate(
+        (summary) => window.fw.request<{ id: string }>('book.create', { title: '同名', summary }),
+        summary,
+      );
+    const selected = await create('第一本');
+    await create('第二本');
+
+    await page.locator('.library input').first().focus();
+    const trigger = button(page, '导入');
+    await trigger.hover();
+    const txt = item(page, 'TXT'),
+      zip = item(page, 'ZIP');
+    await expect(page.locator('.library input').first()).toBeFocused();
+    await expect(txt).toBeInViewport({ ratio: 1 });
+    await expect(zip).toBeInViewport({ ratio: 1 });
+    await trigger.evaluate((b) => {
+      b.style.position = 'fixed';
+      b.style.left = '12px';
+      b.style.top = '80px';
+    });
+    await trigger.hover();
+    await expect(zip).toBeInViewport({ ratio: 1 });
+    expect((await zip.boundingBox())!.x).toBeGreaterThan((await trigger.boundingBox())!.x);
+    await trigger.evaluate((b) => b.removeAttribute('style'));
+    await trigger.click();
+    await expect(txt).toBeFocused();
+    await page.keyboard.press('ArrowDown');
+    await expect(zip).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(trigger).toBeFocused();
+    await expect(zip).toBeHidden();
+    await page.mouse.move(1, 250);
+    await trigger.hover();
+    await page.mouse.move(1, 250);
+    await expect(zip).toBeHidden();
+    const row = page.locator('[data-book-id="' + selected.id + '"]');
+    await row.locator('.book-actions-trigger').click();
+    const exp = item(page, '导出');
+    await exp.hover();
+    await expect(zip).toBeInViewport({ ratio: 1 });
+    await expect(txt).toBeInViewport({ ratio: 1 });
+    const dest = await zip.boundingBox();
+    await page.mouse.move(dest!.x + dest!.width / 2, dest!.y + dest!.height / 2, { steps: 5 });
+    await expect(exp).toBeVisible();
+    await win.evaluate((w) => w.setSize(800, 580));
+    await expect(zip).toBeInViewport({ ratio: 1 });
+    expect(await counts()).toEqual([0, 0]);
+    await zip.click();
+    await expect.poll(async () => (await tasks(page)).tasks.at(-1)?.phase).toBe('completed');
+    expect((await tasks(page)).tasks[0]).toMatchObject({ bookId: selected.id, format: 'zip' });
+    await trigger.hover();
+    await zip.click();
+    await expect
+      .poll(async () => (await tasks(page)).tasks.map((t) => t.phase))
+      .toEqual(['completed', 'completed']);
+    expect(await counts()).toEqual([1, 1]);
+    await expect(page.locator('.transfer-toast')).toContainText('共 0 章、0 个主体、0 条伏笔');
+    const copy = (await tasks(page)).tasks[1];
+    expect(copy.bookId).not.toBe(selected.id);
+    await expect(page.locator('[data-book-id="' + copy.bookId + '"]')).toContainText('第一本');
+    await expect(button(page, '同名')).toHaveCount(3);
+    // The transfer exit confirmation must never discard an unresolved draft.
+    await page.evaluate(() => window.fw.request('test.holdTransfer', { hold: true }));
+    await trigger.hover();
+    await zip.click();
+    await expect(page.locator('.transfer-count')).toBeVisible();
+    await page
+      .locator('article[data-book-id="' + copy.bookId + '"]')
+      .getByRole('button', { name: '同名', exact: true })
+      .click();
+    const editor = page.getByLabel('Markdown 编辑器', { exact: true });
+    await expect(editor).toHaveText('第一本');
+    await editor.fill('');
+    await win.evaluate((w) => w.close());
+    await button(page, '取消任务并退出').click();
+    await button(page, '返回处理').click();
+    await expect(editor).toHaveText('');
+    await page.evaluate(async () => {
+      const snapshot = await window.fw.request<TransferSnapshot>('book.transfer.list');
+      await window.fw.request('book.transfer.cancel', { taskId: snapshot.tasks.at(-1)!.taskId });
+    });
+    await expect.poll(async () => (await tasks(page)).tasks.at(-1)?.phase).toBe('cancelled');
+    await editor.fill('第一本');
+    await editor.press('Control+s');
   } finally {
     await app
       .evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]?.destroy())
@@ -195,6 +327,7 @@ test('a failed import stays localized after navigation and a worker restart leav
     }, source);
     const imp = button(page, '导入');
     await imp.dispatchEvent('click');
+    await item(page, 'TXT').dispatchEvent('click');
     await expect(page.getByRole('alert')).toContainText('没有可导入的正文');
     await button(page, '设置').dispatchEvent('click');
     await button(page, '语言').dispatchEvent('click');
@@ -205,6 +338,7 @@ test('a failed import stays localized after navigation and a worker restart leav
     const old = await tasks(page);
     await page.evaluate(() => window.fw.request('test.holdTransfer', { hold: true }));
     await button(page, 'Import').dispatchEvent('click');
+    await item(page, 'TXT').dispatchEvent('click');
     await expect.poll(async () => (await tasks(page)).tasks.at(-1)?.phase).toBe('checking');
     await page.evaluate(() => window.fw.request('test.crash').catch(() => {}));
     await expect
@@ -213,6 +347,7 @@ test('a failed import stays localized after navigation and a worker restart leav
     await expect(page.locator('.book-row')).toHaveCount(0);
     await expect(page.getByRole('alert')).toContainText('interrupted');
     await button(page, 'Import').dispatchEvent('click');
+    await item(page, 'TXT').dispatchEvent('click');
     await expect(page.locator('.book-row .book-actions-trigger')).toHaveCount(1);
     await expect(page.locator('.transfer-toast')).toContainText('automatically divided');
     for (const stream of ['frontend', 'backend'] as const) {

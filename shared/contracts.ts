@@ -404,22 +404,38 @@ export type ImportTarget = 'personal';
 export function importTarget(tab: unknown): ImportTarget | undefined {
   return tab === 'personal' ? 'personal' : undefined;
 }
-export const bookFormats = ['txt'] as const;
-export type TransferRequest = { requestKey: string; format: (typeof bookFormats)[number] } & (
+export const bookFormats = ['txt', 'zip'] as const;
+export type BookFormat = (typeof bookFormats)[number];
+export type TransferRequest = { requestKey: string; format: BookFormat } & (
   { direction: 'import'; target: ImportTarget } | { direction: 'export'; bookId: string }
 );
 export type TransferProblem =
-  'invalid' | 'encoding' | 'empty' | 'changed' | 'target' | 'io' | 'interrupted' | 'busy';
+  | 'invalid'
+  | 'archive'
+  | 'layout'
+  | 'limit'
+  | 'markdown'
+  | 'encoding'
+  | 'empty'
+  | 'changed'
+  | 'target'
+  | 'io'
+  | 'interrupted'
+  | 'busy';
 export type TransferPhase =
   | 'queued'
   | 'preparing'
   | 'processing'
+  | 'compressing'
+  | 'extracting'
   | 'checking'
   | 'publishing'
   | 'completed'
   | 'cancelled'
   | 'failed';
 export interface TransferTask {
+  format: BookFormat;
+  counts?: { chapters: number; subjects: number; clues: number };
   taskId: string;
   bookId: string;
   direction: TransferRequest['direction'];

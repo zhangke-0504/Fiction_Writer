@@ -6,7 +6,7 @@ let lastPhase: Progress['phase'] | undefined,
   lastTime = 0;
 function report(progress: Progress) {
   const now = performance.now();
-  if (lastPhase === progress.phase && now - lastTime < 250) return;
+  if (lastPhase === progress.phase && now - lastTime < 250 && progress.done !== progress.total) return;
   lastPhase = progress.phase;
   lastTime = now;
   port.postMessage({ progress });
