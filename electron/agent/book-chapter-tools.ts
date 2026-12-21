@@ -156,7 +156,7 @@ export function bookChapterTools(
     {
       name: 'book_generate_chapter',
       description:
-        '按作者要求流式写一个实际存在的章节，只交付指定范围内的叙事正文。只准备目录或资料时不用。draft 只写空章，append 保留旧稿，replace 仅用于明确重写；insert 用当前修订和唯一原文插入，不修改两侧。direction 只传当前章的任务和适用的作者约束；全书规划写入大纲，工作说明和提问留在会话。resume 只在明确继续此私有断点时传 true。可选 attachmentRefs 仅提供本章相关的附件选段。',
+        '按作者要求流式写一个实际存在的章节，只交付指定范围内的叙事正文。只准备目录或资料时不用。按大纲推进剧情不等于改设。涉及既有事实先用已见正文，仅缺依据时定向查原文；与旧卡或计划冲突，除作者明确改设外，在 direction 只给出据正文推得的当时状态，落实到新稿。已核实的内容不必反复回读。draft 只写空章，append 保留旧稿，replace 仅用于明确重写；insert 用当前修订和唯一原文插入，不修改两侧。direction 只传当前章的任务和适用的作者约束；全书规划写入大纲，工作说明和提问留在会话。resume 只在明确继续此私有断点时传 true。可选 attachmentRefs 仅提供本章相关的附件选段。',
       discovery: {
         purpose: '流式起草、续写、重写指定章节或插入新增段落',
         aliases: ['生成章节正文', '续写下章', '插入过渡'],

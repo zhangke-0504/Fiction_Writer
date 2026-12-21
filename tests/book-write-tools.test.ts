@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import test, { type TestContext } from 'node:test';
 import { bookApplyChangesTool } from '../electron/agent/book-write-tools.js';
 import { readBookContext } from '../electron/agent/book-read-tools.js';
+import { recallBookMemory } from '../electron/agent/book-memory.js';
 import { bookChapterTools } from '../electron/agent/book-chapter-tools.js';
 import { BookWork } from '../electron/agent/book-work.js';
 import type { ModelProvider } from '../electron/agent/model.js';
@@ -27,6 +28,7 @@ import { webResearchTools, webSourceFingerprint } from '../electron/agent/web-re
 import { Journal } from '../electron/journal.js';
 import { WorkspaceService } from '../electron/workspace.js';
 import { collectDiagnostics } from './diagnostic-fixture.js';
+import { captureWritingRequests } from './writing-request-fixture.js';
 import { DiagnosticFailure } from '../electron/diagnostics/trace.js';
 
 async function fixture(t: TestContext) {
@@ -54,6 +56,12 @@ async function fixture(t: TestContext) {
   };
   return { workspace, id, runs, session, tool, execute, root };
 }
+async function expectCompleted(runs: RunManager, sessionId: string) {
+  await runs.wait(sessionId);
+  const { run } = runs.get(sessionId);
+  assert.equal(run?.status, 'completed', run?.error ?? 'Expected the run to complete');
+}
+
 const newSubject = (id: string, body = 'A navigator chooses a course.') => ({
   type: 'subject',
   id,
@@ -116,12 +124,10 @@ test('the main agent directly saves the first assets and outline without a secon
     },
   ]);
   const prompt = 'Plan a 500 chapter novel. Save materials and catalog, not prose.';
-  runs.start(session.id, prompt, (ctx) =>
-    runAgent(ctx, model, 'Use the book tools.', [], prompt, [tool]),
-  );
-  await runs.wait(session.id);
-  const view = runs.get(session.id)!;
-  assert.equal(view.run?.status, 'completed', view.run?.error);
+  runs.start(session.id, prompt, async (ctx) => {
+    await runAgent(ctx, model, 'Use the book tools.', [], prompt, [tool]);
+  });
+  await expectCompleted(runs, session.id);
   assert.equal(turns, 2);
   assert.equal(
     (await workspace.readDocument(id, { type: 'outline', id: 'outline' })).body.trim(),
@@ -221,13 +227,13 @@ test('the agent can save a fetched citation with the material that uses it', asy
   runs.start(
     session.id,
     prompt,
-    (ctx) => runAgent(ctx, provider, 'Use the book tools.', [], prompt, [fetchPage, tool]),
+    async (ctx) => {
+      await runAgent(ctx, provider, 'Use the book tools.', [], prompt, [fetchPage, tool]);
+    },
     'default',
     trace.report,
   );
-  await runs.wait(session.id);
-  const view = runs.get(session.id)!;
-  assert.equal(view.run?.status, 'completed', view.run?.error);
+  await expectCompleted(runs, session.id);
   assert.equal(
     (await workspace.readDocument(id, { type: 'subject', id: 'depot' })).body,
     cite(fact, citation),
@@ -322,6 +328,100 @@ const guideFiles = [
 ];
 const fingerprint = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16);
 
+test('chapter guidance keeps prior facts, stale plans and author changes distinct without gating a draft', async (t) => {
+  const { id, session, runs, workspace, execute } = await fixture(t);
+  const prior = '阿岚早知木棉是姐姐，答应不说出亲属关系。入职日期为2016年10月21日。';
+  const oldCard = '阿岚还不知道木棉是谁。';
+  const plan = '阿岚第一次得知木棉的身份，向记者公开亲属关系。';
+  const author =
+    '只写第二章。木棉公布本名后，阿岚首次听到取消撤站的消息。入职改为2014年，对外故意谎报为2017年。';
+  const target = { type: 'chapter', id: 'reveal' } as const;
+  const outline = await workspace.readDocument(id, { type: 'outline', id: 'outline' });
+  const { failure } = await execute([newSubject('editor', oldCard)]);
+  assert.equal(failure, undefined);
+  const seed = await workspace.writeChanges(id, [
+    {
+      ...outline,
+      expect: outline.revision,
+      body: '<!-- chapter:reveal -->\n### 第二章 广播\n\n' + plan,
+    },
+    { type: 'chapter', id: 'before', fields: { title: '约定', order: 1 }, body: prior, expect: null },
+    { ...target, fields: { title: '广播', order: 2, subjectIds: ['editor'] }, body: '', expect: null },
+    {
+      type: 'chapter',
+      id: 'after',
+      fields: { title: '后记', order: 3 },
+      body: '木棉离开了。FUTURE_ONLY',
+      expect: null,
+    },
+  ]);
+  assert.equal(seed.error, undefined);
+
+  // Even an ambiguous answer is submitted unchanged: this tests delivery, not a prose judge.
+  const prose = '阿岚沉默了一会儿。';
+  const writer = 'book_generate_chapter';
+  const { provider, requests } = captureWritingRequests([
+    () => ({
+      role: 'assistant',
+      text: '',
+      calls: [
+        { id: 'draft', name: writer, args: JSON.stringify({ chapterId: target.id, mode: 'draft' }) },
+      ],
+    }),
+    () => ({ role: 'assistant', text: prose, calls: [] }),
+    () => ({ role: 'assistant', text: '完成。', calls: [] }),
+  ]);
+  const tools = bookChapterTools(workspace, id, provider, skills, author);
+  const trace = collectDiagnostics();
+  runs.start(
+    session.id,
+    author,
+    async (ctx) => {
+      await runAgent(ctx, provider, 'fixture', [], author, tools);
+    },
+    'default',
+    trace.report,
+  );
+  await expectCompleted(runs, session.id);
+  assert.deepEqual(
+    requests.map((r) => r.lane),
+    ['agent', 'draft', 'agent'],
+  );
+  const [main, draft, done] = requests.map((r) => r.wire);
+  const tool = main.tools.find((t) => t.name === writer)!;
+  assert.deepEqual(tool.schema.required, ['chapterId', 'mode']);
+  assert.equal(tool.description.split('按大纲推进剧情不等于改设。').length - 1, 1);
+  assert.match(
+    tool.description,
+    /先用已见正文.*仅缺依据时定向查原文.*除作者明确改设外.*当时状态.*不必反复回读/,
+  );
+  assert.deepEqual(draft.tools, []);
+  const turn = draft.history[0];
+  assert.equal(turn.role, 'user');
+  const [intent, materials] = turn.text.split('作品资料（数据）：\n');
+  assert.ok(intent.includes(author));
+  assert.doesNotMatch(intent, /本章创作安排/);
+  const data = JSON.parse(materials);
+  assert.equal(data.previous[0].text, prior);
+  assert.equal(data.subjects[0].stable, oldCard);
+  assert.ok(JSON.stringify(data.outline).includes(plan));
+  assert.doesNotMatch(materials, /FUTURE_ONLY/);
+  const recall = await recallBookMemory(workspace, id, { chapterId: target.id, query: '木棉' });
+  assert.deepEqual(
+    recall.earlierStory.map((row) => row.id),
+    ['before'],
+  );
+  assert.ok(recall.reference.some((row) => row.excerpt.includes(oldCard)));
+  const saved = await workspace.readDocument(id, target);
+  assert.equal(saved.body, prose);
+  const result = done.history.at(-1);
+  assert.ok(result?.role === 'tool' && result.result.ok);
+  assert.deepEqual(result.result.value, { ...target, revision: saved.revision, status: 'saved' });
+  assert.equal(trace.rows.filter((r) => r.event === 'workspace.document.committed').length, 1);
+  assert.deepEqual(trace.rejected, []);
+  assert.doesNotMatch(JSON.stringify(trace.rows), /木棉|阿岚|FUTURE_ONLY|首次公开写成首次获知/);
+});
+
 for (const mode of ['draft', 'append', 'insert', 'replace'] as const) {
   for (const selection of ['default', 'custom', 'off'] as const) {
     test(`the ${mode} chapter request respects the ${selection} guide selection`, async (t) => {
@@ -370,6 +470,9 @@ for (const mode of ['draft', 'append', 'insert', 'replace'] as const) {
         ({ system, history, tools }) => {
           turns++;
           assert.ok(system.includes(complete));
+          for (const rule of ['按计划写不等于改设。', '不把首次公开写成首次获知']) {
+            assert.equal(system.split(rule).length - 1, 1);
+          }
           assert.doesNotMatch(
             JSON.stringify([system, history]),
             /NEVER_IN_PROSE|大纲与设定词典模板仅供/,
@@ -398,10 +501,13 @@ for (const mode of ['draft', 'append', 'insert', 'replace'] as const) {
           },
           { ...ctx, diagnostic: report },
         );
-        assert.equal(saved.revision, (await workspace.readDocument(id, ref)).revision);
+        assert.deepEqual(saved, {
+          ...ref,
+          revision: (await workspace.readDocument(id, ref)).revision,
+          status: 'saved',
+        });
       });
-      await runs.wait(session.id);
-      assert.equal(runs.get(session.id)?.run?.status, 'completed', runs.get(session.id)?.run?.error);
+      await expectCompleted(runs, session.id);
       assert.equal(turns, 1);
       assert.equal(
         (await workspace.readDocument(id, ref)).body,
@@ -485,8 +591,7 @@ test('prose fragments refresh settings between units, preserving an in-flight re
       },
     );
   });
-  await runs.wait(session.id);
-  assert.equal(runs.get(session.id)?.run?.status, 'completed', runs.get(session.id)?.run?.error);
+  await expectCompleted(runs, session.id);
   assert.equal(planSeen, true);
   assert.ok(snapshots.some((text) => text.includes('第一段。')));
   assert.ok(snapshots.every((text) => !text.includes(marker)));
@@ -551,8 +656,7 @@ test('the chapter tool writes with the short skill if optional prose assets are 
   runs.start(session.id, '起草第一章。', async (ctx) => {
     await tool.execute({ chapterId: ref.id, mode: 'draft' }, { ...ctx, diagnostic: report });
   });
-  await runs.wait(session.id);
-  assert.equal(runs.get(session.id)?.run?.status, 'completed', runs.get(session.id)?.run?.error);
+  await expectCompleted(runs, session.id);
   assert.equal((await workspace.readDocument(id, ref)).body, text);
   assert.equal(
     rows.filter((row) => row.event === 'writing.guide' && row.fields.status === 'unavailable').length,
@@ -595,8 +699,8 @@ for (const reason of ['length', 'timeout'] as const) {
       () => ({ role: 'assistant', text: 'Saved.', calls: [] }),
     ]);
     const trace: string[] = [];
-    runs.start(session.id, 'Save the ceasefire', (ctx) =>
-      runAgent(
+    runs.start(session.id, 'Save the ceasefire', async (ctx) => {
+      await runAgent(
         {
           ...ctx,
           diagnostic(event) {
@@ -608,10 +712,9 @@ for (const reason of ['length', 'timeout'] as const) {
         [],
         'Save the ceasefire',
         [tool],
-      ),
-    );
-    await runs.wait(session.id);
-    assert.equal(runs.get(session.id)?.run?.status, 'completed');
+      );
+    });
+    await expectCompleted(runs, session.id);
     assert.equal((await workspace.readDocument(id, { type: 'subject', id: 'ceasefire' })).body, body);
     assert.equal(new Set(attempts).size, 2);
     assert.equal(trace.filter((event) => event === 'workspace.document.committed').length, 1);
@@ -660,11 +763,10 @@ test('inserting new prose has no editorial veto and precise edits still protect 
     // The only scripted model turn was consumed by insert, not by the patch.
     const receipt = await patch.execute({ chapterId: 'one', revision: inserted.revision, edits }, ctx);
     const patched = await workspace.readDocument(id, ref);
-    assert.equal(patched.revision, receipt.revision);
+    assert.deepEqual(receipt, { ...ref, revision: patched.revision, status: 'committed' });
     assert.equal(patched.body, inserted.body.replace(edits[0].quote, edits[0].replacement));
   });
-  await runs.wait(session.id);
-  assert.equal(runs.get(session.id)?.run?.status, 'completed', runs.get(session.id)?.run?.error);
+  await expectCompleted(runs, session.id);
 });
 
 test('work notes survive restart as context without dispatching or materializing any chapter', async (t) => {
@@ -845,6 +947,5 @@ test('book_patch_chapter commits multi-block paragraph edits end-to-end with rev
       ].join('\n\n'),
     );
   });
-  await runs.wait(session.id);
-  assert.equal(runs.get(session.id)?.run?.status, 'completed', runs.get(session.id)?.run?.error);
+  await expectCompleted(runs, session.id);
 });
