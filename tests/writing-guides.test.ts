@@ -133,7 +133,7 @@ test('guide diagnostics describe only the handoff for each span, with no guide b
     { system: '', history: [], tools: [] },
     300,
   );
-  assert.deepEqual(trace.rows, []);
+  assert.equal(trace.rows.length, 0);
   for (const spanId of [randomUUID(), randomUUID()]) {
     selection.report(diagnosticScope(trace.report, { spanId }));
     const rows = trace.rows.filter((r) => r.fields.spanId === spanId);
@@ -175,6 +175,14 @@ test('shipped craft references stay separate from workflow and chapter boundarie
   assert.match(novel, /chapters\.withProse/);
   assert.match(novel, /web_fetch.*citation/);
   assert.match(chapter, /续写只追加.*明确要求时重写/);
+  assert.match(
+    chapter,
+    /按故事时点从原文推算.*最近生效.*不按资料重复次数.*作者明确改设优先.*谎报或误认/,
+  );
+  assert.match(
+    chapter,
+    /此前已经知道的事实.*本次才获得的新信息.*可以向谁透露.*行动或承诺.*保密约定.*不为表现知情而泄露秘密/,
+  );
   assert.match(chapter, /book_patch_chapter/);
   assert.match(consistency, /book_apply_changes/);
   assert.match(novel, /核心冲突、阶段转折、结尾方向和总章数/);
