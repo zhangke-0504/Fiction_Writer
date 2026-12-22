@@ -11,7 +11,12 @@ import {
   readResultBudget,
   type BookReadBudget,
 } from './tool-context.js';
-import { projectTaskReports, taskReportBudget, type TaskWaitResult } from './task-result.js';
+import {
+  projectTaskReports,
+  taskReportBudget,
+  type TaskStatus,
+  type TaskWaitResult,
+} from './task-result.js';
 
 type ResultTurn = Extract<Turn, { role: 'tool' }>;
 export type ProtectedResult = Pick<ResultTurn, 'id' | 'result'>;
@@ -154,13 +159,14 @@ export class ActiveContext {
       },
       ...this.cycles.flatMap(({ assistant }, index) => [assistant, ...selections[index]]),
     ];
-    return { system, history };
+    return { system, history, promptIndex: flat ? 0 : this.past.length };
   }
   private select(
     allowance: number,
     compactWeb: boolean,
     readBudget: Pick<BookReadBudget, 'single' | 'batch' | 'history'>,
     historicalReservation = 0,
+    includeTaskSummary?: (row: TaskStatus) => boolean,
   ) {
     let newReadEstimate = 0,
       historicalReadEstimate = 0,
@@ -189,6 +195,7 @@ export class ActiveContext {
             row.result.value as TaskWaitResult,
             Math.min(remaining, allowance),
             seenTasks,
+            includeTaskSummary && ((row) => !historical && includeTaskSummary(row)),
           );
           allowance -= reports.cost;
           if (historical) historicalTaskEstimate += reports.cost;
@@ -252,12 +259,19 @@ export class ActiveContext {
     );
   }
 
-  fit(limit: number, keep?: ProtectedResult, notice?: string, tools = this.tools, compactWeb = false) {
+  fit(
+    limit: number,
+    keep?: ProtectedResult,
+    notice?: string,
+    tools = this.tools,
+    compactWeb = false,
+    includeTaskSummary?: (row: TaskStatus) => boolean,
+  ) {
     const bookBudget = this.bookEvidence ? planBookReadBudget(limit) : undefined;
     if (bookBudget) this.bookEvidence?.setBudget(bookBudget.history);
     const readBudget = bookBudget ?? readResultBudget;
     const measure = (allowance: number) => {
-      let selection = this.select(allowance, compactWeb, readBudget);
+      let selection = this.select(allowance, compactWeb, readBudget, 0, includeTaskSummary);
       let evidence: ReturnType<ActiveBookEvidence['project']> | undefined;
       if (this.bookEvidence && bookBudget && allowance > 0) {
         const evidenceCap = bookBudget.evidenceCap;
@@ -276,7 +290,7 @@ export class ActiveContext {
         );
         if (wanted.cost > capacity()) {
           // Share the historical lane with excerpts and search coverage after earlier cycles leave it.
-          selection = this.select(allowance, compactWeb, readBudget, wanted.cost);
+          selection = this.select(allowance, compactWeb, readBudget, wanted.cost, includeTaskSummary);
         }
         evidence = this.bookEvidence.project(this.nativeReads(selection.selections), capacity());
         selection.historicalReadEstimate += evidence.cost;
@@ -333,6 +347,13 @@ export class ActiveContext {
     return {
       ...wire,
       latest: new Map(latest.map((row) => [row.id, row.result])),
+      waitTasks: includeTaskSummary
+        ? latest.flatMap((row, i) =>
+            this.cycles.at(-1)?.assistant.calls[i].name === 'wait_tasks' && row.result.ok
+              ? (row.result.value as TaskWaitResult).tasks
+              : [],
+          )
+        : [],
       handoffs: new Map(
         this.cycles.map(({ assistant, results }) => [
           assistant,

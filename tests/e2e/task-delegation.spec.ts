@@ -1,3 +1,4 @@
+import { prepareFindingBuild } from './delegated-finding-build.js';
 import { modelFixtureRpc } from './model-fixtures';
 import { _electron as electron, expect, test, type Page } from '@playwright/test';
 import { createServer, type ServerResponse } from 'node:http';
@@ -7,6 +8,7 @@ import { join } from 'node:path';
 import type { ModelProfile, Protocol, RuntimeView, Session } from '../../shared/contracts.js';
 import type { TaskWaitResult } from '../../electron/agent/task-result.js';
 import { diagnosticText, readDiagnostics } from './diagnostic-files.js';
+import { planningEvidenceObservations } from './planning-evidence-observations.js';
 
 const rpc = <T>(page: Page, method: string, args?: unknown) => modelFixtureRpc<T>(page, method, args);
 const call = (id: string, name: string, args: object) => ({ id, name, args });
@@ -119,6 +121,9 @@ const cases = [
   ['messages', 'delete-book'],
   ['messages', 'exit'],
   ['messages', 'truncated-parent'],
+  ['messages', 'book-no-call'],
+  ['messages', 'book-planning-no-call'],
+  ['messages', 'book-disabled'],
   ['messages', 'normal-end'],
   ['messages', 'parent-error'],
 ] as const;
@@ -126,7 +131,9 @@ const cases = [
 for (const [protocol, mode] of cases) {
   test(`${protocol}: Run-local delegation (${mode})`, async ({}, info) => {
     const root = info.outputPath('app');
-    const bookSession = mode === 'delete-book' || mode === 'truncated-parent';
+    const noCall =
+      mode === 'book-no-call' || mode === 'book-planning-no-call' || mode === 'book-disabled';
+    const bookSession = mode === 'delete-book' || mode === 'truncated-parent' || noCall;
     const errors: string[] = [];
     const started = new Set<string>();
     const active = new Set<string>();
@@ -161,11 +168,14 @@ for (const [protocol, mode] of cases) {
         if (wire.child) {
           expect(raw).not.toContain('PRIVATE_PARENT');
           expect(wire.names).not.toContain('start_task');
+          expect(wire.system).not.toContain('优先并行取材');
           expect(wire.names).not.toContain('write_file');
           expect(wire.system).toContain('task_report');
           if (bookSession) {
             expect(wire.names).toContain('book_search_text');
-            expect(wire.names).not.toContain('book_get_context');
+            expect(wire.names).toContain('book_get_context');
+            expect(wire.names).toContain('web_search');
+            expect(wire.names).toContain('web_fetch');
             expect(wire.names).toContain('task_report');
           }
           const label = JSON.parse(wire.initial).brief;
@@ -194,26 +204,47 @@ for (const [protocol, mode] of cases) {
           publish.set(label, () => send(report(label)));
           return;
         }
-        if (bookSession)
-          expect(wire.system).toContain(
-            '较大的独立只读调查可用 tool_search 发现 start_task、wait_tasks',
-          );
+        const generalDelegationGuide = '较大的独立只读调查可用 tool_search 发现 start_task、wait_tasks';
+        if (bookSession) expect(wire.system).not.toContain(generalDelegationGuide);
+        else expect(wire.system).toContain(generalDelegationGuide);
         expect(raw).not.toContain('PRIVATE_CHILD_SOURCE');
         const start = (id: string, brief: string) =>
           call(id, 'start_task', { brief, deliverable: 'a finding' });
         if (!wire.step) {
-          expect(wire.names).not.toContain('start_task');
+          const enabled = bookSession && mode !== 'book-disabled';
+          expect(wire.names.includes('start_task')).toBe(enabled);
+          expect(wire.system.includes('优先并行取材')).toBe(enabled);
+          expect(wire.system.includes('planningResearch.officialHosts')).toBe(enabled);
+          if (enabled) {
+            expect(wire.system).toMatch(
+              /大纲、主体或伏笔.*相互独立的官方设定.*批量搜索前.*start_task.*planningResearch.*自己同时查/u,
+            );
+            expect(raw).toContain('其它任务不传 planningResearch');
+          }
           expect(wire.names).not.toContain('wait_tasks');
           expect(wire.names).not.toContain('read_task_report');
+          if (mode === 'book-planning-no-call')
+            return send(call('planning-skill', 'skill_load', { name: 'generate-novel' }));
+          if (noCall) return text('这次可以直接回答。');
+          if (mode === 'truncated-parent')
+            return reply(res, protocol, [start('launch-a', 'PRIVATE_TASK_A')], '', true);
           return send(
             call('discover', 'tool_search', {
               query: 'start_task wait_tasks read_task_report list_files',
             }),
           );
         }
+        if (wire.step === 'planning-skill') {
+          const instructions = wire.results.get('planning-skill').value.instructions;
+          expect(instructions).toMatch(/优先分工.*自己查主线.*start_task/u);
+          expect(instructions).toContain('单一问题的多个关键词、多个网址不是多个任务');
+          expect(instructions).toMatch(/planningResearch.*sourceScope.*required/u);
+          expect(instructions).toContain('不要在启动的同一批里等待');
+          expect(instructions).toMatch(/qualified=true.*二手、未知或错版/u);
+          expect(instructions).toMatch(/小批保存.*证据齐备后可合批/u);
+          return text('已了解本次要求。');
+        }
         if (wire.step === 'discover') {
-          if (mode === 'truncated-parent')
-            return reply(res, protocol, [start('launch-a', 'PRIVATE_TASK_A')], '', true);
           return send(
             start('launch-a', 'PRIVATE_TASK_A'),
             ...(mode === 'parallel' ? [start('launch-b', 'PRIVATE_TASK_B')] : []),
@@ -316,7 +347,7 @@ for (const [protocol, mode] of cases) {
         FW_E2E: '1',
         FW_TEST_ROOT: root,
         FW_E2E_SHOW_WINDOW: '0',
-        FW_TEST_DISABLE_DELEGATION: '',
+        FW_TEST_DISABLE_DELEGATION: mode === 'book-disabled' ? '1' : '',
       },
     });
     let exited = false;
@@ -341,7 +372,10 @@ for (const [protocol, mode] of cases) {
       ({ runId } = await rpc<{ runId: string }>(page, 'session.start', {
         id: session.id,
         profileId: profile.id,
-        prompt: 'PRIVATE_PARENT',
+        prompt:
+          mode === 'book-planning-no-call'
+            ? '查阅多项官方资料，生成大纲、主体和伏笔。'
+            : 'PRIVATE_PARENT',
       }));
       if (['stop', 'delete-session', 'delete-book', 'exit'].includes(mode)) {
         await expect.poll(() => waiting && active.size === 1).toBe(true);
@@ -399,10 +433,25 @@ for (const [protocol, mode] of cases) {
         expect(saved).toContain('read_task_report');
         expect(saved).toContain('read_task_report');
         expect(saved).toContain('read_task_report');
-      } else if (mode === 'truncated-parent') {
+      } else if (mode === 'truncated-parent' || noCall) {
         expect(attempts).toHaveLength(0);
+        if (mode === 'book-planning-no-call') {
+          expect(
+            rows.some(
+              ({ event, fields }) => event === 'skill.applied' && fields.skill === 'generate-novel',
+            ),
+          ).toBe(true);
+          expect(
+            rows.some(({ event, fields }) => event === 'tool.requested' && fields.tool === 'start_task'),
+          ).toBe(false);
+        }
         expect(started.size).toBe(0);
-        expect(finished.fields.outcome).toBe('failed');
+        expect(
+          rows.some(
+            ({ event, fields }) => event === 'model.budget_dispatched' && fields.lane === 'task',
+          ),
+        ).toBe(false);
+        expect(finished.fields.outcome).toBe(noCall ? 'ok' : 'failed');
       } else {
         await expect.poll(() => cancelled.size).toBe(1);
         expect(attempts).toHaveLength(1);
@@ -425,6 +474,331 @@ for (const [protocol, mode] of cases) {
       expect(log).not.toMatch(/PRIVATE_(?:TASK|CHILD|REPORT)|notes\.txt/u);
     } finally {
       if (!exited) await app.close();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+}
+
+for (const [protocol, planning, replay = false] of [
+  ['messages', true, true],
+  ['messages', false],
+  ['chat', false],
+  ['responses', false],
+  ['messages', true],
+  ['chat', true],
+  ['responses', true],
+] as const) {
+  const scenario = replay
+    ? 'isolated evidence replay preserves the scripted handoff'
+    : planning
+      ? 'a single open point delivers a cited fact before closure'
+      : "book research pushes new summaries without blocking the parent's independent query";
+  test(`${protocol}: ${scenario}`, async ({}, info) => {
+    const root = info.outputPath('research-app');
+    const build = join(root, 'probe-build');
+    if (replay) await prepareFindingBuild(build, false, process.cwd(), true);
+    const failures: string[] = [];
+    const watching = new Set<string>();
+    const started = new Set<string>();
+    const trigger = Promise.withResolvers<void>();
+    const aReported = Promise.withResolvers<void>();
+    const successor = Promise.withResolvers<void>();
+    let parentSawProgress = false;
+    const server = createServer(async (req, res) => {
+      try {
+        const address = server.address() as AddressInfo;
+        const origin = `http://127.0.0.1:${address.port}`;
+        const url = (name: string) => `${origin}/research/${name}`;
+        if (req.method === 'GET' && req.url?.startsWith('/research/')) {
+          const which = req.url.slice('/research/'.length);
+          watching.add(which);
+          if (watching.size === 3) trigger.resolve();
+          if (which === 'a') await trigger.promise;
+          if (which === 'b') await successor.promise;
+          if (which === 'parent') await aReported.promise;
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          const prefix = planning && which === 'a' ? 'PUBLIC_CITABLE_PASSAGE.\n' + 'x'.repeat(460) : '';
+          res.end(
+            `${prefix}A readable fixture page for research ${which}. PRIVATE_RESEARCH_PAGE_${which}.`,
+          );
+          return;
+        }
+        let raw = '';
+        for await (const chunk of req) raw += chunk;
+        const wire = decode(protocol, raw);
+        const send = (...calls: Call[]) => {
+          for (const { name } of calls) expect(wire.names).toContain(name);
+          reply(res, protocol, calls);
+        };
+        if (wire.child) {
+          expect(wire.names).not.toContain('start_task');
+          const label: string = JSON.parse(wire.initial).brief;
+          if (!wire.step) started.add(label);
+          const summary = {
+            summary: label === 'a' ? 'PRIVATE_PROGRESS_SUMMARY' : 'Another finding',
+            references: [],
+            unresolved: [],
+            webSources: label === 'c' ? [] : [url(label)],
+          };
+          if (label === 'c') {
+            successor.resolve();
+            return send(call('c-done', 'task_report', { ...summary, status: 'completed' }));
+          }
+          if (!wire.step) return send(call(`lookup-${label}`, 'web_fetch', { url: url(label) }));
+          if (wire.step === 'lookup-a') {
+            expect(raw).toContain('PRIVATE_RESEARCH_PAGE_a');
+            if (planning) {
+              expect(wire.results.get('lookup-a').investigation).toMatchObject({
+                distinctSources: 1,
+                savedFindings: 0,
+                pending: ['rule'],
+              });
+              const page = wire.results.get('lookup-a').value;
+              expect(page.paragraphs[0].text).toContain('PUBLIC_CITABLE_PASSAGE');
+              return send(
+                call('accept-progress', 'task_report', {
+                  status: 'progress',
+                  gap: 'PRIVATE_GAP',
+                  evidence: [
+                    {
+                      point: 'rule',
+                      claim: 'PRIVATE_PROGRESS_SUMMARY',
+                      version: 'fixture',
+                      applicability: 'direct',
+                      sourceId: page.sourceId,
+                      paragraph: 1,
+                    },
+                  ],
+                }),
+              );
+            }
+            return send(call('accept-progress', 'task_report', { ...summary, status: 'progress' }));
+          }
+          if (wire.step === 'accept-progress') {
+            aReported.resolve();
+            await successor.promise;
+            if (planning) {
+              const accepted = wire.results.get('accept-progress').value;
+              expect(accepted.pending).toEqual(['rule']);
+              expect(wire.results.get('accept-progress').investigation).toMatchObject({
+                savedFindings: 1,
+                gap: 'PRIVATE_GAP',
+                recentFindings: accepted.recorded,
+              });
+              return send(
+                call('resolve', 'task_report', { status: 'progress', answers: accepted.recorded }),
+              );
+            }
+          }
+          return send(
+            call(`done-${label}`, 'task_report', { ...summary, summary: 'Done', status: 'completed' }),
+          );
+        }
+        const start = (label: string) =>
+          call(`start-${label}`, 'start_task', {
+            brief: label,
+            deliverable: 'one source',
+            ...(planning &&
+              label === 'a' && {
+                planningResearch: {
+                  question: 'How does the rule apply?',
+                  use: 'subject fixture',
+                  sourceScope: 'fixture',
+                  officialHosts: [new URL(url('a')).hostname],
+                  required: [{ key: 'rule', need: 'rule and conditions' }],
+                },
+              }),
+          });
+        expect(raw).not.toMatch(/PRIVATE_RESEARCH_PAGE_[ab]/u);
+        if (!wire.step) {
+          expect(wire.names).toContain('start_task');
+          expect(wire.names).not.toContain('wait_tasks');
+          return send(start('a'), start('b'), call('own-lookup', 'web_fetch', { url: url('parent') }));
+        }
+        if (wire.step === 'own-lookup') {
+          expect([...watching].sort()).toEqual(['a', 'b', 'parent']);
+          expect(raw).toContain('PRIVATE_PROGRESS_SUMMARY');
+          expect(raw).toContain('PRIVATE_RESEARCH_PAGE_parent');
+          expect(raw).toContain(url('a'));
+          expect(raw).not.toContain('PRIVATE_PROGRESS_SUMMARYPRIVATE_PROGRESS_SUMMARY');
+          const finding = planning
+            ? JSON.parse(wire.initial.split('\n').at(-1)).report.findings[0]
+            : undefined;
+          if (planning) {
+            expect(finding.excerpt).toContain('PUBLIC_CITABLE_PASSAGE');
+            expect(finding.qualified).toBe(true);
+            expect(raw).toContain('PRIVATE_GAP');
+            expect(raw).not.toContain('"investigation":');
+          }
+          parentSawProgress = true;
+          const quote = 'PRIVATE_MATERIAL_FACT is drawn from the checked page.';
+          return send(
+            start('c'),
+            call('save-finding', 'book_apply_changes', {
+              operations: [
+                {
+                  type: 'subject',
+                  id: 'fixture-fact',
+                  action: 'create',
+                  fields: { name: 'Checked fact', kind: 'scene' },
+                  body: quote + ' [Source](<' + url('a') + '>)',
+                  taskFindings: [
+                    finding
+                      ? { findingId: finding.findingId, quote }
+                      : { taskId: wire.results.get('start-a').value.taskId, url: url('a'), quote },
+                  ],
+                },
+              ],
+            }),
+          );
+        }
+        expect(raw).not.toContain('PRIVATE_PROGRESS_SUMMARY');
+        await successor.promise;
+        if (planning)
+          await expect
+            .poll(async () =>
+              (await readDiagnostics(root, 'backend')).some(
+                ({ event, fields }) =>
+                  event === 'task.research_report' && fields.taskStatus === 'completed',
+              ),
+            )
+            .toBe(true);
+        reply(res, protocol, [], 'Research complete.');
+      } catch (error) {
+        failures.push(error instanceof Error ? error.message : String(error));
+        successor.resolve();
+        aReported.resolve();
+        trigger.resolve();
+        if (!res.headersSent) res.writeHead(500);
+        res.end();
+      }
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    let app: Awaited<ReturnType<typeof electron.launch>> | undefined;
+    try {
+      app = await electron.launch({
+        ...(replay && { cwd: build }),
+        args: ['.'],
+        env: {
+          ...process.env,
+          FW_E2E: '1',
+          FW_TEST_ROOT: root,
+          FW_E2E_SHOW_WINDOW: '0',
+          FW_TEST_DISABLE_DELEGATION: '',
+          ...(replay && {
+            FW_DELEGATED_EVIDENCE_REPLAY: '1',
+            FW_PROBE_TRACE: join(root, 'credits.ndjson'),
+          }),
+        },
+      });
+      const page = await app.firstWindow();
+      const profile = await rpc<ModelProfile>(page, 'profiles.save', {
+        name: 'delegated research fixture',
+        model: 'fixture',
+        apiKey: 'fixture-key',
+        protocol,
+        baseUrl: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      });
+      const book = await rpc<{ id: string }>(page, 'book.create', {
+        title: '并行取材夹具',
+        summary: 'Fixture',
+      });
+      const session = await rpc<Session>(page, 'session.create', { bookId: book.id });
+      const { runId } = await rpc<{ runId: string }>(page, 'session.start', {
+        id: session.id,
+        profileId: profile.id,
+        prompt: '请核对这些资料，并把可用发现保存到资料卡。',
+      });
+      const trace = async () =>
+        (await readDiagnostics(root, 'backend')).filter(({ fields }) => fields.runId === runId);
+      await expect
+        .poll(
+          async () => (await trace()).find(({ event }) => event === 'run.finished')?.fields.outcome,
+          { timeout: 15_000 },
+        )
+        .toBe('ok');
+      const rows = await trace();
+      expect(failures).toEqual([]);
+      expect(parentSawProgress).toBe(true);
+      expect([...started].sort()).toEqual(['a', 'b', 'c']);
+      const notices = rows.filter(
+        ({ event, fields }) => event === 'task.summary_dispatch' && fields.delivery === 'progress',
+      );
+      expect(notices).toHaveLength(1);
+      expect(notices[0].fields.source).toBe('notice');
+      expect(
+        rows.some(
+          ({ event, fields }) =>
+            event === 'model.budget_dispatched' &&
+            fields.spanId === notices[0].fields.spanId &&
+            fields.lane === 'agent',
+        ),
+      ).toBe(true);
+      expect(await diagnosticText(root, 'backend')).not.toMatch(
+        /PRIVATE_RESEARCH_PAGE|PRIVATE_PROGRESS_SUMMARY|\/research\//u,
+      );
+      if (replay) {
+        const scratch = await readFile(join(root, 'replay-private', 'observations.ndjson'), 'utf8');
+        expect(scratch).not.toMatch(
+          /PRIVATE_GAP|PRIVATE_MATERIAL_FACT|PRIVATE_RESEARCH_PAGE_(b|parent)|fixture-key/u,
+        );
+        const snapshots = scratch
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line));
+        // Credit on the parent and the child's final confirmation can race.
+        expect(snapshots.map((s) => s.kind).sort()).toEqual(['credit', 'page', 'report', 'report']);
+        const evidence = snapshots[1].findings[0];
+        expect(evidence.sourceId).toBe(snapshots[0].sourceId);
+        expect(evidence.excerpt).toContain('PUBLIC_CITABLE_PASSAGE');
+        expect(evidence.key).toBe(snapshots.find((s) => s.kind === 'credit').key);
+        expect(snapshots.filter((s) => s.kind === 'report')[1].findings).toEqual([]);
+      }
+      const usages = rows.filter(({ event }) => event === 'task.finding_committed');
+      expect(usages).toHaveLength(1);
+      expect(usages[0].fields.taskId).toBe(notices[0].fields.taskId);
+      if (planning) {
+        const [summary] = planningEvidenceObservations(rows);
+        expect(summary).toMatchObject({
+          outcome: 'dispatched',
+          firstDispatchedWhileRunning: true,
+          saved: 1,
+          dispatched: 1,
+          terminal: 'completed',
+          beforeFirstFinding: { fetches: 1 },
+        });
+        const ready = rows.find((r) => r.event === 'task.finding_ready')!;
+        expect(ready.fields.findingId).toBe(usages[0].fields.findingId);
+        expect(ready.fields.callId).toBeTruthy();
+        expect(
+          rows.some(
+            (r) =>
+              r.event === 'tool.requested' &&
+              r.fields.callId === ready.fields.callId &&
+              r.fields.tool === 'task_report',
+          ),
+        ).toBe(true);
+        expect(await diagnosticText(root, 'backend')).not.toMatch(
+          /PRIVATE_GAP|PUBLIC_CITABLE_PASSAGE|investigation/u,
+        );
+      }
+      expect(
+        rows.some(
+          ({ event, fields }) =>
+            event === 'workspace.document.committed' && fields.revision === usages[0].fields.revision,
+        ),
+      ).toBe(true);
+      expect(await diagnosticText(root, 'backend')).not.toMatch(/PRIVATE_MATERIAL_FACT/u);
+      const saved = await readFile(join(root, 'state', 'sessions', `${session.id}.jsonl`), 'utf8');
+      expect(saved).not.toMatch(
+        /PRIVATE_RESEARCH_PAGE|PRIVATE_PROGRESS_SUMMARY|PRIVATE_MATERIAL_FACT|PRIVATE_GAP|PUBLIC_CITABLE_PASSAGE/u,
+      );
+    } finally {
+      trigger.resolve();
+      aReported.resolve();
+      successor.resolve();
+      await app?.close();
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

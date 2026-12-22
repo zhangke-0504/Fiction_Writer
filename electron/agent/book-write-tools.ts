@@ -7,6 +7,7 @@ import { bookDocumentIdSchema, bookRevisionSchema } from './book-read-tools.js';
 import { object, str, ToolFailure, type LocalTool } from './local-tool.js';
 import { reviewOrigin } from './review-origin.js';
 import type { RunContext } from './runs.js';
+import { taskFindingsSchema, type TaskFindings } from './task-findings.js';
 
 const types = ['subject', 'clue', 'outline', 'chapter'] as const;
 type EditableType = (typeof types)[number];
@@ -18,6 +19,7 @@ type Mutation = {
   fields?: Partial<Record<keyof Fields, unknown>>;
   body?: string;
   append?: string;
+  taskFindings?: unknown;
 };
 type Result = DocRef &
   (
@@ -49,11 +51,18 @@ const fieldSchema = object(
   [],
 );
 
-export function bookApplyChangesTool(workspace: WorkspaceService, bookId: string): LocalTool {
+export function bookApplyChangesTool(
+  workspace: WorkspaceService,
+  bookId: string,
+  findings?: TaskFindings,
+): LocalTool {
   return {
     name: 'book_apply_changes',
     description:
-      '直接保存你写好的主体、伏笔、大纲 Markdown 或章节目录，不生成章节正文。已成形的大纲小节或独立资料可直接保存，无需等全书计划和目录齐备。用到网页原文时，把 web_fetch 的 citation 放在对应 body/append 的相关段落旁，同次保存。新建用 create；补空说明用 fill；已存文档的 update/fill 传当前 revision。大纲可用 append 追加，不与 body 混用。章节只传标题、顺序或情节点。可选埋设/回收章未确定就省略，不造关联。先提交依赖项。按分项结果核对实际保存与缺项。',
+      '直接保存你写好的主体、伏笔、大纲 Markdown 或章节目录，不生成章节正文。已成形的大纲小节或独立资料可直接保存，无需等全书计划和目录齐备。用到网页原文时，把已读原文的 citation 放在对应 body/append 的相关段落旁，同次保存。新建用 create；补空说明用 fill；已存文档的 update/fill 传当前 revision。大纲可用 append 追加，不与 body 混用。章节只传标题、顺序或情节点。可选埋设/回收章未确定就省略，不造关联。先提交依赖项。按分项结果核对实际保存与缺项。' +
+      (findings
+        ? '采用本轮已收取的子任务发现时，可在对应的 operations[].taskFindings 填 [{ findingId, quote }]（旧报告用 [{ taskId, url, quote }]），与该项 body/append 同级；不要把 taskFindings 放在调用顶层。quote 为该段的成稿短句，不是网页摘录；没有采用可省略。'
+        : ''),
     discovery: {
       purpose: '保存主体、伏笔说明、大纲或章节目录',
       aliases: ['新建主体', '新增伏笔', '生成故事资料', '写入大纲', '新建章节目录', '调整章序'],
@@ -77,12 +86,13 @@ export function bookApplyChangesTool(workspace: WorkspaceService, bookId: string
               maxLength: 110_000,
             },
             append: str('在已有大纲末尾追加 Markdown，可按卷分批保存。', 12_000),
+            ...(findings && { taskFindings: taskFindingsSchema }),
           },
           ['type', 'id', 'action'],
         ),
       },
     }),
-    execute: ({ operations }, ctx) => applyBookChanges(workspace, bookId, operations, ctx),
+    execute: ({ operations }, ctx) => applyBookChanges(workspace, bookId, operations, ctx, findings),
   };
 }
 
@@ -91,6 +101,7 @@ async function applyBookChanges(
   bookId: string,
   operations: Mutation[],
   ctx: RunContext,
+  findings?: TaskFindings,
 ) {
   if (ctx.session.bookId !== bookId) throw new ToolFailure('invalid_options', '作品与会话不匹配。');
   const results: Result[] = [];
@@ -100,7 +111,7 @@ async function applyBookChanges(
     try {
       results.push(
         await workspace.withWriterDocument(bookId, ctx.session.id, ref, () =>
-          applyOne(workspace, bookId, ref, op, ctx),
+          applyOne(workspace, bookId, ref, op, ctx, findings),
         ),
       );
     } catch (error) {
@@ -135,6 +146,7 @@ async function applyOne(
   ref: DocRef,
   op: Mutation,
   ctx: RunContext,
+  findings?: TaskFindings,
 ): Promise<Result> {
   const { signal } = ctx;
   const key = docKey(ref);
@@ -210,8 +222,24 @@ async function applyOne(
       },
     },
   );
-  if (actualRevision && report.committed.some((item) => docKey(item) === key))
+  if (actualRevision && report.committed.some((item) => docKey(item) === key)) {
+    // Optional attribution cannot alter the outcome of a formal write.
+    if (findings && actualRevision === revision) {
+      try {
+        findings.observeCommit(
+          ref,
+          actualRevision,
+          old?.body ?? '',
+          body,
+          op.taskFindings,
+          ctx.diagnostic,
+        );
+      } catch {
+        // The material is already saved; this telemetry is best-effort.
+      }
+    }
     return { ...ref, status: 'committed', revision: actualRevision };
+  }
   return {
     ...ref,
     status: 'failed',

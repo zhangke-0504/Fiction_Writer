@@ -35,6 +35,9 @@ import type { RunContext } from './runs.js';
 import type { ToolResult } from '../../shared/contracts.js';
 import { ActiveContext } from './active-context.js';
 import type { ReadHandoff } from './active-book-evidence.js';
+import { fitTaskUpdates, planningOffers } from './task-context.js';
+import { isPlanningFindingsPage } from './task-planning.js';
+import type { TaskHandoff } from './task-result.js';
 import { discoverTools } from './tool-discovery.js';
 import {
   contextOverflow,
@@ -136,11 +139,18 @@ export const defaultRoundLimit = 200;
 interface AgentBudget {
   roundLimit(): number;
 }
-type Discovery = { bootstrap?: string[]; continueWindows?: boolean; savedResume?: unknown };
+type Discovery = {
+  bootstrap?: string[];
+  continueWindows?: boolean;
+  savedResume?: unknown;
+  taskHandoff?: TaskHandoff;
+};
 interface TaskLoopOptions {
   beforeRequest: () => void;
   finished: () => boolean;
   continueWindows?: boolean;
+  researchProgress?: () => number;
+  researchFeedback?: (batch: readonly ReadHandoff[]) => { data: unknown; commit(): void };
 }
 
 export async function runAgent(
@@ -223,6 +233,7 @@ async function runLoop<Context extends ReadToolContext>(
     diagnosticScope(trace, { lane: 'compaction' }),
   );
   const boundNovelTurn = !!ctx.session.bookId;
+  const taskHandoff = boundNovelTurn && parent ? discovery?.taskHandoff : undefined;
   const traceWindows =
     (!!parent?.session.bookId && discovery?.continueWindows === true) ||
     (boundNovelTurn && task?.continueWindows === true);
@@ -260,6 +271,7 @@ async function runLoop<Context extends ReadToolContext>(
     typeof budget === 'number' ? budget : Math.min(defaultRoundLimit, budget.roundLimit());
   const knownProgress = new Set<string>();
   const markProgress = (key: string) => knownProgress.add(key);
+  const progressCount = () => (task ? (task.researchProgress?.() ?? 0) : knownProgress.size);
   let active: Round | undefined;
   let failure: string | undefined;
   let failureFeedback: FeedbackMessage | undefined;
@@ -463,6 +475,7 @@ async function runLoop<Context extends ReadToolContext>(
             notice,
             dispatchedTools,
             compactRecovery,
+            taskHandoff?.canSend,
           );
           const stats = context.stats;
           if (stats.removed !== previousRemoved) {
@@ -505,11 +518,57 @@ async function runLoop<Context extends ReadToolContext>(
               turnBudget.inputTokens,
             );
           }
+          const system = template?.system ?? wire.system;
+          const feedback = task?.researchFeedback?.(
+            transferred
+              ? []
+              : results.flatMap(({ id, tool }) => {
+                  const actual = wire.latest.get(id);
+                  return tool && actual ? [{ tool: tool.name, result: actual }] : [];
+                }),
+          );
+          const last = history.at(-1);
+          if (feedback && last?.role === 'tool') {
+            // Disposable tool data only. Never displace required reads or save the hint in history.
+            const result = { ...last.result, investigation: feedback.data };
+            const annotated = [...history.slice(0, -1), { ...last, result }];
+            if (inputEstimate(system, annotated, dispatchedTools) <= turnBudget.inputTokens)
+              history = annotated;
+          }
+          const pending = taskHandoff?.pending() ?? [];
+          const explicitFindings = new Set(
+            pending.length
+              ? results.flatMap(({ id, tool }) => {
+                  const value = wire.latest.get(id)?.value;
+                  return tool?.name === 'read_task_report' && isPlanningFindingsPage(value)
+                    ? value.entries.map((f) => f.findingId)
+                    : [];
+                })
+              : [],
+          );
+          const handoff =
+            taskHandoff &&
+            fitTaskUpdates(
+              { system, history, tools: dispatchedTools },
+              wire.promptIndex,
+              turnBudget.inputTokens,
+              pending,
+              wire.waitTasks,
+              wire.projection.newTaskEstimate ?? 0,
+              explicitFindings,
+            );
+          const offers = planningOffers(
+            pending,
+            [...wire.waitTasks, ...(handoff?.updates ?? [])],
+            explicitFindings,
+          );
+          for (const offer of offers)
+            report('task.finding_offer', { ...offer, stage: 'assembled', spanId: attemptId });
           answeredSpanId = attemptId;
           let firstDispatch = true;
           return provider.turn({
-            system: template?.system ?? wire.system,
-            history,
+            system,
+            history: handoff?.history ?? history,
             tools: dispatchedTools,
             ...(recovery?.reason === 'output_limit' && { budgetPurpose: 'output-limit-recovery' }),
             signal: ctx.signal,
@@ -541,13 +600,19 @@ async function runLoop<Context extends ReadToolContext>(
                     },
                   );
               }
+              if (firstDispatch)
+                for (const offer of offers)
+                  eventTrace('task.finding_offer', { ...offer, stage: 'dispatched' });
               if (firstDispatch) onReplayDispatch?.();
               firstDispatch = false;
               eventTrace('context.projected', wire.projection);
               template?.report(eventTrace, source?.candidate.callId);
               const first = !transferred;
               transferred = true;
-              if (first) outbound.splice(0, results.length);
+              if (first) {
+                feedback?.commit();
+                outbound.splice(0, results.length);
+              }
               const dispatchedReads: ReadHandoff[] = [];
               for (const { id, candidate, result, tool, answer } of results) {
                 const actual = answer ? wire.handoffs.get(answer)?.get(id) : wire.latest.get(id);
@@ -578,6 +643,7 @@ async function runLoop<Context extends ReadToolContext>(
                 }
               }
               if (first && traceWindows) context.recordBookDispatch(dispatchedReads);
+              if (handoff?.updates.length) taskHandoff?.observe(handoff.updates, eventTrace);
             },
           });
         };
@@ -759,6 +825,7 @@ async function runLoop<Context extends ReadToolContext>(
               reject(candidate, ctx.signal.aborted ? 'cancelled' : 'invalid_arguments');
             if (
               traceWindows &&
+              !task &&
               detail.ok &&
               ['book_get_context', 'book_search_text', 'book_memory_recall', 'web_fetch'].includes(
                 tool.toolName,
@@ -799,7 +866,7 @@ async function runLoop<Context extends ReadToolContext>(
               context.append(active.answer, results, active.receipts);
             if (windowRounds >= roundLimit && toolResults.length) {
               advanceWindow =
-                traceWindows && !ctx.signal.aborted && knownProgress.size > windowProgressStart;
+                traceWindows && !ctx.signal.aborted && progressCount() > windowProgressStart;
               windowExhausted = !advanceWindow;
               finish(
                 advanceWindow ? 'ok' : 'failed',
@@ -852,7 +919,7 @@ async function runLoop<Context extends ReadToolContext>(
         advanceWindow = false;
         window++;
         windowRounds = 0;
-        windowProgressStart = knownProgress.size;
+        windowProgressStart = progressCount();
         context.keepRecentCycles();
         reportWindow('loop.window.started');
       } else break;

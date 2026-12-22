@@ -86,12 +86,14 @@ test('child Agents use 200-round windows and novel windows continue only with ne
   let requests = 0;
   let searches = 0;
   let finished = false;
+  let acceptedProgress = 0;
   const novelSearch: LocalTool<ReadToolContext> = {
     name: 'book_search_text',
     description: 'Search book evidence.',
     schema: { type: 'object' },
     async execute() {
-      return { matches: [], page: ++searches };
+      if (++searches === 200) acceptedProgress++;
+      return { matches: [], page: searches };
     },
   };
   const report: LocalTool<ReadToolContext> = {
@@ -120,7 +122,12 @@ test('child Agents use 200-round windows and novel windows continue only with ne
     '',
     'search for evidence',
     [novelSearch, report],
-    { beforeRequest() {}, finished: () => finished, continueWindows: true },
+    {
+      beforeRequest() {},
+      finished: () => finished,
+      continueWindows: true,
+      researchProgress: () => acceptedProgress,
+    },
     ['book_search_text', 'task_report'],
   );
   assert.equal(requests, 202);
@@ -292,8 +299,8 @@ test('novel children exceed former request and read quotas without report-only t
       tools.push(names);
       assert.ok(names.includes('book_search_text'));
       assert.ok(names.includes('task_report'));
-      assert.match(request.system, /每取得一项可核验发现/u);
-      assert.match(request.system, /立即提交 completed/u);
+      assert.match(request.system, /保存带出处的可用发现/u);
+      assert.match(request.system, /交付目标已满足就提交 completed/u);
       if (tools.length <= 7 || tools.length === 9)
         return reply(
           call(`search-${tools.length}-a`, 'book_search_text', { query: 'character' }),
@@ -340,11 +347,18 @@ test('novel children exceed former request and read quotas without report-only t
       bookContext,
     )) as TaskWaitResult;
 
+    assert.equal(result.tasks[0].status, 'running');
+    assert.equal(result.tasks[0].report?.summary, 'Found one evidence group.');
+    tasks.tools[1].onResultSent?.({ ok: true, value: result }, noLog);
+    const final = (await tasks.tools[1].execute(
+      { taskIds: [started.taskId], waitMs: 1000 },
+      bookContext,
+    )) as TaskWaitResult;
     assert.equal(tools.length, 10);
     assert.equal(reads, 16);
-    assert.equal(result.tasks[0].status, 'partial');
-    assert.equal(result.tasks[0].report?.summary, 'Found evidence.');
-    assert.equal(result.tasks[0].reportRef?.length, 'Detailed child report.'.length);
+    assert.equal(final.tasks[0].status, 'partial');
+    assert.equal(final.tasks[0].report?.summary, 'Found evidence.');
+    assert.equal(final.tasks[0].reportRef?.length, 'Detailed child report.'.length);
     const detail = (await tasks.tools[2].execute(
       { taskId: started.taskId, offset: 0, limit: 100 },
       bookContext,
@@ -593,32 +607,39 @@ test('cancelling after assembling but before dispatching a report does not mark 
   assert.ok(events.includes('tool.result_omitted'));
 });
 
-test('pages read before terminal status complete delivery when the terminal summary arrives', async () => {
-  const gate = Promise.withResolvers<void>();
-  const tasks = new RunTasks(new AbortController().signal, async (_brief, task) => {
-    await task.report(evidence('progress'), 'progress', 'complete-before-terminal');
-    await gate.promise;
-    await task.report(evidence('finished'), 'completed');
-  });
-  try {
-    const { taskId } = tasks.start(brief('append before finishing'));
-    await tasks.wait([taskId], 10);
-    const page = (await tasks.readReport(taskId, 0, 100, new AbortController().signal))!;
-    const events: string[] = [];
-    tasks.observeReportPageDispatch(page, (event, fields) =>
-      events.push(event + ':' + fields?.delivery),
-    );
-    assert.deepEqual(events, ['task.report_dispatch:projected']);
-    gate.resolve();
-    const result = await tasks.wait([taskId], 1000);
-    tasks.observeDispatch(result, (event, fields) => events.push(event + ':' + fields?.delivery));
-    assert.equal((await tasks.wait([taskId], 0)).tasks[0].delivery, 'sent');
-    assert.deepEqual(events, ['task.report_dispatch:projected', 'task.report_dispatch:full']);
-  } finally {
-    gate.resolve();
-    await tasks.close();
-  }
-});
+test(
+  'pages read before terminal status complete delivery when the terminal summary arrives',
+  { timeout: 5000 },
+  async () => {
+    const gate = Promise.withResolvers<void>();
+    const saved = Promise.withResolvers<void>();
+    const tasks = new RunTasks(new AbortController().signal, async (_brief, task) => {
+      await task.report(evidence('progress'), 'progress', 'complete-before-terminal');
+      saved.resolve();
+      await gate.promise;
+      await task.report(evidence('finished'), 'completed');
+    });
+    try {
+      const { taskId } = tasks.start(brief('append before finishing'));
+      await saved.promise;
+      const page = await tasks.readReport(taskId, 0, 100, new AbortController().signal);
+      assert.ok(page);
+      const events: string[] = [];
+      tasks.observeReportPageDispatch(page, (event, fields) =>
+        events.push(event + ':' + fields?.delivery),
+      );
+      assert.deepEqual(events, ['task.report_dispatch:projected']);
+      gate.resolve();
+      const result = await tasks.wait([taskId], 1000);
+      tasks.observeDispatch(result, (event, fields) => events.push(event + ':' + fields?.delivery));
+      assert.equal((await tasks.wait([taskId], 0)).tasks[0].delivery, 'sent');
+      assert.deepEqual(events, ['task.report_dispatch:projected', 'task.report_dispatch:full']);
+    } finally {
+      gate.resolve();
+      await tasks.close();
+    }
+  },
+);
 test('detailed task reports are paged and marked delivered only after all actual ranges are sent', async () => {
   const controller = new AbortController();
   const tasks = new RunTasks(controller.signal, async (_brief, task) => {

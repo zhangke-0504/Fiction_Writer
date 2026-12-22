@@ -189,6 +189,7 @@ const tool = one(
   'book_get_context',
   'book_read_writing_artifact',
   'read_task_report',
+  'read_task_source',
   'book_search_text',
   'aigc_text_detector',
   'book_propose_edits',
@@ -805,7 +806,11 @@ const diag = new Map<string, Definition>(
     'loop.window.started': worker({}),
     'loop.window.finished': worker({ ...final, count }),
 
-    'task.accepted': worker({ activeCount: count }, undefined, ['runId', 'taskId', 'callId']),
+    'task.accepted': worker({ activeCount: count, planningResearch: bool }, undefined, [
+      'runId',
+      'taskId',
+      'callId',
+    ]),
     'task.finished': worker(
       {
         taskStatus,
@@ -813,6 +818,7 @@ const diag = new Map<string, Definition>(
         hasReport: bool,
         attemptedRequests: count,
         readCount: count,
+        findingCount: count,
         elapsedMs: duration,
       },
       undefined,
@@ -824,6 +830,86 @@ const diag = new Map<string, Definition>(
       'taskId',
       'callId',
     ]),
+    'task.summary_ready': worker({ kind: one('progress', 'terminal'), hasReport: bool }),
+    'task.summary_dispatch': worker(
+      { delivery: one('status', 'progress', 'terminal'), source: one('notice', 'wait') },
+      undefined,
+      ['runId', 'taskId', 'spanId', 'delivery', 'source'],
+    ),
+    'task.research_report': worker(
+      {
+        taskStatus: one('running', 'completed', 'partial'),
+        answeredCount: count,
+        pendingCount: count,
+        unverifiedCount: count,
+        newFindingCount: count,
+        qualifiedCount: count,
+        gapCount: count,
+        unmatchedCount: count,
+        duplicateCount: count,
+      },
+      undefined,
+      ['runId', 'taskId', 'taskStatus', 'answeredCount', 'pendingCount', 'unverifiedCount'],
+    ),
+    'task.source_recall': worker(
+      { delivery: one('index', 'text', 'deferred', 'unavailable') },
+      undefined,
+      ['runId', 'taskId', 'callId', 'spanId', 'delivery'],
+    ),
+    'task.finding_index': worker({ source: one('notice', 'wait', 'read'), count }, undefined, [
+      'runId',
+      'taskId',
+      'spanId',
+      'source',
+      'count',
+    ]),
+    'task.finding_ready': worker(
+      {
+        findingId: ref,
+        sourceKind: one('target', 'secondary', 'unknown'),
+        applicability: one('direct', 'wrong_version', 'background', 'secondary', 'unknown'),
+        qualified: bool,
+      },
+      undefined,
+      ['runId', 'taskId', 'findingId'],
+    ),
+    'task.finding_offer': worker(
+      {
+        findingId: ref,
+        assemblyId: uuid,
+        stage: one('assembled', 'dispatched'),
+        delivery: one('excerpt', 'index', 'budget'),
+      },
+      undefined,
+      ['runId', 'taskId', 'findingId', 'assemblyId', 'stage', 'delivery', 'spanId'],
+    ),
+    'task.research_read': worker(
+      {
+        kind: one(
+          'searchHttpError',
+          'searchFailed',
+          'noMatch',
+          'candidate',
+          'fetchFailed',
+          'reference',
+          'target',
+          'secondary',
+          'unknown',
+        ),
+      },
+      undefined,
+      ['runId', 'taskId', 'callId', 'spanId', 'kind'],
+    ),
+    'task.finding_dispatch': worker(
+      { findingId: ref, source: one('notice', 'wait', 'read') },
+      undefined,
+      ['runId', 'taskId', 'findingId', 'spanId', 'source'],
+    ),
+    'task.finding_committed': worker(
+      { docType: one('outline', 'subject', 'clue'), revision, findingId: ref, creditId: uuid },
+      undefined,
+      ['runId', 'taskId', 'documentRef', 'docType', 'revision'],
+    ),
     'task.report_dispatch': worker({ delivery: one('full', 'projected') }, undefined, [
       'runId',
       'taskId',
