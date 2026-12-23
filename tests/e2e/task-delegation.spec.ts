@@ -239,6 +239,9 @@ for (const [protocol, mode] of cases) {
           expect(instructions).toMatch(/优先分工.*自己查主线.*start_task/u);
           expect(instructions).toContain('单一问题的多个关键词、多个网址不是多个任务');
           expect(instructions).toMatch(/planningResearch.*sourceScope.*required/u);
+          expect(instructions).toMatch(/是否委派、何时等待、一次保存多少，由你.*决定/u);
+          expect(instructions).toMatch(/先交能独立使用的事实.*可直接答完/u);
+          expect(instructions).toMatch(/相邻片段.*支撑结论的段落/u);
           expect(instructions).toContain('不要在启动的同一批里等待');
           expect(instructions).toMatch(/qualified=true.*二手、未知或错版/u);
           expect(instructions).toMatch(/小批保存.*证据齐备后可合批/u);
@@ -644,6 +647,7 @@ for (const [protocol, planning, replay = false] of [
                   fields: { name: 'Checked fact', kind: 'scene' },
                   body: quote + ' [Source](<' + url('a') + '>)',
                   taskFindings: [
+                    { quote: '' }, // Malformed optional metadata cannot discard the usable sibling.
                     finding
                       ? { findingId: finding.findingId, quote }
                       : { taskId: wire.results.get('start-a').value.taskId, url: url('a'), quote },

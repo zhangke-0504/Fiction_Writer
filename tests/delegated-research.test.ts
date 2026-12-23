@@ -167,7 +167,7 @@ test('closing a parent joins a real in-flight web tool before clearing its task 
   const ws = new WorkspaceService({ libraryRoot: tmpdir() });
   const ctx = {
     id: randomUUID(),
-    session: { cwd: tmpdir(), bookId: 'book' },
+    session: { id: randomUUID(), cwd: tmpdir(), bookId: 'book', label: 'Test', updated: '' },
     signal: controller.signal,
   };
   const tools = taskReadTools(ws, new FileTools(ws, tmpdir()), ctx.session, undefined, fetcher);
@@ -222,7 +222,7 @@ test(
         if (event === 'task.summary_ready' && fields?.kind === 'progress') ready.resolve();
       },
       text() {},
-      line() {},
+      async line() {},
       progress() {},
       preview() {},
       saveNovelTask: async () => {},
@@ -344,7 +344,7 @@ test(
         [
           ...reads,
           ...tasks.tools,
-          ...bookChapterTools(workspace, book.id, provider, new SkillCatalog(), ''),
+          ...bookChapterTools(workspace, book.id, provider, new SkillCatalog('skills'), ''),
         ],
         undefined,
         {

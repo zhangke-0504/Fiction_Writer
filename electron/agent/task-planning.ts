@@ -103,6 +103,10 @@ export type PlanningFinding = {
   excerpt: string;
 };
 
+function findingReference({ point, findingId, sourceKind, applicability, qualified }: PlanningFinding) {
+  return { point, findingId, sourceKind, applicability, qualified };
+}
+
 export type PlanningCounts = { answeredCount: number; pendingCount: number; unverifiedCount: number };
 
 export type PlanningUpdate = {
@@ -114,7 +118,7 @@ export type PlanningUpdate = {
   unverified: { point: string; reason: string }[];
   unmatched: string[];
   added: PlanningFinding[];
-  recorded: { point: string; findingId: string }[];
+  recorded: ReturnType<typeof findingReference>[];
   gap?: string;
   duplicates: number;
   changed: boolean;
@@ -151,7 +155,16 @@ export const planningReportFields = {
     type: 'array',
     description:
       '已完整回答的点，填同样的证据字段，也可用 point 和本任务该点已存的 findingId。全部答完即结束。',
-    items: object({ ...evidenceFields, findingId: str('此前该点已保存的发现标识', 36) }, ['point']),
+    items: object(
+      {
+        ...evidenceFields,
+        findingId: str('此前该点已保存的发现标识', 36),
+        // Accept a recorded entry verbatim. Echoed labels never grant qualification.
+        sourceKind: { type: 'string', enum: ['target', 'secondary', 'unknown'] },
+        qualified: { type: 'boolean' },
+      },
+      ['point'],
+    ),
   },
   unverified: {
     type: 'array',
@@ -178,7 +191,10 @@ export function planningReadKind(tool: string, result: ToolResult) {
 /** Scoped working state. Source text can be released as soon as the child ends. */
 export class PlanningResearch {
   readonly sources: PlanningSources;
-  private readonly passages = new Map<string, PlanningFinding[]>();
+  private readonly passages = new Map<
+    string,
+    { claims: Map<string, PlanningFinding>; disputed: string[] }
+  >();
   private readonly byId = new Map<string, PlanningFinding>();
   private readonly delivered = new Set<string>();
   private readonly firstByPoint = new Map<string, PlanningFinding>();
@@ -199,15 +215,17 @@ export class PlanningResearch {
   private pointInfo(point: string): PointPage['points'][number] {
     const state = this.states.get(point);
     const stats = this.byPoint.get(point);
+    const candidate = state && 'answer' in state ? state.answer : stats?.candidate;
+    const representative = candidate ?? stats?.latest;
     return {
       point,
       status: !state ? 'pending' : 'answer' in state ? 'answered' : 'unverified',
       saved: stats?.saved ?? 0,
       qualified: stats?.qualified ?? 0,
-      findingId: state && 'answer' in state ? state.answer.findingId : stats?.candidate?.findingId,
+      findingId: candidate?.findingId,
       gap: state ? ('reason' in state ? state.reason : undefined) : this.gaps.get(point),
-      lastSource: stats?.latest?.sourceKind,
-      lastFit: stats?.latest?.applicability,
+      lastSource: representative?.sourceKind,
+      lastFit: representative?.applicability,
     };
   }
 
@@ -296,8 +314,8 @@ export class PlanningResearch {
         points,
         morePoints: keys.length - points.length,
         qualifiedCount: this.qualifiedCount,
-        recentFindings: points.flatMap(({ point, findingId }) =>
-          findingId ? [{ point, findingId }] : [],
+        recentFindings: points.flatMap(({ findingId }) =>
+          findingId ? [findingReference(this.byId.get(findingId)!)] : [],
         ),
         pending: pending.slice(0, 8),
         pendingCount: pending.length,
@@ -387,7 +405,13 @@ export class PlanningResearch {
         if (item.findingId !== undefined) {
           const saved = typeof item.findingId === 'string' && this.byId.get(item.findingId);
           if (field === 'answers' && saved && saved.point === point) {
-            if (saved.qualified) this.states.set(point, { answer: saved });
+            if (
+              saved.qualified &&
+              (item.applicability === undefined || item.applicability === saved.applicability) &&
+              (item.sourceKind === undefined || item.sourceKind === saved.sourceKind) &&
+              item.qualified !== false
+            )
+              this.states.set(point, { answer: saved });
             touched.add(point);
           } else unmatched.add(point);
           continue;
@@ -397,27 +421,31 @@ export class PlanningResearch {
           unmatched.add(point);
           continue;
         }
-        // Paraphrasing the same evidence does not earn another notification or window.
-        // Same snapshot + point + passage keeps the original classification even when
-        // re-submitted through a different locator or with a revised version label.
+        // Both locators resolve against the child's dispatched snapshot. A passage can
+        // support multiple claims; locator spelling and a new version label are not facts.
         const identity = JSON.stringify([point, source.sourceId]);
-        const passages = this.passages.get(identity) ?? [];
-        // A legacy quote can be a substring of a numbered paragraph. Changing the
-        // locator must not upgrade that very same unsupported passage.
-        let finding = passages.find(
-          (old) =>
-            old.excerpt === source.excerpt ||
-            (!old.qualified &&
-              (old.excerpt.includes(source.excerpt) || source.excerpt.includes(old.excerpt))),
-        );
+        const passage = this.passages.get(identity) ?? {
+          claims: new Map<string, PlanningFinding>(),
+          disputed: [],
+        };
+        const { claims, disputed } = passage;
+        const key = claim.trim().normalize().replace(/\s+/gu, ' ');
+        let finding = claims.get(key);
         if (!finding) {
           const applicability = applicabilityValues.find((v) => v === item.applicability) ?? 'unknown';
           const sourceKind =
             applicability === 'secondary' ? 'secondary' : this.sources.classify(source.url);
+          // A new claim may cite the same passage, but shortening a known wrong-edition
+          // or secondary source is not independent evidence of a different provenance.
+          const conflict = disputed.some(
+            (text) => text.includes(source.excerpt) || source.excerpt.includes(text),
+          );
+          if (applicability === 'wrong_version' || applicability === 'secondary')
+            disputed.push(source.excerpt);
           finding = {
             sourceKind,
             applicability,
-            qualified: sourceKind === 'target' && applicability === 'direct',
+            qualified: sourceKind === 'target' && applicability === 'direct' && !conflict,
             findingId: randomUUID(),
             point,
             use: this.brief.use,
@@ -427,8 +455,8 @@ export class PlanningResearch {
             citation: source.citation,
             excerpt: source.excerpt,
           };
-          passages.push(finding);
-          this.passages.set(identity, passages);
+          claims.set(key, finding);
+          this.passages.set(identity, passage);
           this.byId.set(finding.findingId, finding);
           added.push(finding);
           const stats = this.byPoint.get(point) ?? { saved: 0, qualified: 0 };
@@ -446,7 +474,9 @@ export class PlanningResearch {
         if (bounded(item.gap, 240)) this.gaps.set(point, item.gap.trim());
         touched.add(point);
         recorded.set(finding.findingId, finding);
-        if (field === 'answers' && finding.qualified) this.states.set(point, { answer: finding });
+        // Deduplication reuses the original finding, not permission to answer on this submission.
+        if (field === 'answers' && item.applicability === 'direct' && finding.qualified)
+          this.states.set(point, { answer: finding });
       }
     }
     let pending = [...this.points].filter((point) => !this.states.has(point));
@@ -484,7 +514,7 @@ export class PlanningResearch {
       unmatched: [...unmatched],
       added,
       duplicates,
-      recorded: [...recorded.values()].map(({ point, findingId }) => ({ point, findingId })),
+      recorded: [...recorded.values()].map(findingReference),
       changed: added.length > 0,
     };
   }
@@ -505,11 +535,7 @@ export class PlanningResearch {
     return {
       pending: this.byId.size - this.delivered.size,
       qualifiedCount: this.qualifiedCount,
-      qualified: next.qualified,
-      point: next.point,
-      findingId: next.findingId,
-      sourceKind: next.sourceKind,
-      applicability: next.applicability,
+      ...findingReference(next),
       priority: this.firstByPoint.get(next.point) === next,
     };
   }
@@ -556,10 +582,7 @@ export type PlanningFindingsPage = {
   total: number;
   entries: PlanningFinding[];
   nextOffset?: number;
-  nextFinding?: Pick<
-    PlanningFinding,
-    'findingId' | 'point' | 'sourceKind' | 'applicability' | 'qualified'
-  >;
+  nextFinding?: ReturnType<typeof findingReference>;
 };
 
 export function isPlanningFindingsPage(value: unknown): value is PlanningFindingsPage {
@@ -585,13 +608,7 @@ export function fitPlanningFindings(page: PlanningFindingsPage, limit: number) {
       entries,
       ...(end < page.total && { nextOffset: end }),
       ...(deferred && {
-        nextFinding: {
-          findingId: deferred.findingId,
-          point: deferred.point,
-          sourceKind: deferred.sourceKind,
-          applicability: deferred.applicability,
-          qualified: deferred.qualified,
-        },
+        nextFinding: findingReference(deferred),
       }),
     },
     cost,

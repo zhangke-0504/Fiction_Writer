@@ -30,6 +30,8 @@ import type { ArtifactPage } from './tool-context.js';
 const bookTypes = ['book', 'outline', 'subject', 'clue', 'chapter'] as const;
 const revision = new RegExp(bookRevisionSchema.pattern, 'u');
 const taskId = { type: 'string', pattern: '^[0-9a-f-]{36}$' };
+const reportLimit = 4_096;
+const findingsLimit = 8_192;
 const scope = (book: boolean, report: boolean) =>
   book
     ? object(
@@ -156,7 +158,7 @@ export function createTaskTools(
       const report: LocalTool<ReadToolContext> = {
         name: 'task_report',
         description: task.planning
-          ? '同版原文直接支持才填 applicability=direct。先交独立事实：status=progress，evidence=[{point,claim,version,applicability,sourceId,paragraph,gap}]。足够则直接用 answers 或 {point,findingId} 确认，未证点列 unverified。不另写长报告。'
+          ? '同版原文直接支持才填 applicability=direct。若段号指向标语或导航，可用 read_task_source 回看相邻片段，改引支撑结论的段落。可先交独立事实：status=progress，evidence=[{point,claim,version,applicability,sourceId,paragraph,gap}]。足够则直接用 answers 或 {point,findingId} 确认，未证点列 unverified。不另写长报告。'
           : '提交紧凑摘要和引用；详细发现可通过 content 多次追加。progress 用于保存阶段结果；completed 或 partial 会结束任务。未知列入 unresolved，不要猜测。',
         schema: task.planning
           ? object({ ...reportSchema.properties, ...planningReportFields }, ['status'])
@@ -291,7 +293,7 @@ export function createTaskTools(
     {
       name: 'read_task_report',
       description: book
-        ? '按 taskId 和 offset/limit 分页回读当前 Run 内的详细报告。规划取材可用 view=findings 按任务列出有原文的发现，或传 point、findingId 定向读取；此时 offset 是条目序号，limit 是原文条目的预算。按实际返回的 nextOffset 继续，只有 nextFinding 时尚未取得该条原文。'
+        ? '按 taskId 和 offset/limit 分页回读当前 Run 内的详细报告（limit 最大 4096）。规划取材可用 view=findings 列出发现或传 point、findingId 定向读取；此时 offset 是条目序号，limit 是原文条目的预算（最大 8192）。有条目按 nextOffset 继续；只有 nextFinding 时尚未取得原文，可单独传其 findingId 和 limit=8192 回读，不带 offset。'
         : '按 taskId 和 offset/limit 分页读取当前 Run 内子任务追加的详细报告。使用实际返回的 range 和 nextOffset 继续读取；报告不会写入作品或跨 Run 保留。',
       discovery: {
         purpose: '读取子任务完整调查报告、分页回看报告内容或继续读取指定任务报告',
@@ -301,7 +303,7 @@ export function createTaskTools(
         {
           taskId,
           offset: { type: 'integer', minimum: 0 },
-          limit: { type: 'integer', minimum: 1, maximum: 4096 },
+          limit: { type: 'integer', minimum: 1, maximum: book ? findingsLimit : reportLimit },
           ...(book && {
             view: { type: 'string', enum: ['findings'] },
             findingId: { ...taskId, description: '规划发现条目的 ID' },
@@ -311,6 +313,8 @@ export function createTaskTools(
         ['taskId'],
       ),
       async execute({ taskId: id, offset = 0, limit = 2048, view, findingId, point }, ctx) {
+        const readFindings =
+          book && (view === 'findings' || findingId !== undefined || point !== undefined);
         if (
           typeof id !== 'string' ||
           !/^[0-9a-f-]{36}$/u.test(id) ||
@@ -318,10 +322,10 @@ export function createTaskTools(
           offset < 0 ||
           !Number.isSafeInteger(limit) ||
           limit < 1 ||
-          limit > 4096
+          limit > (readFindings ? findingsLimit : reportLimit)
         )
           throw invalid();
-        if (book && (view === 'findings' || findingId !== undefined || point !== undefined)) {
+        if (readFindings) {
           ctx.signal.throwIfAborted();
           return (
             tasks.readFindings(id, offset, limit, findingId, point) ?? {

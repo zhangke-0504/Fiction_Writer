@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
+import { runAgent } from '../electron/agent/loop.js';
 import { bookApplyChangesTool } from '../electron/agent/book-write-tools.js';
 import type { RunContext } from '../electron/agent/runs.js';
 import { TaskFindings } from '../electron/agent/task-findings.js';
@@ -44,6 +45,110 @@ test('the write tool advertises optional attribution only inside the correspondi
   assert.ok(!bookApplyChangesTool(workspace, 'research').description.includes('taskFindings'));
 });
 
+// Exercise the declared schema as well as the post-commit observer. Calling execute alone skips Pi.
+async function writeBatch(t: TestContext, change: Record<string, unknown>) {
+  const libraryRoot = await mkdtemp(join(tmpdir(), 'fw-finding-batch-'));
+  t.after(() => rm(libraryRoot, { recursive: true, force: true }));
+  const workspace = new WorkspaceService({ libraryRoot });
+  const book = await workspace.createBook({ title: 'Research', summary: 'Batch fixture' });
+  const before = await workspace.readDocument(book.id, ref);
+  const findings = new TaskFindings();
+  findings.observeSummary(knownTask, delivered);
+  const tool = bookApplyChangesTool(workspace, book.id, findings);
+  const card = { type: 'subject', id: 'independent' } as const;
+  const operations = [
+    { ...ref, action: 'update', revision: before.revision, body, ...change },
+    { ...card, action: 'create', fields: { kind: 'scene', name: 'Bay' }, body: 'Independent' },
+  ];
+  const events: { event: string; fields?: DiagnosticFields }[] = [];
+  let turns = 0;
+  await runAgent(
+    {
+      id: randomUUID(),
+      session: { id: randomUUID(), cwd: libraryRoot, bookId: book.id, label: 'Test', updated: '' },
+      signal: t.signal,
+      diagnostic: (event, fields) => events.push({ event, fields }),
+      async line() {},
+      text() {},
+      preview() {},
+      progress() {},
+      async saveNovelTask() {},
+    },
+    {
+      effort: 'default',
+      async turn(request) {
+        request.onDispatch?.(request.spanId!);
+        if (turns++) return { role: 'assistant', text: 'Done', calls: [] };
+        return {
+          role: 'assistant',
+          text: '',
+          calls: [{ id: 'save', name: tool.name, args: JSON.stringify({ operations }) }],
+        };
+      },
+    },
+    'Fixture',
+    [],
+    'Save both materials',
+    [tool],
+  );
+  assert.equal(turns, 2);
+  const rows = (name: string) => events.filter(({ event }) => event === name);
+  const outline = await workspace.readDocument(book.id, ref);
+  const docs = (await workspace.readIndexed(book.id)).documents;
+  return {
+    started: rows('tool.started').length,
+    rejected: rows('tool.rejected').map(({ fields }) => fields?.reason),
+    reason: rows('tool.finished')[0]?.fields?.reason,
+    commits: rows('workspace.document.committed').length,
+    credits: rows('task.finding_committed').map(({ fields }) => fields?.taskId),
+    saved: outline.revision !== before.revision && outline.body.includes(lead),
+    cardSaved: docs.some((d) => d.type === card.type && d.id === card.id),
+  };
+}
+
+const knownTask = randomUUID();
+const credit = { taskId: knownTask, url, quote: lead };
+const unknownCredit = { findingId: randomUUID(), quote: lead };
+const badCredits = Array(9).fill(unknownCredit);
+
+test('optional attribution cannot reject a batch before the write tool starts', async (t) => {
+  for (const [label, taskFindings] of Object.entries({
+    omitted: undefined,
+    unknown: [unknownCredit],
+    missing: [{ taskId: knownTask, url }],
+    empty: [{ ...credit, quote: '' }],
+    long: [{ ...credit, quote: 'x'.repeat(161) }],
+    excess: badCredits,
+    malformed: { quote: lead },
+    mixed: [...badCredits, null, 'bad', { ...credit, quote: 42 }, credit],
+  })) {
+    await t.test(label, async (t) => {
+      const result = await writeBatch(t, { taskFindings });
+      assert.deepEqual(result.rejected, []);
+      assert.equal(result.started, 1);
+      assert.equal(result.commits, 2);
+      assert.ok(result.saved && result.cardSaved);
+      assert.deepEqual(result.credits, label === 'mixed' ? [knownTask] : []);
+    });
+  }
+});
+
+test('optional attribution never rescues an invalid operation or a stale revision', async (t) => {
+  const taskFindings = [{ quote: '' }, credit];
+  for (const change of [{ revision: '0'.repeat(64) }, { append: 'Conflicts with body' }]) {
+    const partial = await writeBatch(t, { ...change, taskFindings });
+    assert.equal(partial.reason, 'partial_write');
+    assert.equal(partial.commits, 1);
+    assert.ok(!partial.saved && partial.cardSaved);
+    assert.deepEqual(partial.credits, []);
+  }
+  const invalid = await writeBatch(t, { action: 'invalid', taskFindings });
+  assert.deepEqual(invalid.rejected, ['invalid_arguments']);
+  assert.equal(invalid.started, 0);
+  assert.equal(invalid.commits, 0);
+  assert.deepEqual(invalid.credits, []);
+});
+
 test('only explicit adoption of a handed-off finding in a newly saved cited passage receives credit', () => {
   const findings = new TaskFindings();
   const taskId = randomUUID();
@@ -72,6 +177,46 @@ test('only explicit adoption of a handed-off finding in a newly saved cited pass
   findings.clear();
   attempt('', body, [mark()]);
   assert.equal(rows.length, 1);
+});
+
+test('the cited claim must share a Markdown content block with a real link', () => {
+  const link = delivered.webSources[0].citation;
+  const table = '| Fact | Source |\n|---|---|\n';
+  const matches = (markdown: string) => {
+    const findings = new TaskFindings();
+    findings.observeSummary(knownTask, delivered);
+    let count = 0;
+    findings.observeCommit(ref, 'a'.repeat(64), '', markdown, [credit], (event) => {
+      if (event === 'task.finding_committed') count++;
+    });
+    return count;
+  };
+  for (const same of [
+    body,
+    lead + '\n' + link,
+    '- ' + body,
+    '- [x] ' + body,
+    '## ' + body,
+    '> ' + lead + '\n> ' + link,
+    table + '| ' + lead + ' | ' + link + ' |',
+    lead + ' [page](' + url + ')',
+  ])
+    assert.equal(matches(same), 1, same);
+  for (const separate of [
+    lead + '\n\n' + link,
+    '- ' + lead + '\n- Other ' + link,
+    '- ' + lead + '\n  - Other ' + link,
+    lead + '\n### Other ' + link,
+    '## ' + lead + '\nOther ' + link,
+    table + '| ' + lead + ' | |\n| Other | ' + link + ' |',
+    lead + '\n> Other ' + link,
+    '> ' + lead + '\n>\n> Other ' + link,
+    '~~~md\n' + body + '\n~~~',
+    lead + ' `' + link + '`',
+    '`' + lead + '` ' + link,
+    '[' + lead + '](<' + url + '>)',
+  ])
+    assert.equal(matches(separate), 0, separate);
 });
 
 test('save results are unaffected by optional credit, and later appends retain only surviving credits', async (t) => {
@@ -109,6 +254,10 @@ test('save results are unaffected by optional credit, and later appends retain o
   const appended = await current();
   assert.equal(usages().at(-1)?.fields?.revision, appended.revision);
   assert.equal(usages().length, 2);
+  await save({ body: '- ' + lead + '\n- Different claim ' + delivered.webSources[0].citation });
+  assert.equal(usages().length, 2, 'moving the link to a sibling must drop the carried credit');
+  await save({ body });
+  assert.equal(usages().length, 2, 'restoring text alone cannot revive an old credit');
   await save({ body: 'Only the later volume remains.' });
   assert.equal(usages().length, 2);
   assert.notEqual(usages().at(-1)?.fields?.revision, (await current()).revision);

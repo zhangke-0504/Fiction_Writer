@@ -16,6 +16,7 @@ import {
   findingFileKey,
   prepareFindingBuild,
   readFindingProbe,
+  type FindingProbeRow,
 } from './delegated-finding-build.js';
 import { catalogRpc, modelRef } from './model-fixtures.js';
 
@@ -175,7 +176,7 @@ test('diagnose one child-only fact from handoff to the final card', async ({}, i
       sourceReads.some(({ fields }) => fields.lane === 'task') &&
       !sourceReads.some(({ fields }) => fields.lane === 'agent');
     const offers = probe.filter((row) => row.event === 'offer');
-    const hasAttribution = (row: ProbeRow) => !!row.placement && row.placement !== 'absent';
+    const hasAttribution = (row: FindingProbeRow) => !!row.placement && row.placement !== 'absent';
     const relevantOffers = offers.filter(
       (row) => row.document && (finalKeys.size === 0 || finalKeys.has(row.document)),
     );

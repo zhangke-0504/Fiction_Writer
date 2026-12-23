@@ -1,52 +1,66 @@
 import { randomUUID } from 'node:crypto';
+import { GFM, parser } from '@lezer/markdown';
 import type { DocRef } from '../../shared/contracts.js';
-import { diagnosticScope, noDiagnostic, type ReportDiagnostic } from '../../shared/diagnostics.js';
+import { noDiagnostic, type ReportDiagnostic } from '../../shared/diagnostics.js';
 import { docKey } from '../documents.js';
 import { safeReporter } from '../diagnostics/trace.js';
-import { object, str } from './local-tool.js';
 import type { PlanningFinding } from './task-planning.js';
 import type { TaskReport } from './task-result.js';
 import { webSourceFingerprint } from './web-research.js';
 
 const itemLimit = 8;
 const quoteLimit = 160;
-const citations =
-  /\[(?:\\.|[^\]\\\r\n])*\]\(\s*(?:<(https?:\/\/[^<>\r\n]+)>|(https?:\/\/[^\s)]+))\s*\)/giu;
+const markdown = parser.configure(GFM);
+const contentBlock = /^(?:Paragraph|Task|TableHeader|TableRow|ATXHeading[1-6]|SetextHeading[12])$/u;
 
+// This optional metadata must not participate in validation of the whole write batch.
 export const taskFindingsSchema = {
-  type: 'array',
   description:
-    '可选：仅当确实采用了本轮已收取的子任务网页发现时随同保存，用于记录实际贡献，不影响保存。',
-  maxItems: itemLimit,
-  items: object(
-    {
-      findingId: str('规划取材发现的 findingId；有该 ID 则无需再传 taskId 和 url', 36),
-      taskId: str('兼容方式：子任务通知中返回的 taskId', 36),
-      url: str('兼容方式：该发现交回的已读网页最终 URL', 2048),
-      quote: str(
-        '本次写入中采纳该发现的成稿短句，非来源原文。须与来源的 Markdown 链接处于同一段。',
-        quoteLimit,
-      ),
-    },
-    ['quote'],
-  ),
+    '可选数组：[{findingId, quote}] 或旧式 [{taskId, url, quote}]，只标注本轮实际采用的发现。' +
+    'quote 是与来源链接同段的成稿短句（4–160 字），不是网页原文；最多记录 8 条，标注错误不影响保存。',
 };
 
 type Finding = { taskId: string; source: string; quote: string; findingId?: string };
 
-function citedParagraphs(body: string) {
-  return body.split(/\r?\n[\t ]*\r?\n/u).flatMap((paragraph) => {
-    const sources = [...paragraph.matchAll(citations)].flatMap((match) => {
-      const source = webSourceFingerprint(match[1] ?? match[2]);
-      return source ? [source] : [];
-    });
-    return sources.length ? [{ text: paragraph.replace(citations, ''), sources }] : [];
+function citedBlocks(body: string) {
+  const blocks: { text: string[]; sources: Set<string> }[] = [];
+  // Match inside leaf paragraphs (including lists and blockquotes), not their containers.
+  // A table can put the source in another cell, but not on a different row.
+  markdown.parse(body).iterate({
+    enter(block) {
+      if (!contentBlock.test(block.name)) return;
+      const sources = new Set<string>();
+      const text: string[] = [];
+      let start = block.from;
+      block.node.cursor().iterate((node) => {
+        if (node.name === 'Link') {
+          const url = node.node.getChild('URL');
+          if (url) {
+            const raw = body.slice(url.from, url.to);
+            const href = raw.startsWith('<') && raw.endsWith('>') ? raw.slice(1, -1) : raw;
+            const source = webSourceFingerprint(href.replace(/\\([\\<>&()])/gu, '$1'));
+            if (source) sources.add(source);
+          }
+        } else if (!['InlineCode', 'Image', 'Autolink', 'URL', 'Comment'].includes(node.name)) return;
+        // Neither a citation's own label nor text inside code is a saved claim.
+        text.push(body.slice(start, node.from));
+        start = node.to;
+        return false;
+      });
+      if (sources.size) {
+        text.push(body.slice(start, block.to));
+        blocks.push({ text, sources });
+      }
+      return false;
+    },
   });
+  return blocks;
 }
 
-const contains = (paragraphs: ReturnType<typeof citedParagraphs>, finding: Finding) =>
-  paragraphs.some(
-    ({ text, sources }) => sources.includes(finding.source) && text.includes(finding.quote),
+const contains = (blocks: ReturnType<typeof citedBlocks>, finding: Finding) =>
+  blocks.some(
+    ({ text, sources }) =>
+      sources.has(finding.source) && text.some((part) => part.includes(finding.quote)),
   );
 
 /** Observes voluntary attribution after commit; this never authorizes, verifies claims, or blocks a write. */
@@ -89,18 +103,21 @@ export class TaskFindings {
     const key = docKey(ref);
     const carried = this.retained.get(key);
     if (!carried && !Array.isArray(declared)) return;
-    const paragraphs = citedParagraphs(body);
-    const next = (carried ?? []).filter((finding) => contains(paragraphs, finding));
+    const blocks = citedBlocks(body);
+    const next = (carried ?? []).filter((finding) => contains(blocks, finding));
     if (Array.isArray(declared)) {
-      const previous = citedParagraphs(previousBody);
-      for (const value of declared.slice(0, itemLimit)) {
+      const previous = citedBlocks(previousBody);
+      const limit = next.length + itemLimit;
+      for (const value of declared) {
+        if (next.length >= limit) break;
         if (!value || typeof value !== 'object') continue;
         const { findingId, taskId, url, quote } = value as Record<string, unknown>;
         if (typeof quote !== 'string') continue;
         const text = quote.trim();
         if (text.length < 4 || text.length > quoteLimit) continue;
         let finding: Finding;
-        if (typeof findingId === 'string') {
+        if (findingId !== undefined) {
+          if (typeof findingId !== 'string') continue;
           const evidence = this.evidence.get(findingId);
           if (!evidence) continue;
           finding = { ...evidence, findingId, quote: text };
@@ -111,7 +128,7 @@ export class TaskFindings {
           finding = { taskId, source, quote: text };
         }
         if (
-          contains(paragraphs, finding) &&
+          contains(blocks, finding) &&
           !contains(previous, finding) &&
           !next.some((item) => item.source === finding.source && item.quote === text)
         )

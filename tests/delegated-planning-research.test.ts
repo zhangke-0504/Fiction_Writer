@@ -17,6 +17,7 @@ import { webResearchTools } from '../electron/agent/web-research.js';
 import { TaskFindings } from '../electron/agent/task-findings.js';
 import {
   fitPlanningFindings,
+  isPlanningFindingsPage,
   PlanningResearch,
   readPlanningResearch,
 } from '../electron/agent/task-planning.js';
@@ -131,6 +132,125 @@ test('a single open point can publish evidence before the child declares the ans
   assert.equal(done.status, 'completed');
   assert.equal(done.added.length, 0);
   assert.equal(task.count(), 1);
+});
+
+test('a prior qualified finding cannot complete a conflicting answer', () => {
+  const task = new PlanningResearch(singlePoint);
+  const page = task.sources.prepare({ url: final, text: original, citation }) as { sourceId: string };
+  task.observeWeb({ ok: true, value: page });
+  const item = {
+    point: a.point,
+    sourceId: page.sourceId,
+    paragraph: 1,
+    claim: a.claim,
+    version: a.version,
+    applicability: 'direct',
+  };
+  const first = task.accept({ evidence: [item] }, 'progress');
+  const id = { point: item.point, findingId: first.added[0].findingId };
+  for (const applicability of ['wrong_version', 'background', 'secondary', 'unknown']) {
+    for (const answer of [
+      { ...item, applicability },
+      { ...id, applicability },
+    ]) {
+      const result = task.accept({ answers: [answer] }, 'progress');
+      assert.equal(result.status, 'progress', applicability);
+      assert.deepEqual(result.pending, [item.point]);
+      assert.equal(result.counts.answeredCount, 0);
+      assert.equal(result.changed, false);
+    }
+  }
+  assert.equal(
+    task.accept({ answers: [{ ...item, applicability: undefined }] }, 'progress').status,
+    'progress',
+  );
+  assert.equal(task.select(id.findingId)[0].applicability, 'direct');
+  assert.equal(task.accept({ answers: [id] }, 'progress').status, 'completed');
+  assert.equal(task.findingCount(), 1);
+});
+
+test('one snapshot can support two claims without counting alternate locators as new sources', () => {
+  for (const legacyFirst of [true, false]) {
+    const task = new PlanningResearch(singlePoint);
+    const page = task.sources.prepare({ url: final, text: original + ' ' + originalB, citation }) as {
+      sourceId: string;
+    };
+    task.observeWeb({ ok: true, value: page });
+    const numbered = {
+      point: a.point,
+      claim: a.claim,
+      version: a.version,
+      applicability: 'direct',
+      sourceId: page.sourceId,
+      paragraph: 1,
+    };
+    const [first, other] = legacyFirst ? [a, numbered] : [numbered, a];
+    const one = task.accept({ evidence: [first] }, 'progress');
+    const two = task.accept({ evidence: [{ ...numbered, claim: b.claim }] }, 'progress');
+    assert.equal(task.findingCount(), 2);
+    assert.notEqual(one.recorded[0].findingId, two.recorded[0].findingId);
+    for (const result of [one, two])
+      assert.deepEqual(task.select(result.recorded[0].findingId), result.added);
+    const repeat = task.accept(
+      { evidence: [other, { ...other, claim: '  The council   uses the eastern arch  ' }] },
+      'progress',
+    );
+    assert.deepEqual(repeat.recorded, one.recorded);
+    assert.equal(repeat.duplicates, 2);
+    assert.equal(repeat.changed, false);
+    assert.equal(task.count(), 1);
+    assert.deepEqual(
+      task.select().map((x) => x.claim),
+      [a.claim, b.claim],
+    );
+  }
+});
+
+test('mixed report references describe their own finding, not the latest lead for that point', () => {
+  const task = new PlanningResearch(singlePoint);
+  task.observeWeb({ ok: true, value: { url: final, text: original + ' ' + originalB, citation } });
+  const result = task.accept(
+    {
+      evidence: [
+        a,
+        { ...a, claim: b.claim, excerpt: originalB, applicability: 'background' },
+        { ...a, claim: 'A secondary account', applicability: 'secondary' },
+      ],
+    },
+    'progress',
+  );
+  const [direct, background, secondary] = result.added;
+  assert.deepEqual(result.recorded, [
+    {
+      point: a.point,
+      findingId: direct.findingId,
+      sourceKind: 'target',
+      applicability: 'direct',
+      qualified: true,
+    },
+    {
+      point: a.point,
+      findingId: background.findingId,
+      sourceKind: 'target',
+      applicability: 'background',
+      qualified: false,
+    },
+    {
+      point: a.point,
+      findingId: secondary.findingId,
+      sourceKind: 'secondary',
+      applicability: 'secondary',
+      qualified: false,
+    },
+  ]);
+  const { points, recentFindings } = task.preview([]).data;
+  assert.equal(points[0].findingId, direct.findingId);
+  assert.equal(points[0].lastSource, 'target');
+  assert.equal(points[0].lastFit, 'direct');
+  assert.deepEqual(recentFindings, [result.recorded[0]]);
+  const forged = { ...result.recorded[0], findingId: secondary.findingId };
+  assert.equal(task.accept({ answers: [forged] }, 'progress').status, 'progress');
+  assert.equal(task.accept({ answers: [result.recorded[0]] }, 'progress').status, 'completed');
 });
 
 test('pending delivery preserves every distinct fact for the same point in order', () => {
@@ -279,7 +399,14 @@ test('one usable location survives mixed evidence, duplicate claims and partial 
   assert.equal(task.count(), 0);
   task.observeWeb({ ok: true, value: first });
   const result = task.accept(
-    { evidence: [{ ...record, paragraph: 2 }, record, { ...record, claim: 'a rephrasing' }], gap },
+    {
+      evidence: [
+        { ...record, paragraph: 2 },
+        record,
+        { ...record, claim: a.claim.replaceAll(' ', '  ') },
+      ],
+      gap,
+    },
     'progress',
   );
   assert.equal(result.status, 'progress');
@@ -292,7 +419,15 @@ test('one usable location survives mixed evidence, duplicate claims and partial 
   assert.equal(finding.excerpt, original);
   assert.equal(finding.citation, citation);
   assert.equal(finding.url, final);
-  assert.deepEqual(result.recorded, [{ point: 'place', findingId: finding.findingId }]);
+  assert.deepEqual(result.recorded, [
+    {
+      point: 'place',
+      findingId: finding.findingId,
+      sourceKind: 'target',
+      applicability: 'direct',
+      qualified: true,
+    },
+  ]);
   assert.equal(task.accept({ evidence: [record] }, 'progress').changed, false);
   const end = task.accept({}, 'partial');
   assert.equal(end.gap, gap);
@@ -1300,7 +1435,7 @@ test('a shorter legacy quotation cannot upgrade the same wrong-edition paragraph
           paragraph: 1,
           version: 'wrong',
           applicability: 'wrong_version',
-          claim: 'different edition',
+          claim: a.claim,
         },
       ],
     },
@@ -1311,6 +1446,140 @@ test('a shorter legacy quotation cannot upgrade the same wrong-edition paragraph
   assert.equal(second.status, 'progress');
   assert.equal(second.qualifiedCount, 0);
   assert.equal(task.preview([]).data.points[0].lastFit, 'wrong_version');
+  const different = task.accept(
+    { answers: [{ ...a, claim: 'A gathering at the arch', excerpt: 'under the eastern arch' }] },
+    'progress',
+  );
+  assert.equal(different.status, 'progress');
+  assert.equal(different.qualifiedCount, 0);
+  assert.equal(different.added.length, 1);
+  assert.notEqual(different.added[0].findingId, evidence.added[0].findingId);
+  assert.equal(task.accept({ answers: different.recorded }, 'progress').status, 'progress');
+  assert.equal(task.count(), 0);
+});
+
+test('an indexed 4132-unit finding reaches the parent on a larger targeted read', async (t) => {
+  const trace = events();
+  const ctx: RunContext = {
+    id: randomUUID(),
+    signal: t.signal,
+    diagnostic: trace.diagnostic,
+    session: { id: randomUUID(), cwd: '.', bookId: 'test', label: 'Test', updated: '' },
+    async line() {},
+    text() {},
+    progress() {},
+    preview() {},
+    async saveNovelTask() {},
+  };
+  const url = (rootUrl + '/').padEnd(2048, 'x');
+  const title = '标'.repeat(240),
+    text = '原'.repeat(440);
+  const fact = {
+    point: 'fact',
+    version: '版'.repeat(120),
+    claim: '结'.repeat(320),
+    applicability: 'direct',
+  };
+  const child = new ScriptedProvider([
+    () => reply(call('fetch', 'web_fetch', { url })),
+    ({ history }) => {
+      const last = history.at(-1);
+      assert.equal(last?.role, 'tool');
+      const { sourceId } = last.result.value as { sourceId: string };
+      return reply(
+        call('answer', 'task_report', {
+          status: 'progress',
+          answers: [{ ...fact, sourceId, paragraph: 1 }],
+        }),
+      );
+    },
+  ]);
+  const queries = webResearchTools(async () => {
+    const page = response(url, '<title>' + title + '</title><main>' + text + '</main>');
+    page.headers.set('content-type', 'text/html');
+    return page;
+  });
+  const tasks = createTaskTools(ctx, child, queries);
+  t.after(() => tasks.close());
+  const [start, wait, read] = tasks.tools;
+  const { taskId } = (await start.execute(
+    {
+      brief: 'one',
+      deliverable: 'fact',
+      planningResearch: {
+        ...scope,
+        use: '用'.repeat(200),
+        required: [{ key: 'fact', need: 'where' }],
+      },
+    },
+    ctx,
+  )) as { taskId: string };
+  await wait.execute({ taskIds: [taskId], waitMs: 2000 }, ctx);
+  const [notice] = tasks.handoff!.pending();
+  assert.equal(notice.status, 'completed');
+  assert.equal(notice.report?.findings, undefined);
+  const findingId = notice.findingIndex!.findingId;
+  const sent = () => trace.rows.filter(({ event }) => event === 'task.finding_dispatch');
+  const targeted = (id: string, limit: number) =>
+    reply(call(id, read.name, { taskId, findingId, limit }));
+  let turn = 0;
+  const parent: ModelProvider = {
+    effort: 'default',
+    inputTokenBudget: 16_000,
+    async turn(request) {
+      assert.equal(sent().length, 0, 'assembly is not dispatch');
+      request.onDispatch?.(request.spanId!);
+      if (turn++ === 0) return targeted('small', 4096);
+      const last = request.history.at(-1);
+      assert.equal(last?.role, 'tool');
+      const page = last.result.value;
+      assert.ok(isPlanningFindingsPage(page));
+      if (last.id === 'small' || last.id === 'projected') {
+        assert.deepEqual(page.entries, []);
+        assert.equal(page.nextFinding?.findingId, findingId);
+        assert.equal(sent().length, 0);
+        // Even an 8192-unit tool read can be reduced to an index by a busy parent request.
+        if (last.id === 'small') {
+          parent.inputTokenBudget = 3_500;
+          return targeted('projected', 8192);
+        }
+        parent.inputTokenBudget = 16_000;
+        return targeted('large', 8192);
+      }
+      assert.equal(last.id, 'large');
+      const [entry] = page.entries;
+      assert.equal(tokens(JSON.stringify(entry)) + 1, 4132);
+      assert.deepEqual(entry, {
+        ...fact,
+        sourceKind: 'target',
+        qualified: true,
+        findingId,
+        use: '用'.repeat(200),
+        url,
+        citation: '[' + title + '](<' + url + '>)',
+        excerpt: text,
+      });
+      assert.equal(sent().length, 1);
+      assert.equal(sent()[0].fields?.spanId, request.spanId);
+      assert.equal(sent()[0].fields?.source, 'read');
+      return reply();
+    },
+  };
+  await runAgent(ctx, parent, 'fixture', [], 'Read one finding', [read], undefined, {
+    bootstrap: [read.name],
+    continueWindows: true,
+    taskHandoff: tasks.handoff,
+  });
+  assert.equal(turn, 4);
+  assert.equal(sent().length, 1);
+  assert.equal(trace.rows.filter(({ event }) => event === 'task.accepted').length, 1);
+  assert.equal(
+    trace.rows.filter(({ event, fields }) => event === 'tool.started' && fields?.tool === 'web_fetch')
+      .length,
+    1,
+  );
+  await assert.rejects(read.execute({ taskId, limit: 4097 }, ctx), /请按工具定义/u);
+  await assert.rejects(read.execute({ taskId, findingId, limit: 8193 }, ctx), /请按工具定义/u);
 });
 
 test('an oversize first finding stays pageable without empty notifications after the summary', async () => {
