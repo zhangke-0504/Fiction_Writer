@@ -80,6 +80,40 @@ test('the novel Skill presents an optional direct outline entry before detailed 
   assert.match(opening, /book_apply_changes.*append/u);
   assert.match(opening, /不必先生成逐章目录/u);
   assert.match(opening, /保存次序和粒度由你按故事需要决定/u);
+  assert.match(instructions, /标题只有.*名称.*不能.*效果.*同版正文.*版本和潮汐条件/u);
+  assert.match(instructions, /预测风暴.*本书扩写.*定向复核.*缩小结论.*未证/u);
+  assert.match(instructions, /短摘足以支撑.*不必再抓.*read_task_report/u);
+  assert.match(instructions, /view=points.*findingId.*只补缺口.*独立事实.*unverified/u);
+});
+
+test('planning delegation scopes optional background without dropping author requirements', async () => {
+  const instructions = await catalog.load('generate-novel');
+  const planning = instructions.split('## 多项官方资料的并行取材')[1].split('## 查阅与核对官方来源')[0];
+  assert.match(planning, /use.*sourceScope.*required.*主体卡.*海港版.*可用几次.*重置/u);
+  assert.match(planning, /不必遍查历代持有者.*作者明确要求.*也要列为必查点/u);
+  assert.match(
+    planning,
+    /作者限制.*planningResearch\.boundary.*listed.*明确指向.*linked.*起点.*open.*列不全.*文字限制.*网页不能扩大/u,
+  );
+  assert.match(planning, /deliverable.*逐点交付.*可直接答完.*unverified.*其他点继续查/u);
+  assert.match(
+    planning,
+    /view=search.*scope=target.*literal.*view=findings.*point.*私有回看.*不等于主 Agent 已读/u,
+  );
+  assert.match(planning, /view=links.*入口.*已有目的地址直接读具体页正文.*异址同文.*不能补足缺证/u);
+  assert.match(
+    planning,
+    /只缺同版重置条件.*原 ID.*无可查路径.*unverified\.reason.*progress.*整项.*partial/u,
+  );
+  assert.match(planning, /noneVisible.*不默认重抓.*unknown.*导航区.*未装入不等于没有/u);
+  assert.match(
+    planning,
+    /同一次模型返回.*task_report.*progress.*再.*web_fetch.*收到正文.*代表 ID 不等于已答.*不为中报/u,
+  );
+  assert.match(planning, /claim.*直接支持.*保留原 ID.*只写重置.*同一短摘.*可合写/u);
+  assert.match(planning, /代表 ID 不是全部出处.*read_task_report.*按点或 ID.*分别.*引用.*缩小结论/u);
+  assert.match(planning, /42.*编号.*不能.*作用和例外/u);
+  assert.match(planning, /短摘足以支撑.*不必再抓.*不必等子任务统一交稿才保存独立材料/u);
 });
 
 test('Humanizer is discoverable and keeps the complete adapted rule set', async () => {
@@ -117,7 +151,9 @@ test('the same agent selects a skill, rejects an invalid path, and applies only 
       return use('load', 'skill_load', { name: 'generate-novel' });
     },
     ({ history }) => {
-      assert.match(JSON.stringify(history.at(-1)), /"instructions":/);
+      const loaded = JSON.stringify(history.at(-1));
+      assert.match(loaded, /"instructions":/);
+      assert.match(loaded, /标题只有.*名称.*效果.*同版正文/u);
       return { role: 'assistant', text: '测试完成', calls: [] };
     },
   ]);
@@ -139,7 +175,8 @@ test('the same agent selects a skill, rejects an invalid path, and applies only 
     trace.report,
   );
   await runs.wait(session.id);
-  assert.equal(runs.get(session.id).run?.status, 'completed', runs.get(session.id).run?.error);
+  const run = runs.get(session.id).run;
+  assert.equal(run?.status, 'completed', run?.error ?? 'Skill run did not complete');
   assert.deepEqual(applied, ['generate-novel']);
   const loaded = trace.rows.filter((row) => row.event === 'skill.loaded');
   assert.equal(loaded.length, 1);

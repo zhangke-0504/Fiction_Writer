@@ -12,6 +12,7 @@ const scratch =
     ? join(process.env.FW_TEST_ROOT, 'replay-private', 'observations.ndjson')
     : undefined;
 const located = new WeakMap();
+const calls = new WeakMap();
 const key = (id) => createHash('sha256').update(id).digest('hex');
 function store(row) {
   if (scratch) appendFileSync(scratch, JSON.stringify(row) + '\n', { mode: 0o600 });
@@ -37,17 +38,38 @@ export function replayPage(spanId, callId, tool, result) {
     paragraphs: page.paragraphs.map(({ paragraph, text }) => ({ paragraph, text })),
   });
 }
-export function replayLocate(item, sourceId) {
-  located.set(item, sourceId);
+export function replayCall(args, callId) {
+  calls.set(args, callId);
 }
-export function replayReport(taskId, outcome) {
+// Offsets are UTF-16 code units within the first and last fragments (end exclusive).
+export function replayRange(rows, start, length) {
+  let fromParagraph, startOffset;
+  for (const { paragraph, text } of rows) {
+    if (fromParagraph === undefined && start < text.length) {
+      fromParagraph = paragraph;
+      startOffset = start;
+    }
+    if (start + length <= text.length)
+      return { fromParagraph, startOffset, toParagraph: paragraph, endOffset: start + length };
+    start -= text.length;
+  }
+}
+export function replayLocate(finding, source, item) {
+  const locator =
+    item.paragraph !== undefined
+      ? { kind: 'paragraph', paragraph: item.paragraph }
+      : { kind: item.sourceId ? 'snapshot' : 'url', ...source.replayRange };
+  located.set(finding, { sourceId: source.sourceId, locator });
+}
+export function replayReport(taskId, outcome, args) {
   if (!outcome) return;
   store({
     kind: 'report',
     taskId,
+    callId: calls.get(args),
     findings: outcome.added.map((item) => ({
       key: key(item.findingId),
-      sourceId: located.get(item),
+      ...located.get(item),
       point: item.point,
       claim: item.claim,
       excerpt: item.excerpt,

@@ -13,7 +13,17 @@ type Page = {
   sourceKind: string;
   paragraphs: { paragraph: number; text: string }[];
 };
+type Locator =
+  | { kind: 'paragraph'; paragraph: number }
+  | {
+      kind: 'snapshot' | 'url';
+      fromParagraph: number;
+      startOffset: number;
+      toParagraph: number;
+      endOffset: number;
+    };
 type Finding = {
+  locator?: Locator;
   key: string;
   sourceId: string;
   point: string;
@@ -24,7 +34,7 @@ type Finding = {
 };
 type Observation =
   | Page
-  | { kind: 'report'; taskId: string; findings: Finding[] }
+  | { kind: 'report'; taskId: string; callId?: string; findings: Finding[] }
   | { kind: 'credit'; creditId: string; key: string };
 export type ReplayPage = Page & { page: number; turn: number; atMs: number; sequence: number };
 export type ReplayFact = Finding & {
@@ -95,12 +105,14 @@ export function reconstruct(rows: Log[], samples: Observation[], retainedIds: Re
     const facts: ReplayFact[] = [];
     let consistent = reports.length === submitted.length;
     for (const [i, r] of reports.entries()) {
-      const items = submitted[i]?.findings;
+      const sample = submitted[i];
+      const items = sample?.findings;
       const actual = by('task.finding_ready').filter(
         (f) => f.fields.callId === r.fields.callId && f.fields.spanId === r.fields.spanId,
       );
       if (
         !items ||
+        (sample.callId !== undefined && sample.callId !== r.fields.callId) ||
         items.length !== r.fields.newFindingCount ||
         actual.length !== items.length ||
         items.some((f, k) => !f.sourceId || f.qualified !== actual[k].fields.qualified)
@@ -155,19 +167,64 @@ export function reconstruct(rows: Log[], samples: Observation[], retainedIds: Re
 export function prefix(task: ReplayTask, cutoff: number) {
   return task.pages.filter((p) => p.turn <= cutoff);
 }
-export function locateExcerpt(task: ReplayTask, fact: ReplayFact, cutoff = fact.turn) {
+// A historical substring match is only a candidate, not a recorded locator.
+export function inspectExcerpt(task: ReplayTask, fact: ReplayFact, cutoff = fact.turn) {
   const seen = new Map<number, string>();
-  for (const page of prefix(task, Math.min(cutoff, fact.turn))) {
-    if (page.sourceId !== fact.sourceId) continue;
-    for (const { paragraph, text } of page.paragraphs) seen.set(paragraph, text);
-    let range = '',
-      prev = -1;
+  const { excerpt, locator } = fact;
+  let firstSubstringTurn: number | null = null;
+  let page: ReplayPage | undefined;
+  let ambiguous = false;
+  for (const current of prefix(task, Math.min(cutoff, fact.turn))) {
+    if (current.sourceId !== fact.sourceId || !excerpt.trim()) continue;
+    for (const { paragraph, text } of current.paragraphs) seen.set(paragraph, text);
+    const ranges: string[] = [];
+    let prev = -1;
     for (const [n, text] of [...seen].sort(([a], [b]) => a - b)) {
-      range = prev + 1 === n ? range + text : text;
-      if (fact.excerpt.trim() && range.includes(fact.excerpt)) return page;
+      if (prev + 1 !== n) ranges.push('');
+      ranges[ranges.length - 1] += text;
       prev = n;
     }
+    const hits = ranges.filter((text) => text.includes(excerpt));
+    if (!hits.length) continue;
+    firstSubstringTurn ??= current.turn;
+    if (!locator) {
+      ambiguous = hits.length > 1 || hits[0].indexOf(excerpt) !== hits[0].lastIndexOf(excerpt);
+      page ??= current;
+      continue;
+    }
+    if (locator.kind === 'paragraph') {
+      if (seen.get(locator.paragraph)?.trim() !== excerpt) continue;
+    } else {
+      const { fromParagraph: from, toParagraph: to, startOffset, endOffset } = locator;
+      const first = seen.get(from),
+        last = seen.get(to);
+      if (
+        !first ||
+        !last ||
+        to < from ||
+        to - from >= seen.size ||
+        !Number.isSafeInteger(startOffset) ||
+        startOffset < 0 ||
+        startOffset >= first.length ||
+        !Number.isSafeInteger(endOffset) ||
+        endOffset < 1 ||
+        endOffset > last.length
+      )
+        continue;
+      const fragments = Array.from({ length: to - from + 1 }, (_, i) => seen.get(from + i));
+      if (fragments.includes(undefined)) continue;
+      const text = fragments.join('');
+      if (text.slice(startOffset, text.length - last.length + endOffset) !== excerpt) continue;
+    }
+    page = current;
+    break;
   }
+  const location = ambiguous ? 'ambiguous' : !page ? 'unknown' : locator ? 'observed' : 'candidate';
+  return { page: ambiguous ? undefined : page, firstSubstringTurn, location };
+}
+
+export function locateExcerpt(task: ReplayTask, fact: ReplayFact, cutoff = fact.turn) {
+  return inspectExcerpt(task, fact, cutoff).page;
 }
 
 export async function readReplay(root: string) {
@@ -203,7 +260,7 @@ export type EvidenceNote = {
 export function replaySummary(task: ReplayTask, notes: readonly EvidenceNote[] = []) {
   const facts = task.facts.map((f) => {
     const submitted = task.turns.find((r) => r.turn === f.turn);
-    const located = locateExcerpt(task, f);
+    const { page: located, firstSubstringTurn, location } = inspectExcerpt(task, f);
     const checked = notes
       .filter((n) => n.fact === f.index)
       .map((n) => {
@@ -246,6 +303,8 @@ export function replaySummary(task: ReplayTask, notes: readonly EvidenceNote[] =
       qualified: f.qualified,
       reportTurn: f.turn,
       reportedMs: f.reportedMs,
+      firstSubstringTurn,
+      location,
       excerptTurn: located?.turn ?? null,
       excerptPage: located?.page ?? null,
       sufficientTurn: at ?? null,

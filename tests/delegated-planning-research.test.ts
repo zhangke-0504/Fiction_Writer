@@ -23,7 +23,7 @@ import {
 } from '../electron/agent/task-planning.js';
 import { taskReadTools } from '../electron/agent/task-read-tools.js';
 import { projectReadResult } from '../electron/agent/tool-context.js';
-import { projectTaskReports } from '../electron/agent/task-result.js';
+import { projectTaskReports, type TaskWaitResult } from '../electron/agent/task-result.js';
 import { createTaskTools } from '../electron/agent/task-tools.js';
 import { validateDiagnostic } from '../electron/diagnostics/contract.js';
 import { WorkspaceService } from '../electron/workspace.js';
@@ -787,7 +787,10 @@ test(
         if (label === 'B') {
           if (phase === 0)
             return reply(call('unavailable-search', 'web_search', { query: 'Official insignia' }));
-          if (phase === 1) return reply(call('read-sign', 'web_fetch', { url: rootUrl + '/sign' }));
+          if (phase === 1) {
+            assert.match(wire, /HTTP 403/u);
+            return reply(call('read-sign', 'web_fetch', { url: rootUrl + '/sign' }));
+          }
           if (phase === 2)
             return report('cannot-verify', {
               status: 'partial',
@@ -877,8 +880,36 @@ test(
       assert.match(saved.body, /PRIVATE_SAVED.*Official source/u);
       assert.equal(fetches.filter((url) => url.endsWith('/first')).length, 1);
       assert.equal(fetches.length, 5);
+      const lookups = trace.rows.filter((row) => row.event === 'web.lookup_finished');
+      assert.equal(lookups.length, fetches.length);
+      assert.equal(new Set(lookups.map((row) => row.fields?.callId)).size, fetches.length);
+      const tasksSeen = new Set<string>();
+      for (const row of lookups) {
+        const lookup = validateDiagnostic('worker', row, new Uint8Array(32))?.fields;
+        assert.ok(lookup);
+        const started = trace.rows.find(
+          (r) => r.event === 'tool.started' && r.fields?.callId === lookup.callId,
+        )?.fields;
+        assert.equal(lookup.runId, runId);
+        assert.equal(lookup.spanId, started?.spanId);
+        assert.equal(lookup.taskId, started?.taskId);
+        assert.equal(lookup.tool, started?.tool);
+        if (lookup.lane === 'task') {
+          assert.equal(typeof lookup.taskId, 'string');
+          tasksSeen.add(String(lookup.taskId));
+        }
+        const search = lookup.tool === 'web_search';
+        assert.equal(lookup.webStatus, search ? 403 : 200);
+        assert.equal(lookup.kind, search ? 'http_status' : 'readable');
+        const source = trace.rows.find(
+          (r) => r.event === 'web.source_dispatched' && r.fields?.callId === lookup.callId,
+        );
+        assert.equal(!!source, !search);
+      }
+      assert.equal(tasksSeen.size, 2);
       assert.equal(phases.get('A'), 4);
       assert.equal(phases.get('B'), 3);
+      assert.equal(phases.get('parent'), 5);
       assert.doesNotMatch(saved.body, /wikipedia/);
       assert.ok(
         trace.rows.some(
@@ -893,6 +924,7 @@ test(
           ({ event, fields }) =>
             event === 'task.research_report' &&
             fields?.taskStatus === 'partial' &&
+            fields.qualifiedCount === 0 &&
             fields.unverifiedCount === 1,
         ),
       );
@@ -1085,57 +1117,133 @@ test('mixed point resolution never regresses a confirmed point or marks an unres
   assert.equal(end.added.length, 0);
 });
 
-test('a failed search can go directly to a known publisher and answer on first text without a summary turn', async () => {
-  const ctx = {
-    id: randomUUID(),
-    session: { cwd: '.', bookId: 'test' },
-    signal: new AbortController().signal,
-  } as RunContext;
-  const requests: string[] = [];
-  const provider = new ScriptedProvider([
-    () => reply(call('search', 'web_search', { query: 'public publisher' })),
-    ({ history }) => {
-      assert.match(JSON.stringify(history.at(-1)), /搜索 HTTP 失败.*第一方/u);
-      return reply(call('source', 'web_fetch', { url: final }));
-    },
-    ({ history }) => {
-      const wire = JSON.stringify(history.at(-1));
-      assert.match(wire, /"sourceKind":"target"/u);
-      assert.match(wire, /立即 task_report/u);
-      return reply(call('resolve', 'task_report', { status: 'progress', answers: [a] }));
-    },
-  ]);
-  const tools = createTaskTools(
-    ctx,
-    provider,
-    webResearchTools(async (url) => {
-      requests.push(String(url));
-      return String(url) === final
-        ? response(final, original)
-        : response(String(url), 'unavailable', 403);
-    }),
-  );
-  try {
+for (const [outcome, name] of [
+  ['matches', 'a search hit needs the actual publisher text before a planning answer'],
+  [
+    'http_status',
+    'a failed search can go directly to a known publisher and answer without a summary turn',
+  ],
+  ['no_match', 'with no known entry, a child can report the unverified point without another lookup'],
+] as const) {
+  test(name, async (t) => {
+    const trace = events();
+    let acceptedAt: number | undefined, firstReadyMs: number | undefined;
+    const ctx = {
+      id: randomUUID(),
+      session: { cwd: '.', bookId: 'test' },
+      signal: new AbortController().signal,
+      diagnostic(event: string, fields?: DiagnosticFields) {
+        trace.diagnostic(event, fields);
+        if (event === 'task.accepted') acceptedAt = performance.now();
+        if (event === 'task.finding_ready' && fields?.qualified && acceptedAt !== undefined)
+          firstReadyMs ??= Math.round(performance.now() - acceptedAt);
+      },
+    } as RunContext;
+    const requests: string[] = [];
+    const provider = new ScriptedProvider([
+      () => reply(call('search', 'web_search', { query: 'public publisher' })),
+      ({ history }) => {
+        const wire = JSON.stringify(history.at(-1));
+        if (outcome === 'no_match') {
+          assert.match(wire, /搜索无匹配.*unverified/u);
+          return reply(
+            call('gap', 'task_report', {
+              status: 'partial',
+              unverified: [{ point: 'place', reason: 'No verified location' }],
+            }),
+          );
+        }
+        if (outcome === 'http_status') {
+          assert.match(wire, /HTTP 403/u);
+          assert.match(wire, /搜索失败.*第一方/u);
+        } else assert.ok(wire.includes(final));
+        assert.ok(!wire.includes(original));
+        return reply(call('source', 'web_fetch', { url: final }));
+      },
+      ({ history }) => {
+        const wire = JSON.stringify(history.at(-1));
+        assert.ok(wire.includes(original));
+        assert.match(wire, /"sourceKind":"target"/u);
+        assert.match(wire, /立即 task_report/u);
+        return reply(call('resolve', 'task_report', { status: 'progress', answers: [a] }));
+      },
+    ]);
+    const reads = webResearchTools(async (input) => {
+      const url = String(input);
+      requests.push(url);
+      if (url === final) return response(url, original);
+      if (outcome === 'http_status') return response(url, 'unavailable', 403);
+      const body =
+        outcome === 'matches'
+          ? `<a class="result__a" href="${final}">Publisher</a>`
+          : '<div class="no-results__message">Nothing found</div>';
+      return new Response(body, { headers: { 'content-type': 'text/html' } });
+    });
+    const tools = createTaskTools(ctx, provider, reads);
+    t.after(() => tools.close());
     const { taskId } = (await tools.tools[0].execute(
-      { brief: 'locate', deliverable: 'one item', planningResearch: singlePoint },
+      {
+        brief: outcome === 'http_status' ? `Known archive: ${final}` : 'locate',
+        deliverable: 'one item',
+        planningResearch: singlePoint,
+      },
       ctx,
     )) as { taskId: string };
-    const result = (await tools.tools[1].execute({ taskIds: [taskId], waitMs: 2000 }, ctx)) as {
-      tasks: { status: string; report: { qualifiedCount: number } }[];
+    const result = (await tools.tools[1].execute(
+      { taskIds: [taskId], waitMs: 2000 },
+      ctx,
+    )) as TaskWaitResult;
+    const [{ status, report }] = result.tasks;
+    const available = outcome !== 'no_match';
+    assert.equal(status, available ? 'completed' : 'partial');
+    assert.equal(report?.qualifiedCount, available ? 1 : 0);
+    assert.equal(report?.planning?.unverifiedCount, available ? 0 : 1);
+    if (available) {
+      const item = report?.findings?.[0];
+      assert.equal(item?.excerpt, original);
+      assert.equal(item?.url, final);
+      assert.ok(item?.citation.includes(final));
+      assert.equal(item?.claim, a.claim);
+    } else assert.equal(report?.findings, undefined);
+    const by = (event: string) =>
+      trace.rows.filter((row) => row.event === event && row.fields?.taskId === taskId);
+    assert.equal(by('loop.round.started').length, available ? 3 : 2);
+    const attempts = by('tool.started').filter((r) =>
+      ['web_search', 'web_fetch'].includes(String(r.fields?.tool)),
+    );
+    const lookups = by('web.lookup_finished');
+    const observed = new Set(lookups.map((r) => r.fields?.callId));
+    const kinds = (tool: string) =>
+      lookups.filter((r) => r.fields?.tool === tool).map((r) => r.fields?.kind);
+    const metrics = {
+      search: kinds('web_search'),
+      fetch: kinds('web_fetch'),
+      unobserved: attempts.filter((r) => !observed.has(r.fields?.callId)).length,
+      repeated: requests.length - new Set(requests).size,
+      dispatchedPages: by('web.source_dispatched').length,
+      located: report?.findings?.some((item) => item.url === final) ?? false,
     };
-    assert.equal(result.tasks[0].status, 'completed');
-    assert.equal(result.tasks[0].report.qualifiedCount, 1);
-    assert.equal(requests.length, 2);
-  } finally {
-    await tools.close();
-  }
-});
+    assert.equal(attempts.length, available ? 2 : 1);
+    assert.equal(requests.length, attempts.length);
+    assert.deepEqual(metrics, {
+      search: [outcome],
+      fetch: available ? ['readable'] : [],
+      unobserved: 0,
+      repeated: 0,
+      dispatchedPages: available ? 1 : 0,
+      located: available,
+    });
+    assert.equal(firstReadyMs !== undefined, available);
+    t.diagnostic(`offline only: ${JSON.stringify({ ...metrics, firstReadyMs: firstReadyMs ?? null })}`);
+  });
+}
 
 test('feedback distinguishes no matches, failed fetch and non-target reading without producing evidence', () => {
   const task = new PlanningResearch(singlePoint);
   const hint = (tool: string, ok: boolean, value?: unknown) =>
     task.preview([{ tool, result: { ok, value } }]).data.hint;
   assert.match(hint('web_search', true, { results: [] }), /无匹配/u);
+  assert.match(hint('web_search', true, { limited: true, results: [] }), /未装入搜索候选/u);
   assert.match(hint('web_fetch', false), /抓取失败/u);
   assert.match(
     hint(
@@ -1323,13 +1431,15 @@ test(
             taskId = update.taskId;
             assert.equal(update.report.findings.length, 1);
             first = update.report.findings[0];
+            assert.equal(update.report.findings[0].excerpt, original);
             assert.equal(update.report.findings[0].qualified, true);
             return reply(call('gap', 'read_task_report', { taskId, point: 'time' }));
           }
           case 3: {
             assert.equal(last?.role, 'tool');
-            const second = (last.result.value as { entries: { findingId: string; citation: string }[] })
-              .entries[0];
+            assert.ok(isPlanningFindingsPage(last.result.value));
+            const [second] = last.result.value.entries;
+            assert.equal(second.excerpt, originalB);
             assert.ok(!user.text.includes(second.findingId), 'no notice duplicate of an explicit read');
             const material = (f: typeof first, quote: string) => ({
               body: quote + ' ' + f.citation,
@@ -1378,8 +1488,16 @@ test(
         },
       );
       const saved = (await workspace.readIndexed(book.id)).documents;
-      assert.ok(saved.find((x) => x.type === 'outline')?.body.includes(final));
-      assert.ok(saved.find((x) => x.type === 'subject')?.body.includes(b.url));
+      assert.ok(
+        saved
+          .find((x) => x.type === 'outline')
+          ?.body.includes(savedClaim + ' [来源网页](<' + final + '>)'),
+      );
+      assert.ok(
+        saved
+          .find((x) => x.type === 'subject')
+          ?.body.includes('At dawn the rule applies. [来源网页](<' + b.url + '>)'),
+      );
       assert.equal(saved.filter((x) => x.type === 'chapter').length, 0);
       assert.equal(parent, 5);
       assert.equal(child, 3);

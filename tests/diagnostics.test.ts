@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
+import { webResearchTools } from '../electron/agent/web-research.js';
+import { diagnosticScope } from '../shared/diagnostics.js';
 import {
   DailyDiagnosticWriter,
   localDay,
@@ -99,6 +101,105 @@ test('diagnostic contract rejects forged sources, arbitrary text, unknown fields
   assert.ok(viaUi && viaWorker);
   assert.equal(viaUi.fields.documentRef, viaWorker.fields.documentRef);
   assert.doesNotMatch(JSON.stringify(viaUi), /untrusted-name/);
+});
+
+test('web lookup observations require a worker, bounded classifications and request identity', () => {
+  const salt = new Uint8Array(32);
+  const event = 'web.lookup_finished';
+  const fields = {
+    runId: randomUUID(),
+    callId: randomUUID(),
+    spanId: randomUUID(),
+    lane: 'agent',
+    tool: 'web_search',
+    kind: 'http_status',
+    webStatus: 429,
+  };
+  assert.deepEqual(validateDiagnostic('worker', { event, fields }, salt)?.fields, fields);
+  for (const source of ['main', 'renderer'] as const)
+    assert.equal(validateDiagnostic(source, { event, fields }, salt), undefined);
+  for (const extra of [
+    { callId: undefined },
+    { runId: undefined },
+    { spanId: 'invalid' },
+    { lane: 'draft' },
+    { kind: 'unlisted' },
+    { tool: 'book_get_context' },
+    { bodyTruncated: 'yes' },
+    { webStatus: 99 },
+    { webStatus: 600 },
+    { webStatus: 200.1 },
+    { httpStatus: 200 },
+    { query: 'PRIVATE_QUERY' },
+    { url: 'PRIVATE_URL' },
+    { message: 'PRIVATE_ERROR' },
+  ]) {
+    assert.equal(
+      validateDiagnostic('worker', { event, fields: { ...fields, ...extra } }, salt),
+      undefined,
+    );
+  }
+  const { runId, callId, spanId } = fields;
+  assert.ok(
+    validateDiagnostic(
+      'worker',
+      {
+        event: 'task.research_read',
+        fields: { runId, callId, spanId, taskId: randomUUID(), kind: 'searchDeferred' },
+      },
+      salt,
+    ),
+  );
+});
+
+test('web transport metadata stays separate from model status and private data in both daily streams', async (t) => {
+  const root = await fixture(t);
+  const writer = new DailyDiagnosticWriter(root, { now: () => stamp(2026, 12, 23), maintenanceMs: 0 });
+  const runId = randomUUID(),
+    spanId = randomUUID();
+  const ctx = () => ({
+    session: { cwd: '.' },
+    signal: new AbortController().signal,
+    diagnostic: diagnosticScope((event, fields) => writer.accept('worker', { event, fields }), {
+      runId,
+      spanId,
+      callId: randomUUID(),
+      lane: 'agent',
+    }),
+  });
+  const [search, page] = webResearchTools(async (input, init) => {
+    if (init?.method === 'POST') return new Response('PRIVATE_RESPONSE', { status: 429 });
+    if (String(input).endsWith('/error')) throw new Error('PRIVATE_EXCEPTION');
+    return new Response('<title>PRIVATE_TITLE</title><main>PRIVATE_BODY</main>', {
+      headers: {
+        'content-type': 'text/html',
+        'set-cookie': 'PRIVATE_CREDENTIAL',
+        'x-note': 'PRIVATE_HEADER',
+      },
+    });
+  });
+  try {
+    writer.accept('renderer', { event: 'ui.ready' }, true);
+    writer.accept('worker', { event: 'model.finished', fields: { runId, spanId, httpStatus: 200 } });
+    await assert.rejects(search.execute({ query: 'PRIVATE_QUERY' }, ctx()), /HTTP 429/u);
+    await page.execute({ url: 'https://private.example/PRIVATE_URL' }, ctx());
+    await assert.rejects(page.execute({ url: 'https://private.example/error' }, ctx()), /连接/u);
+  } finally {
+    await writer.close();
+  }
+  const backend = await readFile(join(root, 'backend-2026-12-23.jsonl'), 'utf8');
+  const frontend = await readFile(join(root, 'frontend-2026-12-23.jsonl'), 'utf8');
+  assert.doesNotMatch(backend + frontend, /PRIVATE_|private\.example|duckduckgo/iu);
+  assert.doesNotMatch(frontend, /web\.lookup_finished/u);
+  assert.deepEqual(
+    parse(backend).map(({ event, fields }) => [event, fields.httpStatus, fields.webStatus]),
+    [
+      ['model.finished', 200, undefined],
+      ['web.lookup_finished', undefined, 429],
+      ['web.lookup_finished', undefined, 200],
+      ['web.lookup_finished', undefined, undefined],
+    ],
+  );
 });
 
 test('dispatch diagnostics retain registered tool names without logging arbitrary names', () => {

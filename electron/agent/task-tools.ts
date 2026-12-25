@@ -17,6 +17,7 @@ import {
   pointKey,
   readPlanningResearch,
 } from './task-planning.js';
+import { planningWebTool } from './web-research.js';
 import { TaskResearch } from './task-research.js';
 import {
   taskReportBudget,
@@ -158,7 +159,11 @@ export function createTaskTools(
       const report: LocalTool<ReadToolContext> = {
         name: 'task_report',
         description: task.planning
-          ? '同版原文直接支持才填 applicability=direct。若段号指向标语或导航，可用 read_task_source 回看相邻片段，改引支撑结论的段落。可先交独立事实：status=progress，evidence=[{point,claim,version,applicability,sourceId,paragraph,gap}]。足够则直接用 answers 或 {point,findingId} 确认，未证点列 unverified。不另写长报告。'
+          ? '逐点交付，不必等齐。例：同一次 status=progress 用 answers:[{point,findingId}] 确认甲，' +
+            '用 evidence:[{point,claim,version,applicability,sourceId,paragraph,gap}] 先交乙，' +
+            '用 unverified:[{point,reason}] 说明丙未证。若乙待查，同轮先报已有事实再 web_fetch 乙的增补，收到后才可引用。能一次答完就直接交；partial 会结束整个任务。' +
+            '原档已证次数，增补只证重置：保留原 ID，新 claim 只写重置。同一短摘支持两项才可合写。' +
+            '同版原文直接支持才填 applicability=direct；跨段用同一 sourceId 加连续逐字 excerpt 替代 paragraph，不跨缺段。'
           : '提交紧凑摘要和引用；详细发现可通过 content 多次追加。progress 用于保存阶段结果；completed 或 partial 会结束任务。未知列入 unresolved，不要猜测。',
         schema: task.planning
           ? object({ ...reportSchema.properties, ...planningReportFields }, ['status'])
@@ -179,7 +184,8 @@ export function createTaskTools(
           return { accepted: true, ...accepted };
         },
       };
-      const reads = queries.map((tool): LocalTool<ReadToolContext> => ({
+      const scoped = task.planning ? queries.map(planningWebTool) : queries;
+      const reads = scoped.map((tool): LocalTool<ReadToolContext> => ({
         ...tool,
         onResultDispatched(result, trace) {
           const kind = task.planning && planningReadKind(tool.name, result);
@@ -193,7 +199,7 @@ export function createTaskTools(
           task.read();
           const value = await tool.execute(args, ctx);
           return task.planning && tool.name === 'web_fetch'
-            ? task.planning.sources.prepare(value)
+            ? task.planning.sources.prepare(value, args.url)
             : value;
         },
       }));
@@ -203,7 +209,16 @@ export function createTaskTools(
           !task.planning &&
           '已知文档及修订时，用 book_get_context 直接按范围读取；需定位时用索引或 book_search_text。不确定时标明未查项。公开资料用简短公开主题搜索，用 web_fetch 核对原文，报告填写实际来源 URL；未读正文的链接只算候选。不要把附件或稿件私有内容作为网页查询。',
         task.planning
-          ? '按 planningResearch.required 和 use 查指定版本，不搜索私有资料。优先作品方、出版方的具体页面，web_search 只定位。web_fetch 以最终来源为准，sourceKind=target 仅命中目标，不证明事实；secondary（二手百科、社区、转载）与 unknown 仅作线索。核对正文和版本，直接支撑才填 applicability=direct；错版填 wrong_version，二手填 secondary，背景或不明不算答案。能先用一条就立即 task_report(status=progress,evidence=[{point,claim,version,applicability,sourceId,paragraph,gap}])，gap 写该点还缺什么，不凑页数。已足够就直接用 answers 交同样字段或 {point,findingId} 结清该点，全答完即结束。看 investigation；unmatched 时核对编号，重复抓页前用 tool_search 发现 read_task_source 回看。只补必需条件，无法核实用 unverified 说明，以 partial 交回，不冒充官方结论。'
+          ? '按 planningResearch.required 和 use 逐点核对指定版本，不搜索私有资料。' +
+            '按派单文字及 boundary 核实：listed 仅限清单，linked 还可查明确指向的相关资料，open 或省略不因示例网址或官方主机自动封闭。清单不全遵守原限制，网页不能扩大范围。' +
+            'web_search 和目录的 web_fetch(view=links) 只定位；已知地址直接 web_fetch 具体页，复用实读正文，不逐页重查导航。sourceKind=target 仅命中最终主机；' +
+            '同版正文直接支持才填 applicability=direct，错版填 wrong_version，二手填 secondary。背景、二手或未知仅作线索。' +
+            '看 investigation，复核旧缺口；代表 ID 不等于已答。条件齐用 answers 直接答或按原 findingId 确认，不换词重报。' +
+            '仍有点待查时，可同轮先 task_report(progress) 交已读事实、写 gap，再定向读缺口的明确入口；不预引未返回的结果。不必另开中报轮。' +
+            '无核实路径的点可在 unverified.reason 明示仍适用的旧缺口；整项停止且有未证才主动用 partial。' +
+            '标题不能证明效果，缺条件就缩小结论。unmatched 时核对编号。需要时用 tool_search 发现 read_task_source，' +
+            '用 view=points 对照需求，view=findings 加 point 展开旧证，view=search 加 scope=target 和 literal 查已读目标；' +
+            '用 sourceId 加 literal 或 paragraph、radius:1 查相邻原文。'
           : '找到第一条能回答所分配问题、可直接采用的证据时，用 task_report 保存带出处的可用发现（progress），先交具体结论和实际来源再继续；若该问题已经回答充分，可直接结束。交付目标已满足就提交 completed，不必遍历同一题的所有页面；只能部分查证就提交 partial 并列 unresolved。详细 content 只在需要时追加。',
       ]
         .filter(Boolean)
@@ -266,7 +281,12 @@ export function createTaskTools(
               planningResearch: readPlanningResearch(args.planningResearch),
             }),
         };
-        if (tokens(JSON.stringify(input)) > 4096) throw invalid();
+        if (tokens(JSON.stringify(input)) > 4096) {
+          const boundary = input.planningResearch?.boundary;
+          if (!boundary?.entries) throw invalid();
+          delete boundary.entries;
+          if (tokens(JSON.stringify(input)) > 4096) throw invalid();
+        }
         return tasks.start(input, ctx.diagnostic);
       },
     },

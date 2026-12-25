@@ -86,7 +86,7 @@ test('Pi loop searches, reads and edits an ordinary code directory then executes
   );
   await runs.wait(session.id);
   const view = runs.get(session.id);
-  assert.equal(view.run?.status, 'completed', view.run?.error);
+  assert.equal(view.run?.status, 'completed', view.run?.error ?? 'Run did not complete');
   assert.equal(view.messages.at(-1)?.text, '测试通过');
   assert.match(await readFile(join(dir, 'math.cjs'), 'utf8'), /42/);
   await assert.rejects(access(join(dir, 'extra.txt')));
@@ -672,7 +672,7 @@ test('a book session researches Shenzhen weather and returns a final reply groun
   );
   await runs.wait(session.id);
   const view = runs.get(session.id);
-  assert.equal(view.run?.status, 'completed', view.run?.error);
+  assert.equal(view.run?.status, 'completed', view.run?.error ?? 'Run did not complete');
   assert.equal(view.messages.at(-1)?.role, 'assistant');
   assert.equal(view.messages.at(-1)?.text, `${observation}\n来源：${source}`);
   assert.equal(requested.length, 2);
@@ -684,29 +684,22 @@ test('a book session researches Shenzhen weather and returns a final reply groun
   const checkedSource = trace.rows.find(({ event }) => event === 'web.source_dispatched');
   assert.equal(checkedSource?.fields.fingerprint, webSourceFingerprint(source));
   assert.ok(checkedSource?.fields.spanId && checkedSource?.fields.callId);
+  const lookups = trace.rows.filter(({ event }) => event === 'web.lookup_finished');
+  assert.deepEqual(
+    lookups.map(({ fields }) => [fields.tool, fields.kind, fields.webStatus]),
+    [
+      ['web_search', 'matches', 200],
+      ['web_fetch', 'readable', 200],
+    ],
+  );
+  assert.equal(lookups[1].fields.callId, checkedSource.fields.callId);
+  assert.notEqual(lookups[1].fields.spanId, checkedSource.fields.spanId);
   assert.ok(!JSON.stringify(trace.rows).includes(source));
   assert.ok(!JSON.stringify(trace.rows).includes(observation));
   assert.deepEqual(trace.rejected, []);
   assert.deepEqual(
     trace.rows.filter(({ event }) => event === 'tool.result_sent').map(({ fields }) => fields.tool),
     ['tool_search', 'web_search', 'web_fetch'],
-  );
-});
-
-test('DuckDuckGo challenges surface as a search error', async () => {
-  const [search] = webResearchTools(
-    async () =>
-      new Response('<form action="/anomaly.js">Verify you are a human</form>', {
-        status: 202,
-        headers: { 'content-type': 'text/html' },
-      }),
-  );
-  await assert.rejects(
-    search.execute(
-      { query: '深圳天气' },
-      { session: { cwd: '.' }, signal: new AbortController().signal },
-    ),
-    { diagnosticReason: 'http_error', message: /DuckDuckGo.*人工验证/u },
   );
 });
 

@@ -360,7 +360,8 @@ function projectWebSearch(value: Record<string, unknown>, entries: unknown[], li
     if (cost([...results, entry]) > limit) break;
     results.push(entry);
   }
-  return { value: { ...value, results, limited: true, hint: webRereadHint }, cost: cost(results) };
+  const hint = results.length ? webRereadHint : '搜索有候选，但本次请求的空间不足，未带入链接。';
+  return { value: { ...value, results, limited: true, hint }, cost: cost(results) };
 }
 
 /** Work on disposable model-facing data only. A structured reference is outside the elastic text quota. */

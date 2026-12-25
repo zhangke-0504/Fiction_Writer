@@ -64,8 +64,12 @@ export async function prepareFindingBuild(
     await cp('tests/e2e/planning-replay-observer.mjs', join(folder, 'planning-replay-observer.mjs'));
     await add(
       'loop.js',
-      'replayPage',
+      'replayPage, replayCall',
       [
+        [
+          'const args = params;',
+          "if (tool.name === 'task_report' && call) try { replayCall(args, call.callId); } catch {}",
+        ],
         [
           'tool?.onResultDispatched?.(actual, sent);',
           'if (task?.researchFeedback) try { replayPage(actualSpanId, candidate.callId, tool?.name, actual); } catch {}',
@@ -75,9 +79,21 @@ export async function prepareFindingBuild(
       observer,
     );
     await add(
+      'task-sources.js',
+      'replayRange',
+      [
+        [
+          'excerpt: text.slice(start, start + quote.length),',
+          'replayRange: replayRange(rows, start, quote.length),',
+        ],
+      ],
+      undefined,
+      observer,
+    );
+    await add(
       'task-planning.js',
       'replayLocate',
-      [['added.push(finding);', 'try { replayLocate(finding, source.sourceId); } catch {}']],
+      [['added.push(finding);', 'try { replayLocate(finding, source, item); } catch {}']],
       undefined,
       observer,
     );
@@ -87,7 +103,7 @@ export async function prepareFindingBuild(
       [
         [
           'const outcome = planning?.accept(planningArgs ?? {}, state);',
-          'try { replayReport(id, outcome); } catch {}',
+          'try { replayReport(id, outcome, planningArgs); } catch {}',
         ],
       ],
       undefined,

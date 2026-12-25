@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   reconstruct,
+  inspectExcerpt,
   prefix,
   locateExcerpt,
   replaySummary,
@@ -141,4 +142,44 @@ test('one batch can combine early evidence, a later condition and extra external
   assert.equal(summary.batches[0].distinctSourcePassages, 1);
   assert.deepEqual(summary.batches[0].afterLastExcerpt, { network: 2, failed: 2, local: 1 });
   assert.equal(replaySummary({ ...trial, complete: false }).batches[0].afterLastExcerpt, null);
+});
+
+test('recorded paragraph and quote coordinates are distinct from the first visible substring', () => {
+  const trial = { ...task, pages: [page(1, 'Other 42', 5), page(2, '42\n', 11), page(3, '42', 12)] };
+  const old = { ...task.facts[0], excerpt: '42' };
+  assert.equal(inspectExcerpt(trial, old, 1).location, 'candidate');
+  assert.equal(inspectExcerpt(trial, old, 2).location, 'ambiguous');
+  assert.equal(locateExcerpt(trial, old), undefined);
+  const exact = { ...old, locator: { kind: 'paragraph' as const, paragraph: 11 } };
+  assert.equal(inspectExcerpt(trial, exact, 1).location, 'unknown');
+  const measured = replaySummary({ ...trial, facts: [exact] }).facts[0];
+  assert.equal(measured.firstSubstringTurn, 1);
+  assert.equal(measured.excerptTurn, 2);
+  assert.equal(measured.location, 'observed');
+  assert.equal(measured.sufficientTurn, null);
+  assert.equal(
+    locateExcerpt(trial, { ...old, locator: { kind: 'paragraph', paragraph: 5 } }),
+    undefined,
+  );
+  const locator = {
+    kind: 'snapshot' as const,
+    fromParagraph: 11,
+    startOffset: 1,
+    toParagraph: 12,
+    endOffset: 1,
+  };
+  const quoted = { ...old, locator, excerpt: '2\n4' };
+  assert.equal(locateExcerpt(trial, quoted)?.turn, 3);
+  assert.equal(
+    locateExcerpt(trial, { ...quoted, locator: { ...locator, fromParagraph: 5 } }),
+    undefined,
+  );
+  assert.equal(
+    locateExcerpt(trial, {
+      ...old,
+      locator: { kind: 'url', fromParagraph: 12, toParagraph: 12, startOffset: 0, endOffset: 2 },
+    })?.turn,
+    3,
+  );
+  assert.doesNotMatch(JSON.stringify(measured), /Other|publisher|sourceId|Door schedule|excerpt":/u);
 });

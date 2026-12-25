@@ -209,7 +209,7 @@ export class RunTasks {
               ...(outcome && {
                 pending: outcome.pending,
                 recorded: outcome.recorded,
-                points: planning?.pointPage(0, 4).points,
+                points: planning?.reportPoints(),
                 qualifiedCount: outcome.qualifiedCount,
                 gap: outcome.gap,
                 unverified: outcome.unverified,

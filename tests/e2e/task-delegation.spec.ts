@@ -485,6 +485,7 @@ for (const [protocol, mode] of cases) {
 
 for (const [protocol, planning, replay = false] of [
   ['messages', true, true],
+  ['chat', true, true],
   ['messages', false],
   ['chat', false],
   ['responses', false],
@@ -492,6 +493,7 @@ for (const [protocol, planning, replay = false] of [
   ['chat', true],
   ['responses', true],
 ] as const) {
+  const quoted = replay && protocol === 'chat';
   const scenario = replay
     ? 'isolated evidence replay preserves the scripted handoff'
     : planning
@@ -570,7 +572,7 @@ for (const [protocol, planning, replay = false] of [
                       version: 'fixture',
                       applicability: 'direct',
                       sourceId: page.sourceId,
-                      paragraph: 1,
+                      ...(quoted ? { excerpt: 'PUBLIC_CITABLE_PASSAGE.\nxxx' } : { paragraph: 1 }),
                     },
                   ],
                 }),
@@ -755,6 +757,20 @@ for (const [protocol, planning, replay = false] of [
         expect(snapshots.map((s) => s.kind).sort()).toEqual(['credit', 'page', 'report', 'report']);
         const evidence = snapshots[1].findings[0];
         expect(evidence.sourceId).toBe(snapshots[0].sourceId);
+        expect(evidence.locator).toEqual(
+          quoted
+            ? {
+                kind: 'snapshot',
+                fromParagraph: 1,
+                startOffset: 0,
+                toParagraph: 2,
+                endOffset: 3,
+              }
+            : { kind: 'paragraph', paragraph: 1 },
+        );
+        expect(snapshots[1].callId).toBe(
+          rows.find((r) => r.event === 'task.finding_ready')?.fields.callId,
+        );
         expect(evidence.excerpt).toContain('PUBLIC_CITABLE_PASSAGE');
         expect(evidence.key).toBe(snapshots.find((s) => s.kind === 'credit').key);
         expect(snapshots.filter((s) => s.kind === 'report')[1].findings).toEqual([]);

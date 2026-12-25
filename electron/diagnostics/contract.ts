@@ -29,6 +29,20 @@ const exitCode: Rule = (v) =>
     : undefined;
 const httpStatus: Rule = (v) =>
   typeof v === 'number' && Number.isInteger(v) && v >= 100 && v <= 599 ? v : undefined;
+const webLookupKinds = [
+  'matches',
+  'no_match',
+  'challenge',
+  'unrecognized',
+  'http_status',
+  'unsupported_type',
+  'no_text',
+  'readable',
+  'timeout',
+  'io_failure',
+  'cancelled',
+] as const;
+export type WebLookupKind = (typeof webLookupKinds)[number];
 const connectionCount: Rule = (v) => (typeof v === 'number' && v <= 6 ? sequence(v) : undefined);
 const connectionFailure = one(
   'dns_temporary',
@@ -709,6 +723,17 @@ const diag = new Map<string, Definition>(
       historicalTaskEstimate: count,
     }),
     'context.compacted': worker({ count, omittedCount: count }),
+    'web.lookup_finished': worker(
+      {
+        lane: one('agent', 'task'),
+        tool: one('web_search', 'web_fetch'),
+        kind: one(...webLookupKinds),
+        webStatus: httpStatus,
+        bodyTruncated: bool,
+      },
+      undefined,
+      ['runId', 'callId', 'spanId', 'lane', 'tool', 'kind'],
+    ),
     'web.source_dispatched': worker({ fingerprint: revision }),
     'context.checkpoint': worker({ count, source: one('model', 'excerpt') }),
     'memory.recall.finished': worker(
@@ -888,6 +913,7 @@ const diag = new Map<string, Definition>(
         kind: one(
           'searchHttpError',
           'searchFailed',
+          'searchDeferred',
           'noMatch',
           'candidate',
           'fetchFailed',
