@@ -86,6 +86,14 @@ test('the novel Skill presents an optional direct outline entry before detailed 
   assert.match(instructions, /view=points.*findingId.*只补缺口.*独立事实.*unverified/u);
 });
 
+test('the novel Skill distinguishes creation fields and keeps unresolved links explicit', async () => {
+  const delivery = (await catalog.load('generate-novel')).split('## 逐项交付')[1];
+  assert.match(delivery, /主体.*fields\.name.*fields\.kind.*character.*item.*scene/u);
+  assert.match(delivery, /伏笔.*fields\.title.*不能用 .*name/u);
+  assert.match(delivery, /fields\.subjectIds.*已提交.*同批先保存.*未定可省略.*说明缺口/u);
+  assert.match(delivery, /只修正未保存项.*不重做已提交项.*回执不全.*核实/u);
+});
+
 test('planning delegation scopes optional background without dropping author requirements', async () => {
   const instructions = await catalog.load('generate-novel');
   const planning = instructions.split('## 多项官方资料的并行取材')[1].split('## 查阅与核对官方来源')[0];

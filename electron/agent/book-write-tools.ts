@@ -1,6 +1,14 @@
 import type { Change, DocRef, DocumentBusy, Fields, InvalidReference } from '../../shared/contracts.js';
-import { chapterPlacementFingerprint, digest, docKey, isId, renderDocument } from '../documents.js';
+import {
+  chapterPlacementFingerprint,
+  digest,
+  docKey,
+  isId,
+  kinds,
+  renderDocument,
+} from '../documents.js';
 import { classified } from '../diagnostics/trace.js';
+import { feedbackOf } from '../feedback.js';
 import type { WorkspaceService } from '../workspace.js';
 import { DocumentBusyError } from '../document-occupancy.js';
 import { bookDocumentIdSchema, bookRevisionSchema } from './book-read-tools.js';
@@ -33,19 +41,22 @@ type Result = DocRef &
       }
   );
 
+const placementFields = ['setupChapterId', 'payoffChapterId', 'setupBeatId', 'payoffBeatId'];
 const fieldSchema = object(
   {
-    name: str(undefined, 500),
-    title: str(undefined, 500),
-    kind: { type: 'string', enum: ['character', 'item', 'scene'] },
+    name: str('主体名称，创建时非空', 500),
+    title: str('伏笔或章节标题，创建时非空', 500),
+    kind: { type: 'string', enum: kinds, description: '新建主体的类型' },
     order: { type: 'integer', minimum: 1 },
-    subjectIds: { type: 'array', maxItems: 200, items: bookDocumentIdSchema },
+    subjectIds: {
+      type: 'array',
+      description: '伏笔可关联已提交的主体 ID',
+      maxItems: 200,
+      items: bookDocumentIdSchema,
+    },
     beatIds: { type: 'array', maxItems: 200, items: bookDocumentIdSchema },
     ...Object.fromEntries(
-      ['setupChapterId', 'payoffChapterId', 'setupBeatId', 'payoffBeatId'].map((key) => [
-        key,
-        { anyOf: [bookDocumentIdSchema, { type: 'null' }] },
-      ]),
+      placementFields.map((key) => [key, { anyOf: [bookDocumentIdSchema, { type: 'null' }] }]),
     ),
   },
   [],
@@ -59,7 +70,10 @@ export function bookApplyChangesTool(
   return {
     name: 'book_apply_changes',
     description:
-      '直接保存你写好的主体、伏笔、大纲 Markdown 或章节目录，不生成章节正文。已成形的大纲小节或独立资料可直接保存，无需等全书计划和目录齐备。用到网页原文时，把已读原文的 citation 放在对应 body/append 的相关段落旁，同次保存。新建用 create；补空说明用 fill；已存文档的 update/fill 传当前 revision。大纲可用 append 追加，不与 body 混用。章节只传标题、顺序或情节点。可选埋设/回收章未确定就省略，不造关联。先提交依赖项。按分项结果核对实际保存与缺项。' +
+      '直接保存主体、伏笔、大纲 Markdown 或章节目录，不生成章节正文。独立材料可先存，无需等全书计划或目录齐备。采用已读网页原文时把 citation 放在对应 body/append 段落旁，同次保存。' +
+      '新建用 create，id 是稳定 ID，body 与 fields 同级。主体必填 fields.name 和 fields.kind；伏笔必填 fields.title，不用 name 代替。未排期伏笔示例：\n' +
+      '{"operations":[{"type":"clue","id":"clue01","action":"create","fields":{"title":"旧信邮戳"},"body":"邮戳晚了一天。"}]}\n' +
+      '先提交依赖项。埋设与回收各自按章节或情节点二选一，未定可省略，不造关联。章节只传标题、顺序或情节点。update/fill 传当前 revision，fill 只补空说明；大纲追加用 append，不与 body 混用。按分项结果只修未保存项，不重做已提交项。' +
       (findings
         ? '采用本轮已收取的子任务发现时，可在对应的 operations[].taskFindings 填 [{ findingId, quote }]（旧报告用 [{ taskId, url, quote }]），与该项 body/append 同级；不要把 taskFindings 放在调用顶层。quote 为该段的成稿短句，不是网页摘录；没有采用可省略。'
         : ''),
@@ -140,6 +154,28 @@ async function applyBookChanges(
   return value;
 }
 
+function creationFieldHint(type: EditableType, error: unknown) {
+  const feedback = feedbackOf(error);
+  if (type === 'subject') {
+    if (feedback?.id === 'documentFieldRequired' && feedback.params.field === 'subjectName')
+      return '新建主体请将 fields.name 填为非空名称。';
+    if (feedback?.id === 'documentSubjectKindInvalid')
+      return '新建主体的 fields.kind 请选择 ' + kinds.join('、') + ' 之一。';
+  }
+  if (type !== 'clue') return;
+  if (feedback?.id === 'documentFieldRequired' && feedback.params.field === 'clueTitle')
+    return '新建伏笔请将 fields.title 填为非空标题，不能用 fields.name 代替。';
+  if (feedback?.id === 'documentFieldIdList' && feedback.params.field === 'relatedSubjects')
+    return 'fields.subjectIds 请填写已提交的主体 ID 数组。';
+  if (feedback?.id === 'documentInvalidLink' && placementFields.includes(feedback.params.name)) {
+    const field = feedback.params.name;
+    const target = field.endsWith('ChapterId') ? '章节' : '情节点';
+    return `fields.${field} 请填写有效的${target} ID，未定可省略。`;
+  }
+  if (feedback?.id === 'documentCluePlacementConflict')
+    return '埋设用 fields.setupChapterId 或 fields.setupBeatId，回收用 fields.payoffChapterId 或 fields.payoffBeatId，同一端二选一。';
+}
+
 async function applyOne(
   workspace: WorkspaceService,
   bookId: string,
@@ -203,7 +239,18 @@ async function applyOne(
   const change: Change = { ...ref, expect: old?.revision ?? null, fields, body };
   if (old && old.body === body && JSON.stringify(old.fields) === JSON.stringify(fields))
     return { ...ref, status: 'unchanged', revision: old.revision };
-  const revision = digest(renderDocument(ref, fields, body));
+  // An existing file can fail the same validation on read. Only explain the submitted create here.
+  let revision: string;
+  try {
+    revision = digest(renderDocument(ref, fields, body));
+  } catch (error) {
+    const reason = classified(error, signal);
+    if (op.action === 'create' && reason === 'input_validation') {
+      const hint = creationFieldHint(op.type, error);
+      if (hint) throw new ToolFailure(reason, hint);
+    }
+    throw error;
+  }
   if (old?.revision === revision) return { ...ref, status: 'unchanged', revision };
   let actualRevision: string | undefined;
   const report = await workspace.writeChanges(
