@@ -34,9 +34,9 @@ const validKey = new RegExp(pointKey.pattern, 'u');
 export const planningResearchSchema = {
   ...object(
     {
-      question: str('一个独立的公开取材问题', 320),
-      use: str('拟写位置与用途，如主体卡的使用限制', 200),
-      sourceScope: str('所需的官方来源范围与作品、设定版本', 240),
+      question: str('分给本任务的公开问题', 320),
+      use: str('成稿用途，如站点卡和伏笔的灯号', 200),
+      sourceScope: str('本题官方出处范围、作品与设定版本', 240),
       boundary: object(
         {
           mode: {
@@ -49,7 +49,8 @@ export const planningResearchSchema = {
             type: 'array',
             items: str('公开 HTTP(S) 资料入口', 2048),
             maxItems: entryLimit,
-            description: '有限范围请列全起点，无法列全时省略清单并在 brief 说明。不是官方资格声明。',
+            description:
+              '列全本题起点，保留共享或可能相关的入口；列不全则省略，文字限制仍写进 brief。非必读清单或官方认证。',
           },
         },
         ['mode'],
@@ -65,14 +66,14 @@ export const planningResearchSchema = {
         minItems: 1,
         items: object({
           key: pointKey,
-          need: str('该点必须核实的具体事实，如指定版本的使用次数和重置条件；不泛查背景', 240),
+          need: str('本题必查事实，如指定版本的使用次数和重置条件，不泛查背景', 240),
         }),
       },
     },
     ['question', 'use', 'sourceScope', 'required'],
   ),
   description:
-    '仅在大纲、主体、伏笔确需多路官方资料时使用。按成稿用途列必要事实，保留作者要求；deliverable 可约定逐点答复、先交或说明未证。',
+    '多路官方取材：brief 写职责及作者要求的独立复核，boundary 不因分工收窄。deliverable 可约定逐点先交或说明未证。',
 };
 
 const record = (value: unknown) =>

@@ -1,15 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { ReadHandoff } from '../electron/agent/active-book-evidence.js';
 import { recentCycleLimit } from '../electron/agent/active-context.js';
 import { bookApplyChangesTool } from '../electron/agent/book-write-tools.js';
 import { inputEstimate } from '../electron/agent/context-budget.js';
 import { runAgent } from '../electron/agent/loop.js';
-import type { AssistantTurn, ModelRequest, ModelProvider } from '../electron/agent/model.js';
+import type { ModelRequest, ModelProvider } from '../electron/agent/model.js';
 import type { RunContext } from '../electron/agent/runs.js';
 import { ScriptedProvider, type Script } from '../electron/agent/scripted.js';
 import { isPlanningFindingsPage, PlanningResearch } from '../electron/agent/task-planning.js';
@@ -18,9 +15,9 @@ import { fitTaskUpdates } from '../electron/agent/task-context.js';
 import type { PlanningFinding } from '../electron/agent/task-planning.js';
 import { createTaskTools } from '../electron/agent/task-tools.js';
 import { webResearchTools } from '../electron/agent/web-research.js';
-import { WorkspaceService } from '../electron/workspace.js';
 import { diagnosticScope } from '../shared/diagnostics.js';
 import { collectDiagnostics } from './diagnostic-fixture.js';
+import { call, lastTool, planningBook, reply } from './planning-fixture.js';
 
 const url = 'https://publisher.example/lamp';
 const version = '海港版';
@@ -219,12 +216,6 @@ test('only visible point rows guide a decision; a lookup does not change the web
   }
 });
 
-const call = (id: string, name: string, args: object) => ({ id, name, args: JSON.stringify(args) });
-const reply = (...calls: AssistantTurn['calls']): AssistantTurn => ({
-  role: 'assistant',
-  text: '',
-  calls,
-});
 // D: only the two named entries in this directory lead to evidence. The directory itself
 // never satisfies a point. The lamp's paragraphs 2 and 3 plus the separate reset are needed.
 const listing = [
@@ -236,12 +227,6 @@ const fetchLamp = () => reply(call('lamp', 'web_fetch', { url }));
 const report = (id: string, items: object) =>
   reply(call(id, 'task_report', { status: 'progress', ...items }));
 const single = [brief.required[0]];
-
-function lastTool({ history }: ModelRequest) {
-  const last = history.at(-1);
-  assert.equal(last?.role, 'tool');
-  return last.result as typeof last.result & { investigation?: { hint: string } };
-}
 
 async function startChild(
   t: TestContext,
@@ -606,20 +591,12 @@ test(
   },
 );
 
-async function lampBook(t: TestContext) {
-  const libraryRoot = await mkdtemp(join(tmpdir(), 'fw-point-research-'));
-  t.after(() => rm(libraryRoot, { recursive: true, force: true }));
-  const workspace = new WorkspaceService({ libraryRoot });
-  const book = await workspace.createBook({ title: 'Lamp fixture', summary: 'controlled' });
-  return { workspace, bookId: book.id, cwd: libraryRoot };
-}
-
 const privateViews =
   /PRIVATE_SURPLUS|PRIVATE_INDEX_LAMP|planning-links|planning-search|planning-point-findings|"investigation"|"linkHint"|"boundary"|"coverage"/u;
 
 async function saveLamp(
   trial: Omit<Trial, 'status'> & { status?: string },
-  { workspace, bookId }: Awaited<ReturnType<typeof lampBook>>,
+  { workspace, bookId }: Awaited<ReturnType<typeof planningBook>>,
   supported: (typeof owner)[],
   mode: 'read' | 'notice' | 'point' = 'read',
 ) {
@@ -756,7 +733,7 @@ test(
   'mixed progress preserves a partial answer and hands independent facts to a real saved revision',
   { timeout: 8000 },
   async (t) => {
-    const book = await lampBook(t);
+    const book = await planningBook(t);
     await saveLamp(await resolveLamp(t, true, book), book, [owner, effect, count, condition]);
   },
 );
@@ -1050,8 +1027,8 @@ test(
   'paired directory paths deliver the same evidence to final cards with fewer bytes and one scoped lookup',
   { timeout: 10000 },
   async (t) => {
-    const byPage = await lampBook(t);
-    const byScope = await lampBook(t);
+    const byPage = await planningBook(t);
+    const byScope = await planningBook(t);
     const control = await directoryTrial(t, 'source', byPage);
     const navigation = await directoryTrial(t, 'links', byScope);
     await saveLamp(control.trial, byPage, [owner, count, condition]);
@@ -1240,7 +1217,7 @@ test(
   'P1: an existing parent request receives and saves only independent facts before the supplement',
   { timeout: 8000 },
   async (t) => {
-    const book = await lampBook(t);
+    const book = await planningBook(t);
     const pending = Promise.withResolvers<void>(),
       release = Promise.withResolvers<void>();
     t.signal.addEventListener('abort', () => release.resolve(), { once: true });
@@ -1392,7 +1369,7 @@ test(
   'E1: recover a missing original by point and commit each clause with its own citation',
   { timeout: 8000 },
   async (t) => {
-    const book = await lampBook(t);
+    const book = await planningBook(t);
     const trial = await runChild(
       t,
       [brief.required[1]],
@@ -1425,7 +1402,7 @@ test(
   { timeout: 8000 },
   async (t) => {
     for (const only of [fullRule, condition]) {
-      const book = await lampBook(t);
+      const book = await planningBook(t);
       const trial = await runChild(
         t,
         [brief.required[1]],

@@ -70,12 +70,14 @@ export function bookApplyChangesTool(
   return {
     name: 'book_apply_changes',
     description:
-      '直接保存主体、伏笔、大纲 Markdown 或章节目录，不生成章节正文。独立材料可先存，无需等全书计划或目录齐备。采用已读网页原文时把 citation 放在对应 body/append 段落旁，同次保存。' +
+      '直接保存主体、伏笔、大纲 Markdown 或章节目录，不生成章节正文。按作者要求，依据和前提齐备的独立材料优先保存，不等可选扩展；都齐可合批。' +
+      '官方事实与原文 citation 在 body/append 同段、同列表项或同表格行。多源分别引，跨卡复用或原创段新增也就地引。纯原创不编出处，无据的可选背景可省。' +
       '新建用 create，id 是稳定 ID，body 与 fields 同级。主体必填 fields.name 和 fields.kind；伏笔必填 fields.title，不用 name 代替。未排期伏笔示例：\n' +
       '{"operations":[{"type":"clue","id":"clue01","action":"create","fields":{"title":"旧信邮戳"},"body":"邮戳晚了一天。"}]}\n' +
       '先提交依赖项。埋设与回收各自按章节或情节点二选一，未定可省略，不造关联。章节只传标题、顺序或情节点。update/fill 传当前 revision，fill 只补空说明；大纲追加用 append，不与 body 混用。按分项结果只修未保存项，不重做已提交项。' +
       (findings
-        ? '采用本轮已收取的子任务发现时，可在对应的 operations[].taskFindings 填 [{ findingId, quote }]（旧报告用 [{ taskId, url, quote }]），与该项 body/append 同级；不要把 taskFindings 放在调用顶层。quote 为该段的成稿短句，不是网页摘录；没有采用可省略。'
+        ? '当轮子任务 excerpt 的出处、版本及限定足够就直接用其 citation，不必先读报告或重抓。摘要和索引不是原文，按需用 read_task_report 找回。' +
+          '可在 operations[].taskFindings 填 [{findingId,quote}]（旧报告用 [{taskId,url,quote}]），与 body/append 同级；不要把 taskFindings 放在调用顶层。quote 用成稿短句，不用网页摘录。'
         : ''),
     discovery: {
       purpose: '保存主体、伏笔说明、大纲或章节目录',

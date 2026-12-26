@@ -252,7 +252,8 @@ export function createTaskTools(
     {
       name: 'start_task',
       description: book
-        ? '异步委派一个只读问题，立即返回本轮 taskId，不会替你写入。大纲、主体或伏笔需查多项独立官方设定时，先分出一题，在 brief 和 deliverable 之外传 planningResearch；自己并行查另一题。其它任务不传 planningResearch。'
+        ? '异步委派只读问题，立即返回本轮 taskId，不会替你写入。已知短页可直接读，原档与必要校订宜一人跟进。' +
+          '大纲、主体或伏笔需查多项独立官方设定时，批量搜索前优先分一题，自己并行查另一题。除 brief、deliverable 外传 planningResearch；其它任务不传 planningResearch。'
         : '异步委派独立的只读调查、核对、比较或候选文字任务。立即返回本轮 taskId，不会替你写入；继续独立工作，需要报告时再用 wait_tasks。',
       discovery: {
         purpose: book
@@ -293,7 +294,8 @@ export function createTaskTools(
     {
       name: 'wait_tasks',
       description: book
-        ? '只在当前工作依赖指定任务时等待。taskIds 有新进展或终态即返回，未完成的任务继续运行；waitMs=0 仅查询。详细报告可用 read_task_report 按页回读。'
+        ? '仅等必需的 taskIds。不依赖保存回执时可同轮先 book_apply_changes 存独立项再等；新结果收到后再用。有进展或终态即返，超时不取消，waitMs=0 仅查询。' +
+          'running 或 partial 也可用充分的摘录；completed 或 qualified=true 不保证整段有据。要回看已交原文，用 read_task_report 按点找回。'
         : '等待本轮异步委派的 taskIds 并取回报告。有新终态即返回，不等待全部或重新运行；waitMs=0 只查询。报告延期可再次等待，已送达只返状态。详细报告可用 read_task_report 按页回读。',
       discovery: { purpose: '等待委派任务或查询其结果和状态', aliases: ['查看子任务报告'] },
       schema: object(
@@ -313,7 +315,9 @@ export function createTaskTools(
     {
       name: 'read_task_report',
       description: book
-        ? '按 taskId 和 offset/limit 分页回读当前 Run 内的详细报告（limit 最大 4096）。规划取材可用 view=findings 列出发现或传 point、findingId 定向读取；此时 offset 是条目序号，limit 是原文条目的预算（最大 8192）。有条目按 nextOffset 继续；只有 nextFinding 时尚未取得原文，可单独传其 findingId 和 limit=8192 回读，不带 offset。'
+        ? '找回本 Run 规划原文：taskId 加 point 查同点互补依据，或加 findingId 取单条；view=findings 列举。' +
+          'offset 为条目序号，limit 为预算（最大 8192）。按 nextOffset 续读；只有 nextFinding 则无原文，改传其 findingId 和 limit=8192，不带 offset。' +
+          '仅 taskId 和 offset/limit 读普通详情（上限 4096），不保证含原文。仍缺必要限定或版本、出处存疑再定向复核。'
         : '按 taskId 和 offset/limit 分页读取当前 Run 内子任务追加的详细报告。使用实际返回的 range 和 nextOffset 继续读取；报告不会写入作品或跨 Run 保留。',
       discovery: {
         purpose: '读取子任务完整调查报告、分页回看报告内容或继续读取指定任务报告',
