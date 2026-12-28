@@ -831,17 +831,19 @@ const diag = new Map<string, Definition>(
     'loop.window.started': worker({}),
     'loop.window.finished': worker({ ...final, count }),
 
-    'task.accepted': worker({ activeCount: count, planningResearch: bool }, undefined, [
-      'runId',
-      'taskId',
-      'callId',
-    ]),
+    'task.accepted': worker(
+      { activeCount: count, planningResearch: bool, roundLimit: sequence },
+      undefined,
+      ['runId', 'taskId', 'callId'],
+    ),
     'task.finished': worker(
       {
         taskStatus,
         reason,
         hasReport: bool,
         attemptedRequests: count,
+        roundLimit: sequence,
+        roundsUsed: count,
         readCount: count,
         findingCount: count,
         elapsedMs: duration,
@@ -849,7 +851,13 @@ const diag = new Map<string, Definition>(
       undefined,
       ['runId', 'taskId', 'taskStatus'],
     ),
-    'task.wait_finished': worker({ count, activeCount: count, timedOut: bool, elapsedMs: duration }),
+    'task.wait_finished': worker({
+      count,
+      activeCount: count,
+      timedOut: bool,
+      elapsedMs: duration,
+      until: one('settled'),
+    }),
     'task.wait_status': worker({ taskStatus, hasReport: bool }, undefined, [
       'runId',
       'taskId',
@@ -857,7 +865,12 @@ const diag = new Map<string, Definition>(
     ]),
     'task.summary_ready': worker({ kind: one('progress', 'terminal'), hasReport: bool }),
     'task.summary_dispatch': worker(
-      { delivery: one('status', 'progress', 'terminal'), source: one('notice', 'wait') },
+      {
+        delivery: one('status', 'progress', 'terminal'),
+        source: one('notice', 'wait'),
+        taskStatus,
+        reason,
+      },
       undefined,
       ['runId', 'taskId', 'spanId', 'delivery', 'source'],
     ),

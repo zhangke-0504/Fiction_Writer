@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
+import { getEventListeners, once } from 'node:events';
 import test from 'node:test';
 import { ActiveContext } from '../electron/agent/active-context.js';
 import { runAgent, runTaskAgent } from '../electron/agent/loop.js';
@@ -652,7 +652,7 @@ test('detailed task reports are paged and marked delivered only after all actual
     assert.equal(waiting.tasks[0].report?.summary, 'compact summary');
     assert.equal(waiting.tasks[0].reportRef?.length, 6000);
     tasks.observeDispatch(waiting, (event) => events.push(event));
-    assert.deepEqual(events, []);
+    assert.equal(events.length, 0);
 
     let offset = 0;
     for (let pageCount = 0; offset < 6000 && pageCount < 20; pageCount++) {
@@ -721,3 +721,160 @@ test('delegated report budget preserves whole reports and shares separate histor
   assert.ok(projection.newTaskEstimate! <= taskReportBudget.batch);
   assert.ok(projection.historicalTaskEstimate! <= taskReportBudget.history);
 });
+
+test('planning counts turns, not recovery requests or connection dispatches', async () => {
+  const parent = parentContext(new AbortController().signal);
+  parent.session = { ...parent.session, bookId: 'fixture' };
+  const terminal = Promise.withResolvers<DiagnosticFields>();
+  parent.diagnostic = (e, f) => {
+    if (e === 'task.finished') terminal.resolve(f!);
+  };
+  let tries = 0,
+    launches = 0;
+  const provider: ModelProvider = {
+    effort: 'high',
+    async turn(q) {
+      tries++;
+      q.dispatchBudget!.recordDispatch();
+      q.onDispatch?.(q.spanId!);
+      launches++;
+      if (tries === 1) {
+        q.dispatchBudget!.recordDispatch();
+        q.onDispatch?.(randomUUID());
+        launches++;
+        throw new MessagesOutputLimit();
+      }
+      return reply(
+        call('a', 'tool_search', { query: 'task_report' }),
+        call('b', 'tool_search', { query: 'task_report' }),
+      );
+    },
+  };
+  const suite = createTaskTools(parent, provider, [], 2);
+  try {
+    await suite.tools[0].execute(
+      {
+        ...brief('one'),
+        planningResearch: {
+          question: 'one',
+          use: 'card',
+          sourceScope: 'one',
+          required: [{ key: 'a', need: 'a' }],
+        },
+      },
+      parent,
+    );
+    const result = await terminal.promise;
+    assert.equal(result.reason, 'task_budget');
+    assert.equal(result.attemptedRequests, 3);
+    assert.equal(result.roundsUsed, 2);
+    assert.equal(launches, 4);
+  } finally {
+    await suite.close();
+  }
+});
+
+for (const reason of ['timeout', 'cancelled', 'task_no_report'] as const) {
+  test('planning preserves ' + reason + ' instead of reporting budget exhaustion', async () => {
+    const stop = new AbortController();
+    const ctx = parentContext(stop.signal);
+    ctx.session = { ...ctx.session, bookId: 'fixture' };
+    const terminal = Promise.withResolvers<DiagnosticFields>();
+    ctx.diagnostic = (name, fields) => {
+      if (name === 'task.finished') terminal.resolve(fields!);
+    };
+    const tasks = createTaskTools(
+      ctx,
+      {
+        effort: 'default',
+        async turn(request) {
+          request.onDispatch?.(request.spanId!);
+          if (reason === 'timeout') throw new DOMException('Timeout', 'TimeoutError');
+          if (reason === 'cancelled') stop.abort();
+          return reply();
+        },
+      },
+      [],
+      1,
+    );
+    try {
+      await tasks.tools[0].execute(
+        {
+          ...brief('topic'),
+          planningResearch: {
+            question: 'q',
+            use: 'c',
+            sourceScope: 's',
+            required: [{ key: 'fact', need: 'fact' }],
+          },
+        },
+        ctx,
+      );
+      const end = await terminal.promise;
+      assert.equal(end.reason, reason);
+      assert.equal(end.roundsUsed, 1);
+    } finally {
+      await tasks.close();
+    }
+  });
+}
+
+test(
+  'settled wait joins only the selected known children; progress wakes concurrent default waits',
+  { timeout: 5000 },
+  async () => {
+    const stop = new AbortController();
+    const gates = Array.from({ length: 3 }, () => Promise.withResolvers<void>());
+    const manager = new RunTasks(
+      stop.signal,
+      async (input, task) => {
+        const i = Number(input.brief);
+        await task.report(evidence('working'), 'progress');
+        await gates[i].promise;
+        if (i === 1) throw new Error('fixture');
+        await task.report(evidence('done'), 'completed');
+      },
+      noLog,
+      true,
+    );
+    try {
+      const [a, b, c] = gates.map((_, i) => manager.start(brief(String(i))).taskId);
+      const unknown = randomUUID();
+      const listeners = () => getEventListeners(stop.signal, 'abort').length;
+      const initial = listeners();
+      let returned = false;
+      const joined = manager.wait([a, b, a, unknown], 3000, noLog, 'settled').then((v) => {
+        returned = true;
+        return v;
+      });
+      const early = await manager.wait([a], 1000);
+      assert.equal(early.tasks[0].status, 'running');
+      assert.equal(early.tasks[0].report?.summary, 'working');
+      assert.equal((await manager.wait([b], 0, noLog, 'settled')).waitTimedOut, false);
+      const timeout = await manager.wait([b], 5, noLog, 'settled');
+      assert(timeout.waitTimedOut && timeout.runningIds.includes(b));
+      assert.equal(timeout.tasks[0].report?.summary, 'working');
+      gates[0].resolve();
+      const one = await manager.wait([a], 1000, noLog, 'settled');
+      assert.equal(one.tasks[0].status, 'completed');
+      assert.equal(returned, false);
+      gates[1].resolve();
+      const result = await joined;
+      assert.deepEqual(
+        result.tasks.map((x) => x.status),
+        ['completed', 'partial', 'unknown'],
+      );
+      assert.deepEqual(result.runningIds, []);
+      assert.equal(result.waitTimedOut, false);
+      assert.equal(listeners(), initial);
+      const cancelled = manager.wait([c], 3000, noLog, 'settled');
+      assert.equal(listeners(), initial + 1);
+      stop.abort();
+      await assert.rejects(cancelled, { name: 'AbortError' });
+      assert.equal(listeners(), initial);
+    } finally {
+      for (const g of gates) g.resolve();
+      await manager.close();
+    }
+  },
+);

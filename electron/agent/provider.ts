@@ -380,13 +380,13 @@ class StreamProgress {
   }
   get metrics() {
     return {
-      headersMs: this.headersMs,
-      firstEventMs: this.firstEventMs,
-      firstPayloadMs: this.firstPayloadMs,
-      lastPayloadMs: this.lastPayloadMs,
+      ...(this.headersMs !== undefined && { headersMs: this.headersMs }),
+      ...(this.firstEventMs !== undefined && { firstEventMs: this.firstEventMs }),
+      ...(this.firstPayloadMs !== undefined && { firstPayloadMs: this.firstPayloadMs }),
+      ...(this.lastPayloadMs !== undefined && { lastPayloadMs: this.lastPayloadMs }),
       payloadEvents: this.payloadEvents,
       textDeltas: this.textDeltas,
-      textChars: this.textChars,
+      ...(this.textChars !== undefined && { textChars: this.textChars }),
       reasoningDeltas: this.reasoningDeltas,
       argumentDeltas: this.argumentDeltas,
     };

@@ -57,6 +57,14 @@ Electron 主进程（管理窗口、转发请求）
 
 表里列的是正常会话能遇到的工具，不是模型每轮都会收到的清单，也不是对外的 MCP 或插件接口。写章等内部模型请求还可以用自己的专用工具，例如补读旧章原文的 [`book_read_chapter`](../electron/agent/chapter-readback.ts)。
 
+### 整书规划调查的轮次与交接
+
+绑定小说里，显式 `planningResearch` 子任务当前上限为 8 个逻辑轮次（含收尾），每个新任务独立计数。这是候选值，不是实测最优值，也不是全书的请求次数或耗时上限。同轮可调用多次工具；连接补发和同轮恢复计入实际派发，不另占一轮。普通目录、未带该结构的查稿任务与主 Agent 不使用这个上限。调查提前答完就结束；用尽仍需继续时，保留最后有效报告和已交条目，按最新状态返回未证及待查点（`partial`）；无可交结果则为 `failed`。继续补查须由主 Agent 显式派新任务，不自动复制历史或延长旧任务。
+
+`wait_tasks` 默认有进展即返；小说会话可传 `until="settled"` 等所选已知任务全部结束，仍受本次 `waitMs` 约束。准备时可先交独立材料。整书开写前，主 Agent 应核对全部相关调查的终态、必要依据和最终规划写入回执，之后再决定首章。这个顺序是写作指引，不是写入工具的拦截条件。
+
+排查时按 `runId`、`taskId` 对比 `task.accepted.roundLimit` 和 `task.finished.roundsUsed`。`reason=task_budget` 是本项轮次耗尽，区别于等待到时、请求失败和作者取消。用 `lane=task` 的 `turn` 和 `spanId` 分别数轮次和实际派发。`task.wait_finished.activeCount` 只覆盖本次所选范围。用 `task.summary_dispatch` 核对终态摘要（无报告时看状态和原因），用 `task.finding_dispatch` 核对原文交接。结合 `tool.result_sent` 和 `workspace.document.committed` 对照选择首章调用的**主请求**，不要只看较晚的 `lane=draft` 或预览。缺少记录时不能推定已交付。
+
 ## 内置 Skill
 
 | Skill                                                       | 什么时候用                                                                                               |

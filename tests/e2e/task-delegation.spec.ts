@@ -220,6 +220,9 @@ for (const [protocol, mode] of cases) {
               /大纲、主体或伏笔.*相互独立的官方设定.*批量搜索前.*start_task.*planningResearch.*自己同时查/u,
             );
             expect(raw).toContain('其它任务不传 planningResearch');
+            expect(wire.system).toMatch(
+              /本批终态.*新入口.*定向补派.*全部规划调查终态.*settled.*最后相关写入回执.*再决定起草/u,
+            );
           }
           expect(wire.names).not.toContain('wait_tasks');
           expect(wire.names).not.toContain('read_task_report');
@@ -824,3 +827,160 @@ for (const [protocol, planning, replay = false] of [
     }
   });
 }
+
+test('stop during settled planning and draft, then resume only on explicit request', async ({}, info) => {
+  const root = info.outputPath('settled');
+  const errors: string[] = [];
+  const protocol = 'responses';
+  let stage: 'planning' | 'interrupt' | 'resume' = 'planning';
+  let originalId = '';
+  let parentTurns = 0,
+    childCalls = 0,
+    drafts = 0;
+  const chapter = { type: 'chapter', id: 'c1' };
+  const server = createServer(async (req, res) => {
+    try {
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
+      const wire = decode(protocol, raw);
+      const send = (...calls: Call[]) => reply(res, protocol, calls);
+      if (wire.child) {
+        childCalls++;
+        // Keep the child in-flight until the user stops the parent.
+        return;
+      }
+      if (!wire.names.length) {
+        drafts++;
+        if (stage === 'interrupt') {
+          res.writeHead(200, { 'content-type': 'text/event-stream' });
+          res.write('data: {"type":"response.output_text.delta","delta":"PRIVATE_PREVIEW"}\n\n');
+          return;
+        }
+        return reply(res, protocol, [], '灯塔的门开了。');
+      }
+      if (raw.includes('INDEPENDENT_CHECK')) return reply(res, protocol, [], 'independent');
+      if (stage === 'planning') {
+        if (++parentTurns === 1)
+          return send(
+            call('create', 'book_apply_changes', {
+              operations: [{ ...chapter, action: 'create', fields: { title: '灯塔', order: 1 } }],
+            }),
+            call('launch', 'start_task', {
+              brief: 'PRIVATE_TASK_HOLD',
+              deliverable: 'evidence',
+              planningResearch: {
+                question: 'station',
+                sourceScope: 'edition',
+                use: 'outline',
+                required: [{ key: 'fact', need: 'signal' }],
+              },
+            }),
+            call('discover', 'tool_search', { query: 'wait_tasks' }),
+          );
+        expect(parentTurns).toBe(2);
+        originalId = wire.results.get('launch').value.taskId;
+        expect(raw).toContain('settled');
+        expect(wire.initial).toContain('本 Run 全部规划调查');
+        return send(
+          call('wait', 'wait_tasks', { taskIds: [originalId], until: 'settled', waitMs: 30000 }),
+        );
+      }
+      expect(raw).not.toContain('PRIVATE_TASK_HOLD');
+      expect(raw).not.toContain('本 Run 全部规划调查');
+      if (++parentTurns === 1)
+        return send(call('draft', 'book_generate_chapter', { chapterId: chapter.id, mode: 'draft' }));
+      return reply(res, protocol, [], '完成');
+    } catch (e) {
+      errors.push(String(e));
+      if (!res.headersSent) res.writeHead(500);
+      res.end();
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const app = await electron.launch({
+    args: ['.'],
+    env: { ...process.env, FW_E2E: '1', FW_TEST_ROOT: root, FW_E2E_SHOW_WINDOW: '0' },
+  });
+  try {
+    const page = await app.firstWindow();
+    const profile = await rpc<ModelProfile>(page, 'profiles.save', {
+      name: 'fixture',
+      apiKey: 'fixture-key',
+      model: 'fixture',
+      protocol,
+      baseUrl: 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
+    });
+    const { id: bookId } = await rpc<{ id: string }>(page, 'book.create', {
+      title: '测试书',
+      summary: '受控',
+    });
+    const { id } = await rpc<Session>(page, 'session.create', { bookId });
+    const other = await rpc<Session>(page, 'session.create', { bookId });
+    const run = async (prompt: string, target = id) =>
+      (
+        await rpc<{ runId: string }>(page, 'session.start', {
+          id: target,
+          profileId: profile.id,
+          prompt,
+        })
+      ).runId;
+    const log = async (runId: string) =>
+      (await readDiagnostics(root, 'backend')).filter((e) => e.fields.runId === runId);
+    const terminal = async (runId: string, status: string) =>
+      expect
+        .poll(async () => (await log(runId)).find((e) => e.event === 'run.finished')?.fields.outcome)
+        .toBe(status);
+    const read = () =>
+      rpc<{ body: string; revision: string }>(page, 'book.doc.read', { bookId, doc: chapter });
+    const initial = await run('请查资料规划全书。');
+    await expect
+      .poll(async () =>
+        (await log(initial)).some((e) => e.event === 'tool.started' && e.fields.tool === 'wait_tasks'),
+      )
+      .toBe(true);
+    await expect.poll(() => childCalls).toBe(1);
+    const second = await run('INDEPENDENT_CHECK', other.id);
+    await terminal(second, 'ok');
+    await rpc(page, 'session.stop', { id });
+    await terminal(initial, 'cancelled');
+    const startRows = await log(initial);
+    expect(startRows.find((e) => e.event === 'task.finished')?.fields.taskStatus).toBe('cancelled');
+    expect(startRows.filter((e) => e.event === 'task.accepted')).toHaveLength(1);
+    expect(startRows.some((e) => e.event === 'chapter.generation.started')).toBe(false);
+    const saved = await read();
+    expect(saved.body).toBe('');
+    stage = 'interrupt';
+    parentTurns = 0;
+    const interrupted = await run('只写第一章。');
+    await expect
+      .poll(async () =>
+        (await log(interrupted)).some(
+          (e) => e.event === 'chapter.preview' && e.fields.outcome === 'started',
+        ),
+      )
+      .toBe(true);
+    await rpc(page, 'session.stop', { id });
+    await terminal(interrupted, 'cancelled');
+    expect(await read()).toEqual(saved);
+    stage = 'resume';
+    parentTurns = 0;
+    const resumed = await run('继续完成第一章。');
+    await terminal(resumed, 'ok');
+    expect((await read()).body).toContain('灯塔的门开了');
+    for (const rid of [second, interrupted, resumed])
+      expect(
+        (await log(rid)).filter((e) => e.event === 'task.accepted' || e.fields.tool === 'wait_tasks'),
+      ).toHaveLength(0);
+    expect((await log(resumed)).filter((e) => e.event === 'workspace.document.committed')).toHaveLength(
+      1,
+    );
+    expect(drafts).toBe(2);
+    expect(childCalls).toBe(1);
+    expect(errors).toEqual([]);
+    expect(await diagnosticText(root, 'backend')).not.toMatch(/PRIVATE_TASK_HOLD|PRIVATE_PREVIEW/);
+  } finally {
+    await app.close();
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

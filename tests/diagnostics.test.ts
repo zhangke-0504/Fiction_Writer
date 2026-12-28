@@ -103,6 +103,55 @@ test('diagnostic contract rejects forged sources, arbitrary text, unknown fields
   assert.doesNotMatch(JSON.stringify(viaUi), /untrusted-name/);
 });
 
+test('model metrics retain meaningful zeroes and never admit unknown or oversize envelopes', () => {
+  const event = 'model.finished',
+    salt = new Uint8Array(32);
+  const check = (fields: object) => validateDiagnostic('worker', { event, fields }, salt);
+  for (const outcome of ['ok', 'failed', 'cancelled', 'timeout']) {
+    const fields = { outcome, textChars: 0, firstEventMs: 0, reasoningDeltas: 0 };
+    assert.deepEqual(check(fields)?.fields, fields);
+    assert.equal(check({ ...fields, privateText: undefined }), undefined);
+  }
+  const id = randomUUID();
+  const full = {
+    requestId: id,
+    sessionRef: id,
+    workspaceRef: id,
+    runId: id,
+    taskId: id,
+    lane: 'task',
+    turn: 1,
+    spanId: id,
+    window: 1,
+    attempt: 1,
+    profileRef: id,
+    connectionOriginSpanId: id,
+    connectionAttempt: 1,
+    outcome: 'ok',
+    protocol: 'genai',
+    httpStatus: 200,
+    elapsedMs: 1,
+    textLength: 0,
+    toolCount: 1,
+    successfulSse: true,
+    headersMs: 0,
+    firstEventMs: 0,
+    firstPayloadMs: 0,
+    lastPayloadMs: 0,
+    payloadEvents: 1,
+    textDeltas: 0,
+    reasoningDeltas: 0,
+    argumentDeltas: 1,
+    genaiTerminal: 'stop',
+    genaiOutput: 'started',
+    streamEnd: 'eof',
+    workerId: id,
+  };
+  assert.equal(Object.keys(full).length, 32);
+  assert.ok(check(full));
+  assert.equal(check({ ...full, textChars: 0 }), undefined);
+});
+
 test('web lookup observations require a worker, bounded classifications and request identity', () => {
   const salt = new Uint8Array(32);
   const event = 'web.lookup_finished';

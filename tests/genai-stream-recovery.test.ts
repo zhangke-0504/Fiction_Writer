@@ -13,7 +13,9 @@ import { RunManager, type RunContext } from '../electron/agent/runs.js';
 import type { ToolReceipt } from '../electron/agent/tool-receipts.js';
 import { Journal } from '../electron/journal.js';
 import type { ModelProfile } from '../shared/contracts.js';
-import type { ReportDiagnostic } from '../shared/diagnostics.js';
+import { diagnosticScope, type ReportDiagnostic } from '../shared/diagnostics.js';
+import { DailyDiagnosticWriter } from '../electron/diagnostics/daily.js';
+import { createTaskTools } from '../electron/agent/task-tools.js';
 import { collectDiagnostics } from './diagnostic-fixture.js';
 
 const streamHeaders = { 'content-type': 'text/event-stream' };
@@ -128,7 +130,7 @@ test('a novel Run replays the exact signed GenAI request after two tool handoffs
   await runs.wait(session.id);
 
   const { run, messages, streaming } = runs.get(session.id);
-  assert.equal(run?.status, 'completed', run?.error);
+  assert.equal(run?.status, 'completed', run?.error ?? 'Expected a completed Run');
   assert.equal(run.id, runId);
   assert.deepEqual(executions, ['tool_search', 'book_get_context', 'book_search_text']);
   assert.deepEqual(businessHandoffs, executions);
@@ -435,3 +437,73 @@ for (const entry of ['ordinary', 'task', 'chat', 'utility'] as const) {
     assert.deepEqual(trace.rejected, []);
   });
 }
+
+test('GenAI novel parent and child completions survive the full worker envelope', async (t) => {
+  await using root = await mkdtempDisposable(join(tmpdir(), 'fw-genai-events-'));
+  const writer = new DailyDiagnosticWriter(root.path, {
+    now: () => new Date(2026, 11, 28, 12),
+    maintenanceMs: 0,
+  });
+  const workerId = randomUUID();
+  const ctx = context(
+    diagnosticScope(
+      (event, fields) => {
+        writer.accept('worker', { event, fields: { ...structuredClone(fields), workerId } });
+      },
+      { requestId: randomUUID(), sessionRef: randomUUID(), workspaceRef: randomUUID() },
+    ),
+  );
+  const provider = createHarnessProvider(profile, undefined, 'default');
+  const tasks = createTaskTools(ctx, provider, []);
+  const script = [
+    text,
+    candidate(
+      [
+        {
+          functionCall: {
+            name: 'task_report',
+            args: { summary: finalText, references: [], unresolved: [], status: 'completed' },
+          },
+        },
+      ],
+      'STOP',
+    ),
+  ];
+  t.mock.method(globalThis, 'fetch', async () => response(script.shift() ?? ''));
+  try {
+    await runAgent(ctx, provider, '', [], prompt, [], undefined, { continueWindows: true });
+    const started = (await tasks.tools[0].execute({ brief: prompt, deliverable: prompt }, ctx)) as {
+      taskId: string;
+    };
+    const result = (await tasks.tools[1].execute({ taskIds: [started.taskId] }, ctx)) as {
+      tasks: { status: string }[];
+    };
+    assert.equal(result.tasks[0].status, 'completed');
+  } finally {
+    await tasks.close();
+    await writer.close();
+  }
+  const raw = await readFile(join(root.path, 'backend-2026-12-28.jsonl'), 'utf8');
+  assert.doesNotMatch(raw, /SYNTHETIC_/);
+  const rows = raw
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line));
+  const dispatch = rows.filter((r) => r.event === 'model.budget_dispatched');
+  assert.deepEqual(
+    dispatch.map((r) => r.fields.lane),
+    ['agent', 'task'],
+  );
+  for (const { fields } of dispatch) {
+    const ends = rows.filter((r) => r.event === 'model.finished' && r.fields.spanId === fields.spanId);
+    assert.equal(ends.length, 1, fields.lane);
+    const end = ends[0].fields;
+    assert.equal(end.workerId, workerId);
+    assert.equal(end.taskId, fields.taskId);
+    assert.equal(end.outcome, 'ok');
+    assert.equal(end.genaiTerminal, 'stop');
+    assert.equal(end.streamEnd, 'eof');
+    assert.equal(end.textChars, undefined);
+    if (end.lane === 'task') assert.ok(end.taskId && end.argumentDeltas > 0 && end.textDeltas === 0);
+  }
+});

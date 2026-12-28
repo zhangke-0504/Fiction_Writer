@@ -1732,3 +1732,174 @@ test('an oversize first finding stays pageable without empty notifications after
     await tasks.close();
   }
 });
+
+test('planning overview includes unselected active tasks, not just pending notices or the wait subset', async () => {
+  const stop = new AbortController();
+  const release = Promise.withResolvers<void>();
+  const manager = new RunTasks(
+    stop.signal,
+    async (input, task) => {
+      if (input.brief === 'hold') await release.promise;
+      if (input.brief === 'absent') return;
+      await task.report(summary, 'partial');
+    },
+    () => {},
+    true,
+  );
+  const start = (name: string) =>
+    manager.start({ brief: name, deliverable: 'short', planningResearch: scope }).taskId;
+  const active = Array.from({ length: 5 }, () => start('hold'));
+  const done = start('reported'),
+    missing = start('absent');
+  try {
+    const wait = await manager.wait([done, missing], 2000, undefined, 'settled');
+    assert.deepEqual(wait.runningIds, []);
+    const overview = manager.planningOverview()!;
+    assert.equal(overview.running, 5);
+    assert.deepEqual(overview.runningIds, active.slice(0, 4));
+    assert.equal(overview.pendingTerminal, 2);
+    assert.equal(overview.terminalSent, 0);
+    const question = { system: '', tools: [], history: [{ role: 'user' as const, text: 'test' }] };
+    const fit = (limit: number) =>
+      fitTaskUpdates(
+        question,
+        0,
+        limit,
+        manager.pendingUpdates(),
+        [],
+        0,
+        undefined,
+        manager.planningOverview(),
+      );
+    assert.equal(fit(1).history, question.history);
+    const view = fit(8000);
+    assert.match(JSON.stringify(view.history), /全部规划调查/);
+    assert.deepEqual(manager.planningOverview(), overview);
+    const delivered: string[] = [];
+    const trace = (event: string, f?: DiagnosticFields) => {
+      if (event === 'task.summary_dispatch') delivered.push(String(f?.delivery));
+    };
+    manager.observeUpdates(
+      wait.tasks.map((t) => ({ ...t, report: undefined })),
+      trace,
+      'wait',
+    );
+    assert.equal(manager.planningOverview()?.pendingTerminal, 1);
+    assert.equal(manager.planningOverview()?.terminalSent, 1);
+    manager.observeUpdates(view.updates, trace, 'notice');
+    assert.deepEqual(delivered, ['status', 'status', 'terminal']);
+    assert.equal(manager.planningOverview()?.terminalSent, 2);
+    assert.equal(manager.pendingUpdates().length, 0);
+    assert.match(JSON.stringify(fit(8000).history), /全部规划调查/);
+    assert.doesNotMatch(JSON.stringify(fit(8000).history), /planning fixture summary/);
+  } finally {
+    release.resolve();
+    await manager.close();
+  }
+  assert.equal(manager.planningOverview(), undefined);
+});
+
+test(
+  'parallel follow-ups have fresh budgets and cannot answer from an older task ID',
+  { timeout: 8000 },
+  async (t) => {
+    const trace = events();
+    const ctx: RunContext = {
+      id: randomUUID(),
+      session: { id: randomUUID(), bookId: randomUUID(), label: 'fixture', updated: '', cwd: '.' },
+      signal: t.signal,
+      diagnostic: trace.diagnostic,
+      text() {},
+      async line() {},
+      preview() {},
+      progress() {},
+      async saveNovelTask() {},
+    };
+    let oldId = '',
+      arrivals = 0;
+    const overlap = Promise.withResolvers<void>();
+    const requests: string[] = [];
+    const model: ModelProvider = {
+      effort: 'default',
+      async turn(q) {
+        q.onDispatch?.(q.spanId!);
+        const first = q.history[0];
+        assert.equal(first.role, 'user');
+        const job = JSON.parse(first.text).brief as string;
+        assert(!q.tools.some((tool) => tool.name === 'start_task'));
+        requests.push(job);
+        if (q.history.length === 1) {
+          if (job === 'original') return reply(call('source', 'web_fetch', { url: final }));
+          assert.doesNotMatch(JSON.stringify(q.history), /PRIVATE_EXCERPT|original/);
+          if (++arrivals === 2) overlap.resolve();
+          await overlap.promise;
+          return reply(
+            call('old', 'task_report', {
+              status: 'progress',
+              answers: [{ point: 'place', findingId: oldId }],
+            }),
+          );
+        }
+        if (job === 'original')
+          return reply(call('save', 'task_report', { status: 'progress', evidence: [a] }));
+        return reply(
+          call('end', 'task_report', {
+            status: 'partial',
+            unverified: [{ point: 'place', reason: 'no passage' }],
+          }),
+        );
+      },
+    };
+    const suite = createTaskTools(
+      ctx,
+      model,
+      webResearchTools(async () => response(final, original)),
+      2,
+    );
+    const [start, wait, read] = suite.tools;
+    const spawn = async (brief: string) =>
+      (
+        (await start.execute({ brief, deliverable: 'check', planningResearch: scope }, ctx)) as {
+          taskId: string;
+        }
+      ).taskId;
+    const collect = async (taskIds: string[]) =>
+      (await wait.execute({ taskIds, until: 'settled', waitMs: 4000 }, ctx)) as TaskWaitResult;
+    try {
+      const root = await spawn('original');
+      const result = await collect([root]);
+      assert.equal(result.tasks[0].reason, 'task_budget');
+      oldId = result.tasks[0].report!.findings![0].findingId;
+      assert.deepEqual(requests, ['original', 'original']);
+      const children = await Promise.all([spawn('correction'), spawn('review')]);
+      assert.equal(new Set([...children, root]).size, 3);
+      const last = await collect(children);
+      assert.deepEqual(
+        last.tasks.map((r) => [r.status, r.report?.planning?.answeredCount]),
+        [
+          ['partial', 0],
+          ['partial', 0],
+        ],
+      );
+      assert.equal(requests.length, 6);
+      assert.equal(arrivals, 2);
+      const old = await read.execute({ taskId: root, findingId: oldId }, ctx);
+      assert.ok(isPlanningFindingsPage(old) && old.entries[0].excerpt === original);
+      assert.deepEqual(
+        trace.rows.filter((r) => r.event === 'task.finished').map((r) => r.fields?.roundsUsed),
+        [2, 2, 2],
+      );
+    } finally {
+      overlap.resolve();
+      await suite.close();
+    }
+    const other = createTaskTools({ ...ctx, id: randomUUID() }, model, []);
+    try {
+      const oldTask = String(trace.rows.find((r) => r.event === 'task.finished')!.fields?.taskId);
+      const readOld = await other.tools[2].execute({ taskId: oldTask, findingId: oldId }, ctx);
+      assert.deepEqual(readOld, { taskId: oldTask, pageState: 'unavailable' });
+    } finally {
+      await other.close();
+    }
+  },
+);

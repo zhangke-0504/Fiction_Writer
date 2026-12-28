@@ -380,6 +380,8 @@ test('capture the initial and discovered parent tools without loading a Skill', 
     about(0, 'start_task'),
     /短页.*直接读.*原档.*校订.*一人.*独立官方.*搜索前优先.*自己并行.*其它任务不传 planningResearch/u,
   );
+  assert.match(about(0, 'start_task'), /规划子任务限轮.*独立新题.*本批终态.*新路径.*旧历史/u);
+  assert.match(about(1, 'wait_tasks'), /默认进展.*settled.*所选任务全部结束/u);
   const planning = JSON.stringify(f.parent[0].tools.find((x) => x.name === 'start_task')!.schema);
   assert.match(planning, /本题必查事实/u);
   assert.match(planning, /保留共享.*列不全.*文字限制.*brief.*非必读清单/u);
@@ -451,7 +453,7 @@ test('ordinary directory reports expose no novel planning selectors or writing a
   );
   assert.doesNotMatch(
     JSON.stringify(tasks.tools),
-    /book_apply_changes|planningResearch|findingId|互补|伏笔/u,
+    /book_apply_changes|planningResearch|findingId|互补|伏笔|settled/u,
   );
 });
 

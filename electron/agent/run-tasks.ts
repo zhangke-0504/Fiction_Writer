@@ -16,6 +16,7 @@ import {
   mergeTaskRange,
   taskReportBudget,
   type TaskBrief,
+  type PlanningOverview,
   type TaskOutcome,
   type TaskReport,
   type TaskStatus,
@@ -43,7 +44,7 @@ type Entry = {
 export interface TaskExecution {
   signal: AbortSignal;
   diagnostic: ReportDiagnostic;
-  request(): void;
+  request(round?: number): void;
   read(): void;
   finished(): boolean;
   planning?: PlanningResearch;
@@ -78,6 +79,7 @@ export class RunTasks {
     private readonly diagnostic: ReportDiagnostic = noDiagnostic,
     private readonly updates = false,
     private readonly findings?: TaskFindings,
+    private readonly planningLimit?: number,
   ) {}
 
   start(brief: TaskBrief, origin = this.diagnostic) {
@@ -88,7 +90,9 @@ export class RunTasks {
     const started = performance.now();
     const controller = new AbortController();
     const signal = AbortSignal.any([this.signal, controller.signal]);
-    const planning = brief.planningResearch ? new PlanningResearch(brief.planningResearch) : undefined;
+    const planning = brief.planningResearch
+      ? new PlanningResearch(brief.planningResearch, this.planningLimit)
+      : undefined;
     const entry: Entry = {
       controller,
       planning,
@@ -104,11 +108,12 @@ export class RunTasks {
     };
     this.entries.set(id, entry);
     const diagnostic = diagnosticScope(safeReporter(this.diagnostic), { taskId: id, lane: 'task' });
-    const usage = { requests: 0, reads: 0 };
+    const usage = { requests: 0, reads: 0, rounds: 0 };
     const reports = this.reports;
     const remember = (item: PlanningFinding) => this.readyOrder.set(item, this.nextFindingOrder++);
     const progressKeys = this.updates ? new Set<string>() : undefined;
     let report: TaskReport | undefined;
+    let lastPlanningResult: TaskReport | undefined;
     let final: 'completed' | 'partial' | undefined;
     const check = () => signal.throwIfAborted();
     const changed = (kind: 'progress' | 'terminal', hasReport: boolean) => {
@@ -125,9 +130,10 @@ export class RunTasks {
           signal,
           diagnostic,
           planning,
-          request() {
+          request(round) {
             check();
             usage.requests++;
+            if (round !== undefined) usage.rounds = round;
           },
           read() {
             check();
@@ -180,6 +186,16 @@ export class RunTasks {
                 }
               : value;
             if (outcome) {
+              // An unmatched locator cannot erase earlier results. Keep only explicit unresolved
+              // items here: point gaps are rebuilt from current state if the budget runs out.
+              if (
+                outcome.added.length ||
+                value.summary ||
+                value.unresolved.length ||
+                details ||
+                (!lastPlanningResult && (outcome.unverified.length || outcome.gap || outcome.gapCount))
+              )
+                lastPlanningResult = { ...report, unresolved: value.unresolved };
               reportTrace('task.research_report', {
                 ...outcome.counts,
                 newFindingCount: outcome.added.length,
@@ -231,6 +247,12 @@ export class RunTasks {
               ? { status: 'timed_out', report, reason: 'timeout' }
               : { status: report ? 'partial' : 'failed', report, reason };
       }
+      if (planning && terminal.reason === 'task_budget') {
+        terminal = lastPlanningResult
+          ? await this.exhausted(id, entry, planning, lastPlanningResult)
+          : { status: 'failed', reason: 'task_budget' };
+        if (signal.aborted) terminal = { status: 'cancelled', reason: 'cancelled' };
+      }
       planning?.releaseSourceText();
       entry.terminal = terminal;
       diagnostic('task.finished', {
@@ -239,7 +261,11 @@ export class RunTasks {
         hasReport: !!terminal.report,
         attemptedRequests: usage.requests,
         readCount: usage.reads,
-        ...(planning && { findingCount: planning.findingCount() }),
+        ...(planning && {
+          findingCount: planning.findingCount(),
+          roundLimit: planning.roundLimit,
+          roundsUsed: usage.rounds,
+        }),
         elapsedMs: elapsed(started),
       });
       if (this.updates) changed('terminal', !!terminal.report);
@@ -247,19 +273,51 @@ export class RunTasks {
     });
     diagnosticScope(safeReporter(origin), { taskId: id })('task.accepted', {
       activeCount: [...this.entries.values()].filter((row) => !row.terminal).length,
-      ...(planning && { planningResearch: true }),
+      ...(planning && { planningResearch: true, roundLimit: planning.roundLimit }),
     });
     return { taskId: id };
   }
 
-  async wait(ids: readonly string[], waitMs: number, report = this.diagnostic): Promise<TaskWaitResult> {
+  private async exhausted(
+    id: string,
+    entry: Entry,
+    planning: PlanningResearch,
+    last: TaskReport,
+  ): Promise<Terminal> {
+    const gaps = [...new Set([...planning.remainingQuestions(), ...last.unresolved])];
+    const unresolved = gaps.slice(0, 8).map((item) => excerpt(item, 64));
+    const report = { ...last, planning: planning.pointCounts(), unresolved };
+    if (gaps.some((item, i) => item !== unresolved[i])) {
+      try {
+        entry.reportLength = await this.reports.append(
+          id,
+          '调查到限，剩余问题：' + JSON.stringify(gaps),
+        );
+      } catch {
+        // An optional detail page failure must not discard already accepted findings.
+        report.summary = '剩余问题详情保存失败。' + report.summary;
+      }
+    }
+    return { status: 'partial', reason: 'task_budget', report };
+  }
+
+  async wait(
+    ids: readonly string[],
+    waitMs: number,
+    report = this.diagnostic,
+    until?: 'settled',
+  ): Promise<TaskWaitResult> {
     this.signal.throwIfAborted();
     const unique = [...new Set(ids)];
     const known = unique.flatMap((id) => this.entries.get(id) ?? []);
     const running = known.filter((row) => !row.terminal);
-    const ready = known.some((row) =>
-      this.updates ? row.update > row.acknowledged || !!this.supplement(row) : row.terminal && !row.seen,
-    );
+    const ready =
+      until !== 'settled' &&
+      known.some((row) =>
+        this.updates
+          ? row.update > row.acknowledged || !!this.supplement(row)
+          : row.terminal && !row.seen,
+      );
     const started = performance.now();
     let waitTimedOut = false;
     if (!ready && running.length && waitMs > 0) {
@@ -270,6 +328,7 @@ export class RunTasks {
           for (const row of running) row.listeners.delete(readyEvent);
         };
         const readyEvent = () => {
+          if (until === 'settled' && running.some((row) => !row.terminal)) return;
           clean();
           resolve(false);
         };
@@ -292,6 +351,7 @@ export class RunTasks {
       count: tasks.length,
       activeCount: runningIds.length,
       timedOut: waitTimedOut,
+      ...(until && { until }),
       elapsedMs: elapsed(started),
     });
     for (const row of tasks) {
@@ -381,6 +441,30 @@ export class RunTasks {
     );
   }
 
+  planningOverview(): PlanningOverview | undefined {
+    if (this.closing || this.signal.aborted) return;
+    const result: PlanningOverview = {
+      running: 0,
+      pendingTerminal: 0,
+      terminalSent: 0,
+      pendingPoints: 0,
+      unverified: 0,
+      runningIds: [],
+    };
+    for (const [id, row] of this.entries) {
+      if (!row.planning) continue;
+      if (!row.terminal) {
+        result.running++;
+        if (result.runningIds.length < 4) result.runningIds.push(id);
+      } else if (row.acknowledged < row.update) result.pendingTerminal++;
+      else result.terminalSent++;
+      const counts = row.planning.pointCounts();
+      result.pendingPoints += counts.pendingCount;
+      result.unverified += counts.unverifiedCount;
+    }
+    return result.running + result.pendingTerminal + result.terminalSent ? result : undefined;
+  }
+
   pendingUpdates() {
     if (this.signal.aborted || this.closing) return [];
     const priority = (row: Entry) => {
@@ -414,7 +498,12 @@ export class RunTasks {
       if (!update.report) {
         if (row.statusSeen < version) {
           row.statusSeen = version;
-          trace('task.summary_dispatch', { delivery: 'status', source });
+          trace('task.summary_dispatch', {
+            delivery: 'status',
+            source,
+            taskStatus: update.status,
+            reason: update.reason,
+          });
         }
         // A real terminal with no report has no summary left to deliver.
         if (version === row.update && terminal && !row.terminal?.report) row.acknowledged = version;

@@ -72,7 +72,15 @@ test('the novel Skill presents an optional direct outline entry before detailed 
   const opening = instructions.split('## 先理解作者要交付什么')[0];
   assert.match(opening, /可以用一个直接的保存动作/u);
   assert.match(instructions, /book_work_note.*chapters=N.*delivery=prose/u);
+  assert.match(
+    instructions,
+    /收齐本批终态.*先回读.*并行补派两个新任务.*不继承历史.*独立复核.*不换名重派/u,
+  );
   assert.match(instructions, /chapters\.withProse.*小于 N.*继续/u);
+  assert.match(
+    instructions,
+    /全部规划调查终态.*settled.*未证缺口.*最后相关写入回执.*再决定起草.*同一回复.*无调查不空等/u,
+  );
   assert.match(instructions, /后续情节确需作者作决定时，先保存可交付的正文，再在会话里.*提出具体问题/u);
   assert.match(instructions, /`direction` 只交代本章.*不把整书任务交给本章正文模型/u);
   assert.match(instructions, /不要在章稿里询问是否继续/u);

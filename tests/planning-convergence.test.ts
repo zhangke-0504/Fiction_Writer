@@ -13,6 +13,7 @@ import { isPlanningFindingsPage, PlanningResearch } from '../electron/agent/task
 import { isPlanningPage, projectPlanningPage } from '../electron/agent/task-sources.js';
 import { fitTaskUpdates } from '../electron/agent/task-context.js';
 import type { PlanningFinding } from '../electron/agent/task-planning.js';
+import type { TaskWaitResult } from '../electron/agent/task-result.js';
 import { createTaskTools } from '../electron/agent/task-tools.js';
 import { webResearchTools } from '../electron/agent/web-research.js';
 import { diagnosticScope } from '../shared/diagnostics.js';
@@ -235,6 +236,7 @@ async function startChild(
   options: {
     inputTokenBudget?: number;
     cancelAfter?: number;
+    roundLimit?: number;
     bookId?: string;
     cwd?: string;
     boundary?: unknown;
@@ -338,6 +340,7 @@ async function startChild(
       if (String(input) === longCount.url) return new Response(uses);
       return new Response('', { status: 404 });
     }),
+    options.roundLimit,
   );
   t.after(() => tasks.close());
   const { taskId } = (await tasks.tools[0].execute(
@@ -409,7 +412,8 @@ test(
         return report('answer', { answers: [{ point, findingId }] });
       },
     ];
-    const trial = await runChild(t, single, steps);
+    // Deliberately exercise projection beyond the production planning window.
+    const trial = await runChild(t, single, steps, { roundLimit: steps.length });
     const { wires, status, trace, fetches, persisted } = trial;
     assert.equal(status, 'completed');
     assert.deepEqual(fetches, [url]);
@@ -1564,3 +1568,184 @@ test('work accounting: count a real empty navigation and a search outside the fi
     null,
   );
 });
+
+async function childStatus({ tasks, taskId, ctx }: Trial) {
+  const wait = (await tasks.tools[1].execute({ taskIds: [taskId], waitMs: 0 }, ctx)) as TaskWaitResult;
+  return wait.tasks[0];
+}
+
+for (const limit of [6, 8, 12]) {
+  test(
+    'a planning investigation stops after ' + limit + ' logical turns and preserves its last findings',
+    async (t) => {
+      const steps: Script[] = [
+        ...Array.from({ length: limit - 1 }, () => fetchLamp),
+        () =>
+          reply(
+            call('evidence', 'task_report', { status: 'progress', evidence: [owner] }),
+            call('last', 'web_fetch', { url: url + '/reset' }),
+          ),
+      ];
+      const trial = await runChild(t, brief.required, steps, {
+        roundLimit: limit === 8 ? undefined : limit,
+      });
+      const { trace, tasks, taskId, ctx, wires, fetches } = trial;
+      assert.equal(trial.status, 'partial');
+      assert.equal(wires.length, limit);
+      assert.equal(fetches.length, limit);
+      assert.equal(trace.rows.filter((r) => r.event === 'loop.window.started').length, 1);
+      const lastFetch = trace.rows.find(
+        (r) => r.event === 'tool.started' && r.fields.tool === 'web_fetch' && r.fields.turn === limit,
+      )!;
+      assert(
+        !trace.rows.some(
+          (r) => r.event === 'web.source_dispatched' && r.fields.callId === lastFetch.fields.callId,
+        ),
+      );
+      const row = await childStatus(trial);
+      assert.equal(row.reason, 'task_budget');
+      assert.match(row.report!.unresolved.join(' '), /待查.*limit/u);
+      const item = row.report!.findings![0];
+      assert.equal(item.point, 'owner');
+      const page = await tasks.tools[2].execute(
+        { taskId, view: 'findings', findingId: item.findingId },
+        ctx,
+      );
+      assert.ok(
+        isPlanningFindingsPage(page) && page.entries.length === 1 && page.entries[0].excerpt === entry,
+      );
+      assert.match(wires[0].system, new RegExp('最多' + limit + '轮'));
+      const hints = wires.slice(-3).map((w) => lastTool(w).investigation!.hint);
+      assert.match(hints[0], /先交/u);
+      assert.match(hints[1], /下一轮/u);
+      assert.match(hints[2], /末轮.*task_report/u);
+      assert.doesNotMatch(hints[2], /再查缺口|定向补查/u);
+      const last = trace.rows.find((r) => r.event === 'task.finished')!.fields;
+      assert.equal(last.roundLimit, limit);
+      assert.equal(last.roundsUsed, limit);
+      assert.equal(last.reason, 'task_budget');
+      assert.equal(trace.rows.find((r) => r.event === 'task.accepted')!.fields.roundLimit, limit);
+    },
+  );
+}
+
+test('last-round terminal answers take precedence over exhaustion, and unreported reads do not qualify', async (t) => {
+  const done = await runChild(t, single, [fetchLamp, () => report('done', { answers: [owner] })], {
+    roundLimit: 2,
+  });
+  assert.equal(done.status, 'completed');
+  assert.equal(done.trace.rows.find((r) => r.event === 'task.finished')?.fields.reason, undefined);
+  const unmatched = await runChild(t, single, [() => report('invalid', { answers: [owner] })], {
+    roundLimit: 1,
+  });
+  assert.equal(unmatched.status, 'failed');
+  assert.equal(unmatched.trace.rows.find((r) => r.event === 'task.finished')?.fields.hasReport, false);
+  const empty = await runChild(t, single, [fetchLamp], { roundLimit: 1 });
+  assert.equal(empty.status, 'failed');
+  const terminal = empty.trace.rows.find((r) => r.event === 'task.finished')!.fields;
+  assert.equal(terminal.reason, 'task_budget');
+  assert.equal(terminal.hasReport, false);
+  assert.equal(empty.trace.rows.filter((r) => r.event === 'web.source_dispatched').length, 0);
+  const partial = await runChild(
+    t,
+    brief.required,
+    [fetchLamp, () => reply(call('early', 'task_report', { status: 'partial', answers: [owner] }))],
+    { roundLimit: 2 },
+  );
+  assert.equal(partial.status, 'partial');
+  assert.equal(partial.trace.rows.find((r) => r.event === 'task.finished')?.fields.reason, undefined);
+});
+
+test('an empty final progress report cannot erase useful compact results at the limit', async (t) => {
+  const trial = await runChild(
+    t,
+    single,
+    [
+      () => report('early', { summary: 'edition identified', unresolved: ['check the archive'] }),
+      () => report('unmatched', { answers: [owner] }),
+    ],
+    { roundLimit: 2 },
+  );
+  const row = await childStatus(trial);
+  assert.equal(row.status, 'partial');
+  assert.equal(row.reason, 'task_budget');
+  assert.equal(row.report?.summary, 'edition identified');
+  assert.ok(row.report.unresolved.includes('check the archive'));
+  assert.equal(row.report.planning?.answeredCount, 0);
+});
+
+test('confirming a finding on the last turn clears its old gap even if another point is pending', async (t) => {
+  const trial = await runChild(
+    t,
+    brief.required,
+    [
+      fetchLamp,
+      () => report('early', { evidence: [{ ...owner, gap: 'check the archive' }] }),
+      (request) => {
+        const { recorded } = lastTool(request).value as { recorded: unknown[] };
+        return report('confirmed', { answers: recorded });
+      },
+    ],
+    { roundLimit: 3 },
+  );
+  const row = await childStatus(trial);
+  assert.equal(row.reason, 'task_budget');
+  assert.deepEqual(row.report?.planning, { answeredCount: 1, pendingCount: 1, unverifiedCount: 0 });
+  assert.doesNotMatch(row.report!.unresolved.join(' '), /owner|check the archive/);
+  assert.match(row.report!.unresolved.join(' '), /待查 limit/);
+});
+
+test('exhaustion distinguishes unanswered from unverified and makes long gaps pageable', async (t) => {
+  const required = [
+    ...brief.required,
+    ...Array.from({ length: 10 }, (_, i) => ({ key: 'item' + i, need: 'PRIVATE_SURPLUS ' + i })),
+  ];
+  const trial = await runChild(
+    t,
+    required,
+    [
+      fetchLamp,
+      () =>
+        report('last', { answers: [owner], unverified: [{ point: 'limit', reason: 'wrong edition' }] }),
+    ],
+    { roundLimit: 2 },
+  );
+  const { tasks, taskId, ctx } = trial;
+  const row = await childStatus(trial);
+  assert.equal(row.reason, 'task_budget');
+  assert.deepEqual(row.report?.planning, { answeredCount: 1, pendingCount: 10, unverifiedCount: 1 });
+  assert.ok(row.reportRef?.length);
+  const page = (await tasks.tools[2].execute({ taskId, offset: 0, limit: 4096 }, ctx)) as {
+    text: string;
+  };
+  assert.match(page.text, /未证 limit：wrong edition/);
+  assert.match(page.text, /待查 item9：PRIVATE_SURPLUS 9/);
+  assert.doesNotMatch(page.text, /待查 owner/);
+});
+
+for (const n of [6, 8, 12]) {
+  test('supplement read on turn N-1 can still close the remaining point on turn ' + n, async (t) => {
+    const trial = await runChild(
+      t,
+      brief.required,
+      [
+        fetchLamp,
+        () => report('early', { answers: [owner], evidence: [{ ...count, gap: '缺重置条件' }] }),
+        ...Array.from({ length: n - 4 }, () => fetchLamp),
+        () => reply(call('fetch-correction', 'web_fetch', { url: condition.url })),
+        (q) => {
+          assert(JSON.stringify(lastTool(q).value).includes(reset));
+          assert.match(lastTool(q).investigation!.hint, /末轮/);
+          return report('last', { answers: [condition] });
+        },
+      ],
+      { roundLimit: n },
+    );
+    assert.equal(trial.status, 'completed');
+    assert.equal(trial.wires.length, n);
+    assert.equal(trial.trace.rows.filter((r) => r.event === 'task.finding_ready').length, 3);
+    const end = trial.trace.rows.find((r) => r.event === 'task.finished')!.fields;
+    assert.equal(end.roundsUsed, n);
+    assert.equal(end.reason, undefined);
+  });
+}

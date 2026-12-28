@@ -17,6 +17,7 @@ import { object, str, ToolFailure } from './local-tool.js';
 
 const boundaryModes = ['open', 'listed', 'linked'] as const;
 const entryLimit = 8;
+export const planningRoundLimit = 8;
 export type PlanningBoundary = { mode: (typeof boundaryModes)[number]; entries?: string[] };
 
 export type PlanningResearchBrief = {
@@ -376,12 +377,38 @@ export class PlanningResearch {
     return { kind: 'planning-points', points, offset, ...(next < keys.length && { nextOffset: next }) };
   };
 
+  pointCounts(): PlanningCounts {
+    const answeredCount = [...this.states.values()].filter((state) => 'answer' in state).length;
+    return {
+      answeredCount,
+      pendingCount: this.points.size - this.states.size,
+      unverifiedCount: this.states.size - answeredCount,
+    };
+  }
+
+  // Budget exhaustion is not a decision about the truth of a pending point.
+  remainingQuestions() {
+    const result: string[] = [];
+    for (const [point, need] of this.points) {
+      const state = this.states.get(point);
+      if (!state) result.push('待查 ' + point + '：' + (this.gaps.get(point) ?? need));
+      else if ('reason' in state) result.push('未证 ' + point + '：' + state.reason);
+    }
+    if (this.taskGap) result.push(this.taskGap);
+    return result;
+  }
+
   private currentGap() {
     if (this.taskGap) return this.taskGap;
     return this.gaps.size === 1 ? [...this.gaps.values()][0] : undefined;
   }
 
-  constructor(private readonly brief: PlanningResearchBrief) {
+  constructor(
+    private readonly brief: PlanningResearchBrief,
+    readonly roundLimit = planningRoundLimit,
+  ) {
+    if (!Number.isSafeInteger(roundLimit) || roundLimit < 1)
+      throw new RangeError('Invalid planning round limit');
     this.points = new Map(brief.required.map(({ key, need }) => [key, need]));
     this.sources = new PlanningSources(
       brief.officialHosts,
@@ -408,7 +435,7 @@ export class PlanningResearch {
 
   // Preview the projected results in this request, not the unprojected tool output.
   // A cancelled request must not change the counts and a replay must not count twice.
-  preview = (batch: readonly ReadHandoff[]) => {
+  preview = (batch: readonly ReadHandoff[], round?: number) => {
     // Unlike the rolling web trail, advice describes just this projected batch.
     const signals = new Set<BatchSignal>();
     const viewed: PointSummary[] = [];
@@ -512,17 +539,30 @@ export class PlanningResearch {
       ]),
     ];
     const coverage = this.sources.coverage(incoming);
+    const remaining = round === undefined ? undefined : this.roundLimit - round;
     const points = keys.slice(0, 4).map((key) => {
       const info = this.pointInfo(key);
-      return { ...info, action: pointAction(info, coverage) };
+      const action = remaining === 0 ? '核对后答复或说明缺口' : pointAction(info, coverage);
+      return { ...info, action };
     });
+    const closing =
+      remaining === 1
+        ? '下一轮收尾，本轮只补关键缺口。'
+        : remaining === 2
+          ? '还可再用两轮，先交已核实事实。'
+          : '';
     const hint =
-      this.batchAdvice(signals, coverage) +
-      this.pointAdvice([...points, ...viewed]) +
-      this.boundaryAdvice(coverage);
+      remaining === 0
+        ? (signals.has('points') ? '核对刚展示的必查点。' : '') +
+          '末轮，立即 task_report；按已读同版原文交 answers 或用本任务同点 findingId 确认。缺条件先交 evidence 并列明缺口，用 partial 收尾，不再查询。'
+        : closing +
+          this.batchAdvice(signals, coverage) +
+          this.pointAdvice([...points, ...viewed]) +
+          this.boundaryAdvice(coverage);
     return {
       data: {
         ...(coverage && { coverage }),
+        ...(remaining !== undefined && { remainingRounds: remaining }),
         distinctSources: this.seenSources.size + fresh.size,
         savedFindings: this.byId.size,
         points,
@@ -817,7 +857,7 @@ export class PlanningResearch {
       else if (pending.length) this.taskGap = args.gap.trim();
     }
     for (const key of this.states.keys()) this.gaps.delete(key);
-    const answeredCount = [...this.states.values()].filter((state) => 'answer' in state).length;
+    const { answeredCount } = this.pointCounts();
     const status =
       answeredCount === this.points.size
         ? 'completed'

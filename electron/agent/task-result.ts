@@ -57,7 +57,18 @@ export type TaskWaitResult = {
   waitTimedOut: boolean;
 };
 
+/** Counts at request assembly. A delivered summary does not imply every excerpt was read. */
+export type PlanningOverview = {
+  running: number;
+  pendingTerminal: number;
+  terminalSent: number;
+  pendingPoints: number;
+  unverified: number;
+  runningIds: string[];
+};
+
 export interface TaskHandoff {
+  overview(): PlanningOverview | undefined;
   pending(): TaskStatus[];
   canSend(row: TaskStatus): boolean;
   observe(rows: readonly TaskStatus[], diagnostic: ReportDiagnostic): void;

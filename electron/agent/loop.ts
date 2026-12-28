@@ -146,11 +146,12 @@ type Discovery = {
   taskHandoff?: TaskHandoff;
 };
 interface TaskLoopOptions {
-  beforeRequest: () => void;
+  beforeRequest: (round: number) => void;
   finished: () => boolean;
   continueWindows?: boolean;
+  planningRoundLimit?: number;
   researchProgress?: () => number;
-  researchFeedback?: (batch: readonly ReadHandoff[]) => { data: unknown; commit(): void };
+  researchFeedback?: (batch: readonly ReadHandoff[], round: number) => { data: unknown; commit(): void };
 }
 
 export async function runAgent(
@@ -267,8 +268,11 @@ async function runLoop<Context extends ReadToolContext>(
     windowProgressStart = 0;
   let advanceWindow = false,
     windowExhausted = false;
+  const planningLimit = boundNovelTurn ? task?.planningRoundLimit : undefined;
   const roundLimit =
-    typeof budget === 'number' ? budget : Math.min(defaultRoundLimit, budget.roundLimit());
+    planningLimit ??
+    (typeof budget === 'number' ? budget : Math.min(defaultRoundLimit, budget.roundLimit()));
+  const limitReason = planningLimit === undefined ? 'iteration_limit' : 'task_budget';
   const knownProgress = new Set<string>();
   const markProgress = (key: string) => knownProgress.add(key);
   const progressCount = () => (task ? (task.researchProgress?.() ?? 0) : knownProgress.size);
@@ -491,7 +495,7 @@ async function runLoop<Context extends ReadToolContext>(
           replayDeadline?: number,
           onReplayDispatch?: () => void,
         ) => {
-          task?.beforeRequest();
+          task?.beforeRequest(number);
           dispatchedTools = (catalog?.visible() ?? tools).map(toToolSpec);
           dispatchedNames = new Set(dispatchedTools.map(({ name }) => name));
           const compactRecovery = !!recovery && recovery.reason !== 'invalid_json';
@@ -526,6 +530,7 @@ async function runLoop<Context extends ReadToolContext>(
                   const actual = wire.latest.get(id);
                   return tool && actual ? [{ tool: tool.name, result: actual }] : [];
                 }),
+            number,
           );
           const last = history.at(-1);
           if (feedback && last?.role === 'tool') {
@@ -556,6 +561,7 @@ async function runLoop<Context extends ReadToolContext>(
               wire.waitTasks,
               wire.projection.newTaskEstimate ?? 0,
               explicitFindings,
+              taskHandoff.overview(),
             );
           const offers = planningOffers(
             pending,
@@ -866,11 +872,14 @@ async function runLoop<Context extends ReadToolContext>(
               context.append(active.answer, results, active.receipts);
             if (windowRounds >= roundLimit && toolResults.length) {
               advanceWindow =
-                traceWindows && !ctx.signal.aborted && progressCount() > windowProgressStart;
+                planningLimit === undefined &&
+                traceWindows &&
+                !ctx.signal.aborted &&
+                progressCount() > windowProgressStart;
               windowExhausted = !advanceWindow;
               finish(
                 advanceWindow ? 'ok' : 'failed',
-                advanceWindow ? 'continue_tools' : 'iteration_limit',
+                advanceWindow ? 'continue_tools' : limitReason,
                 toolResults.length,
               );
               return { action: 'end' };
@@ -937,7 +946,7 @@ async function runLoop<Context extends ReadToolContext>(
       : receiptFailure
         ? 'io_failure'
         : windowExhausted
-          ? 'iteration_limit'
+          ? limitReason
           : failure;
     reportWindow('loop.window.finished', {
       outcome: !reason ? 'ok' : reason === 'cancelled' ? 'cancelled' : 'failed',
@@ -952,7 +961,7 @@ async function runLoop<Context extends ReadToolContext>(
     });
   const last = [...result].reverse().find((message) => message.role === 'assistant');
   if (windowExhausted)
-    throw new DiagnosticFailure('iteration_limit', '已达到模型往返上限；已提交的文件仍保留', {
+    throw new DiagnosticFailure(limitReason, '已达到模型往返上限；已提交的文件仍保留', {
       feedback: { id: 'runIterationLimit' },
     });
   if (last?.stopReason === 'error')

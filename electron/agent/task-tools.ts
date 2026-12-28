@@ -131,6 +131,7 @@ export function createTaskTools(
   }: Pick<RunContext, 'id' | 'session' | 'signal' | 'diagnostic'>,
   provider: ModelProvider,
   queries: LocalTool<ReadToolContext>[],
+  planningLimit?: number,
 ) {
   const book = !!bookId;
   const findings = book ? new TaskFindings() : undefined;
@@ -209,7 +210,9 @@ export function createTaskTools(
           !task.planning &&
           '已知文档及修订时，用 book_get_context 直接按范围读取；需定位时用索引或 book_search_text。不确定时标明未查项。公开资料用简短公开主题搜索，用 web_fetch 核对原文，报告填写实际来源 URL；未读正文的链接只算候选。不要把附件或稿件私有内容作为网页查询。',
         task.planning
-          ? '按 planningResearch.required 和 use 逐点核对指定版本，不搜索私有资料。' +
+          ? '最多' +
+            task.planning.roundLimit +
+            '轮（含收尾），末轮用已读原文交结果和缺口，不再查新页。按 planningResearch.required 和 use 逐点核对指定版本，不搜索私有资料。' +
             '按派单文字及 boundary 核实：listed 仅限清单，linked 还可查明确指向的相关资料，open 或省略不因示例网址或官方主机自动封闭。清单不全遵守原限制，网页不能扩大范围。' +
             'web_search 和目录的 web_fetch(view=links) 只定位；已知地址直接 web_fetch 具体页，复用实读正文，不逐页重查导航。sourceKind=target 仅命中最终主机；' +
             '同版正文直接支持才填 applicability=direct，错版填 wrong_version，二手填 secondary。背景、二手或未知仅作线索。' +
@@ -238,7 +241,8 @@ export function createTaskTools(
           beforeRequest: task.request,
           finished: task.finished,
           continueWindows: book,
-          researchProgress: task.planning?.count ?? research?.count,
+          planningRoundLimit: task.planning?.roundLimit,
+          researchProgress: research?.count,
           researchFeedback: task.planning?.preview,
         },
         [...(book ? reads.map(({ name }) => name) : []), 'task_report'],
@@ -247,13 +251,14 @@ export function createTaskTools(
     diagnosticScope(diagnostic ?? noDiagnostic, { runId: id }),
     book,
     findings,
+    planningLimit,
   );
   const tools: LocalTool[] = [
     {
       name: 'start_task',
       description: book
         ? '异步委派只读问题，立即返回本轮 taskId，不会替你写入。已知短页可直接读，原档与必要校订宜一人跟进。' +
-          '大纲、主体或伏笔需查多项独立官方设定时，批量搜索前优先分一题，自己并行查另一题。除 brief、deliverable 外传 planningResearch；其它任务不传 planningResearch。'
+          '大纲、主体或伏笔需查多项独立官方设定时，批量搜索前优先分一题，自己并行查另一题。除 brief、deliverable 外传 planningResearch；其它任务不传 planningResearch。规划子任务限轮，独立新题可追加。同题先收齐本批终态并回读已有证据，仅为必要缺口且有新路径时补派；新任务写明已知、限制和待查点，不继承旧历史。'
         : '异步委派独立的只读调查、核对、比较或候选文字任务。立即返回本轮 taskId，不会替你写入；继续独立工作，需要报告时再用 wait_tasks。',
       discovery: {
         purpose: book
@@ -294,7 +299,7 @@ export function createTaskTools(
     {
       name: 'wait_tasks',
       description: book
-        ? '仅等必需的 taskIds。可直接补查时只查缺项，查齐可合批。只能等且不依赖保存回执时，可在同一回复中先 book_apply_changes 存独立项再等；无独立工作可直接等。新结果收到后再用。进展或终态即返，超时不取消，waitMs=0 仅查询。' +
+        ? '仅等必需的 taskIds。可直接补查时只查缺项，查齐可合批。只能等且不依赖保存回执时，可在同一回复中先 book_apply_changes 存独立项再等；无独立工作可直接等。新结果收到后再用。默认进展或终态即返，until="settled" 等所选任务全部结束，超时不取消，waitMs=0 仅查询。' +
           'running 或 partial 也可用充分的摘录；completed 或 qualified=true 不保证整段有据。缺已交原文用 read_task_report 按点找回，齐备就写。'
         : '等待本轮异步委派的 taskIds 并取回报告。有新终态即返回，不等待全部或重新运行；waitMs=0 只查询。报告延期可再次等待，已送达只返状态。详细报告可用 read_task_report 按页回读。',
       discovery: { purpose: '等待委派任务或查询其结果和状态', aliases: ['查看子任务报告'] },
@@ -302,11 +307,23 @@ export function createTaskTools(
         {
           taskIds: { type: 'array', minItems: 1, items: taskId },
           waitMs: { type: 'integer', minimum: 0, maximum: 30_000 },
+          ...(book && {
+            until: {
+              type: 'string',
+              enum: ['settled'],
+              description: '等所选已知任务全部结束或本次到时；省略则进展即返。',
+            },
+          }),
         },
         ['taskIds'],
       ),
-      async execute({ taskIds, waitMs = 10_000 }, ctx) {
-        return tasks.wait(taskIds, waitMs, ctx.diagnostic);
+      async execute({ taskIds, waitMs = 10_000, until }, ctx) {
+        return tasks.wait(
+          taskIds,
+          waitMs,
+          ctx.diagnostic,
+          book && until === 'settled' ? until : undefined,
+        );
       },
       onResultSent(result, report = noDiagnostic) {
         if (result.ok) tasks.observeDispatch(result.value as TaskWaitResult, report);
@@ -379,6 +396,7 @@ export function createTaskTools(
   ];
   const handoff: TaskHandoff | undefined = book
     ? {
+        overview: () => tasks.planningOverview(),
         pending: () => tasks.pendingUpdates(),
         canSend: (row) => tasks.canSend(row),
         observe: (rows, trace) => tasks.observeUpdates(rows, trace, 'notice'),
