@@ -70,14 +70,16 @@ export function bookApplyChangesTool(
   return {
     name: 'book_apply_changes',
     description:
-      '直接保存主体、伏笔、大纲 Markdown 或章节目录，不生成章节正文。按作者要求，依据和前提齐备的独立材料优先保存，不等可选扩展；都齐可合批。' +
-      '官方事实与原文 citation 在 body/append 同段、同列表项或同表格行。多源分别引，跨卡复用或原创段新增也就地引。纯原创不编出处，无据的可选背景可省。' +
+      '保存主体、伏笔、大纲 Markdown 或章节目录，不写章节正文。按作者要求，依据和前提齐备的独立材料优先保存，不等可选扩展；都齐可合批。' +
+      '对照作者目标和分项 results，保留已满足项的 ID 和修订。pending 只列本批失败项，别漏尚未尝试的材料。依据和关联齐备就直接保存剩余项。' +
+      'unchanged 不是新提交。回执不明只核对相关现稿；执行前被拒按反馈修正，不重做已完成项。' +
+      '官方事实与 citation 在 body/append 同段、同列表项或同表格行。多源分别引，跨卡复用、原创段新增或复述也就地引。纯原创不编出处，无据的可选背景可省。' +
       '新建用 create，id 是稳定 ID，body 与 fields 同级。主体必填 fields.name 和 fields.kind；伏笔必填 fields.title，不用 name 代替。未排期伏笔示例：\n' +
       '{"operations":[{"type":"clue","id":"clue01","action":"create","fields":{"title":"旧信邮戳"},"body":"邮戳晚了一天。"}]}\n' +
-      '先提交依赖项。埋设与回收各自按章节或情节点二选一，未定可省略，不造关联。章节只传标题、顺序或情节点。update/fill 传当前 revision，fill 只补空说明；大纲追加用 append，不与 body 混用。按分项结果只修未保存项，不重做已提交项。' +
+      'fields.subjectIds 关联已提交主体，同批先存依赖项，不删指定关联。埋设与回收各自按章节或情节点二选一，未定可省略，不造关联。章节只传标题、顺序或情节点。update/fill 传当前 revision，fill 只补空说明；大纲追加用 append，不与 body 混用。' +
       (findings
-        ? '当轮子任务 excerpt 的出处、版本及限定足够就直接用其 citation，不必先读报告或重抓。摘要和索引不是原文，按需用 read_task_report 找回。' +
-          '可在 operations[].taskFindings 填 [{findingId,quote}]（旧报告用 [{taskId,url,quote}]），与 body/append 同级；不要把 taskFindings 放在调用顶层。quote 用成稿短句，不用网页摘录。'
+        ? '当前子任务 excerpt 的出处、版本和限定充分就直接用其 citation，不必先读报告或重抓。摘要和索引不是原文，缺文才用 read_task_report。旧索引、额外抓页失败或搜索无果不推翻当前充分依据。' +
+          '可在 operations[].taskFindings 填 [{findingId,quote}]（旧报告用 [{taskId,url,quote}]），与 body/append 同级；不要把 taskFindings 放在调用顶层。quote 用成稿短句，不用网页摘录。不为补归因重写。'
         : ''),
     discovery: {
       purpose: '保存主体、伏笔说明、大纲或章节目录',

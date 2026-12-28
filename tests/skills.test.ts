@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { parser } from '@lezer/markdown';
 import { runAgent } from '../electron/agent/loop.js';
 import { RunManager } from '../electron/agent/runs.js';
 import { ScriptedProvider } from '../electron/agent/scripted.js';
@@ -108,6 +109,53 @@ test('the novel Skill distinguishes creation fields and keeps unresolved links e
   assert.match(delivery, /伏笔.*fields\.title.*不能用 .*name/u);
   assert.match(delivery, /fields\.subjectIds.*已提交.*同批先保存.*未定可省略.*说明缺口/u);
   assert.match(delivery, /只修正未保存项.*不重做已提交项.*回执不全.*核实/u);
+});
+
+test('finish a joint clue from two saved subjects without moving citations into the fiction', async () => {
+  const instructions = (await catalog.load('generate-novel')).replaceAll('\r\n', '\n');
+  assert.match(instructions, /互补依据.*point.*findingId.*一次 .*view=findings.*不必两种都做/u);
+  assert.match(instructions, /额外抓页失败.*不推翻.*许可范围内定向补查/u);
+  assert.match(instructions, /再次断言.*就地引证.*原创段落.*位置.*仅回指名称/u);
+  const example = instructions.split('### 两张主体卡已交')[1];
+  assert.match(
+    example,
+    /pending.*只列本批失败项.*尚未尝试.*真实 ID.*fields\.subjectIds.*unchanged.*被拒/u,
+  );
+  assert.match(example, /灯号只剩索引.*复位.*一起找回.*先看回读结果.*不重抓站点/u);
+  assert.match(example, /只保存剩下的伏笔.*taskFindings.*不用补写/u);
+  const body = example.split('```markdown\n')[1].split('```')[0];
+  const [setup, payoff] = body.split('## 回收真相');
+  assert.match(setup, /^## 可见线索/u);
+  assert.doesNotMatch(setup, /揭示事实|复位|每轮/u);
+  assert.match(payoff, /揭示事实：.*重影/u);
+  for (const part of [setup, payoff]) assert.match(part, /本书原创：/u);
+  const citations: string[] = [];
+  parser.parse(body).iterate({
+    enter(node) {
+      if (node.name !== 'Link') return;
+      const url = node.node.getChild('URL');
+      const paragraph = node.node.parent;
+      assert.ok(url && paragraph?.name === 'Paragraph');
+      const target = body.slice(url.from, url.to).replace(/^<|>$/gu, '');
+      const block = body.slice(paragraph.from, paragraph.to);
+      assert.match(block, /^官方设定：/u);
+      if (target.endsWith('/station')) {
+        assert.ok(setup.includes(block));
+        assert.match(block, /灯号.*三短一长/u);
+      } else {
+        assert.ok(payoff.includes(block));
+        assert.match(
+          block,
+          target.endsWith('/gauge') ? /每轮.*三次/u : /交班时.*接班的保管人.*手动复位/u,
+        );
+      }
+      citations.push(target);
+    },
+  });
+  assert.deepEqual(
+    citations,
+    ['station', 'gauge', 'correction'].map((page) => 'https://example.org/' + page),
+  );
 });
 
 test('planning delegation scopes optional background without dropping author requirements', async () => {

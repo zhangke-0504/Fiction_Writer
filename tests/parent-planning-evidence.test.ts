@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import test, { type TestContext } from 'node:test';
 import { GFM, parser } from '@lezer/markdown';
 import { bookApplyChangesTool } from '../electron/agent/book-write-tools.js';
-import { inputEstimate } from '../electron/agent/context-budget.js';
+import { inputEstimate, tokens } from '../electron/agent/context-budget.js';
 import { runAgent } from '../electron/agent/loop.js';
 import type { ModelRequest } from '../electron/agent/model.js';
 import type { RunContext } from '../electron/agent/runs.js';
@@ -146,6 +146,7 @@ function visible(request: ModelRequest) {
           sources.set(k, value.citation);
     }
   }
+  const own = [...sources.keys()];
   for (const row of updates) entries.push(...(row.report?.findings ?? []));
   for (const entry of entries) {
     const k = keys.find((k) => entry.point === k);
@@ -162,10 +163,11 @@ function visible(request: ModelRequest) {
       findings.set(k, entry.findingId);
     }
   }
-  return { entries, updates, sources, findings };
+  return { own, entries, updates, sources, findings };
 }
 
-function material(request: ModelRequest, card: Card, fullGauge = false) {
+type DraftOptions = { fullGauge?: boolean; withLocation?: boolean; linked?: boolean; credit?: boolean };
+function material(request: ModelRequest, card: Card, options: DraftOptions = {}) {
   const { sources, findings } = visible(request);
   const taskFindings: { findingId: string; quote: string }[] = [];
   function cite(k: Fact) {
@@ -173,24 +175,41 @@ function material(request: ModelRequest, card: Card, fullGauge = false) {
     assert.ok(citation, 'missing ' + k + ' in issuing parent request');
     const findingId = findings.get(k),
       quote = facts[k][1];
-    if (findingId) taskFindings.push({ findingId, quote });
+    if (findingId && options.credit !== false) taskFindings.push({ findingId, quote });
     return quote + '。' + citation;
   }
-  const clauses = required(card, fullGauge).map(cite);
   const blocks =
-    card === 'J' ? [clauses.join(' '), '本书原创：值守人赶往码头。' + cite('location'), story] : clauses;
+    card === 'J'
+      ? [
+          '## 可见线索',
+          cite('light'),
+          ...(options.withLocation === false ? [] : ['本书原创：值守人赶往码头。' + cite('location')]),
+          story,
+          '## 回收真相',
+          cite('count') + ' ' + cite('reset'),
+          '揭示事实：值守人交错了记录本，两班因此错过了会合。',
+        ]
+      : required(card, options.fullGauge).map(cite);
   return {
     ...cards[card],
+    ...(card === 'J' && options.linked === false && { fields: { title: cards.J.fields.title } }),
     action: 'create',
     body: blocks.join('\n\n'),
     ...(taskFindings.length && { taskFindings }),
   };
 }
 
-const assignment =
+const requestMaterials = (linked: boolean) =>
   edition +
-  '：核实官方依据并随稿引用。器具卡写保管人、唯一用途和地点；站点卡写位置、灯号。伏笔关联两卡，写次数、完整复位限制和灯号，另写一场原创误会。';
-async function fixture(t: TestContext, author = '核对官方设定并保存资料') {
+  '：核实官方依据并随稿引用。器具卡写保管人、唯一用途和地点；站点卡写位置、灯号。伏笔' +
+  (linked ? '关联两卡，' : '') +
+  '写次数、完整复位限制和灯号，另写一场原创误会。';
+const assignment = requestMaterials(true);
+async function fixture(
+  t: TestContext,
+  author = '核对官方设定并保存资料',
+  page = (url: string) => pages.get(url),
+) {
   const { workspace, bookId, cwd } = await planningBook(t);
   const trace = collectDiagnostics();
   const parent: ModelRequest[] = [],
@@ -208,7 +227,7 @@ async function fixture(t: TestContext, author = '核对官方设定并保存资�
     dispatched: DiagnosticFields[] = [],
     credits: DiagnosticFields[] = [];
   let taskId = '',
-    releaseOnWait = false,
+    releaseOnWait: Gate | undefined,
     releaseOnArchive = false,
     cancelOnWait = false;
   const stop = new AbortController();
@@ -227,7 +246,8 @@ async function fixture(t: TestContext, author = '核对官方设定并保存资�
       if (event === 'task.summary_ready') ready.release();
       if (event === 'tool.started' && fields?.tool === 'wait_tasks') {
         waitStart = performance.now();
-        if (releaseOnWait) publish.release();
+        releaseOnWait?.release();
+        releaseOnWait = undefined;
         if (cancelOnWait) queueMicrotask(() => stop.abort());
       }
       if (event === 'tool.finished' && fields?.tool === 'wait_tasks')
@@ -247,7 +267,7 @@ async function fixture(t: TestContext, author = '核对官方设定并保存资�
       publish.release();
       await ready.wait(ctx.signal);
     }
-    const body = pages.get(url);
+    const body = page(url);
     return body ? new Response(body) : new Response('', { status: 404 });
   });
   const record = (wires: ModelRequest[], steps: Script[]) =>
@@ -335,8 +355,8 @@ async function fixture(t: TestContext, author = '核对官方设定并保存资�
       cancelOnWait = true;
       return wait(taskId);
     },
-    waitForReport() {
-      releaseOnWait = true;
+    waitForReport(gate = publish) {
+      releaseOnWait = gate;
       return wait(taskId);
     },
     read: (card: Card) => workspace.readDocument(bookId, cards[card]),
@@ -372,7 +392,17 @@ test('capture the initial and discovered parent tools without loading a Skill', 
     about(0, 'book_apply_changes'),
     /excerpt.*版本.*citation.*不必先读报告或重抓.*索引不是原文/u,
   );
-  assert.match(about(0, 'book_apply_changes'), /作者要求.*依据.*前提.*优先保存.*不等可选.*合批/u);
+  const write = about(0, 'book_apply_changes');
+  assert.match(write, /作者要求.*依据.*前提.*优先保存.*不等可选.*合批/u);
+  assert.match(
+    write,
+    /作者目标.*分项 results.*保留已满足项.*修订.*pending 只列本批失败项.*尚未尝试.*直接保存/u,
+  );
+  assert.match(write, /unchanged 不是新提交.*回执不明.*相关现稿.*执行前被拒.*反馈.*不重做/u);
+  assert.match(write, /fields\.subjectIds.*已提交主体.*同批先存.*不删指定关联/u);
+  assert.match(write, /不为补归因重写/u);
+  assert.match(write, /缺文才用 read_task_report.*旧索引.*抓页失败.*搜索无果.*不推翻当前充分依据/u);
+  assert.match(about(1, 'wait_tasks'), /直接补查.*只查缺项.*合批.*只能等.*无独立工作可直接等/u);
   assert.match(
     about(1, 'wait_tasks'),
     /仅等必需.*不依赖保存回执.*先 book_apply_changes.*独立项再等.*收到后再用.*超时不取消.*waitMs=0/u,
@@ -381,9 +411,15 @@ test('capture the initial and discovered parent tools without loading a Skill', 
     about(1, 'wait_tasks'),
     /partial.*充分的摘录.*completed.*qualified=true.*不保证.*read_task_report.*按点找回/u,
   );
+  const read = about(1, 'read_task_report');
   assert.match(
-    about(1, 'read_task_report'),
-    /point.*互补.*findingId.*nextOffset.*nextFinding.*8192.*不带 offset.*普通详情.*不保证.*定向复核/u,
+    read,
+    /一起取.*下一份材料.*互补.*point.*同点.*findingId.*同轮分点.*只用一次 view=findings/u,
+  );
+  assert.match(read, /nextOffset.*空页.*nextFinding.*8192.*不带 offset.*普通详情.*不保证/u);
+  assert.match(
+    read,
+    /先看回读结果.*不在同一回复重抓同页.*齐备就写.*入口.*版本.*独立核验.*定向复核.*说明缺口/u,
   );
   assert.equal(f.events('task.accepted').length, 0);
   const [candidate] = f.events('tool.requested'),
@@ -393,7 +429,30 @@ test('capture the initial and discovered parent tools without loading a Skill', 
   assert.equal(started.callId, sent.callId);
   assert.equal(started.spanId, f.parent[0].spanId);
   assert.equal(sent.spanId, f.parent[1].spanId);
-  t.diagnostic(JSON.stringify(f.parent.map((q) => ({ tools: q.tools.length, estimate: estimate(q) }))));
+  t.diagnostic(JSON.stringify(f.parent.map((q, i) => ({ tools: names[i], estimate: estimate(q) }))));
+});
+
+test('ordinary directory reports expose no novel planning selectors or writing advice', async (t) => {
+  const tasks = createTaskTools(
+    {
+      id: randomUUID(),
+      signal: t.signal,
+      diagnostic() {},
+      session: { id: randomUUID(), cwd: '.', label: 'Directory', updated: '' },
+    },
+    new ScriptedProvider([]),
+    [],
+  );
+  t.after(() => tasks.close());
+  assert.equal(tasks.handoff, undefined);
+  assert.deepEqual(
+    tasks.tools.map((tool) => tool.name),
+    ['start_task', 'wait_tasks', 'read_task_report'],
+  );
+  assert.doesNotMatch(
+    JSON.stringify(tasks.tools),
+    /book_apply_changes|planningResearch|findingId|互补|伏笔/u,
+  );
 });
 
 type Trial = Awaited<ReturnType<typeof fixture>>;
@@ -487,15 +546,15 @@ function receipt(q: ModelRequest) {
   return line.result.value as Batch;
 }
 
-async function checkCard(f: Trial, card: Card, turn: number, fullGauge = false) {
-  const op = material(f.parent[turn], card, fullGauge);
+async function checkCard(f: Trial, card: Card, turn: number, options: DraftOptions = {}) {
+  const op = material(f.parent[turn], card, options);
   const doc = await f.read(card);
   assert.deepEqual(doc.fields, { ...op.fields, id: op.id });
   assert.equal(doc.body, op.body);
-  assert.deepEqual(audit(doc.body, required(card, fullGauge)), {
+  assert.deepEqual(audit(doc.body, required(card, options.fullGauge)), {
     missing: [],
     uncited: [],
-    extra: card === 'J' ? ['location'] : [],
+    extra: card === 'J' && options.withLocation !== false ? ['location'] : [],
     other: card === 'J' ? ['fiction'] : [],
   });
   const credited = f.credits.filter((x) => x.revision === doc.revision);
@@ -511,6 +570,9 @@ async function checkCard(f: Trial, card: Card, turn: number, fullGauge = false) 
     .events('tool.started')
     .filter((x) => x.spanId === f.parent[turn].spanId && x.tool === 'book_apply_changes');
   assert.equal(calls.length, 1);
+  assert.ok(
+    f.events('tool.requested').some((x) => x.callId === calls[0].callId && x.spanId === calls[0].spanId),
+  );
   const writes = f.commits.filter((x) => x.documentRef === op.type + '/' + op.id);
   assert.equal(writes.length, 1);
   assert.equal(writes[0].spanId, f.parent[turn].spanId);
@@ -518,15 +580,18 @@ async function checkCard(f: Trial, card: Card, turn: number, fullGauge = false) 
   assert.equal(writes[0].revision, doc.revision);
   const next = f.parent[turn + 1];
   const batch = receipt(next);
+  const issued = next.history.findLast((line) => line.role === 'assistant');
+  const write = issued?.calls.find((call) => call.name === 'book_apply_changes');
+  assert.ok(write);
+  const operations: DocRef[] = JSON.parse(write.args).operations;
+  const index = operations.findIndex((o) => o.type === op.type && o.id === op.id);
+  assert.deepEqual(operations[index], op);
   const item = { type: op.type, id: op.id, revision: doc.revision };
   assert.deepEqual(
     batch.committed.find((x) => x.id === op.id),
     item,
   );
-  assert.deepEqual(
-    batch.results.find((x) => x.id === op.id),
-    { ...item, status: 'committed' },
-  );
+  assert.deepEqual(batch.results[index], { ...item, status: 'committed' });
   assert.ok(
     f.events('tool.result_sent').some((x) => x.spanId === next.spanId && x.callId === calls[0].callId),
   );
@@ -696,6 +761,232 @@ test(
   },
 );
 
+// Hold each report until its targeted wait. The second wait follows both real commits.
+async function afterCards(f: Trial, ...remaining: Script[]) {
+  const correction = new Gate();
+  await f.run(
+    [
+      () => reply(get(A), launch(['light', 'location', 'reset'], [Z, B]), discover),
+      () => reply(f.waitForReport()),
+      (q) => {
+        assert.equal(waitResult(q).tasks[0].status, 'running');
+        assert.ok(!visible(q).sources.has('reset'));
+        return reply(save(material(q, 'E'), material(q, 'I')), f.waitForReport(correction));
+      },
+      ...remaining,
+    ],
+    [
+      () => reply(get(Z)),
+      async (q) => {
+        await f.publish.wait(q.signal);
+        return reply(
+          call('station', 'task_report', {
+            status: 'progress',
+            answers: [evidence('light'), evidence('location')],
+          }),
+          get(B),
+        );
+      },
+      async (q) => {
+        await correction.wait(q.signal);
+        assert.equal(f.commits.length, 2);
+        return reply(call('rule', 'task_report', { status: 'completed', answers: [evidence('reset')] }));
+      },
+    ],
+  );
+  const atCorrection = f.parent[3];
+  assert.equal(waitResult(atCorrection).tasks[0].status, 'completed');
+  for (const q of f.child)
+    assert.doesNotMatch(JSON.stringify(q.tools), /book_apply_changes|read_task_report|wait_tasks/u);
+  assert.deepEqual(visible(atCorrection).own, needs.E.concat('count'));
+  assert.deepEqual([...visible(atCorrection).findings.keys()], ['reset']);
+  const frames = handoffs(f);
+  assert.equal(frames[2].first.length, 2);
+  assert.equal(frames[3].first.length, 1);
+  assert.ok(frames[3].index.includes(visible(f.parent[2]).findings.get('light')!));
+  assert.deepEqual(frames[3].seen, [...frames[2].current, ...frames[3].current]);
+  assert.deepEqual(receipt(atCorrection).pending, []);
+  const order = f.rows.flatMap(({ event, fields }) => {
+    if (event === 'tool.started' && fields.tool === 'wait_tasks') return ['wait'];
+    if (event === 'task.summary_ready') return [fields.kind];
+    return event === 'workspace.document.committed' ? ['commit'] : [];
+  });
+  assert.deepEqual(order.slice(0, 6), ['wait', 'progress', 'commit', 'commit', 'wait', 'terminal']);
+  assert.deepEqual(
+    f.events('task.wait_finished').map((x) => x.timedOut),
+    [false, false],
+  );
+  const waits = f.events('tool.started').filter((x) => x.tool === 'wait_tasks');
+  assert.equal(waits[1].spanId, f.commits[0].spanId);
+  await checkCard(f, 'E', 2);
+  await checkCard(f, 'I', 2);
+  return frames;
+}
+
+for (const linked of [true, false]) {
+  test(
+    'deliver two cards before the correction, links requested: ' + linked,
+    { timeout: 10000 },
+    async (t) => {
+      const f = await fixture(t, requestMaterials(linked));
+      const options = { linked, withLocation: false, credit: false };
+      const frames = await afterCards(
+        f,
+        () => reply(recall(f.taskId, { view: 'findings' })),
+        (q) => reply(save(material(q, 'J', options))),
+      );
+      const issuing = f.parent[4];
+      assert.ok(frames[4].index.length > 0);
+      assert.deepEqual(frames[4].first, []);
+      assert.deepEqual(receipt(issuing), receipt(f.parent[3]));
+      assert.deepEqual(
+        receipt(f.parent[5]).results.map((op) => op.id),
+        [cards.J.id],
+      );
+      await checkCard(f, 'J', 4, options);
+      assert.deepEqual(f.fetches, [A, Z, B]);
+      assert.equal(f.commits.length, 3);
+      assert.deepEqual(
+        f
+          .events('tool.requested')
+          .filter((x) => x.spanId === issuing.spanId)
+          .map((x) => x.tool),
+        ['book_apply_changes'],
+      );
+      f.describe();
+    },
+  );
+}
+
+function recoverClue(f: Trial, q: ModelRequest) {
+  const reset = visible(q).findings.get('reset');
+  assert.ok(reset);
+  return reply(recall(f.taskId, { point: 'light' }), recall(f.taskId, { findingId: reset }));
+}
+
+const minimal = { withLocation: false };
+
+test(
+  'recover the lamp and transient correction together without the unrelated location',
+  { timeout: 10000 },
+  async (t) => {
+    const f = await fixture(t, assignment);
+    const frames = await afterCards(
+      f,
+      (q) => recoverClue(f, q),
+      (q) => {
+        assert.deepEqual([...visible(q).findings.keys()], ['light', 'reset']);
+        return reply(save(material(q, 'J', minimal)));
+      },
+    );
+    assert.deepEqual(frames[4].first, []);
+    assert.deepEqual(f.fetches, [A, Z, B]);
+    await checkCard(f, 'J', 4, minimal);
+    f.describe();
+  },
+);
+
+test(
+  'a partial list and stalled cursor cannot replace the missing correction',
+  { timeout: 10000 },
+  async (t) => {
+    const f = await fixture(t, assignment);
+    const frames = await afterCards(
+      f,
+      () => {
+        // Fit exactly the two earlier entries; the correction will not fit this page.
+        const limit = visible(f.parent[2]).entries.reduce(
+          (n, row) => n + tokens(JSON.stringify(row)) + 1,
+          0,
+        );
+        return reply(recall(f.taskId, { view: 'findings', limit }));
+      },
+      (q) => {
+        const page = lastTool(q).value;
+        assert.ok(isPlanningFindingsPage(page));
+        assert.equal(page.nextOffset, 2);
+        assert.equal(page.nextFinding?.point, 'reset');
+        assert.ok(!visible(q).sources.has('reset'));
+        return reply(recall(f.taskId, { view: 'findings', offset: page.nextOffset, limit: 1 }));
+      },
+      (q) => {
+        const page = lastTool(q).value;
+        assert.ok(isPlanningFindingsPage(page));
+        assert.deepEqual(page.entries, []);
+        assert.equal(page.nextOffset, page.offset);
+        assert.ok(page.nextFinding);
+        assert.equal(page.nextFinding.point, 'reset');
+        assert.ok(!visible(q).sources.has('reset'));
+        return reply(recall(f.taskId, { findingId: page.nextFinding.findingId, limit: 8192 }));
+      },
+      (q) => reply(save(material(q, 'J', minimal))),
+    );
+    assert.deepEqual(frames[6].first, []);
+    assert.equal(f.dispatched.length, 3);
+    assert.deepEqual(f.fetches, [A, Z, B]);
+    await checkCard(f, 'J', 6, minimal);
+    f.describe();
+  },
+);
+
+for (const accessible of [true, false]) {
+  test(
+    'an extra correction fetch does not erase the cited finding, accessible: ' + accessible,
+    { timeout: 10000 },
+    async (t) => {
+      let correctionReads = 0;
+      const f = await fixture(t, assignment, (url) => {
+        if (url === B && ++correctionReads > 1 && !accessible) return undefined;
+        return pages.get(url);
+      });
+      await afterCards(
+        f,
+        (q) => recoverClue(f, q),
+        (q) => {
+          const { sources, own } = visible(q);
+          assert.ok(needs.J.every((k) => sources.has(k)));
+          assert.ok(!own.includes('reset'));
+          return reply(get(B)); // Deliberate detour, identical up to the response in both cases.
+        },
+        (q) => {
+          assert.equal(lastTool(q).ok, accessible);
+          const { own, findings } = visible(q);
+          assert.equal(own.includes('reset'), accessible);
+          assert.deepEqual(findings, visible(f.parent[4]).findings);
+          return reply(save(material(q, 'J', minimal)));
+        },
+      );
+      assert.deepEqual(f.fetches, [A, Z, B, B]);
+      assert.equal(f.events('task.accepted').length, 1);
+      await checkCard(f, 'J', 5, minimal);
+      f.describe();
+    },
+  );
+}
+
+test('a correction without the required conditions leaves the joint clue outstanding', async (t) => {
+  const f = await fixture(t, assignment + '仅限这三页，查不到请说明。', (url) =>
+    url === B ? edition + '：雾门尺可手动复位。' : pages.get(url),
+  );
+  await f.run(
+    [() => reply(get(A), get(Z)), (q) => reply(save(material(q, 'E'), material(q, 'I')), get(B))],
+    [],
+    (q) => {
+      assert.equal(lastTool(q).ok, true);
+      assert.deepEqual(
+        needs.J.filter((k) => !visible(q).sources.has(k)),
+        ['reset'],
+      );
+      assert.deepEqual(receipt(q).pending, []);
+      return { ...reply(), text: '两卡已保存，复位时机和执行人未证，未保存伏笔。' };
+    },
+  );
+  await checkCard(f, 'E', 1);
+  await checkCard(f, 'I', 1);
+  assert.deepEqual(f.fetches, [A, Z, B]);
+  await assert.rejects(f.read('J'), { code: 'ENOENT' });
+});
+
 // The child only researches the station. The parent follows the archive to the correction.
 const parallel = () => reply(launchStation(), get(A), discover);
 function waitResult(q: ModelRequest) {
@@ -760,6 +1051,31 @@ for (const timing of ['early', 'in-flight', 'late']) {
 }
 
 test(
+  'a wait after a completed notice returns status, not another evidence delivery',
+  { timeout: 10000 },
+  async (t) => {
+    const f = await fixture(t, '核对站点');
+    f.duringArchive();
+    await f.run(
+      [
+        parallel,
+        (q) => {
+          assert.equal(visible(q).updates[0].status, 'completed');
+          return reply(wait(f.taskId));
+        },
+      ],
+      stationScript(f),
+    );
+    const result = waitResult(f.parent[2]);
+    assert.deepEqual(result.runningIds, []);
+    assert.equal(result.waitTimedOut, false);
+    assert.equal(result.tasks[0].report, undefined);
+    assert.deepEqual(handoffs(f)[2].current, []);
+    assert.ok(f.dispatched.every((event) => event.source === 'notice'));
+  },
+);
+
+test(
   'poll, timeout and cancellation never undo a card saved before the wait',
   { timeout: 10000 },
   async (t) => {
@@ -795,7 +1111,7 @@ test(
 );
 
 const completeSet = (q: ModelRequest, fullGauge = false) =>
-  save(material(q, 'E', fullGauge), material(q, 'I'), material(q, 'J'));
+  save(material(q, 'E', { fullGauge }), material(q, 'I'), material(q, 'J'));
 
 for (const mandatory of [false, true]) {
   test(
@@ -826,11 +1142,55 @@ for (const mandatory of [false, true]) {
       assert.equal(handoffs(f)[2].first.length, 2);
       assert.equal(new Set(f.commits.map((c) => c.callId)).size, 1);
       assert.deepEqual(receipt(f.parent[3]).pending, []);
-      for (const card of ['E', 'I', 'J'] as const) await checkCard(f, card, 2, mandatory);
+      for (const card of ['E', 'I', 'J'] as const) await checkCard(f, card, 2, { fullGauge: mandatory });
       f.describe();
     },
   );
 }
+
+test('repair the missing station before the required joint clue, keeping the first subject', async (t) => {
+  const f = await fixture(t, assignment);
+  const options = { withLocation: false };
+  await f.run([
+    () => reply(get(A), get(Z), get(B)),
+    (q) =>
+      reply(
+        save(
+          material(q, 'E'),
+          { ...material(q, 'I'), fields: { name: cards.I.fields.name } },
+          material(q, 'J', options),
+        ),
+      ),
+    async (q) => {
+      assert.equal(lastTool(q).reason, 'partial_write');
+      const { results, committed, pending } = receipt(q);
+      assert.deepEqual(
+        results.map((r) => r.reason ?? r.status),
+        ['committed', 'input_validation', 'invalid_references'],
+      );
+      assert.deepEqual(
+        committed.map((r) => r.id),
+        [cards.E.id],
+      );
+      assert.deepEqual(
+        pending.map((r) => r.id),
+        [cards.I.id, cards.J.id],
+      );
+      await assert.rejects(f.read('I'), { code: 'ENOENT' });
+      await assert.rejects(f.read('J'), { code: 'ENOENT' });
+      return reply(save(material(q, 'I'), material(q, 'J', options)));
+    },
+  ]);
+  assert.deepEqual(
+    receipt(f.parent[3]).results.map((r) => r.id),
+    [cards.I.id, cards.J.id],
+  );
+  assert.equal(f.events('tool.rejected').length, 0);
+  assert.equal(f.commits.length, 3);
+  await checkCard(f, 'E', 1);
+  await checkCard(f, 'I', 2);
+  await checkCard(f, 'J', 2, options);
+});
 
 test('a stale edit and an as-yet missing subject leave the independent commit intact; repair only the clue', async (t) => {
   const f = await fixture(t, assignment);
@@ -883,6 +1243,8 @@ test('short known pages with one linked correction need no delegation or interme
     (q) => reply(completeSet(q)),
   ]);
   assert.deepEqual(f.fetches, [A, Z, B]);
+  assert.deepEqual(visible(f.parent[1]).own, [...needs.E, 'count', ...needs.I]);
+  assert.equal(f.events('task.wait_finished').length, 0);
   assert.equal(f.events('task.accepted').length, 0);
   assert.equal(f.child.length, 0);
   assert.equal(new Set(f.commits.map((x) => x.callId)).size, 1);
@@ -989,6 +1351,12 @@ test('review each annotated assertion where it occurs, including in fiction, lis
   assert.deepEqual(audit(joint + link(B), needs.J).uncited, ['count', 'light']);
   assert.deepEqual(audit(link(A) + link(B) + link(Z), needs.J).missing, needs.J);
   const all = joint + link(A) + link(B) + link(Z);
+  const restated = facts.reset[1];
+  for (const second of [restated, '- ' + restated, table + '|' + restated + '| |']) {
+    assert.deepEqual(audit(all + '\n\n' + second, needs.J).uncited, ['reset']);
+    const cited = second.replace(restated, restated + link(B));
+    assert.deepEqual(audit(all + '\n\n' + cited, needs.J).uncited, []);
+  }
   assert.deepEqual(audit([all, story, mention, ambiguous].join('\n\n'), needs.J), {
     missing: [],
     extra: [],

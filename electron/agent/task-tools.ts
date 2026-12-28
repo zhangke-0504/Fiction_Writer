@@ -294,8 +294,8 @@ export function createTaskTools(
     {
       name: 'wait_tasks',
       description: book
-        ? '仅等必需的 taskIds。不依赖保存回执时可同轮先 book_apply_changes 存独立项再等；新结果收到后再用。有进展或终态即返，超时不取消，waitMs=0 仅查询。' +
-          'running 或 partial 也可用充分的摘录；completed 或 qualified=true 不保证整段有据。要回看已交原文，用 read_task_report 按点找回。'
+        ? '仅等必需的 taskIds。可直接补查时只查缺项，查齐可合批。只能等且不依赖保存回执时，可在同一回复中先 book_apply_changes 存独立项再等；无独立工作可直接等。新结果收到后再用。进展或终态即返，超时不取消，waitMs=0 仅查询。' +
+          'running 或 partial 也可用充分的摘录；completed 或 qualified=true 不保证整段有据。缺已交原文用 read_task_report 按点找回，齐备就写。'
         : '等待本轮异步委派的 taskIds 并取回报告。有新终态即返回，不等待全部或重新运行；waitMs=0 只查询。报告延期可再次等待，已送达只返状态。详细报告可用 read_task_report 按页回读。',
       discovery: { purpose: '等待委派任务或查询其结果和状态', aliases: ['查看子任务报告'] },
       schema: object(
@@ -315,9 +315,10 @@ export function createTaskTools(
     {
       name: 'read_task_report',
       description: book
-        ? '找回本 Run 规划原文：taskId 加 point 查同点互补依据，或加 findingId 取单条；view=findings 列举。' +
-          'offset 为条目序号，limit 为预算（最大 8192）。按 nextOffset 续读；只有 nextFinding 则无原文，改传其 findingId 和 limit=8192，不带 offset。' +
-          '仅 taskId 和 offset/limit 读普通详情（上限 4096），不保证含原文。仍缺必要限定或版本、出处存疑再定向复核。'
+        ? '找回本 Run 已交原文：一起取下一份材料所需的互补条目。taskId 加 point 查同点各条，或加 findingId 取单条，可同轮分点读。条目少可只用一次 view=findings 列举。' +
+          'offset 是条目序号，limit 是预算。按 nextOffset 续读；空页未推进则用 nextFinding 的 findingId 和最大 limit=8192 单读，不带 offset。' +
+          '仅 taskId 和 offset/limit 读普通详情（上限 4096），不保证含原文。' +
+          '需先看回读结果才能决定是否抓页时，不在同一回复重抓同页。齐备就写；缺必要限定或入口、版本或出处存疑、作者要求独立核验时再定向复核，无法核实就说明缺口。'
         : '按 taskId 和 offset/limit 分页读取当前 Run 内子任务追加的详细报告。使用实际返回的 range 和 nextOffset 继续读取；报告不会写入作品或跨 Run 保留。',
       discovery: {
         purpose: '读取子任务完整调查报告、分页回看报告内容或继续读取指定任务报告',

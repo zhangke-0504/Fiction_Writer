@@ -290,6 +290,50 @@ test('schema rejection, invalid clue fields and missing references are different
   await assert.rejects(f.read(clue), { code: 'ENOENT' });
 });
 
+test('a rejected clue candidate sends feedback, not item receipts, after two real commits', async (t) => {
+  const f = await fixture(t);
+  const joint = { ...clue, fields: { ...clue.fields, subjectIds: [gauge.id, station.id] } };
+  const [, issuing, retry, final] = await f.script(
+    () => call([gauge, station], 'cards'),
+    (request) => {
+      const { committed, pending } = lastResult(request).value as Batch;
+      assert.deepEqual(
+        committed.map((doc) => doc.id),
+        [gauge.id, station.id],
+      );
+      assert.deepEqual(pending, []);
+      return call(
+        [{ type: joint.type, id: joint.id, fields: joint.fields, body: joint.body }],
+        'incomplete',
+      );
+    },
+    async (request) => {
+      const feedback = lastResult(request);
+      assert.equal(feedback.ok, false);
+      assert.ok(feedback.error);
+      assert.equal(feedback.value, undefined);
+      await assert.rejects(f.read(joint), { code: 'ENOENT' });
+      return call([joint], 'fixed');
+    },
+  );
+  const rejected = f.events('tool.rejected');
+  assert.equal(rejected.length, 1);
+  const [{ callId, spanId, reason }] = rejected;
+  assert.equal(spanId, issuing.spanId);
+  assert.equal(reason, 'invalid_arguments');
+  assert.ok(!f.events('tool.started').some((x) => x.callId === callId));
+  assert.ok(f.events('tool.result_sent').some((x) => x.callId === callId && x.spanId === retry.spanId));
+  assert.deepEqual(
+    (lastResult(final).value as Batch).results.map((item) => item.id),
+    [joint.id],
+  );
+  assert.deepEqual(
+    f.commits.map((item) => item.id),
+    [gauge.id, station.id, joint.id],
+  );
+  for (const op of [gauge, station, joint]) await f.checkSaved(op);
+});
+
 test('a linked clue can use a committed subject in the same or a previous call but not a later item', async (t) => {
   for (const order of ['forward', 'separate', 'reverse']) {
     const f = await fixture(t);
@@ -365,6 +409,7 @@ test('the first dispatched definition can create an unscheduled clue without loa
       };
       assert.deepEqual(operations.items.required, ['type', 'id', 'action']);
       assert.equal(Object.hasOwn(operations.items.properties, 'taskFindings'), withFindings);
+      if (!withFindings) assert.doesNotMatch(spec.description, /read_task_report|taskFindings|子任务/u);
       const json = spec.description.split('\n').find((line) => line.startsWith('{'));
       assert.ok(json);
       [example] = JSON.parse(json).operations;
@@ -433,6 +478,8 @@ test('creation hints do not repair, overwrite, or relabel protected documents', 
     ['conflict', 'conflict', 'input_validation', 'unchanged'],
   );
   assert.doesNotMatch(JSON.stringify(batch), /fields\.title/u);
+  assert.deepEqual(batch.committed, []);
+  assert.equal(batch.pending.length, 3);
   assert.equal(f.commits.length, 1);
   const saved = await f.read(clue);
   assert.equal(saved.revision, revision);
@@ -529,6 +576,6 @@ test('a committed sibling survives even when the partial result cannot reach ano
   assert.equal(f.events('tool.result_sent').length, 0);
   assert.equal(f.events('tool.result_omitted').length, 1);
   assert.equal(f.commits.length, 1);
-  assert.equal((await f.read(gauge)).revision, f.commits[0].revision);
+  await f.checkSaved(gauge);
   await assert.rejects(f.read(clue), { code: 'ENOENT' });
 });
