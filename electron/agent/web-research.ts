@@ -1,4 +1,6 @@
 import { parse, type DefaultTreeAdapterTypes as Html } from 'parse5';
+import type { WebLookupKind } from '../diagnostics/contract.js';
+import { safeReporter } from '../diagnostics/trace.js';
 import { digest } from '../documents.js';
 import { object, str, ToolFailure, type LocalTool, type ReadToolContext } from './local-tool.js';
 
@@ -82,22 +84,35 @@ function* elements(root: Html.ParentNode): Generator<Html.Element> {
   }
 }
 
-function textContent(root: Html.ParentNode) {
+type WebContext = ReadToolContext & { planningView?: 'source' | 'links' };
+export type PlanningLink = { url: string; title: string };
+type LinkReader = { includeNav: boolean; anchor: (href: string, title: string) => void };
+
+function textContent(root: Html.ParentNode, links?: LinkReader) {
   const pending: (Html.ChildNode | string)[] = [...root.childNodes].reverse();
   const parts: string[] = [];
+  let length = 0;
   while (pending.length) {
     const node = pending.pop()!;
-    if (typeof node === 'string') parts.push(node);
-    else if ('value' in node) parts.push(node.value);
-    else if (
+    if (typeof node === 'string' || 'value' in node) {
+      const text = typeof node === 'string' ? node : node.value;
+      parts.push(text);
+      length += text.length;
+    } else if (
       'tagName' in node &&
-      !ignoredTags.has(node.tagName) &&
+      (!ignoredTags.has(node.tagName) || (links?.includeNav && node.tagName === 'nav')) &&
       attribute(node, 'hidden') === undefined &&
       attribute(node, 'aria-hidden') !== 'true'
     ) {
+      if (links && node.tagName === 'a' && length < textLimit) {
+        const href = attribute(node, 'href')?.trim();
+        const title = compactText(node, Math.min(160, textLimit - length));
+        if (href && title) links.anchor(href, title);
+      }
       const separator = blockTags.has(node.tagName) ? '\n' : /^(td|th)$/u.test(node.tagName) ? ' ' : '';
       if (separator) {
         parts.push(separator);
+        length += separator.length;
         pending.push(separator);
       }
       for (let i = node.childNodes.length - 1; i >= 0; i--) pending.push(node.childNodes[i]);
@@ -120,7 +135,7 @@ function destination(anchor: Html.Element) {
   return url?.href;
 }
 
-function searchResults(html: string) {
+function searchResults(html: string, truncated: boolean) {
   const document = parse(html);
   const results: { title: string; url: string; snippet: string }[] = [];
   const urls = new Set<string>();
@@ -128,15 +143,16 @@ function searchResults(html: string) {
   let current: (typeof results)[number] | undefined;
   for (const element of elements(document)) {
     if (attribute(element, 'id') === 'challenge-form' || hasClass(element, 'anomaly-modal')) {
-      throw searchBlocked();
+      return 'challenge' as const;
     }
     if (hasClass(element, 'no-results__message') || hasClass(element, 'result--no-result')) {
       noResults = true;
     }
     if (hasClass(element, 'result')) current = undefined;
     if (element.tagName === 'a' && hasClass(element, 'result__a')) {
-      if (results.length === resultLimit) break;
       current = undefined;
+      // Keep scanning the bounded page for challenge markers after collecting enough hits.
+      if (results.length === resultLimit) continue;
       const url = destination(element);
       const title = compactText(element, 240);
       if (!title || !url || urls.has(url)) continue;
@@ -148,13 +164,8 @@ function searchResults(html: string) {
       current = undefined;
     }
   }
-  if (!results.length && !noResults)
-    throw new ToolFailure('http_error', 'DuckDuckGo 没有返回可识别的搜索结果。');
+  if (!results.length && (!noResults || truncated)) return 'unrecognized' as const;
   return results;
-}
-
-function searchBlocked() {
-  return new ToolFailure('http_error', 'DuckDuckGo 暂时拒绝了搜索请求（要求人工验证或限制访问）。');
 }
 
 function decode(bytes: Buffer, contentType: string, html: boolean) {
@@ -204,11 +215,20 @@ async function readBody(response: Response, limit: number, html: boolean) {
   };
 }
 
-async function webRequest(fetcher: typeof fetch, url: URL, signal: AbortSignal, query?: string) {
+async function webRequest(
+  fetcher: typeof fetch,
+  url: URL,
+  { signal, diagnostic, planningView }: WebContext,
+  query?: string,
+) {
   const timeout = AbortSignal.timeout(timeoutMs);
   const requestSignal = AbortSignal.any([signal, timeout]);
+  requestSignal.throwIfAborted();
+  const tool = query === undefined ? 'web_fetch' : 'web_search';
+  let webStatus: number | undefined;
+  let bodyTruncated: boolean | undefined;
+  let kind: WebLookupKind = 'io_failure';
   try {
-    requestSignal.throwIfAborted();
     const response = await fetcher(url, {
       signal: requestSignal,
       credentials: 'omit',
@@ -218,29 +238,93 @@ async function webRequest(fetcher: typeof fetch, url: URL, signal: AbortSignal, 
         ? { redirect: 'follow' }
         : { method: 'POST', body: new URLSearchParams({ q: query }), redirect: 'error' }),
     });
-    if (!response.ok || response.status === 202) {
+    if (!response.status) throw new ToolFailure('io_failure', '未收到可读取的网页响应。');
+    webStatus = response.status;
+    requestSignal.throwIfAborted();
+    if (!response.ok || webStatus === 202) {
       void response.body?.cancel().catch(() => {});
-      if (query !== undefined && [202, 403, 429].includes(response.status)) throw searchBlocked();
-      throw new ToolFailure('http_error', `网页请求返回 HTTP ${response.status}。`);
+      kind = 'http_status';
+      throw new ToolFailure(
+        'http_error',
+        `${query === undefined ? '网页' : 'DuckDuckGo 搜索'}请求返回 HTTP ${webStatus}。`,
+      );
     }
     const type = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
     const html = !type || type === 'text/html' || type === 'application/xhtml+xml';
     if (!html && type !== 'text/plain' && type !== 'text/markdown' && type !== 'application/json') {
       void response.body?.cancel().catch(() => {});
-      throw new ToolFailure('invalid_options', '该网址没有返回可读取的网页或文本。');
+      kind = 'unsupported_type';
+      throw new ToolFailure('invalid_options', '不支持该响应类型，请改用可读取的网页或文本。');
     }
     const body = await readBody(response, query === undefined ? pageBytes : searchBytes, html);
+    bodyTruncated = body.truncated;
     requestSignal.throwIfAborted();
-    return { ...body, url: response.url || url.href, html };
+    if (query !== undefined) {
+      const results = searchResults(body.content, body.truncated);
+      if (typeof results === 'string') {
+        kind = results;
+        throw new ToolFailure(
+          'http_error',
+          kind === 'challenge'
+            ? 'DuckDuckGo 返回了人工验证页，请改查已知来源。'
+            : '无法识别 DuckDuckGo 搜索结果页，请改查已知来源。',
+        );
+      }
+      kind = results.length ? 'matches' : 'no_match';
+      return { provider: 'duckduckgo', results };
+    }
+    const destination = response.url || url.href;
+    const collection = planningView && planningLinks(destination);
+    const { title, text } = pageContent(
+      body.content,
+      html,
+      collection && { includeNav: planningView === 'links', anchor: collection.add },
+    );
+    if (!text) {
+      kind = 'no_text';
+      throw new ToolFailure('missing', '网页没有可直接读取的正文。');
+    }
+    kind = 'readable';
+    const meta = { url: destination, title, citation: markdownCitation(title, destination) };
+    const visible = text.slice(0, textLimit);
+    const truncated = body.truncated || text.length > textLimit;
+    if (!collection) return { ...meta, text: visible, truncated };
+    const { links, limited, purpose } = collection.finish(visible, truncated);
+    if (planningView === 'links')
+      return { ...meta, truncated, kind: 'planning-links', purpose, links, limited };
+    // A positive hit belongs to the visible extract. HTML body reads may skip navigation
+    // or select only <main>; their lack of links is not a negative observation.
+    const completeText = !truncated && (type === 'text/plain' || type === 'text/markdown');
+    const linkHint = links.length ? 'available' : completeText ? 'noneVisible' : 'unknown';
+    return { ...meta, text: visible, truncated, purpose, linkHint };
   } catch (error) {
-    signal.throwIfAborted();
-    if (timeout.aborted) throw new ToolFailure('timeout', '网页请求超时。');
+    if (signal.aborted) {
+      kind = 'cancelled';
+      throw signal.reason;
+    }
+    if (timeout.aborted) {
+      kind = 'timeout';
+      throw new ToolFailure('timeout', '网页请求超时。');
+    }
     if (error instanceof ToolFailure) throw error;
-    throw new ToolFailure('io_failure', '无法连接网页或读取响应。');
+    kind = 'io_failure';
+    throw new ToolFailure(
+      'io_failure',
+      webStatus === undefined ? '无法连接网页。' : '无法读取网页响应。',
+    );
+  } finally {
+    // One observation per transport attempt, even if no later model request receives the result.
+    if (diagnostic)
+      safeReporter(diagnostic)('web.lookup_finished', {
+        tool,
+        kind,
+        ...(webStatus !== undefined && { webStatus }),
+        ...(bodyTruncated !== undefined && { bodyTruncated }),
+      });
   }
 }
 
-function pageContent(content: string, html: boolean) {
+function pageContent(content: string, html: boolean, links?: LinkReader) {
   const readable = (value: string) =>
     value
       .replace(/[^\S\r\n]+/gu, ' ')
@@ -259,8 +343,86 @@ function pageContent(content: string, html: boolean) {
       break;
     }
   }
-  const mainText = main ? readable(textContent(main)) : '';
-  return { title, text: mainText || (body ? readable(textContent(body)) : '') };
+  // An explicit directory read can have its only relevant <nav> beside <main>.
+  if (links?.includeNav && body) return { title, text: readable(textContent(body, links)) };
+  const mainText = main ? readable(textContent(main, links)) : '';
+  return { title, text: mainText || (body ? readable(textContent(body, links)) : '') };
+}
+
+// Candidates are navigation metadata, not another request or a destination snapshot.
+function planningLinks(destination: string) {
+  const base = webUrl(destination);
+  const candidates = new Map<string, PlanningLink>();
+  let linkedChars = 0,
+    limited = false;
+  function add(href: string, title: string) {
+    if (!href || href.startsWith('#')) return;
+    const link = webUrl(href, base);
+    if (!link) return;
+    link.hash = '';
+    const existing = candidates.get(link.href);
+    if (existing) {
+      if (!existing.title) existing.title = title.slice(0, 160);
+      return;
+    }
+    if (candidates.size === resultLimit) {
+      limited = true;
+      return;
+    }
+    candidates.set(link.href, { url: link.href, title: title.slice(0, 160) });
+  }
+  return {
+    add(href: string, title: string) {
+      linkedChars += title.length;
+      add(href, title);
+    },
+    finish(text: string, truncated: boolean) {
+      // Only complete destinations in the visible slice. Markdown may use relative links.
+      const prose = text.replace(
+        /\[([^\]\n]{1,240})\]\(\s*<?([^\s<>()]+)>?\s*\)|https?:\/\/[^\s<>\])]+/giu,
+        (raw, title, href, offset) => {
+          if (!href && truncated && offset + raw.length === text.length) return raw;
+          add(href ?? raw.replace(/[.,;!?，。；！？]+$/u, ''), title ?? '');
+          return '';
+        },
+      );
+      const narrative = prose.split(/\n+/u).some((line) => {
+        const start = line.search(/\p{L}/u);
+        return start >= 0 && /[。！？.!?]/u.test(line.slice(start + 9));
+      });
+      const purpose =
+        candidates.size >= 2 && !narrative && prose.trim().length - linkedChars < text.length / 2
+          ? 'navigation'
+          : narrative
+            ? 'content'
+            : !text.includes('\n') && !/[。！？.!?]/u.test(text)
+              ? 'limited'
+              : 'unknown';
+      return { links: [...candidates.values()], limited, purpose };
+    },
+  };
+}
+
+/** Opt in only on the planning child's copy. No new argument on the public tool. */
+export function planningWebTool(tool: LocalTool<ReadToolContext>): LocalTool<ReadToolContext> {
+  if (tool.name !== 'web_fetch') return tool;
+  return {
+    ...tool,
+    description:
+      tool.description +
+      ' 已知长目录可用 view=links 只取候选；有地址直接读正文。linkHint=noneVisible 不默认重抓导航；unknown 不排除导航区。',
+    schema: {
+      ...tool.schema,
+      properties: {
+        ...(tool.schema.properties as Record<string, unknown>),
+        view: { type: 'string', enum: ['links'] },
+      },
+    },
+    execute({ view, ...args }, ctx) {
+      const request: WebContext = { ...ctx, planningView: view === 'links' ? 'links' : 'source' };
+      return tool.execute(args, request);
+    },
+  };
 }
 
 export function webSourceFingerprint(value: string) {
@@ -287,11 +449,10 @@ export function webResearchTools(fetcher: typeof fetch = fetch): LocalTool<ReadT
         aliases: ['网上查找', '网页搜索', '实时查询', '今日天气', '最新金价', 'web search'],
       },
       schema: object({ query: str('发送给 DuckDuckGo 的简短关键词', queryLimit) }),
-      async execute({ query }, { signal }) {
+      async execute({ query }, ctx) {
         if (typeof query !== 'string' || !query.trim() || query.length > queryLimit)
           throw new ToolFailure('invalid_arguments', '请提供非空的搜索关键词。');
-        const { content } = await webRequest(fetcher, searchEndpoint, signal, query.trim());
-        return { provider: 'duckduckgo', results: searchResults(content) };
+        return webRequest(fetcher, searchEndpoint, ctx, query.trim());
       },
     },
     {
@@ -309,19 +470,10 @@ export function webResearchTools(fetcher: typeof fetch = fetch): LocalTool<ReadT
         const fingerprint = webSourceFingerprint(page.url);
         if (fingerprint) report('web.source_dispatched', { fingerprint });
       },
-      async execute({ url }, { signal }) {
+      async execute({ url }, ctx: WebContext) {
         const source = typeof url === 'string' && webUrl(url);
         if (!source) throw new ToolFailure('invalid_arguments', '请提供有效的 HTTP(S) 网页 URL。');
-        const page = await webRequest(fetcher, source, signal);
-        const { title, text } = pageContent(page.content, page.html);
-        if (!text) throw new ToolFailure('missing', '网页没有可直接读取的正文。');
-        return {
-          url: page.url,
-          title,
-          citation: markdownCitation(title, page.url),
-          text: text.slice(0, textLimit),
-          truncated: page.truncated || text.length > textLimit,
-        };
+        return webRequest(fetcher, source, ctx);
       },
     },
   ];

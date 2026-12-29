@@ -112,11 +112,12 @@ test('bound book discovery ranks precise edits, insertions and text lookup by ac
   assert.equal(result?.access, 'read');
 });
 
-test('bound book discovers delegation and report paging on demand while child tools stay read-only', async () => {
+test('bound book starts with explicit delegation but discovers waiting and report paging on demand', async () => {
   const { book, child } = await discoveryCatalogs();
   const { query, visible } = catalog(book.tools, book.ctx, book.bootstrap);
   const initiallyVisible = new Set(visible().map(({ name }) => name));
-  for (const name of ['start_task', 'wait_tasks', 'read_task_report'])
+  assert.ok(initiallyVisible.has('start_task'));
+  for (const name of ['wait_tasks', 'read_task_report'])
     assert.ok(!initiallyVisible.has(name), `${name} must remain on demand`);
 
   const delegation = await query('start_task wait_tasks');
@@ -136,7 +137,11 @@ test('bound book discovers delegation and report paging on demand while child to
   assert.ok(childNames.has('book_search_text'));
   assert.ok(childInitiallyVisible.has('book_search_text'));
   assert.ok(childInitiallyVisible.has('task_report'));
-  assert.ok(!childNames.has('book_get_context'));
+  assert.equal((await query('并行取材'))[0]?.id, 'start_task');
+  for (const name of ['book_get_context', 'web_search', 'web_fetch']) {
+    assert.ok(childNames.has(name));
+    assert.ok(childInitiallyVisible.has(name));
+  }
   for (const name of [
     'book_apply_changes',
     'book_generate_chapter',
@@ -149,7 +154,7 @@ test('bound book discovers delegation and report paging on demand while child to
 test('ordinary directory discovers report paging after delegation', async () => {
   const { directory } = await discoveryCatalogs();
   const { query, visible } = catalog(directory.tools, directory.ctx, directory.bootstrap);
-  assert.ok(!visible().some(({ name }) => name === 'read_task_report'));
+  assert.ok(!visible().some(({ name }) => name === 'start_task' || name === 'read_task_report'));
   const candidates = await query('full child report pages');
   assert.ok(candidates.some(({ id, access }) => id === 'read_task_report' && access === 'control'));
 });

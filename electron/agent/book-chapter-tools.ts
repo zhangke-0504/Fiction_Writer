@@ -26,6 +26,7 @@ import {
   type AttachmentReference,
 } from './session-attachments.js';
 import type { SkillCatalog } from './skills.js';
+import type { TaskFindings } from './task-findings.js';
 import { WritingContextFailure, writingIssueDetails, type ChapterAction } from './writing-request.js';
 
 const blocks = {
@@ -68,6 +69,7 @@ export function bookChapterTools(
   skills: SkillCatalog,
   author: string,
   attachment?: AttachmentLookup,
+  findings?: TaskFindings,
 ): LocalTool[] {
   const read = async (ref: DocRef, expected: string, ctx: RunContext) => {
     if (ctx.session.bookId !== bookId || !isId(ref.id))
@@ -99,6 +101,18 @@ export function bookChapterTools(
     );
     if (report.error)
       throw new ToolFailure(report.reason ?? 'io_failure', report.error, report, report.errorFeedback);
+    if (
+      type !== 'chapter' &&
+      findings &&
+      committedRevision &&
+      report.committed.some((ref) => docKey(ref) === docKey(doc))
+    ) {
+      try {
+        findings.observeCommit(doc, committedRevision, doc.body, body, undefined, ctx.diagnostic);
+      } catch {
+        // A committed patch is never contingent on optional finding attribution.
+      }
+    }
     return { type, id, revision: committedRevision, status: 'committed' };
   };
   const tools: LocalTool[] = [

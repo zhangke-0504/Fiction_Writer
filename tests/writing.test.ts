@@ -1100,3 +1100,83 @@ test('a changed source invalidates staged prose and resume regenerates from the 
     ),
   );
 });
+
+for (const action of ['complete', 'cancel', 'conflict'] as const) {
+  test(`chapter tool handles interrupted second fragment after first-payload timeout: ${action}`, async (t) => {
+    const { workspace, id, runs, session, catalog } = await fixture(t);
+    const initial = await workspace.readDocument(id, chapterTwo);
+    assert.equal((await workspace.writeDocument(id, { ...initial, body: '' })).error, undefined);
+    const target = await workspace.readDocument(id, chapterTwo);
+    const trace = collectDiagnostics();
+    const first = '她拿到了灯。',
+      second = '岸边的光亮了。';
+    let stop: Promise<void> | undefined;
+    const provider = new ScriptedProvider([
+      () => {
+        throw new ProviderDeadlineError('first_payload');
+      },
+      () => call('beats', 'submit_chapter_beats', { first: '取灯', second: '点灯' }),
+      () => text(first),
+      async ({ onText }) => {
+        onText('TEMPORARY');
+        if (action === 'cancel') {
+          stop = runs.stop(session.id, trace.report);
+          return text('LATE');
+        }
+        if (action === 'conflict') {
+          const save = await workspace.writeDocument(id, { ...target, body: '作者的稿件' });
+          assert.equal(save.error, undefined);
+        }
+        throw new ProviderError('fixture', 'protocol', 'incomplete_stream');
+      },
+      ({ system }) => {
+        assert.ok(system.includes(first));
+        assert.doesNotMatch(system, /TEMPORARY/);
+        return text(second);
+      },
+    ]);
+    const calls = t.mock.method(provider, 'turn');
+    const prompt = '写第二章正文。';
+    const tool = bookChapterTools(workspace, id, provider, catalog, prompt).find(
+      (t) => t.name === 'book_generate_chapter',
+    )!;
+    runs.start(
+      session.id,
+      prompt,
+      async (ctx) => {
+        await tool.execute({ chapterId: 'two', mode: 'draft' }, ctx);
+      },
+      undefined,
+      trace.report,
+    );
+    await runs.wait(session.id);
+    await stop;
+    const done = action === 'complete';
+    assert.equal(calls.mock.callCount(), done ? 5 : 4);
+    assert.equal(runs.get(session.id).run?.preview, undefined);
+    assert.equal(
+      trace.rows.find((e) => e.event === 'chapter.generation.finished')?.fields.outcome,
+      done ? 'ok' : action === 'cancel' ? 'cancelled' : 'conflict',
+    );
+    assert.equal(
+      trace.rows.filter((e) => e.event === 'workspace.document.committed').length,
+      done ? 1 : 0,
+    );
+    assert.equal(
+      (await workspace.readDocument(id, chapterTwo)).body,
+      done ? `${first}\n\n${second}` : action === 'conflict' ? '作者的稿件' : '',
+    );
+    if (!done) {
+      const checkpoint = await chapterCheckpoints(
+        runs.directory,
+        session.id,
+        id,
+        new AbortController().signal,
+      ).load('two', 'draft');
+      assert.deepEqual(
+        checkpoint?.fragments.map((f) => f.text),
+        [first],
+      );
+    }
+  });
+}

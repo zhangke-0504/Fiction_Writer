@@ -1,3 +1,5 @@
+import { isPlanningPage, projectPlanningPage } from './task-sources.js';
+import { fitPlanningFindings, isPlanningFindingsPage } from './task-planning.js';
 import type { DocRef, Fields, Manuscript, ToolResult } from '../../shared/contracts.js';
 import type { BookRecall } from './book-memory.js';
 import { formatNumberedSlice, type ParagraphSpanRef } from './chapter-patch.js';
@@ -358,7 +360,8 @@ function projectWebSearch(value: Record<string, unknown>, entries: unknown[], li
     if (cost([...results, entry]) > limit) break;
     results.push(entry);
   }
-  return { value: { ...value, results, limited: true, hint: webRereadHint }, cost: cost(results) };
+  const hint = results.length ? webRereadHint : '搜索有候选，但本次请求的空间不足，未带入链接。';
+  return { value: { ...value, results, limited: true, hint }, cost: cost(results) };
 }
 
 /** Work on disposable model-facing data only. A structured reference is outside the elastic text quota. */
@@ -371,6 +374,10 @@ export function projectReadResult(
   if (!envelope.ok) return;
   const value = envelope.value;
   const row = objectValue(value);
+  if ((tool === 'web_fetch' || tool === 'read_task_source') && isPlanningPage(value))
+    return projectPlanningPage(value, historical ? Math.min(768, limit) : limit);
+  if (tool === 'read_task_report' && isPlanningFindingsPage(value))
+    return fitPlanningFindings(value, limit);
   if (tool === 'web_fetch' && row && typeof row.url === 'string') {
     const budget = historical ? Math.min(768, limit) : limit;
     return projectWebPage(row, typeof row.text === 'string' ? row.text : '', budget);
@@ -425,6 +432,8 @@ export function projectReadResult(
 }
 
 export function readIdentity(tool: string, value: unknown) {
+  if (tool === 'read_task_report' && isPlanningFindingsPage(value) && value.entries.length)
+    return JSON.stringify([tool, value.taskId, ...value.entries.map(({ findingId }) => findingId)]);
   const row = objectValue(value);
   if (
     (tool === 'book_read_writing_artifact' || tool === 'read_task_report') &&

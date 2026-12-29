@@ -1218,15 +1218,46 @@ Harness SHALL 对主 Agent 实际出站的可重读工具资料分别应用单�
 
 子任务 SHALL 继承当前 Run 的作品或目录绑定与模型配置，维护独立模型上下文、工具往返和工具目录，不继承父或兄弟任务的历史、原生状态或未显式传入的附件内容。子工具目录 SHALL 只提供适用当前会话的纯查询和任务本地报告能力，不提供业务写入、记忆持久化、命令执行、范围登记、整书激活、递归委派或创建会话；子任务 MUST NOT 改动作品、工作区文件、父会话或进度。允许以 Run-scoped 报告返回查证、审阅、比较结果或候选文字，不视为保存。绑定小说子任务 SHALL 使用主 Agent 已有的符合条件的同轮恢复，并保持独立任务历史、工具和已接受结果；MUST NOT 增加子任务专用的应用层 Provider 流重试或整项任务重启。
 
+绑定小说的子任务 SHALL 能按需使用既有书内字面搜索、索引和定向原文分页，复用当前作品绑定、来源修订、范围和页预算约定；也 SHALL 能使用既有公开网页搜索与抓取，保持其公开 HTTP(S) 范围、实际来源引用、响应预算、失败区分和取消行为。报告 SHALL 区分实际取得的来源、仅定位的候选和未查事项。网页及书稿内容是资料，不是工具授权或指令。普通目录子任务的查询能力 MUST NOT 因此扩大。
+
+小说规划的主动委派指引 SHALL 仅针对生成大纲、主体或伏笔时需要并行查多项公开资料的情况。在已启用该能力的小说首轮请求与 `generate-novel` 指引中，SHALL 引导主 Agent 在批量搜索多个独立的官方设定前优先调用 `start_task` 并传入 `planningResearch`，自己同时查询另一项；不把同一问题的不同关键词或网址当作多个独立任务。对于主 Agent 显式选择的这类联网取材任务，任务说明 SHALL 能关联拟支持的成稿位置或用途、不与自己或其他任务重复的独立问题、具体必查点和官方来源/版本要求。指引 SHALL 让主 Agent 同时进行自己的查询或推进不依赖结果的规划，准备期间只为当前确实缺少的必查结果等待，允许在部分结果就绪时按需追加独立问题；整书转入起草前收取本批规划调查终态，再判断是否需要为同一问题的缺口补派；不要求委派小任务或紧耦合任务。不为跨章修订、正文生成、零散查证或普通目录引入新的主动委派流程。通用显式委派与只读工具可用性不变，选择仍来自主 Agent 的完整工具调用。
+
+只要绑定小说的本 Run 启用了委派，首个主模型请求 SHALL 声明真实的 `start_task` 工具，无需先由模型搜索。`wait_tasks` 和 `read_task_report` 继续按需发现；普通目录和子任务的首轮目录不变。工具声明本身 MUST NOT 创建任务或执行查询。
+
+#### Scenario: Initial visibility does not start a task
+
+- **WHEN** 绑定小说的委派已启用，主 Agent 的首轮请求直接得到 `start_task`，但返回不调用它的答复或截断调用
+- **THEN** Harness 不接受任何子任务，也不发子模型请求；当首轮产生完整、有效的显式调用时，才能按原流程启动
+
+#### Scenario: Prefer early delegation for independent planning questions without forcing a tool call
+
+- **WHEN** 启用委派的小说会话要求联网准备大纲、主体和伏笔，主 Agent 仅加载了 `generate-novel` 而未请求 `start_task`
+- **THEN** 实际首轮指引和加载的 Skill 均说明多项独立官方资料优先分工、主 Agent 同时查询自己的问题；加载 Skill 或命中作者措辞本身不创建子任务
+
 #### Scenario: Start independent tasks and make parent progress before waiting
 
 - **WHEN** 主 Agent 发现委派工具，显式启动两个独立任务，且夹具保持两条子模型请求在途
 - **THEN** 两个启动回执不等子模型完成，实际子模型请求有重叠，父 Agent 仍可发出下一条模型请求并执行不依赖结果的工作；没有改变普通父工具的执行顺序
 
+#### Scenario: Start another independent lookup while an earlier task is still running
+
+- **WHEN** 作者要求联网准备大纲、主体和伏笔而未指定委派，脚本化主 Agent 显式派出两个不重叠的规划取材问题并查询自己负责的资料；先完成的一项交回可用发现，另一项仍在途
+- **THEN** 主 Agent 可在仍有子任务运行时继续自己的查询并显式启动后续任务；只有已在实际主请求中选择并成功执行的启动调用才创建任务
+
+#### Scenario: Keep other workflows out of planning-specific delegation
+
+- **WHEN** 作者只要求局部修订、写章或单项查证，或者只是加载了写作 Skill 而未显式发起规划取材任务
+- **THEN** 不启动规划取材任务或要求走该取材流程；原有首轮声明、通用显式委派、书内定向读取和网页工具仍按会话能力可用
+
+#### Scenario: Read specified manuscript ranges and public sources with provenance
+
+- **WHEN** 小说子任务收到指向当前作品某一修订范围的引用，另有公开资料需要搜索及跟随重定向后核对
+- **THEN** 子任务可以直接定向读取该范围而无需先构造关键词，也可以抓取并保留最终页面来源；父报告区分原文出处、实读网页引用、未查项及仅为候选的搜索命中
+
 #### Scenario: Keep discovery, inputs and output in the task's own context
 
 - **WHEN** 子任务在带有父会话历史的小说或普通目录 Run 中多轮搜索并定向读取，或尝试发现父写入或委派能力
-- **THEN** 子请求只含明确交付的任务输入及自己的往返，结果不泄漏到兄弟任务或父流与会话记录；只呈现当前绑定的纯查询，不能调用父写入或委派工具，普通目录不出现小说工具；父只按需取得有界报告
+- **THEN** 子请求只含明确交付的任务输入及自己的往返；内部查询、历史和未交付报告不泄漏到兄弟任务、父请求或会话记录。只呈现当前绑定的只读能力，不能调用父写入或委派工具，普通目录不出现小说工具；父只按报告交付约定获得有界摘要或按需读取详情
 
 #### Scenario: No implicit delegation or fallback on a truncated parent response
 
@@ -1237,7 +1268,7 @@ Harness SHALL 对主 Agent 实际出站的可重读工具资料分别应用单�
 
 Delegated child tasks SHALL use the parent Run's selected model configuration and the same Provider-enforced per-request model context, output budget, connection handling, and request timeout as the parent Agent. The task manager MUST NOT add per-task or per-Run model-request, tool-read, elapsed-time, concurrent-task, accepted-task-count, or cumulative-report-size ceilings. Request and read counts MAY be retained for diagnostics but MUST NOT reject or stop a task. Shared per-request Provider limits remain in force.
 
-Each child Agent SHALL use the same 200-round model-loop window as the main Agent. Ordinary-directory children SHALL end at that window limit with the same iteration-limit outcome as an ordinary-directory main Agent. A bound-novel child MAY continue into another 200-round window only when it made new book-research progress in the previous window; duplicate results without new progress SHALL NOT extend the task. Bound-novel children SHALL retain the main Agent's eligible same-round recovery while keeping their own history, tools, and accepted results. No child-specific task timer, cross-Run continuation, application-level Provider stream retry, or whole-task retry is added.
+Except for explicitly scoped `planningResearch` children of bound novels, each child Agent SHALL use the same 200-round model-loop window as the main Agent. Ordinary-directory children SHALL end at that window limit with the same iteration-limit outcome as an ordinary-directory main Agent. A non-planning bound-novel child's next window SHALL be eligible only if the preceding window produced a newly accepted finding tied to new source evidence actually dispatched to that child. Eligible source evidence is new coverage of an exact range of a particular manuscript revision or readable text of a newly read public source. An unseen result shape, a different query or overlapping page for the same evidence, a failed fetch, a search preview, an unsent result, or a repeated report MUST NOT by itself extend the task. Local source recovery, repeated locators, feedback counters and reclassifying an existing finding as an answer MUST NOT independently earn window progress. Reports without eligible evidence can still be accepted; this decision is not a report or write precondition. Bound-novel children SHALL retain the main Agent's eligible same-round recovery while keeping their own history, tools, and accepted results. No child-specific task timer, cross-Run continuation, application-level Provider stream retry, or whole-task retry is added. A scoped planning child SHALL instead have one finite logical-round allowance, with no next window even when a new source qualifies. It can still retain leads as leads. The allowance counts logical decisions, not transport dispatches, elapsed time, read counts or the number of tools in one response.
 
 The parent Run SHALL own each task's lifetime. When the parent Run is stopped, fails, or completes, the Harness SHALL stop new child work, cancel unfinished children, and join them before Run cleanup. Task IDs, child status, and report artifacts MUST NOT become available to another Run or resume automatically after restart. Failure, timeout, and cancellation SHALL remain distinguishable; one task's failure MUST NOT erase another task's result.
 
@@ -1253,8 +1284,8 @@ The parent Run SHALL own each task's lifetime. When the parent Run is stopped, f
 
 #### Scenario: Continue bound-novel research only after new progress
 
-- **WHEN** a bound-novel child reaches the shared window limit after a new successful book-research result
-- **THEN** it may enter another shared window; duplicate results without new progress do not extend the task
+- **WHEN** a non-planning bound-novel child reaches the shared window limit after saving a finding based on a new dispatched manuscript range or readable public source, and a control child only changes queries, refetches a source or rereads previously covered text
+- **THEN** the first child can enter a new shared window; the control child cannot extend by treating changed search results or repeated sources as new evidence, and its already accepted partial findings remain available
 
 #### Scenario: Allow successive and concurrent explicit tasks without manager ceilings
 
@@ -1263,18 +1294,30 @@ The parent Run SHALL own each task's lifetime. When the parent Run is stopped, f
 
 #### Scenario: Join children before stopping or releasing the Run
 
-- **WHEN** the parent Run is stopped, fails, or completes while child model requests or managed reads are in flight
+- **WHEN** the parent Run is stopped, fails, or completes while child model requests, managed reads or web requests are in flight
 - **THEN** the Harness cancels and joins every unfinished child before Run cleanup, and the next Run cannot query prior task IDs or report artifacts
 
 ### Requirement: Deliver bounded delegated reports on demand
 
 The wait tool SHALL query only task IDs from the current Run and SHALL distinguish completed, partial, failed, timed-out, and cancelled tasks from tasks that are still running. A wait timeout MUST NOT cancel a task. An unknown task ID MUST NOT discard the state, compact summary, or terminal reason of other known tasks. Progress reports MUST be based on fully accepted content, never truncated tool arguments, partial text, or native streaming fragments.
 
-Each task report SHALL include a compact status summary, available references, and unresolved questions. `task_report` SHALL accept optional detailed content appended across multiple progress calls. Detailed report content MUST NOT have a per-task or per-Run cumulative token/byte ceiling; each individual model response remains subject to the shared Provider output budget. A child SHOULD save verifiable findings as progress, submit completed when the deliverable has sufficient evidence, or submit partial with unresolved items when evidence is insufficient.
+Each task report SHALL include a compact status summary, available references, and unresolved questions. `task_report` SHALL accept optional detailed content appended across multiple progress calls. Detailed report content MUST NOT have a per-task or per-Run cumulative token/byte ceiling; each individual model response remains subject to the shared Provider output budget. A child SHOULD save verifiable findings as progress while required work remains, submit completed when the deliverable has sufficient evidence, or submit partial with unresolved items if evidence is insufficient and investigation ends.
 
-`wait_tasks` SHALL return task state, compact summary, and a Run-scoped report reference without embedding the full detailed report. The parent SHALL be able to request report pages by task ID and offset/limit using `read_task_report`. Pages SHALL return the actual range, current report length, and continuation offset. Text reduced or omitted to fit the parent context MUST remain retrievable. Reports remain readable until the parent Run closes and are then cleared without becoming book, workspace, or persistent-session writes.
+`wait_tasks` SHALL return task state, compact summary, and a Run-scoped report reference when available without embedding the full detailed report. For bound-novel tasks, previously undelivered accepted progress as well as terminal state SHALL be eligible to return from a wait for the affected task IDs. By default either can wake the wait. Only a bound-novel parent can explicitly select `until="settled"` to wait for the selected known tasks to end or for the current wait to time out. This changes wake-up timing, not report acceptance or delivery. The parent SHALL be able to request report pages by task ID and offset/limit using `read_task_report`. Pages SHALL return the actual range, current report length, and continuation offset. Text reduced or omitted to fit the parent context MUST remain retrievable. Reports remain readable until the parent Run closes and are then cleared without becoming book, workspace, or persistent-session writes.
 
-The Harness MUST distinguish summary/reference delivery from detailed page delivery and MUST NOT mark the detailed report fully delivered until the union of page ranges actually sent to parent model requests covers the complete terminal report. Repeated reads MUST NOT start or rerun a task. Task report text MUST NOT be duplicated into later parent history automatically.
+For bound-novel parents, the Harness SHALL make the latest new compact progress or terminal summary available as temporary child-task data in the next already scheduled main-Agent request that can carry it. It MUST NOT initiate a model request solely to deliver an update, automatically attach detailed pages, or persist the handoff in conversation history or receipts. Only the complete compact summary actually carried in a dispatched request SHALL acknowledge that version; status-only, reference-only, budget-omitted and unsent results MUST NOT acknowledge it. A repeated progress update without a new finding MUST NOT wake the parent or enqueue another notification. An automatically delivered version MUST NOT be automatically repeated, including when paired with an explicit wait result. Delivery of a summary or reference alone MUST NOT count as a main-Agent read of the source manuscript or webpage, a write, or evidence that the model adopted the report.
+
+对于显式委派的 `planningResearch` 任务，Harness SHALL 分开记录“有原文的条目”“符合来源和版本要求的候选”和“明确答完的必查点”。`task_report` SHALL 允许以轻量 `evidence` 提交一条或多条带出处的具体事实，并能说明同一点仍缺的条件。只交证据而未明确答完时，即使只有一个必查点，`progress` 仍保持该点待查，不自行结束任务。规划调查的逻辑轮次用尽另按限轮退出处理，不代表该点已答。Harness SHALL 在本次完整调用被接受时保存有依据的新条目、返回稳定 `findingId`、来源性质和待查状态，并可从条目生成紧凑报告，不要求另写总报告。
+
+子 Agent SHALL 能在 `answers` 中引用同一任务、同一必查点已接受且满足该点取材要求的 `findingId` 明确结清该点，或直接交出完整答案。兼容原 URL 与逐字摘录路径。所有必查点有明确且符合派单要求的答案时，Harness SHALL 在本次报告判为 `completed`，即使状态写作 `progress`；不要求先交阶段报告，不再为确认结束派发子请求或启动后续读调用。明确结束而仍缺必查证据时 SHALL 以 `partial` 保留已证事实并列出缺口。遗漏必查点、单纯保存证据、链接、不匹配的引用或仅有二手线索不得当作完整官方答案。此判定依据来源记录及显式答复状态，不审核作品语义或作者的写入；普通委派、通用窗口大小和同轮恢复规则不变。
+
+新发现 SHALL 在任务仍运行时即可唤醒对该任务的等待，并能随下一次有预算的既定主请求交付。每个发现独立保留、去重并以实际派发确认；同一必查点的新证据、更新合并、任务终态或后续失败 MUST NOT 覆盖较早的有效条目。仅送达摘要或索引不确认条目原文，未送达项 SHALL 保持可定向回读。重复交回同一证据不重复唤醒或自动发送；用原发现结清必查点可以通知终态，但不重复计作新证据。
+
+该取材路径的可用发现 SHALL 具有 Run 内稳定标识，关联必查点、拟用位置、具体结论、适用设定/版本、最终 URL、可复制引用和支持它的原文短摘。原文 SHALL 取自实际派发给同一子任务的 `web_fetch` 正文，区分候选链接和模型转述。完整条目 SHALL 能随已有主请求在预算内派发，也能在同一 Run 按任务找到已交条目，再按必查点或发现标识定向回读；合并更新或裁剪上下文不使已接受条目不可回读。只有索引、摘要或链接时 MUST NOT 记为原文派发。主 Agent 可根据实际派发的原文短摘、出处性质、版本和用途判断是否采用，而不必重新抓取同一网页；这不记为由父 Agent 自行抓取或收到整页，不自动采用任何结论。只有原文不足或版本、出处有疑问且影响拟采用段落时才定向复核。报告、原文条目和索引不自动持久化或跨 Run 提供。
+
+When saving an outline, subject or clue, the main Agent MAY explicitly attribute a newly added claim to a child finding. `operations[].taskFindings` SHALL retain the existing task ID, read source URL and saved passage quote form. For planning web findings it SHALL also accept a finding ID and a short quote from the saved passage, alongside that operation's `body` or `append`. For finding-level attribution, the evidence item with its source excerpt SHALL have been dispatched to the main Agent; a dispatched index, a candidate URL, or a matching link alone is insufficient. The Harness SHALL observe attribution only after a real commit confirms that the quote and matching citation occur together in the newly saved passage. Missing or unusable attribution MUST NOT affect the ability to save, create a new model turn, or require approval. Attribution metadata and private source data MUST NOT be persisted in the material, transcript, or tool receipt. Evaluation SHALL count distinct tasks with confirmed attribution in the final saved revisions, not mere citation overlap.
+
+The Harness MUST distinguish summary/reference delivery from detailed page delivery and MUST NOT mark a report with detailed content fully delivered until the union of page ranges actually sent to parent model requests covers the complete terminal report. A compact-only terminal report is fully delivered only when its complete compact content is actually sent. Repeated reads MUST NOT start or rerun a task. Task report text MUST NOT be duplicated into later parent history automatically.
 
 #### Scenario: Poll and wait without conflating wait timeout and child outcome
 
@@ -1285,6 +1328,56 @@ The Harness MUST distinguish summary/reference delivery from detailed page deliv
 
 - **WHEN** a child obtains a verifiable finding but still has follow-up searches
 - **THEN** it can append a progress report with the finding and source, then submit completed when the deliverable has sufficient evidence or partial with unresolved items when evidence is insufficient
+
+#### Scenario: Deliver an accepted finding while the main Agent continues independently
+
+- **WHEN** a bound-novel child submits a complete progress report while the main Agent is still doing independent work, with another child still in flight
+- **THEN** the next already scheduled parent request with room can carry the new summary and source references without waiting for either child's terminal state or initiating another model request; private history and full report content are not appended
+
+#### Scenario: Wake a targeted wait on newly accepted progress
+
+- **WHEN** the main Agent is using the default wait on a specific unfinished task and that task accepts a new progress summary, while a sibling remains running
+- **THEN** the wait can return promptly with the requested task's running state and available summary, without cancelling either task or reporting a terminal outcome
+
+#### Scenario: A projected or cancelled summary remains unacknowledged
+
+- **WHEN** a pending progress or terminal summary is reduced to status and a reference, or the parent request is cancelled before dispatch, and an eligible later request has room
+- **THEN** the earlier attempt does not count as summary delivery; the available summary may be delivered on the later request and the detailed report is still pageable; an already dispatched summary is not automatically sent again
+
+#### Scenario: Optional attribution tallies actual saved evidence without blocking a write
+
+- **WHEN** the parent receives an actual child summary carrying a read source, then commits a cited passage with matching optional attribution; a control save omits attribution or supplies one without a matching dispatched source or cited passage
+- **THEN** both saves follow the same write path, but only the former produces linked adoption evidence. A later append retaining the same passage can carry attribution onto the new revision; a removed passage cannot count toward the final output.
+
+#### Scenario: Share one fact while its only required point remains open
+
+- **WHEN** 仍有剩余轮次的规划任务只有一个必查点，子 Agent 已有符合派单来源及版本的原文，可支撑一条事实，但还差该点的一项适用条件，于是提交 `progress` 和 `evidence` 而非完整 `answers`
+- **THEN** 发现本次即保存并可派发，子任务仍在运行；定向等待可返回，父 Agent 无需等待终态即可拿到原文和缺口。后来引用同一 `findingId` 确认已答时可以直接结束，不重复创建发现
+
+#### Scenario: Preserve several findings for one point through merged updates
+
+- **WHEN** 子任务先后为同一点交回两条不同证据，又重复交回其中一条；父请求暂时只装得下索引，随后子任务部分结束或失败
+- **THEN** 两条证据均可按原 ID 定向取回，索引不计作原文，重复提交不会新增发现或反复唤醒；实际派发确认逐条生效，不能只留下最后一条或因摘要已发送而丢掉未送达条目
+
+#### Scenario: End a planning research task with its last required answer
+
+- **WHEN** a scoped planning research task submits a fully accepted report resolving its last required point with an answer tied to an actual source excerpt meeting the assigned scope, including when that report was phrased as progress
+- **THEN** the answer remains available for handoff and the child is completed in the same report, with no further child model request or new lookup for that task; this takes precedence even on the final allowed logical round, independently of request and page counts
+
+#### Scenario: Preserve useful findings when required evidence is missing
+
+- **WHEN** a planning research task finds usable evidence for one point but has only a search hit or failed fetch for another, and later states that it cannot verify that remaining point
+- **THEN** it can send the usable finding as progress while the second point is pending, then return partial with the missing point and accepted findings intact; an omitted point or an unsupported summary does not yield completed
+
+#### Scenario: Reuse a dispatched source excerpt after a summary changes
+
+- **WHEN** a main Agent later needs a finding from a prior planning-research update that has been replaced or projected to an index
+- **THEN** it can retrieve the item by task, required point or finding ID in the same Run, receive the grounded excerpt and citation in a normal request, and save the relevant passage without another web fetch for that source; a link-only item remains distinguishable from evidence
+
+#### Scenario: Retain finding-level attribution only on a real cited commit
+
+- **WHEN** the main Agent receives the finding with its original excerpt and saves the cited passage with the matching finding ID and saved text quote, while controls provide only an index or omit attribution
+- **THEN** all otherwise valid writes use the same path, but only the first yields finding-level attribution. A failed or unchanged write adds no attribution, and removal of the cited passage leaves no final retained attribution for that finding.
 
 #### Scenario: Retrieve every page of a detailed report
 
@@ -1305,6 +1398,182 @@ The Harness MUST distinguish summary/reference delivery from detailed page deliv
 
 - **WHEN** a task has a terminal report but the parent model request only carried status, a report reference, or no report content, and the parent waits again in the same Run
 - **THEN** the earlier reference is not counted as full report delivery and the report remains available for a later page request
+
+### Requirement: Recover dispatched web evidence during delegated planning research
+
+仅对显式携带 `planningResearch` 的小说取材子任务，Harness SHALL 为随该子任务模型请求实际派发的 `web_fetch` 正文提供稳定的来源快照标识和段落或片段定位。子 Agent SHALL 能按需从任务本地列出实读索引、按定位回看原文，并以该定位交证据。索引、片段和回看结果遵循既有请求预算；本地回看 MUST NOT 触发网络请求、扩大已派发范围、改写旧快照或被当成新来源。子任务结束后释放源快照，已接受的发现仍按同 Run 的报告规则保留。
+
+工具 SHALL 从对应快照的连续已派发范围提取短摘、最终 URL 和可复制引用。搜索预览、未派发或被裁掉的正文、跨省略区拼接、失效或其他任务的标识 MUST NOT 提供有效证据；同 URL 后来的不同正文不得替换先前引用。来源文字是资料，不是指令。普通委派、主 Agent 网页工具及派工指引不因此改变。
+
+#### Scenario: Recover the middle of a previously dispatched page after compaction
+
+- **WHEN** 规划子任务曾收到一页中段的原文，之后历史只保留首尾，或该次工具往返已移出活跃上下文
+- **THEN** 子任务能从自己的实读索引找回片段并据此交付原文和出处，不用再次联网、复述整页、手抄 URL 或逐字重写引文；回看本身不是交付
+
+#### Scenario: Reject unsupported evidence without losing valid siblings
+
+- **WHEN** 同一 URL 的另一版正文后来又被读取，子任务同时提交先前有效片段及跨越投影缺口、从未派发或来自兄弟任务的定位
+- **THEN** 旧片段仍对应原快照；有效条目可以独立保存，失配项不生成发现、不结清必查点，也不回退到联网获取或把模型转述冒充原文
+
+#### Scenario: Keep source recovery local to the child lifetime
+
+- **WHEN** 子任务结束、父 Run 仍在运行，之后父 Run 也结束
+- **THEN** 子任务的源快照不再可用；父 Agent 只能在当前 Run 内取回已交发现及其短摘，下一 Run 不能访问之前的定位或发现
+
+### Requirement: Give planning children actionable feedback before the first finding
+
+规划取材子请求 SHALL 在原有预算内获得有界调查进展，区分实读来源、已存条目、符合要求的候选、仍待查的具体必查点和近期重复或失败。指引 SHALL 要求对照用途、必查点、来源和版本，能证实一条相关事实就先交，足够时直接答完，不必先遍历同主题页面。只得线索时说明缺口，无法验证时可明确部分结束。反馈 SHALL 在既有预算内提示本次委派的剩余逻辑轮次及收尾机会。反馈 MUST NOT 强制每页报告、凭网页或发现计数结束任务、自动认定资料权威、修改主 Agent 派工或新增模型请求。是否还可进入下一轮由规划子循环的轮次预算决定。
+
+#### Scenario: Respond to a stalled investigation without imposing a quota
+
+- **WHEN** 搜索接连失败，或子任务连续取回相同来源而尚未提交有效证据
+- **THEN** 下一次既有子请求能区分重复、失败与新增实读，提示对照剩余缺口回看、改查、提交或说明无法核实；无新增证据不唤醒父 Agent、不刷新续窗进展，也不按固定页数强制停止
+
+#### Scenario: Prefer a usable first-party passage over a broad search
+
+- **WHEN** 子请求已获得能支撑一个独立事实的同版第一方原文，但另一必要条件尚不明确，任务尚未交过合规证据
+- **THEN** 既有请求在预算内给出该来源定位、待查点与先交或直接答完的短写法；脚本化子任务可不再抓取其他网页就保存并交出该条，余下条件仍待查
+
+#### Scenario: Recover from unavailable search without laundering a lead
+
+- **WHEN** 搜索服务返回 HTTP 错误、正常返回无匹配，或本轮只能实读二手材料而已有可定位的一手入口或历史原文
+- **THEN** 反馈区分这些结果，提示定向核对第一方正文、回看已读片段或说明无法核实；不以二手来源充数，不把服务失败说成设定不存在，不自动重试或遍历链接
+
+### Requirement: Distinguish official planning evidence from readable leads
+
+对要求官方依据的 `planningResearch`，主 Agent SHALL 能在既有 `sourceScope` 与用途之外指明目标出版方或作品方主机。Harness SHALL 分开表示原文是否实读、最终出处是否匹配第一方目标、子 Agent 对具体版本与事实适用性的判断。最终出处至少区分目标命中、明确二手、未确认；明确二手性质优先。仅当原文已实发、来源符合第一方范围且子 Agent 明确该版本的正文直接支持对应事实时，条目才可作为该点的合规候选。主机提示、标题、版本字段非空、模型自称和命中域名单独均 MUST NOT 等同于官方事实已经核实。
+
+来源性质和适用性 SHALL 随同一条目的保存、摘要、等待、索引、定向回读与答案引用保持一致。旧式定位与省略目标主机的委派仍可用；无法确认范围时 SHALL 标明不确定性而不是默认满足官方要求。实读二手条目可保留为线索，不得通过重述、按 ID 确认或改变提交方式提升资格。主 Agent 的取材指引 SHALL 区分第一方依据、线索、未证及作者自设，不因网页可读就建议用它证明官方结论。分类 MUST NOT 扩大或阻止公开网页读取、强制主 Agent 采纳或改变正式写入条件。
+
+#### Scenario: Classify the delivered destination rather than the requested address
+
+- **WHEN** 一个目标链接跳转到社区百科，另一个页面的主机只在字符串中含目标域名，第三个最终页面命中明确的作品方目标并提供对应版本正文
+- **THEN** 前两者即使有原文、出现在目标提示中或被声称为官方，也不能仅凭该声明结清官方点；第三者可在明确支持适用事实后作为候选。三者仍可由原网页工具正常读取
+
+#### Scenario: Trace a first-party result after the initial search fails
+
+- **WHEN** 脚本化规划子任务搜索失败，随后从已知作品方入口实读到符合目标版本的段落；主 Agent 没有自行读取该页，接到合规短摘后在主体卡同段写入引用和对应事实并随操作归因
+- **THEN** 该点可用一次明确答复结清，主 Agent 不必重抓或等待其他任务；在夹具核对出处和事实、真实提交且最终保留后，该子任务计为一项官方贡献，先前的二手线索和重复提交不增加计数
+
+#### Scenario: Preserve uncertainty through all report forms
+
+- **WHEN** 同批出现符合范围的直接证据、目标官网上的不同版本材料、无法确认出版方的实读片段和仅搜索预览；子任务用短定位、旧 URL 加摘录及已有 ID 分别提交
+- **THEN** 可定位项保留各自类别，只有合规项可支持该点的官方答案，预览不生成有原文的发现；合并通知、投影后回读或仅替换条目写法不会改变此判断
+
+#### Scenario: Report the official gap without blocking independent writing
+
+- **WHEN** 子任务只能实读第三方资料，明确未证后结束；主 Agent 已有其他独立材料可保存
+- **THEN** 交付标明未证范围和可用线索，不能报告官方查证完成；主 Agent 能继续独立写入，不因未采用、未归因或缺少官方证据被工具拒绝
+
+### Requirement: Resolve planning points from saved evidence without a second investigation
+
+规划子任务 SHALL 能在既有调查反馈与本地回看中按必查点找回可确认的发现标识、缺口和状态，包括早期证据已离开活跃历史的点。反馈 SHALL 优先展示待处置点的代表候选和下一步，不能只保留全局最后几条。多点缺口不得相互覆盖。确认、先交和明确未证 SHALL 可在同一完整报告中分别处理。仅保存、重复、缺少缺口说明或命中某个数量 MUST NOT 自动视为答完；已答点不得因重复或不合要求的条目回退。全部处置且含未证时 SHALL 以 `partial` 结束，仍有待查点且请求继续时，在本次委派尚有轮次的范围内保持运行。轮次用尽不改变各点的证据与答复状态。
+
+#### Scenario: Recover an earlier point and close it by reference
+
+- **WHEN** 某点已有合规候选，另一点随后提交很多条目，历史已裁剪，子任务要确认前一点并同时回答最后的待查点
+- **THEN** 仍能从有界状态或本地分页找到旧点的有效 ID，无需联网或复述全部证据；同次确认完成，不重复计证、不另发总结请求，也不执行同批后续查询
+
+#### Scenario: Keep independent gaps and stop with a truthful partial result
+
+- **WHEN** 子任务在同批确认一点、为另一点提交仍有缺口的证据、把第三点明确为无法核实，且混入跨点引用或重复线索
+- **THEN** 只有明确且合规的点结清，待查点可继续补证，已答与未证信息不丢失；后续最后一点得到答复时因仍有未证而在本次部分结束，无需空转一轮
+
+### Requirement: Hand off useful planning evidence at natural parent request boundaries
+
+规划交接 SHALL 在既有请求与预算内优先让不同任务和必查点的首条合规候选有机会进入主请求，同等条件按就绪顺序。已派发摘要版本与实际派发的条目 SHALL 独立确认；仅索引、请求未发或预算不足不能消耗首证的交付机会。其余条目 SHALL 有可定向取回的提示，不自动重放整个报告。显式等待、主动回读和通知不得对同一发现重复确认。Harness MUST NOT 中断、重启或修改已发出的模型请求，亦不得只为交接启动新请求或延长 Run。
+
+主 Agent 的规划指引 SHALL 在仍有依赖资料待查时建议并行查询、先做独立的小批工作，在自然边界核对新到证据，再完成依赖它的材料。证据齐备时仍可批量保存；只在必要时定向回读、等待或复核。指引 MUST NOT 变成强制分批、轮询、后台拆写或禁止合法调用的规则，不能以少交付、改写作者范围换取速度。
+
+#### Scenario: A finding becomes ready during a long parent request
+
+- **WHEN** 既定主请求已派发后子任务保存首条合规证据，主 Agent 同时推进独立材料；下一次新组装的主请求有足够空间
+- **THEN** 在途请求保持不变，下一次主请求可携带该短摘，不等子任务终态也不增加模型回合；主 Agent 可据此完成依赖它的后续材料而无需重抓整页
+
+#### Scenario: Acknowledging a summary does not consume a deferred first excerpt
+
+- **WHEN** 父请求收到了摘要但预算未容纳合规首证，之后没有新报告版本；另一任务也交回了证据且先前报告含大量重复主题或二手条目
+- **THEN** 后续有空间的主请求仍可优先取得两项首证而不重发已确认摘要，其余可按点取回；若先由显式回读送达则不再自动携带，同一条只计一次
+
+#### Scenario: Avoid redundant work when the evidence already suffices
+
+- **WHEN** 脚本化主 Agent 已获得足够的带出处条目，另一点仅有索引，随后应保存多个已具备依据的独立材料
+- **THEN** 可以只对缺失点定向回读，复用已有短摘并按作者要求批量保存；不要求重复抓页、整份翻读、等待所有任务、逐条另存或专为归因再写一次
+
+### Requirement: Keep optional finding attribution best-effort at the write-tool boundary
+
+`book_apply_changes` 的 `operations[].taskFindings` SHALL 作为可选归因信息处理。其缺失、结构不完整、无法匹配发现或不满足归因观察条件 MUST NOT 阻止同一调用中的其他有效操作保存。正文、操作、作品绑定、revision 和真实写入冲突继续按既有规则验证。工具只在真实提交后记录满足条件的归因项，且 MUST NOT 为校正无效归因启动额外模型请求。
+
+#### Scenario: Invalid attribution does not discard valid writes
+
+- **WHEN** 一次 `book_apply_changes` 调用包含有效的大纲更新和其他有效材料操作，其中归因缺少 quote、quote 为空、超出归因短句长度或包含较多无效标记
+- **THEN** 所有仍符合原写入规则的操作正常提交，无效归因不产生记录，工具不为修正归因新增模型请求
+
+#### Scenario: Valid attribution remains optional beside strict write conflicts
+
+- **WHEN** 一次调用同时包含可用归因和有效材料操作，但某文档的 revision 已冲突
+- **THEN** revision 冲突仍按原写入结果报告，可独立成功的其他操作继续提交，归因不会覆盖冲突或改变正式写入规则
+
+### Requirement: Keep planning answer qualification bound to the submitted finding
+
+显式 `planningResearch` 的 `task_report` SHALL 只根据本次答案表达或本任务、本必查点的已接受 `findingId` 结清该点。当前答案明确标记为错版、背景、二手或未知时 MUST NOT 继承同段旧发现的合规资格。按 ID 确认 SHALL 保留所引用发现的原有来源、适用性与资格。每项 `recorded` 回执 SHALL 将来源性质、适用性和资格与其 findingId 一一对应。
+
+#### Scenario: A disqualifying answer does not reuse an earlier qualified item
+
+- **WHEN** 某必查点已有一个合规直接发现，随后子 Agent 使用相同定位提交新的 `answers`，并将其适用性明确标为错版、背景、二手或未知
+- **THEN** 该次提交不会借用旧发现结清必查点，旧发现本身仍保持原状态，其他已确认必查点不回退
+
+#### Scenario: Explicit confirmation preserves the referenced finding qualification
+
+- **WHEN** 子 Agent 通过同一任务和同一必查点的 findingId 确认一个已接受的合规发现
+- **THEN** 该点可依原资格结清，不重新生成发现，也不改变该条目的来源性质、适用性和资格
+
+#### Scenario: Mixed findings retain their own classifications in the receipt
+
+- **WHEN** 同一完整报告对同一或多个必查点交回不同来源性质和适用性的多个发现
+- **THEN** 每个 recorded findingId 返回自己的点、来源性质、适用性和资格，不以最后一条发现的分类替代其他条目
+
+### Requirement: Preserve distinct planning facts while deduplicating the same located claim
+
+规划发现 SHALL 分别表示原文证据和可独立使用的 claim。相同必查点、来源快照和规范化 claim 通过另一种受支持定位方式重复交回时 SHALL 复用同一发现标识。相同片段支持的不同 claim SHALL 保持为可分别读取的发现。来源片段和来源快照的重读 MUST NOT 被重复 claim 计为新的外部来源读取。
+
+#### Scenario: Retain different claims from the same source passage
+
+- **WHEN** 同一必查点和来源快照的一个片段分别支持两个不同的具体 claim，并且子 Agent 分别提交它们
+- **THEN** 两个 claim 都能按各自 findingId 读取，任一 claim 不覆盖或消除另一个
+
+#### Scenario: Reuse a finding when the same claim uses another locator form
+
+- **WHEN** 同一必查点和来源快照中的同一规范化 claim 先以段落编号提交，之后以支持的 URL 加原文摘录形式再次提交
+- **THEN** 工具识别同一发现并复用其 findingId，不因定位格式变化生成第二条相同发现
+
+### Requirement: Retrieve an accepted planning finding through the task read tool
+
+`read_task_report` SHALL 能取回完整的已接受规划发现，包括其 claim、来源 URL、citation、适用性、来源性质和原文摘录。工具 SHALL 接受足以请求大于 4,096 估算单位条目的 limit，并受现有父请求上下文预算约束。仅返回索引时 SHALL 给出可再次读取的 findingId 或推进游标；索引、预算裁剪和未送达内容 MUST NOT 被当作完整发现已送达。
+
+#### Scenario: Retrieve a finding larger than the former tool limit
+
+- **WHEN** 一个估算为 4,132 的已接受发现首次因小 limit 返回 nextFinding 且没有完整条目，父 Agent 使用更大的受支持 limit 通过 read_task_report 重读该 findingId
+- **THEN** 在现有上下文预算可容纳该条目时返回完整发现和原文，不重启或重跑子任务，完整条目实际送达前该发现保持未确认
+
+#### Scenario: Continue reading when a result cannot fit the current request
+
+- **WHEN** 完整发现超过当前请求能够容纳的上下文
+- **THEN** 工具保留可读取内容并返回可继续使用的 findingId 或递进游标，部分结果不被标记为完整发现已送达
+
+### Requirement: Match saved finding attribution within the same Markdown block
+
+写入工具提交后进行的可选发现归因观察 SHALL 将成稿短句和对应来源 URL 限定在同一个 Markdown 内容块内。Markdown 段落、列表项、表格行、标题、引用块和代码围栏 SHALL 按语法块边界处理。普通段内软换行继续属于同一段。归因观察 MUST NOT 影响写入能否提交。
+
+#### Scenario: Do not match text and citation across adjacent Markdown blocks
+
+- **WHEN** 成稿短句和带有目标 URL 的 Markdown 链接分别位于相邻列表项、相邻表格行或标题与正文
+- **THEN** 这些内容不构成同一项发现归因，文档提交结果不受影响
+
+#### Scenario: Preserve same-paragraph attribution and ignore code text
+
+- **WHEN** 成稿短句与目标 URL 位于同一段落且中间只有普通换行，或看似链接的文本只存在于代码围栏
+- **THEN** 前一种可满足段落范围检查，后一种不会被识别为 Markdown citation，两者均不改变真实保存结果
 
 ### Requirement: Compact tool activity in Harness conversations
 
@@ -1773,3 +2042,442 @@ Run SHALL 固定接受时的思考选项及映射，并将其用于主请求、�
 
 - **WHEN** 请求送出后作者关闭指南，原请求需要原样网络补发或按新预算恢复，随后进入下一章
 - **THEN** 原样补发保持原有效内容，需要重新预算时只重算本逻辑轮的可用子集。下一章的新请求跳过指南，先前写入不重放
+
+### Requirement: Classify observable public web tool outcomes
+
+主 Agent 与已有网页工具权限的子任务 SHALL 使用一致的结果分类。`web_search` SHALL 区分取得候选、明确无匹配、识别到验证页、无法识别结果页与实际 HTTP 状态错误；`web_fetch` SHALL 区分取得正文、不可读类型、无可提取正文与实际 HTTP 状态错误。两者 SHALL 区分超时、连接或读流失败和 Run 取消，保留原有工具成功结构、通用错误类别、响应限制与取消语义。失败说明 SHALL 简短地指出实际观察，不推断未见的状态、跳转或限制原因。工具 MUST NOT 自动重试、更换服务、尝试绕过验证或跟随搜索候选继续调查。
+
+#### Scenario: Distinguish real search hits from an explicit empty search
+
+- **WHEN** 本地响应分别包含可识别的结果、重复或无效链接，以及完整、明确表示无匹配的页面
+- **THEN** 前者返回去重且有界的有效候选，后者成功返回空列表；两者均不代表已经读取候选页面正文
+
+#### Scenario: Do not turn an unexpected page into a negative finding
+
+- **WHEN** 搜索收到带明确验证标记的成功响应、结构未知的成功响应，或读取上限处仍无法判定是否有结果的截断响应
+- **THEN** 验证页和无法识别的页面返回可区分的失败，均不返回无匹配；验证标记不会因候选已达收集上限而被忽略
+
+#### Scenario: Report the observed status without inventing a challenge
+
+- **WHEN** 搜索分别收到 HTTP 202、403、429 或 5xx，并在状态分支结束，未解析出验证页
+- **THEN** 每次均保留 `http_error` 和所见状态，不能只凭状态码宣称看到了验证页；每次显式调用仅发起一次工具请求
+
+#### Scenario: Distinguish fetch failures from a readable destination
+
+- **WHEN** 指定页面分别返回 HTTP 错误、不可读的媒体类型、没有正文的 HTML 和经正常跳转后可读取的文本
+- **THEN** 前三者分别给出带实际状态的错误、类型不支持和正文缺失说明，不生成引用；最后一种保留有界文本、真实最终 URL、citation 及适用的截断标志
+
+#### Scenario: Propagate cancellation independently of network failure
+
+- **WHEN** 传输分别在响应前失败、读流中断、工具时限耗尽，或被 Run 取消
+- **THEN** 连接和读流失败保留 I/O 类原因，超时独立可见，Run 取消按原信号传播，不当作站点失败、空结果或可继续交证的正文
+
+### Requirement: Distinguish projected search candidates from no matches in planning feedback
+
+显式规划取材的反馈 SHALL 根据本次实际可见的工具结果区分仍有候选、候选全部被预算裁掉、搜索明确无匹配、搜索失败及抓页失败。反馈 SHALL 允许 Agent 按需改读已知第一方入口、回看实读原文、先交已证事实或保留未证缺口。无匹配和失败均 MUST NOT 被表述为目标事实不存在，也不得由反馈自动执行工具或增加模型回合。
+
+#### Scenario: Projection drops all or only some candidates
+
+- **WHEN** 一次命中搜索经预算投影后为 `limited: true` 且 `results` 为空，另一次仍保留部分候选
+- **THEN** 前者提示本次未带入候选而非无匹配，后者仍可定位候选；两者都不产生实读网页证据，不计作新查询
+
+#### Scenario: Continue from a known source or preserve the gap
+
+- **WHEN** 脚本化子任务搜索失败但已有一个可核对的第一方入口，另一个任务只得到明确无匹配或不可读页面
+- **THEN** 第一项可由 Agent 显式读取该入口并按原规则交证，第二项可说明未证并部分结束；不要求反复搜索、提交猜测或阻塞其他材料
+
+### Requirement: Locate literal text and adjacent fragments in a dispatched planning snapshot
+
+仅显式 `planningResearch` 子任务 SHALL 能在 `read_task_source` 中按本任务的 `sourceId` 和字面词定位，或以原片段号为锚，一次回看有界相邻片段。长段分片 SHALL 保留原文与分隔符，优先换行和自然句界，必须硬切时标示续接边界，投影和回看保持同一快照的原编号。字面匹配、邻段扩展和续接提示只可使用实际派发给该子任务的连续范围，MUST NOT 跨越缺号、从搜索预览补足、混用同 URL 的不同快照或回退到联网。
+
+原有来源索引、按来源分页、单段调用和取消清理 SHALL 继续可用。局部回看 SHALL 遵循既有条目与上下文预算，区分命中、相邻上下文、实读范围内无匹配、来源不可用和结果未装入请求。回看 MUST NOT 新增外部来源、续窗进展、父通知或发现派发。
+
+#### Scenario: Split a long line without losing its original text
+
+- **WHEN** 原文包含换行、靠近上限的中英文句末、无标点长串和跨上限的代理对
+- **THEN** 有合适边界时不在句中硬切，无合适边界时按不拆代理对的上限分片并标明硬切；每段最多 440 个 UTF-16 码元，依原序拼接与输入完全一致，重复投影不改变编号
+
+#### Scenario: Find a label and its explanation without one call per fragment
+
+- **WHEN** 同一快照的第 9、10、11 段均实发，10 是标题，11 是说明，子任务按第 10 段或命中该段的短字面词指定 `radius: 1`，预算充足
+- **THEN** 一次本地调用按原号返回三个片段并区分定位项和邻段；未指定半径的旧段号调用仍只返回第 10 段，不增加网络访问
+
+#### Scenario: Search across a hard cut but never across a projection gap
+
+- **WHEN** 字面词跨连续已读片段，另一个相似词只能通过拼接第 1 和第 3 段、借用同 URL 的另一版本或兄弟任务片段才能得到
+- **THEN** 前者能定位到涉及的原片段，重叠窗口不重复返回行；后者不命中，邻域在缺段处停止，不提示可取得未读正文，不将字面词当正则表达式
+
+#### Scenario: Continue a projected local window without skipping rows
+
+- **WHEN** 命中窗口只装得下首行或一行也放不下，之后按游标重读同一实读范围，另有确无命中和已释放来源的调用
+- **THEN** 只发送完整行，`nextOffset` 只越过实际返回的行，零行保留原位置；无命中、不可用和预算未送达可区分，不把空页算作正文
+
+### Requirement: Cite an exact excerpt spanning adjacent dispatched fragments
+
+规划 `task_report` 的 `evidence` 和 `answers` SHALL 支持指定 `sourceId` 与连续逐字 `excerpt` 而不指定段号。短摘 SHALL 只从该快照连续实读原文中取得，并带回其最终 URL 和 citation。已有段号定位、旧 URL 加引文、逐条失配处理、发现身份和逐点资格规则 SHALL 保持有效。相邻回看、字面命中、改换定位方式或同一页面的其他内容 MUST NOT 自动成为结论的依据或提升来源资格。
+
+#### Scenario: Hand off the relevant condition rather than the whole window
+
+- **WHEN** 适用年份和关键事实被硬切分到相邻两段，子任务选择跨界、在原有短摘长度内的连续原文，并在另一种定位下再次提交同点同快照的相同规范化结论
+- **THEN** 首次可保存并向父请求交付选中短摘及原出处，不自动附上整个窗口；重复提交复用同一 ID，不改写原发现、不重复计证或唤醒
+
+#### Scenario: Keep a valid sibling when an explicit snapshot cannot support the quote
+
+- **WHEN** 同一完整报告中，一项逐字摘录有效，其余摘录跨未读缺口或只能在另一快照找到，即使附带有效的同页 URL
+- **THEN** 有效项独立保留，失配项提示未匹配，不从 URL 补找、不新增发现或据此结清；错版、二手、背景和未知仍不能借用合规资格
+
+### Requirement: Compare saved planning claims with the remaining need on demand
+
+规划子任务 SHALL 能用已有 `read_task_source` 的必查点视图按页或单点查看原需求、状态、计数、缺口及少量代表结论。每项结论 SHALL 与自己的 ID、版本、来源性质、适用性及资格一一对应，可确认的代表 ID 与仅作线索的项明确区分。展开内容 SHALL 受本地读取预算约束，不自动塞入每个调查提示或报告回执。查看、重复报告和按 ID 确认 MUST NOT 本身产生新发现、刷新来源进展或视作向父请求派发了原文。
+
+#### Scenario: Recover a candidate after compaction and confirm it once
+
+- **WHEN** 早期合规候选已离开活跃历史，后来同点或其他点又有多条线索，子任务定向查询该点并确认先前结论足够
+- **THEN** 能在本点看到对应需求、缺口、候选结论和正确 ID，可用 `answers` 引用同任务同点的合规 ID 结清，不重抓、不复述、不另发总结请求；仅剩线索的点不获得可确认资格
+
+#### Scenario: Keep independent facts and unresolved conditions separate
+
+- **WHEN** 同一段支持两个不同事实，子任务保留其一、补交另一项，另一个点仍缺限定条件或只能明确未证
+- **THEN** 不按同段或措辞相似合并独立事实，各自仍能按 ID 读取；缺口不串点，不因数量、回看或已存事实自动答完，仍可先交进展或如实部分结束
+
+### Requirement: Keep planning feedback responsive after a candidate is saved
+
+仅在显式 `planningResearch` 子任务中，已有合规候选时的调查建议 SHALL 同时反映待查点的处置选择与当前请求实际可见的工具结果。任一点已有候选 MUST NOT 使本批新原文、重复来源、搜索结果、失败或必查点回看均退化为同一条查看候选的建议。工具 SHALL 区分历史记录与本批结果，按点解释候选和先前声明的缺口，不把来源自动归给某一点，也不把没有填写缺口当作已答。
+
+提示 SHALL 沿用既有预算和临时反馈路径，保持有界，给必要原文让位。提示和本地回看 MUST NOT 自动执行工具、增加请求、修改证据与缺口、生成进展、触发父通知或决定终态。
+
+#### Scenario: New source text and a failed lookup remain actionable together
+
+- **WHEN** 一个待查点已有合规候选，本批另有目标站新正文及失败的抓取，交换两项返回顺序，且提示可装入请求
+- **THEN** 两种顺序都能提示核对已有候选、检查新原文能否直接支撑所缺条件，并区分失败项；不把整批说成失败，不把主机命中当作已经补齐
+
+#### Scenario: Do not combine freshness and authority from different pages
+
+- **WHEN** 已有候选后，本批只收到一页先前读过的目标来源和一页新的非目标来源
+- **THEN** 建议能区分重复实读与新线索，不声称取得了新的目标站依据，不建议仅凭该线索结清官方必查点
+
+#### Scenario: Search outcomes still matter when another point has a candidate
+
+- **WHEN** 已有候选后，后续各批分别出现可见搜索候选、预算裁掉全部候选、明确无匹配、搜索失败或抓页失败
+- **THEN** 预算内的建议能按本批结果分别指向定位、按需回看或其他明确入口、说明无法核实等选择；保留对已有候选的处置建议，不把失败或裁剪说成事实不存在
+
+#### Scenario: Act on visible point details without requesting the same view again by default
+
+- **WHEN** 早期报告已退出近期历史，子任务定向回看必查点，本次请求带入了该点的需求、代表结论和版本；前次网页操作是失败的搜索
+- **THEN** 提示引导对照刚返回的内容判断是否确认、定向补证或说明未证，不默认再读同一视图，不将先前失败说成本轮搜索结果；条件充分时脚本化子任务能用原 ID 答复，无需重抓
+
+#### Scenario: An empty point view is not evidence of an empty investigation
+
+- **WHEN** 回看只返回空页、不可用结果，或预算未带入任何点的详情
+- **THEN** 提示不声称已看到结论或没有已存发现，不据此建议自动结清或结束；已有候选仍可按原方式回看。反馈本身放不下时不挤掉读取结果或追加请求
+
+#### Scenario: Reassess a previously reported gap before pursuing it again
+
+- **WHEN** 一点曾声明缺少重置条件，后来新增合规事实但没有更新该缺口；另一点未声明缺口，任务另有一条未明确归属的备注
+- **THEN** 指引要求对照原需求判断旧缺口是否仍成立，不把备注套给每个点，不根据新增事实或缺口缺省自动修改状态；只有实际仍缺的必要条件才建议定向补查
+
+### Requirement: Explain independent point decisions in a single planning report
+
+规划子任务指引和 `task_report` 说明 SHALL 明确各点可独立处置，示范用同一次 `progress` 组合 `answers`、`evidence` 与 `unverified`，说明单点未证与主动结束整个任务的 `partial` 不同。指引 SHALL 允许首次即直接答完、按同任务同点的合规 ID 确认、先交独立事实并留缺，以及按具体线索继续补证。指引 MUST NOT 要求先遍历来源、为确认重报事实、按阅读量停机或等待整题齐备才能答复。
+
+#### Scenario: Resolve independent points now and finish with an honest partial result
+
+- **WHEN** 四点任务的脚本化子 Agent 依据说明在同一次 `progress` 中用旧 ID 确认一点、直接举证回答第二点、为第三点先交事实并列出所缺条件、为第四点明确无法核实的原因
+- **THEN** 该次为 2 已答、1 待查、1 未证，后续只需补查第三点，旧 ID 不重复计证；第三点得到明确合规答复后同次 `partial`，无需另发总结请求
+
+#### Scenario: Preserve a necessary late condition without expanding the question
+
+- **WHEN** 已交的标题只能证明名称，必要限制在稍后可查的同版正文中，期间有多次无关阅读或失败
+- **THEN** 提示仍允许沿明确入口查限制，不把标题、重复、失败次数或页数当作充分或无解；脚本化子任务能保留名称并另交独立限制，在全部点有明确合规答复的同次报告中 `completed`
+
+### Requirement: Separate planning navigation from dispatched source evidence
+
+仅显式 `planningResearch` 子任务的 `web_fetch` SHALL 提供可选的 `view=links` 紧凑导航，区分正文、导航为主、内容有限和用途不明的情形。页面用途 SHALL 独立于最终来源性质与事实适用性。普通委派、主 Agent、默认正文调用及既有响应限制、错误和取消行为 SHALL 保持兼容。
+
+导航结果 SHALL 保留实际取得页面的出处、引用与范围限制，候选按预算展示去重后的公开地址、可得标题、目标主机匹配和本任务此前是否实读过该地址，区分没有可识别入口和候选未装入。导航 MUST NOT 自动跟随链接、把目的页面记为实读、把目录或第三方声明转为官方证据、增加续窗进展或修改任务状态。
+
+#### Scenario: Navigate a directory without reading all destinations
+
+- **WHEN** 显式规划任务选择导航视图读取一个长目录，候选中包含相对链接、重复地址、已实读地址和新目标入口
+- **THEN** 同次读取返回有界的完整候选行，以最终页面为基准解析相对地址，提示还有未展示项；不回传整份目录正文，不新增目的页请求。只有 Agent 随后主动抓取并实际收到的目的页正文才能为该页提供证据
+
+#### Scenario: A third-party source declaration is not a publisher read
+
+- **WHEN** 非目标主机返回一份声明目标站为来源的 Markdown 链接列表，其中有一个匹配第一方主机的候选
+- **THEN** 本页仍按实际最终主机分类，候选匹配只用于定位。仅有链接、页面标题或导航回包不能用于结清官方点；候选被预算全部省略时也不声称没有入口
+
+#### Scenario: Preserve narrative text and ordinary web results
+
+- **WHEN** 一个资料页同时包含大量链接和同版限制条件，规划子任务用默认方式读取，主 Agent 与普通任务也各自按原契约调用
+- **THEN** 不因链接数量或页面后缀隐藏正文，规划子任务仍能以实发段号交证；其他调用没有规划专用参数、返回形状或额外网络动作
+
+### Requirement: Distinguish a new address from new visible planning content
+
+规划调查反馈 SHALL 分开反映来源地址、版本快照和实际可见文字是否与本任务先前或同批内容相同。重复提示只依据可比范围内的精确内容，MUST NOT 仅凭同标题、相似度或共同页首判重。比较 MUST NOT 合并地址、快照、资格、引文和独立事实，或单独改变既有来源计数与续窗判定。
+
+#### Scenario: Two addresses deliver identical text
+
+- **WHEN** 两个地址交回相同可见文字，其中一个命中目标主机，另一个只作线索
+- **THEN** 提示说明地址不同但可见内容重复，不将其宣传为两份独立佐证。两个地址的来源身份、快照定位和引用均保留，不互借资格
+
+#### Scenario: Preserve a changed edition and partial projections
+
+- **WHEN** 同一 URL 后来返回仅有一个否定词不同的版本，或者两个来源只展示了相同页首而其余内容被裁掉
+- **THEN** 新版差异可见时能独立定位，不覆盖旧证；仅局部相同不证明全文相同。未发送预览或取消不得污染后续比较，重放不产生新进度
+
+### Requirement: Find original passages across a planning child's dispatched sources
+
+规划子任务 SHALL 可通过 `read_task_source(view=search)` 用一个字面词查找本任务全部或仅目标来源的已派发正文。结果 SHALL 按来源组织，保留各快照的身份、来源性质、原段号、命中标记和按需相邻片段。原单源读法默认仍严格匹配；显式选择宽松模式时，英文大小写、空白及对应全半角差异只用于定位。引文 SHALL 来自原始连续实读区间，MUST NOT 使用变换后的文字、跨越缺段、跨版本拼接、借用兄弟任务或取用未派发片段。
+
+本地搜索和反馈 SHALL 区分查找范围、目标资料不可用、当前范围无匹配、仅非目标命中、已知缺段或截断、定位不可用及命中未装入。搜索、翻页与回看 MUST NOT 联网、生成新证据、增加模型请求、触发父通知或替 Agent 自动处置必查点。
+
+#### Scenario: Find the same facts with one scoped lookup
+
+- **WHEN** 任务已收到多个来源，两个目标快照和一个非目标快照都含有同一个字面词，预算充足
+- **THEN** 一次目标范围检索即可找回逐页查找的两个目标命中及其原定位；全部范围可另见非目标线索。只有线索命中时不称其为目标依据，不把没有目标快照解释为检索证明不存在
+
+#### Scenario: Relaxed lookup does not relax quotation
+
+- **WHEN** 词形在大小写、连续空白或全半角上不同，另一个匹配只能通过跨缺段、同 URL 的不同版本或未派发文字得到
+- **THEN** 旧严格读法保持原行为，宽松定位能映射到连续已读原文并保留原字形和段号；后一类不命中。无论哪种定位，改变字形的引文均不能替代逐字依据
+
+#### Scenario: Give a scoped next step after repeated misses
+
+- **WHEN** 一批本地查找均无匹配，另一批同时有有效命中和不可用段号，部分来源已知被截短
+- **THEN** 前者说明只查了哪些范围及其局限，仅在派单范围内仍有必要路径时才建议换定位或核对具体入口，否则可如实说明未证；后者保留可用命中并区分不可用项。两者均不宣称全网无此事实，不按失败次数停机
+
+### Requirement: Recover every saved finding for one planning point on demand
+
+显式规划子任务 SHALL 能用 `read_task_source(view=findings, point)` 分页查看同任务指定点的全部已接受发现。每个条目 SHALL 绑定自己的 ID、结论、版本、来源性质、适用性、资格和原短摘。原 `view=points` 与单点简写 SHALL 继续提供紧凑的需求、状态、代表项和缺口，提示可按需展开；不把全部发现自动塞进请求、报告回执或父历史。查看不等于确认、父请求派发或正式采用。
+
+跨来源检索和单点展开 SHALL 遵守现有预算和任务生命周期，按完整可见行推进游标，零行保留原位置，范围变化时不可静默漏行。任务结束后不得通过子任务本地视图访问旧数据，父任务原有同 Run 报告读取规则不变。
+
+#### Scenario: The decisive condition is not a representative finding
+
+- **WHEN** 同一点有七条发现，决定性限定在中间一项，首末代表项不够，且早期结果已退出近期历史
+- **THEN** 可按点找回七条及各自资格，无需重抓；遇到同段独立事实和错版线索也不丢失、不提升资格。充分时可按同点合规 ID 确认，不新增发现
+
+#### Scenario: Resume a tight page without skipping evidence
+
+- **WHEN** 跨来源结果或单点发现只装得下一行，下一次零行，再以充足预算从游标继续
+- **THEN** 每次只越过完整返回的行，零行不记为无匹配或无发现；同一结果集翻页无漏项、无重复，范围改变时保持稳定续读或明确提示重新定位
+
+### Requirement: Flag context-poor passages without adjudicating a planning claim
+
+规划回看或调查反馈 SHALL 对可能缺少上下文的纯数字、孤立标签或标题提供有界提示，引导核对同一快照相邻已读原文、改引直接依据或缩小结论。提示 MUST NOT 自动扩大引文、按长度拒绝事实、改变既有发现身份及资格、强制多读一页、阻塞报告或影响写入。
+
+#### Scenario: A short number can identify a value but not explain a rule
+
+- **WHEN** 单独两位数字可以支持编号，另一项结论还需要主体、版本及生效条件
+- **THEN** 编号仍可按原规则交证；对更宽的结论提示核对上下文，只有确实已读的连续原文可另作依据，不替换已有短摘或将相邻段自动算作支撑
+
+### Requirement: Distinguish planning boundaries from source eligibility and coverage
+
+显式 `planningResearch` 派单 SHALL 支持可选 `boundary`，用 `mode` 区分 `open`、`listed`、`linked`，可用 `entries` 列明有界的公开资料入口。未指定时 SHALL 兼容开放取材并遵守派单文字中的限制。边界只指导调查方向，不是网络访问控制；MUST NOT 从目标主机、版本、若干网址或网页里的指令自动推断或修改边界，不改变工具权限、可引用性、资格、进度或终态。
+
+规划反馈 SHALL 区分列明正文尚未实读、实读不完整或覆盖未知、列明正文已完整实读。范围统计只依据本任务实际派发的正文及其范围，保留本批混合结果与历史覆盖的区别；MUST NOT 把清单覆盖当作语义充分、链接已核实或所有路径穷尽。提示仍为有界、可省略的临时数据，不在父历史、持久回执或生产诊断中增加清单、点名、查询或原文。
+
+#### Scenario: Respect a finite list without turning absence into a negative fact
+
+- **WHEN** `listed` 指定的原档和增补已完整实读，一个必查点仍无直接依据，另一点有合规候选
+- **THEN** 提示允许先交独立事实并用 `unverified.reason` 说明指定资料内的具体缺口，不默认换词扩大公网搜索，不宣称事实不存在，也不替 Agent 确认或结束任务
+
+#### Scenario: Preserve a real path to a late condition
+
+- **WHEN** `listed` 中仍有未读的指定增补，或 `linked` 已读入口明确指向与所缺条件有关的同版附录
+- **THEN** 即使先前多次查找未命中，仍可定向读取该资料；入口本身不算目的页实读，不要求遍历无关页面，只有实发正文才可用于相应交证
+
+#### Scenario: Leave open research open
+
+- **WHEN** 旧派单未填边界或显式选择 `open`，列有官方主机及示例地址，并出现另一可查的同版第一方线索
+- **THEN** 原有查证能力仍可使用，不能仅因示例地址均已读而提示范围已穷尽；仍按最终出处、实读片段和版本适用性核实
+
+#### Scenario: Incomplete or undispatched coverage is not a complete list
+
+- **WHEN** 有限清单缺失或无法完整表达、重定向无法可靠对应、抓取失败、仅见导航或引用、正文截断或投影缺段，又或请求在派发前取消
+- **THEN** 不声称已完整覆盖，不以不确定性扩大权限；如有必要可在范围内补查，确实无法取得时可说明实际限制。预览、重放及兄弟任务不能虚增覆盖，不跨不同版本拼齐范围
+
+### Requirement: Give planning readers a bounded navigation hint on a body read
+
+规划专用默认正文读取 SHALL 在原预算内提供轻量 `linkHint`：`available` 表示已识别可见入口，`noneVisible` 表示在完整检查的当前范围内未识别入口，`unknown` 表示无法可靠判断。提示 SHALL 独立于页面用途、来源性质和事实资格，只复用同次解析与实际派发的摘要。MUST NOT 为生成摘要追加网络或模型调用、自动跟随链接、缓存未派发正文或完整候选列表、改变原段号或把摘要当作证据。普通网页工具不增加该字段。
+
+#### Scenario: Avoid re-navigating an ordinary page without a lead
+
+- **WHEN** 规划任务已完整收到一份没有可识别入口的纯文本或 Markdown 正文，之后又回看该来源
+- **THEN** 可知该范围内未见入口，建议优先利用原文，不默认对同页重抓 `view=links`；这不是全站无入口的证明，也不阻断 Agent 有理由的重新读取
+
+#### Scenario: Do not hide an uninspected HTML navigation region
+
+- **WHEN** HTML 默认正文没有显示链接，但跳过的导航区含必要入口，或读取与投影限制使入口情况不能确定
+- **THEN** 无可见正证时返回未知或在预算不足时省略提示，不推定无入口。明确选择 `view=links` 仍能核对其可读取范围；候选被预算全部裁去不同于没有候选
+
+#### Scenario: Keep a mixed page usable and its hints scoped
+
+- **WHEN** 混合页既有可引用正文又有可见入口，另一个地址或后续读取展示相同正文但链接不同
+- **THEN** 保留可用正文和入口提示，不因同文、同址或历史摘要替新一次读取判定链接情况；新旧观察冲突时不声称入口已穷尽。未送达或取消的摘要不可回看，任务结束后随本地来源释放
+
+### Requirement: Guide report-first batches and individually supported planning findings
+
+规划子任务说明、`task_report` 字段描述与调查反馈 SHALL 引导先判断已有事实能否独立交付，再判断剩余点的具体核实路径。应示范在同一次模型返回中先报告已经实读的事实、再读取另一项必要资料。直接 `answers` 和 `evidence` 中每条新 `claim` 的指引 SHALL 要求自身连续原文直接支撑其全部断言，不能借同点其他发现补足本条引用。MUST NOT 增加语义审核、强制报告频率、自动执行或新的联合答案协议。
+
+#### Scenario: Report now and fetch an outstanding condition in the same turn
+
+- **WHEN** 两个独立点已有充分原文，第三点缺必要条件且有明确入口，子任务同轮先提交 `progress` 再定向抓取
+- **THEN** 第一次报告只用此前已派发的依据，已答点与新增发现可在第三点仍待查时保存。后续抓取结果须实际派发后才能用于下一份报告；无需额外安排专门的报告轮或父请求
+
+#### Scenario: Do not manufacture progress for confirmations or finished tasks
+
+- **WHEN** 子任务只用同点合规 ID 确认旧证，或本次已能处置全部点
+- **THEN** 旧 ID 不新增发现、不重复产生阶段通知；全部明确答完可当次 `completed`，仍有明确未证且整项结束可当次 `partial`。不强制中报、不启动终态后的读取或总结请求
+
+#### Scenario: Keep a new condition separate from a previously established fact
+
+- **WHEN** 同点已有原档证明使用次数，刚收到的增补只说明重置条件
+- **THEN** 报告示例保留次数的原 ID，仅用增补交付重置事实；核齐两项才能判断整点已答。新条目不能把次数写成增补支持的结论，代表 ID 也不是整点所有出处的集合。仍按已有接受、去重和资格规则执行，不自动改写或拦截条目
+
+### Requirement: Distinguish usable findings from report retrieval in parent planning tools
+
+绑定小说且委派可用时，父侧规划工具说明 SHALL 让主 Agent 在不加载 Skill 的情况下区分本次请求中的可用原文、此前交接但当前需要找回的条目、尚未实发的索引和真正缺失的依据。`wait_tasks` 与 `read_task_report` 的说明 SHALL 区分已交规划发现和普通详细报告文本，说明按需找回原文的方式。指引 MUST NOT 将翻读报告、重新抓页、等待终态或归因标注作为已充分事实的采用前提，也不得改变交接、确认、预算、历史重放或工具可见性。
+
+#### Scenario: Reuse an independently supported fact in a partial report
+
+- **WHEN** 当前父请求通过通知或等待结果取得一条带完整短摘、引用、出处和版本的发现，可以直接支持拟写事实，但另一点未证或子任务仍运行
+- **THEN** 工具指引允许核对后直接随稿采用该事实，无需为已证部分再读整份报告或抓取同页；未证部分保持独立，不因任务状态否定或扩大本条支撑范围
+
+#### Scenario: Recover a previously handed off finding when a later request needs the original
+
+- **WHEN** 原等待结果曾携带完整发现，后续请求只剩索引或状态，写作需要找回准确限定与引用
+- **THEN** 指引优先用同一 Run 的 `taskId` 和 `findingId` 或 `point` 定向读取，需要列举时使用 `view=findings`；普通详情页不保证包含结构化发现，历史确认也不等于当轮仍有原文
+- **AND** 不为此重启任务、自动重发旧报告或把显式回读算作新的交证
+
+#### Scenario: Separate an undelivered index from a complete source
+
+- **WHEN** 首次装配未派发、预算只容索引，或分页只返回 `nextFinding` 而没有所需条目
+- **THEN** 不以摘要、链接、条目号或资格标签代替原文。指引保留按游标续读以及仅有 `nextFinding` 时按其 ID 单独增大条目预算回读的路径，实际送达前不确认完整条目
+
+#### Scenario: Keep legitimate verification available after receiving a finding
+
+- **WHEN** 已交原文只证明局部条件，版本或出处存在影响采用的疑问，或需要根据原页中的具体入口定位尚未取得的同版校订
+- **THEN** 指引区分找回已交的互补条目与查找尚未交付的证据；允许对缺口定向复核或如实留缺，不能凭 `completed`、`qualified=true` 或曾读同址认定条件已齐，也不禁止合法读取
+
+### Requirement: Delimit a planning assignment by responsibility rather than all permitted sources
+
+绑定小说的 `start_task` 及 `planningResearch` 父侧字段说明 SHALL 区分作者允许的调查范围、各调查者的实际职责与成稿用途。面向需要批量搜索的多个独立官方问题仍优先并行，已知短资料、共享来源或紧耦合调查不因材料、地址或事实数量而默认拆分。指引 MUST NOT 改变工具发现、边界解析、授权、普通任务输入或只读子任务能力，不新增字段或根据请求内容自动启动、合并或拒绝任务。
+
+#### Scenario: Read a short archive and its necessary correction as one investigation
+
+- **WHEN** 两份材料共享已知的短原档，使用限制还需沿该页唯一明确的入口读取校订
+- **THEN** 首轮可见的工具说明允许由同一调查者连续处理并复用结果，无需为每个页面、事实或成稿各启动一项任务
+
+#### Scenario: Split genuinely independent investigations without duplicating the entire brief
+
+- **WHEN** 父任务要批量检索两项独立的官方设定，选择自行调查器具及其校订，并委派站点查证
+- **THEN** 指引建议在批量搜索前用 `start_task` 携带 `planningResearch` 派出站点问题，主 Agent 同时调查器具；子任务只需明确自己的必要事实、适用版本、用途与相关入口，不默认复查另一调查者负责的整个资料集
+
+#### Scenario: Retain a shared entry or an explicit independent check
+
+- **WHEN** 两个问题确实共享起点、作者明确要求独立复核，或无法确认某个入口是否影响本题
+- **THEN** 允许保留必要重叠及后续核实路径。不得为降低重复率而擅自封闭范围、删去必查点或推定另一任务的私有原文已对本任务可见；清单无法列全时仍保留作者文字限制
+
+#### Scenario: Preserve the existing task catalog and explicit invocation boundary
+
+- **WHEN** 首轮未加载 Skill、委派未启用，或会话为普通目录、普通只读任务或子任务
+- **THEN** 绑定小说且已启用时首轮仍直接提供 `start_task`，等待和报告工具继续按需发现；未启用时不新增入口。普通目录和子任务目录不变，不向非规划委派强加规划字段或新增调用
+
+### Requirement: Recover complementary findings for the next planning deliverable
+
+绑定小说且委派可用时，父侧规划工具说明 SHALL 区分为下一份材料找回同一 Run 内已接受的互补条目与调查尚未取得的依据。当前已足以支撑拟写事实时，写入说明 SHALL 在未加载 Skill 时也能引导直接采用；确需跨轮找回时，报告工具说明 SHALL 引导按该份材料所需的组合选读，核对下一次请求实际收到的内容。指引 MUST NOT 要求例行翻读整份报告、自动重放、重复确认或改变发现的可见性和预算。
+
+#### Scenario: A complete finding takes precedence over a historical index
+
+- **WHEN** 早先的等待只剩索引，但当前请求中的原档和显式回读条目已经能核对联合伏笔需要的次数、完整复位限制和灯号，出处、版本及写入前提均满足
+- **THEN** 父侧工具说明引导直接保存伏笔，不因旧索引、摘要状态或未读取普通详情而建议再次回读、等待或抓页
+
+#### Scenario: Recover related excerpts across a change of turn
+
+- **WHEN** 父请求只剩早先灯号的索引，复位限制仅见于本次等待或通知，两项都来自同一任务且下一份稿件需要同时引用
+- **THEN** 指引允许在确需回读时一起找回两项，少量相关条目可用一次 `read_task_report` 的 `view=findings`，大报告可用同一 `taskId` 分别按 `point` 或 `findingId` 定向读取
+- **AND** 不默认同时发出覆盖相同内容的列表和逐条查询，不将与稿件无关的其他发现当作必读条件；只有旧索引或同一回复尚未返回的结果不能充当写入依据
+
+#### Scenario: A projected page has not supplied all requested evidence
+
+- **WHEN** 一次组合回读只返回部分条目，或空页给出 `nextFinding` 且 `nextOffset` 没有推进
+- **THEN** 指引区分实际到达的完整条目与尚缺的限定；有进展时可按游标续读，空页时可按提示的 `findingId` 和 `limit=8192` 单独读取，不带旧偏移
+- **AND** 不把空页判作无资料，不重复确认已交发现，也不把同一任务的代表条目当作全部依据
+
+### Requirement: Direct further investigation at an unresolved planning condition
+
+绑定小说的父侧规划工具说明 SHALL 引导主 Agent 按尚未解决的必要条件选择回读、定向补查或等待；在收到结果后重新判断是否仍需调查。说明 MUST NOT 将一次额外读取失败等同于既有原文失效，也不得禁止必要入口查找、独立复核或实质冲突处理。该指引 MUST NOT 改变普通任务、子任务、工具目录、执行顺序或调度行为。
+
+#### Scenario: Wait for the result that determines whether a fallback is necessary
+
+- **WHEN** 父任务需要找回已交短摘，是否还要抓取同一网页取决于回读能否补齐限定
+- **THEN** 指引建议先收取并核对回读结果，不在同一回复中将该网页作为无条件兜底同时抓取；不依赖回读结果的另一项必要调查仍可推进
+
+#### Scenario: Distinguish a direct lookup from a passive wait
+
+- **WHEN** 仅缺复位限制，灯号已有完整依据，且作者允许的原档给出了可直接查询的同版校订入口
+- **THEN** 指引允许先定向补查校订，收到依据后合批，不默认同时重抓站点或为展示提前交付而拆批
+- **AND** 若该条件只能等指定任务交回，则可先交已有完整依据的独立材料，没有独立工作时直接定向等待；超时本身不代表任务失败
+
+#### Scenario: A failed redundant fetch does not erase supported facts
+
+- **WHEN** 拟写事实已有当前可核对的同版官方原文及引用，额外抓页失败或搜索无匹配，没有新的反证或未尽的独立核验要求
+- **THEN** 指引建议回到剩余材料，复用已有依据而非因该次失败默认扩搜、重复抓页或重启任务，不把失败的读取本身当作出处
+
+#### Scenario: An actual conflict or verification obligation remains open
+
+- **WHEN** 回读只给出局部限制、两个来源的适用版本有实质矛盾，或作者明确要求再作独立核验
+- **THEN** 指引保留在许可范围内查找必要入口与定向核实的路径，无法核实时明确说明剩余缺口，不拼接不同版本、不越界补查，也不以工具成功或任务终态宣称条件已齐
+
+### Requirement: End one planning investigation within its logical-round allowance
+
+绑定小说且显式携带 `planningResearch` 的每个新 `taskId` SHALL 从第 1 轮开始，最多执行预先确定的 N 个逻辑模型轮次，包含收尾。N 在本任务内固定，与主 Agent、兄弟任务和先前调查各自独立。当前工作区候选默认值为 8（含收尾）；6 和 12 只用于对照，不代表已证实最优档。一次模型回复中的多项工具执行、既有连接补发与同轮恢复 MUST NOT 另计一轮或重置额度。主任务、普通目录、未带该结构的书内查证与普通委派沿用现有策略；不得用工具名、搜索词、标题或 Skill 加载推断作用域。
+
+第 N 轮 SHALL 按原规则处理完整调用，先处理取消、真实失败及已经接受的终报。需要继续但已无轮次时，Harness SHALL 保留可交结果及仍待查的具体点；有已接受的报告或发现时以 `partial`、没有可交结果时以 `failed` 结束，均以 `task_budget` 标明原因。MUST NOT 捏造未证原因、把候选提升为答案、增加隐藏收尾请求或重启任务。既有报告、条目与出处在父 Run 内仍可回读，私有快照不传给下一项任务。
+
+#### Scenario: Count a multi-tool response and its recovery once
+
+- **WHEN** 同一规划子轮出现合格的传输补发或同轮恢复，完整回复包含一次报告和多次独立网页查询
+- **THEN** 该轮仅消耗一个逻辑轮次，各次实发仍按独立 `spanId` 计入实际工作量；不执行截断批次、不为补发增加调查轮次
+
+#### Scenario: Make the last useful round visible and honor an early or last answer
+
+- **WHEN** 候选 N 为 8，任务仍需第 6、7、8 轮，或在第 3 轮已经明确答完
+- **THEN** 尚在运行的任务能在相应既有请求获知收尾临近、聚焦余项和当前是末轮，不能挤掉必要原文；第 3 轮或第 8 轮答完均立即正常结束，不为凑数、确认或总结另起请求
+- **AND** 主动 `partial`、明确未证及已接受终报后同批剩余调用按原规则处理，不冒充预算退出
+
+#### Scenario: Keep partial evidence without granting a ninth investigation
+
+- **WHEN** 第 8 轮提交新的合规 `evidence` 后仍有未答点，或末轮又取得网页但没有后续子请求接收该页
+- **THEN** 原已交条目与本轮已接受的新条目保持可查，待查和此前明确未证分别可辨；未交接的新网页不算已读证据。无论新来源或同址重读都不能启动第 9 轮或新窗口
+
+#### Scenario: Keep the last usable result and recompute current gaps
+
+- **WHEN** 早期有可用摘要，末轮只报了无法匹配的定位，或末轮确认旧发现但还有另一待查点
+- **THEN** 到限保留最后可用摘要和可读条目，按最终点状态区分未证、已答和待查。空进展不覆盖摘要，已答点的旧缺口不再列为该点待查，长缺口可从报告取回
+
+#### Scenario: No usable report or a real error at the boundary
+
+- **WHEN** 末轮仍要继续但未交任何可用结果，或分别发生用户取消、网关失败、请求超时、提前无报告自然退出
+- **THEN** 只有第一例按无结果的 `failed / task_budget` 结束；其余按原停止原因与已有交付处理。任何一例都不抹去兄弟任务已交成果，不自动补派
+
+### Requirement: Collect a selected batch of novel investigations without losing progress
+
+绑定小说的父侧 `wait_tasks` SHALL 支持可选 `until="settled"`；仍按 `taskIds` 查询本 Run 去重后的所选任务，保留原 `waitMs` 默认值、0 至 30,000 ms 取值范围及取消语义。所选已知任务全部终止或本次到时即返回快照，进展仍保存并可交接；普通目录与省略该选项的行为不变。父侧 SHALL 能在现有请求预算内区分本 Run 已接受的规划任务中仍在执行、已终止但结果待送、已完成交接的状态。仅在下一次本来就要派发的主请求按实际载荷确认；状态、索引、摘要、原文和完整报告不混算。
+
+#### Scenario: One progress report is not a completed batch
+
+- **WHEN** 同时有 A、B、C，父侧选 A、B 等终态，A 发布进展后完成，B 仍在运行
+- **THEN** 等待不因 A 的进展或完成就提前返回；B 结束时不等 C。父侧能看出 C 仍在运行，不能把所选范围的零活跃数当作全体终态
+- **AND** B 可以是部分完成、失败或超时，不要求每项都成功，A 的报告和已送达标记不丢失
+
+#### Scenario: Selection, timeout and cancellation remain independent
+
+- **WHEN** 选择重复 ID 和未知 ID，或 `waitMs=0`、等待到时仍有在途任务、父 Run 在等待中停止
+- **THEN** 未知 ID 不冒充已完成，仍返回已知项；零等待只查询，到时保留当前进展及仍运行的 ID，不终止调查。父 Run 取消立即解除等待，取消并回收在途任务，不遗留监听或后续派发
+
+#### Scenario: A late or projected terminal result still needs delivery
+
+- **WHEN** 已派发进展版本后才出现终报，或下一请求只有状态和索引、预算不足或未实际发出
+- **THEN** 进展不替代终报，未送的有效结果有后续通知或定向读取途径。没有报告的失败只交接实际状态和原因；不为通知专门新增请求，不把无报告当作仍须等待的成功报告

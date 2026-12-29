@@ -257,15 +257,42 @@ test('one scoped search supplies a same-revision quote to the existing chapter p
 test('delegated tool catalogs are scoped to pure queries from the bound session', async (t) => {
   const { ws, ctx, bookId } = await fixture(t);
   const files = new FileTools(ws, join(ws.libraryRoot, 'state'));
-  const book = taskReadTools(ws, files, ctx.session);
+  const webFixture: typeof fetch = async (input, init) => {
+    assert.equal(String(input), 'https://example.test/start');
+    assert.ok(init?.signal);
+    const response = new Response('A fetched official source for the fixture.', {
+      headers: { 'content-type': 'text/plain' },
+    });
+    Object.defineProperty(response, 'url', { value: 'https://example.test/final' });
+    return response;
+  };
+  const book = taskReadTools(ws, files, ctx.session, undefined, webFixture);
   assert.deepEqual(
     book.map(({ name }) => name),
-    ['book_search_text'],
+    ['book_get_context', 'book_search_text', 'web_search', 'web_fetch'],
   );
   assert.ok(!Object.hasOwn(book[0].schema.properties as object, 'novelGoal'));
-  assert.ok(!book.some(({ name }) => name === 'book_get_context'));
   const before = await ws.readDocument(bookId, first);
-  const page = (await book[0].execute({ queries: [quote], scope: { from: 1, to: 1 } }, ctx)) as
+  const at = body.indexOf(quote);
+  const original = (await book[0].execute(
+    {
+      type: 'chapter',
+      documentId: first.id,
+      revision: before.revision,
+      offset: at,
+      length: quote.length,
+    },
+    ctx,
+  )) as DocumentPage;
+  assert.deepEqual(original.range, [at, at + quote.length]);
+  assert.equal(original.document.body, quote);
+  const fetched = (await book[3].execute({ url: 'https://example.test/start' }, ctx)) as {
+    url: string;
+    citation: string;
+  };
+  assert.equal(fetched.url, 'https://example.test/final');
+  assert.ok(fetched.citation.includes(fetched.url));
+  const page = (await book[1].execute({ queries: [quote], scope: { from: 1, to: 1 } }, ctx)) as
     BookSearchPage | undefined;
   assert.equal(page?.matches[0]?.id, first.id);
   assert.equal((await ws.readDocument(bookId, first)).revision, before.revision);

@@ -44,7 +44,7 @@ function pages(tool: string, value: unknown) {
   }));
 }
 
-function fragments({ tool, result }: ReadHandoff): Fragment[] {
+export function bookReadFragments({ tool, result }: ReadHandoff): Fragment[] {
   if (!result.ok) return [];
   if (tool === 'book_search_text') {
     return (searchPage(result.value)?.matches ?? []).flatMap((hit) =>
@@ -221,7 +221,7 @@ export class ActiveBookEvidence {
 
   recordDispatch(results: readonly ReadHandoff[]) {
     for (const handoff of results) {
-      for (const fragment of fragments(handoff)) {
+      for (const fragment of bookReadFragments(handoff)) {
         if (this.observed.get(docKey(fragment)) === fragment.revision) this.remember(fragment);
       }
       this.recordSearchDispatch(handoff);
@@ -339,7 +339,7 @@ export class ActiveBookEvidence {
 
   private projectFragments(native: readonly ReadHandoff[], limit: number) {
     if (limit <= 0 || !this.recent.length) return { text: '', count: 0 };
-    const covered = native.flatMap(fragments);
+    const covered = native.flatMap(bookReadFragments);
     const candidates = this.recent
       .slice()
       .sort((left, right) => (left.kind === 'read' ? 0 : 1) - (right.kind === 'read' ? 0 : 1));

@@ -118,7 +118,7 @@
 
 ### Requirement: Story materials can be generated independently
 
-绑定作品的主 Agent SHALL 能直接把所生成的主体、伏笔和大纲 Markdown 交给 `book_apply_changes`，按目标提供创建、补空、更新或大纲追加所需的字段和当前修订。资料保存 MUST NOT 发起另一个生成／语义审校请求、要求整书或逐项登记、依赖另一类材料已完成，或把非空已有说明当作补空目标。独立资料和只准备任务不启动章节正文生成。需写新章时可先保存当前章的目录条目作为目标身份；无需其他目标章或全部资料先就绪。未确定锚点的伏笔可先保存说明；不能伪造章节 ID 或准备占位章绕过关系。
+绑定作品的主 Agent SHALL 能直接把所生成的主体、伏笔和大纲 Markdown 交给 `book_apply_changes`，按目标提供创建、补空、更新或大纲追加所需的字段和当前修订。资料保存 MUST NOT 发起另一个生成／语义审校请求、要求整书或逐项登记、依赖另一类材料已完成，或把非空已有说明当作补空目标。独立资料和只准备任务不启动章节正文生成。需写新章时可先保存当前章的目录条目作为目标身份；无需其他目标章或全部可选资料先就绪。整书若已委派规划调查，首次起草决定另遵循整书调查交接与最终回执规则，不改变独立材料的写入条件。未确定锚点的伏笔可先保存说明；不能伪造章节 ID 或准备占位章绕过关系。
 
 #### Scenario: Save the first useful asset without scheduling the rest of the book
 
@@ -184,7 +184,7 @@ Agent 在相近目标间 SHALL 区分各自适用的取材，不将某项的来�
 
 作者自然语言要求完成全书或未限定子集的 N 章故事时，同一个主 Agent SHALL 保留完整目标，按实际作品状态和适用的 `generate-novel` 指引规划，不缩成几个独立章而算整个目标达成。作者只要求指定章、局部增补或只准备资料时，Agent SHALL 遵循该目标，不自动写完整书或接管旧目标。Skill 可按需使用，不是写入条件。Harness MUST NOT 固定实现「大纲→主体→伏笔→目录→正文」这类阶段调度，不要求逐动作范围登记、一次生成所有目标 ID 或激活目标才允许写。
 
-整书 SHALL 能按当前有意义的范围分批保存大纲、资料、目录和完整章稿，各类可独立交付时互不阻塞。新增目录维持已有章节 ID 和相对顺序，当前所需的稳定 ID 可随本次写作分批建立。正文逐章使用现有流式能力，默认复用仍有效的非空稿件。完成核对应包括本次完整目标、作者要求的资料、有效目录和实际正式正文；一页、一个窗口、计划或全书目录不代表整书完成。运行可按既有边界续接 100 章、500 章与更长目标，不要求提前分配所有章 ID。
+整书 SHALL 能按当前有意义的范围分批保存大纲、资料、目录和完整章稿，各类可独立交付时互不阻塞。已委派规划取材的整书任务，首次正式起草是依赖本轮规划调查结果和相关写入回执的决定，而不是与最后一批规划变更相互独立的动作。新增目录维持已有章节 ID 和相对顺序，当前所需的稳定 ID 可随本次写作分批建立。正文逐章使用现有流式能力，默认复用仍有效的非空稿件。完成核对应包括本次完整目标、作者要求的资料、有效目录和实际正式正文；一页、一个窗口、计划或全书目录不代表整书完成。运行可按既有边界续接 100 章、500 章与更长目标，不要求提前分配所有章 ID。
 
 同一会话明确续写时 SHALL 核对目标和最新稿件、回执、有效断点，保留已有成果与作者限制。任一独立产物未完成应保留为缺口，不通过删除关联、重复建章、改写旧稿或降低总目标来模仿完成。仅打开会话不启动写作。
 
@@ -249,6 +249,8 @@ Agent 在相近目标间 SHALL 区分各自适用的取材，不将某项的来�
 
 写章工具 SHALL 在收到协议认可的完整正文、并通过取消与受管版本检查后才正式提交。供应商明确触限、不完整流、本地篇幅保护、本地超时、修订冲突和取消保持独立分类。截断预览不得写为正式正文、已完成片段或进度。响应头后的暂态不完整流按现有单元规则，仅在未提交、未取消且必要前提仍有效时重取一次，与头前连接补发共用既有额外派发总额。
 
+未显式指定其他策略的整章及片段正文流（`chapterDraftStream`）SHALL 从每次派发起等待 HTTP 响应头最多 60 秒，获头后另计 60 秒等待首个有效载荷，此后空闲时限为 60 秒。自原请求首次派发起的绝对总时限为 300 秒，任何阶段切换或连接补发均不得延后该截止时间。普通请求、分段规划和控制请求沿用各自的时限。
+
 `draft`、`append` 和明确重写 SHALL 能通过单次请求交付普通章节，并可按实际篇幅分段组合。触限有可拆分正文时，缩小未完成单元、保留原任务和已有完整片段。对于使用适用长流时限的请求，保留启动、空闲和总时限区分；收到响应头后的明确本地流时限可按现有单元拆分策略续接，并保留原超时分类。目标版本冲突、取消或最小单元仍失败时停止重复派发并返回原因与可恢复片段。以上技术恢复不依赖整书登记或指引状态，也不产生语义审校重试。
 
 每次请求 SHALL 使用当前单元和实际必需衔接，允许复用已完整片段的相关尾部，跨章事实仍以已提交正文为准。正常完成片段可作私有断点；完成章节按现有路径正式交付。`draft` 不覆盖非空正文，`append` 保留旧稿，`replace` 针对明确重写目标，`insert` 保留当前修订和唯一锚点及只插入的语义。
@@ -284,6 +286,11 @@ Agent 在相近目标间 SHALL 区分各自适用的取材，不将某项的来�
 
 - **WHEN** 作者明确继续同一章，现有断点含仍有效的完整片段和未生成的后段
 - **THEN** 复用有效片段，实际请求从私有已写内容末尾继续；进度仍属同章，最终仅提交一次完整章稿
+
+#### Scenario: Separate the production header and first-payload deadlines
+
+- **WHEN** 默认正文流在派发后 59.999 秒收到响应头，又过 59 秒收到首个有效载荷并正常完成
+- **THEN** 请求可成功；若派发满 60 秒仍未获头则为 `headers` 超时，若及时获头后满 60 秒仍无有效载荷则为 `first_payload` 超时。两种超时均不提交迟到正文
 
 ### Requirement: Resume the pending chapter request after a transient connection failure
 
@@ -813,3 +820,390 @@ Writer SHALL 从本书当前已保存大纲中定位目标章的计划，支持�
 
 - **WHEN** 连接或模型不唯一、不可用或被替换，一组中途切换指南、实际未覆盖规划或正文参考、发生未完成或证据不足
 - **THEN** 分组记录阻塞、已提交进度、实际派发和未覆盖范围，该次不能冒充完整通过。能独立执行的另一组照常验证。不得自动换模型、借用另一组数据或把预算回退误报为全文派发
+
+### Requirement: Guide planning citations by what the excerpt directly supports
+
+为大纲、主体或伏笔取用官方资料时，`generate-novel` SHALL 指导主 Agent 按实际收到的原文、来源、版本和适用条件核对拟写的具体事实。仅命中官网、找到同页、得到合规候选或记录了归因 MUST NOT 被指引当作整段已有官方依据。指引 SHALL 区分原文支持的事实、尚未核实的条件与本书扩写，允许复用足够的发现；核对建议不得成为写入审批或强制调查步骤，也不得自动触发额外模型请求。
+
+#### Scenario: A heading supports a name but not the described effect
+
+- **WHEN** 子任务交回的短摘只有能力名，计划中的主体卡还描述了效果和使用限制
+- **THEN** 指引说明可只引用名称，将扩写与官方事实分开；若效果必须有官方依据，可定向查找支撑该版本效果的正文或标为未证，不让标题为扩写背书
+
+#### Scenario: A complete excerpt can be reused without repeating the investigation
+
+- **WHEN** 已派发短摘与目标版本、人物和条件一致，另一项只有索引或缺少决定性条件
+- **THEN** 指引允许直接采用前者并把引用随对应段落保存，只对后者按需回读完整发现或复核；无需重复抓取充分的来源、等待所有任务或为归因另发写入
+
+#### Scenario: Guide children to resolve the actual gap rather than rephrase evidence
+
+- **WHEN** 主 Agent 委派多项规划取材，已有合规结论可复用，但同一片段还支持另一独立条件
+- **THEN** 派工示例可提醒子任务核对相邻实读原文和已有结论，足够时按原 ID 确认，有新事实才另交，无法核实时说明具体缺口；不要求每页报告或限制交付条数
+
+### Requirement: Scope delegated planning questions by the facts needed in the draft
+
+对大纲、主体或伏笔确需多路官方取材的场景，`generate-novel` 与规划派工字段说明 SHALL 引导主 Agent 通过现有派工信息说明用途、目标版本、各点所需事实及可省略的背景扩展。指引 SHALL 允许不同点分别答复、先交或明确未证，不把搜集更多例子当作完成条件。指引 MUST NOT 缩减作者要求、强制分工、要求独立资料等齐调查才保存、增加必填参数或改变独立材料的写入条件。
+
+#### Scenario: Describe the intended use and exclude only optional expansion
+
+- **WHEN** 某主体卡只需指定版本的使用次数和重置条件，另有一项独立的官方取材问题
+- **THEN** 派工示例能以现有 `use`、`sourceScope`、`required[].need` 和 `deliverable` 表明两项必要条件和独立交付方式，无需遍历历代持有者或把同题不同网址拆成任务；若作者也要求核实持有者，该要求仍保留
+
+#### Scenario: Keep supported facts usable while another point is unresolved
+
+- **WHEN** 主 Agent 已收到足以支撑某项成稿事实的同版短摘，另一点尚缺必要条件或只有错版线索
+- **THEN** 指引允许核对并复用前者，只对确实影响成稿的缺口定向补查或说明未证，不要求子任务先统一交终稿、主 Agent 重抓充分来源或等齐所有点才保存独立材料
+
+### Requirement: Use planning navigation and saved evidence to resolve only necessary gaps
+
+`generate-novel` 的派工示例及规划子任务说明 SHALL 以拟写事实、目标版本及不可缺少的限定界定每一点的回答边界，区分资料入口、已读原文、可用事实、完整答案与本书扩写。指引 SHALL 允许按需在已读目标资料中定位、展开同点已有发现、查具体入口或如实留缺，不把遍历网站、重复取得相同文字、搜集更多例子或等待其他点当作交付要求。
+
+主 Agent SHALL 按实际收到的短摘、出处及适用条件核对成稿，只对影响采用的缺口定向回读或复核。子任务私有视图 MUST NOT 被当成主 Agent 已读；主 Agent 仍用 `read_task_report` 获取已交发现。指引不得引入额外审查、强制检索、写入审批或新的模型回合。
+
+#### Scenario: Stop broadening an unproductive directory search
+
+- **WHEN** 一个必要条件只找到长目录、重复正文或第三方指向目标站的入口，任务内可见资料仍不足
+- **THEN** 示例区分定位入口与核实正文，有具体入口时可定向核对，确实无可行路径时可按点说明未证；不以目录、链接或查找失败证明设定，不要求连续翻目录或固定次数后停机
+
+#### Scenario: Resolve the actual remaining condition, not the number of findings
+
+- **WHEN** 四个待查点已有九条合规候选，一点的限制已由旧证补齐，一点仍需查同版限定，一点无法再核实，另一点有作者明确要求的独立事实
+- **THEN** 指引允许按原 ID 确认充分的点、只补必要限定、在 `unverified.reason` 中明确复用仍适用的具体缺口，并保留独立事实。尚有可查点继续用 `progress`，整项结束才主动用 `partial`，不用数量推定已答或自动沿用旧缺口
+
+#### Scenario: Cite only what the visible passage supports
+
+- **WHEN** 一个发现带有目标站出处但短摘只有编号或孤立标题，拟写内容还描述了作用和例外
+- **THEN** 指引允许仅引用编号或名称、另找同版直接依据、将扩写明确分开或说明未证；不把合规标签或相邻上下文当成整段官方依据，不为纠正引用要求暂停独立材料的保存
+
+### Requirement: Delegate a research boundary without narrowing the author's question
+
+`generate-novel` 和规划派工说明 SHALL 分开说明拟写用途、各点必需事实、可作证的来源与版本，以及可以继续调查的范围。示例 SHALL 按作者限制选择可选的 `planningResearch.boundary`，说明开放调查、仅限所列资料、沿资料明确指向的相关入口调查的区别。MUST NOT 将官方主机、起始网址或一次未命中当作封闭范围，不能为减少工作删去作者要求、强制分工或新增必填步骤。
+
+#### Scenario: Apply the same source standard to different research boundaries
+
+- **WHEN** 两份派单都需要同版官方依据，一份仅限列明的两份公告，另一份给出两处起点但允许查其他官方资料
+- **THEN** 示例分别使用 `listed` 和 `open` 或省略边界，均保留作者所需事实。前者在指定资料中无从核实时说明未证，后者可沿新的具体第一方线索补查；二者对出处与版本的要求不变
+
+#### Scenario: Follow a relevant supplement without re-reading every page as a directory
+
+- **WHEN** `linked` 任务提供长目录，具体条目另指向必要增补，普通已读正文没有其他可见入口
+- **THEN** 可从已知目录定位，复用已知地址并直接核对增补正文，不默认重抓无入口正文或遍历目录；导航情况不明时保留核对具体线索的选择，不把站点自身文字当成扩大范围的授权
+
+### Requirement: Deliver supported facts early and cite each source for what it proves
+
+`generate-novel` SHALL 示范按点先交付可采用事实，再为尚缺的条件定向补查。整点可由同点多条已接受的同版发现共同支撑，但每条结论 SHALL 只归于其直接依据。主 Agent SHALL 按实际收到的短摘、版本和出处采用事实，必要时按点读取其他已交发现。MUST NOT 用代表 ID、合规标签或归因记录代替缺失的限定，不要求额外审查、专门归因写入或等待所有点结束。
+
+#### Scenario: Save usable work while a sibling point still needs investigation
+
+- **WHEN** 子任务已交回两个可独立采用的事实，仍有另一点需要读取已知资料
+- **THEN** 派工示例允许同轮先交再查；父 Agent 实际取得所需条目后即可保存对应独立材料。尚未取得的增补不能当作已读，不要求为了阶段报告额外唤醒父 Agent
+
+#### Scenario: Cite two complementary passages without merging their provenance
+
+- **WHEN** 主 Agent 拟写使用次数与重置条件，当前只收到证明重置条件的增补短摘，次数来自同点另一条原档发现
+- **THEN** 可用 `read_task_report` 按点或 ID 回读缺少的已交原档。核实后在对应成稿处分别引用原档和增补，不以增补单独证明次数；若仍拿不到原档则缩小结论或标明未证，不把子任务私有回看当作父请求已读
+
+#### Scenario: Use one continuous passage when it supports the full rule
+
+- **WHEN** 同一份实发的同版连续短摘已直接支持次数、重置条件及成稿所需的全部限定
+- **THEN** 允许用一条完整事实及其出处交付和采用，不按数字、标点或句长强制拆分，不为验证已充分的条目再查网页或再作一轮报告
+
+### Requirement: Explain subject and clue creation in the first available material tool definition
+
+主 Agent 首次收到 `book_apply_changes` 工具定义时，工具说明和字段描述 SHALL 明确区分 `operations[]` 内的稳定 `id`、可读名称和同级 `body`。新建主体使用非空 `fields.name` 和 `fields.kind`（`character`、`item` 或 `scene`），新建伏笔使用非空 `fields.title`。定义 SHALL 给出不依赖其他材料的伏笔创建示例。`generate-novel` 的对应指引 SHALL 与工具一致，但首次正确调用 MUST NOT 依赖加载 Skill、查阅可选指南或先发生一次错误。
+
+#### Scenario: Create a clue before any subject or chapter exists
+
+- **WHEN** 绑定空书的主 Agent 尚未加载 Skill，作者只要求保存一条未排期的伏笔
+- **THEN** 首次可见的工具示例足以构造带 `type: "clue"`、`id`、`action: "create"`、`fields.title` 和 `body` 的操作，按示例可直接保存并核对真实修订，不要求主体、章节、占位目标或额外模型请求
+
+#### Scenario: Distinguish the subject name from the clue title in one request
+
+- **WHEN** 主 Agent 已写好一张主体卡和一条伏笔，准备在同一调用保存
+- **THEN** 可从工具定义区分两项各自的名称字段和主体类型，知道 `fields.name` 不能代替伏笔的 `fields.title`，正文及其所用出处仍随对应项一起保存
+- **AND** 该指引不将创建所需字段变成所有操作的必填项，不改变更新、补空、大纲追加、目录操作或可选归因的既有输入约定
+
+#### Scenario: Explain optional links without hiding requested relationships
+
+- **WHEN** 伏笔需关联某主体，但埋设章或回收章尚未决定
+- **THEN** 指引说明 `fields.subjectIds` 使用已提交的主体 ID，未确定的排期可省略，同一端的章节与情节点不可同时指定；不得虚构目标，或把省略作者明确要求的关联报告为已完成
+
+### Requirement: Identify correctable material fields without changing write outcomes
+
+当已有文档校验明确定位本次创建主体或伏笔的字段错误时，`book_apply_changes` SHALL 在对应失败项的有界 `error` 中说明模型可用的字段路径和修正方式，保留真实的 `reason`、目标身份和分项结果。说明 MUST NOT 依赖猜测、回显提交值、代填字段、放宽校验或新增写入前置步骤。无法定位到本次输入时 SHALL 保留原有错误语义，不将无效引用、冲突、占用、取消或旧稿读取错误误报为创建字段缺失。
+
+#### Scenario: A display name is not a clue title
+
+- **WHEN** 一项已进入工具执行的伏笔创建只给了 `fields.name` 而没有有效的 `fields.title`，文档校验因此失败
+- **THEN** 该项仍为 `failed`、原因为 `input_validation`；反馈明确指出 `fields.title` 需要非空文本，未生成该项目标或提交修订，也不以名称、ID 或正文替代标题
+
+#### Scenario: Give the correct field for a subject error
+
+- **WHEN** 已执行的主体创建因缺少主体名称或主体类型被文档校验拒绝
+- **THEN** 对应失败项分别指出 `fields.name` 或 `fields.kind` 的修正方式；类型错误说明可用类型，不建议填写伏笔标题
+
+#### Scenario: Separate a placement conflict from a missing reference
+
+- **WHEN** 一项伏笔对同一端同时指定章节和情节点，另一项引用格式合法但不存在的主体
+- **THEN** 前者给出同端排期字段的互斥规则，后者保留 `invalid_references` 及已有引用明细；两者均不得静默删除关系后写入
+
+#### Scenario: Preserve successful items and correct only the outstanding clue
+
+- **WHEN** 混合调用中主体已提交，伏笔因创建字段错误未提交，另一个无依赖的合法项仍能提交
+- **THEN** 整次调用保留 `partial_write`，`results` 按输入顺序反映每项状态，`committed` 带实际提交修订，`pending` 指向未提交的失败项；正常预算下下一次父请求可看到失败项的修正提示
+- **AND** 主 Agent 可只对仍不存在的伏笔用原 ID 修正创建，引用已提交的主体，最终读盘可核对各项说明与关联；不重放已成功项、不强制重试或触发额外模型回合
+
+#### Scenario: Preserve execution boundaries and existing manuscript protection
+
+- **WHEN** 调用在执行前即被拒绝，或其他操作遇到目标已存在、修订过期、文档占用或取消
+- **THEN** 不把未执行候选计为分项校验失败或成功；已执行操作继续遵守既有版本、占用和取消规则，不为修正字段覆盖已有稿件，也不向生产诊断或持久回执添加入参、原始错误或书稿内容
+
+### Requirement: Choose independent planning work before waiting for a different deliverable
+
+父任务的规划写入与等待指引及 `generate-novel` 示例 SHALL 以每份交付物实际需要的事实、作者要求、引用和写入前提区分可直接交付、仅缺可选扩展、仍缺必要条件三种情况。存在可推进的完整独立工作时 SHALL 建议先处理该工作；准备期间只有依赖指定任务未到结果时才建议定向等待。整书由规划转入起草时应先收齐为该次规划发起的全部调查终态，不把一个子项的进展、一次等待返回或局部保存当作调查完成。指引 MUST NOT 强制分批、轮询、改变工具顺序或增加专用模型回合，也不能通过占位、删除必要关系或降低作者要求实现提前交付。
+
+#### Scenario: Save the ready card without waiting for an optional extension
+
+- **WHEN** 器具卡只要求保管人、用途和地点，已有该版完整依据及出处；只有另一份伏笔要求的复位条件仍在调查
+- **THEN** 示例优先完成并保存器具卡，不默认把复位条件扩成该卡的前置要求；伏笔仍保留完整复位条件及其出处要求
+
+#### Scenario: Distinguish an author requirement from optional background
+
+- **WHEN** 作者明确要求器具卡本身也写完整复位限制，或所需的结构化关联目标尚未成功提交
+- **THEN** 不把欠缺条件的卡片当作已完整交付。可以先做其他独立工作，再定向核实、等指定结果、先交依赖项或如实说明缺口，不用伪造 ID 或不完整内容换取提交
+
+#### Scenario: Issue an independent save before a targeted wait without using future results
+
+- **WHEN** 父请求已具备独立材料的全部依据，写入工具和等待工具均已可用，另一份材料仍缺指定任务的结果，且是否等待不取决于本次保存结果
+- **THEN** 指引可示范同一次模型返回先调用 `book_apply_changes` 保存独立材料，再调用 `wait_tasks` 等待指定任务。要使用后续工具结果的操作须等实际收到结果的父请求才能据此决定
+- **AND** 分项失败、取消或等待超时不改变已提交项的真实结果；超时不等于子任务失败，不自动重放成功项
+
+#### Scenario: Keep valid batching and legitimate waits
+
+- **WHEN** 所需事实与写入前提均已齐备，或剩余所有必需材料都依赖尚未交回的同一调查结果
+- **THEN** 前者仍可一次合批并按分项结果核对，后者可直接定向等待，不要求空转、提前生成依赖稿件或为展示并行而额外调用工具
+
+### Requirement: Cite additional official assertions at their point of use across planning materials
+
+`book_apply_changes` 的模型可见说明及 `generate-novel` SHALL 引导主 Agent 在主体、伏笔或大纲实际采用官方事实的 Markdown 段落、列表项或表格行内随稿放置对应出处，包括在其他材料或原创段落中新增的官方断言。每个来源只支撑其直接证明的内容；已有充分依据可跨材料复用。指引 MUST NOT 将整篇链接表、另一份卡片的引用、`taskFindings` 或先前提交当作本段证明，不要求为纯原创推演虚构来源，也不改变正式写入和可选归因的条件。
+
+#### Scenario: Reuse a source without inheriting another card's citation
+
+- **WHEN** 站点卡已经引用官方站点档案，伏笔为表现误会又写明该站点的实际位置
+- **THEN** 即使该段标为本书原创，也应在使用该官方位置的内容块内附上对应出处；已有充分的可用原文和引用时不需要重抓，不用另一卡的链接替代
+
+#### Scenario: Localize multiple sources within the authored block
+
+- **WHEN** 同一条伏笔写到原档证明的次数、校订证明的复位限定和站点档案证明的灯号，或这些内容分散在列表和表格中
+- **THEN** 指引要求事实与对应引用同段、同项或同行，使用多个来源时分别匹配；相邻另一行、独立链接表或仅引用校订不足以证明全部条件。一个连续短摘已充分支持多项时不要求机械拆分
+
+#### Scenario: Separate fictional consequences from an unverified extension
+
+- **WHEN** 作者要求基于官方设定编写原创情节，主 Agent 还考虑加入未经证实的器具新用途
+- **THEN** 纯虚构的误会与后果可明确作为创作，不作为官方断言；无依据的可选设定可以不加，不为丰富背景默认扩查。若该用途本身是作者要求的官方事实，则保留核实或明确未证的责任
+
+#### Scenario: Keep first-write and citation responsibilities compatible
+
+- **WHEN** 主 Agent 未加载 Skill，直接创建带引用的主体与未排期伏笔，或混合调用仅部分成功
+- **THEN** 首次工具说明仍能区分 `fields.name/kind` 与 `fields.title`，让正文及出处同次提交。以分项回执和真实修订判断结果，只处理未完成目标；不为引用检查新增审核、审批、归因写入或隐式模型请求
+
+### Requirement: Resume planning from the remaining author deliverables
+
+`book_apply_changes` 的模型可见说明与 `generate-novel` SHALL 引导父任务在部分交付后，对照作者目标、已知稿件和分项回执，区分已满足项、未保存项与尚未尝试的目标。指引 SHALL 用剩余材料的必要事实、就地出处和真实关联决定下一步，前提齐备时优先完成该材料。指引 MUST NOT 以批次成功、`pending` 为空或有提交修订代替作者要求的完整性判断，不新增确认步骤、隐式请求或写入门槛。
+
+#### Scenario: An empty pending list does not finish an unattempted clue
+
+- **WHEN** 作者要求两张主体卡和一条联合伏笔，首批只提交了两张符合要求的卡，`pending` 为空，父请求现在有两卡的成功回执及伏笔所需的完整依据
+- **THEN** 即使未加载 Skill，写入说明也引导保留两卡的 ID 和修订，只提交尚未尝试的伏笔；若作者要求关联两卡，使用真实已提交的主体 ID，不要求重写两卡或重新核对与伏笔无关的事实
+
+#### Scenario: A mixed batch leaves a real dependency unresolved
+
+- **WHEN** 一张主体卡已成功保存，另一张未保存，剩余伏笔必须关联两张卡
+- **THEN** 指引保留成功项，只处理仍需完成的卡和伏笔；允许用已知稳定 ID 同批先提交依赖项再关联，若决定依赖新回执则在收到结果后再做
+- **AND** 无法兑现关联时报告真实缺口，不删除指定关系、虚构目标、重放成功项或将未执行候选当作已提交
+
+#### Scenario: Resolve uncertain results without replaying the batch
+
+- **WHEN** 分项结果为 `unchanged`、回执不完整、发现现稿有实质缺漏或目标修订已改变
+- **THEN** 指引不把未变化算作新提交；确需核实时仅核对受影响的现稿，按真实修订、占用状态和作者授权处理，不把保留已交成果理解为禁止必要更正
+
+#### Scenario: A rejected request has no item receipts
+
+- **WHEN** 剩余材料的写入候选在工具执行前被拒，而早先的独立材料已提交
+- **THEN** 指引保留早先成果，不把拒绝当作本批部分成功或某个字段必然有错；可按实际反馈修正未完成目标，不要求重新调查仍有充分依据的事实
+
+#### Scenario: Optional attribution is not an outstanding deliverable
+
+- **WHEN** 全部要求的材料、引用和关联已经完成，部分写入没有提供可选的 `taskFindings`
+- **THEN** 指引允许按既有收尾方式核对并总结，不为补归因再次提交、回读或调查，也不把缺少可选标注误报为未保存
+
+### Requirement: Organize official conditions and original consequences in a joint clue
+
+`generate-novel` SHALL 用部分材料已保存后的联合伏笔示例，示范如何在既有可见线索和回收真相的分工下安放来自不同来源的官方条件、对应引用与本书原创后果。示例 SHALL 保留必要限定和揭示阶段，不默认重复铺陈已写卡片的可选背景。示例 MUST NOT 成为新格式要求、语义审查或强制改写已有材料的理由。
+
+#### Scenario: Finish the clue without importing the entire subject cards
+
+- **WHEN** 作者只要求伏笔写明器具每轮次数、复位的时机、执行人和方式，以灯号为线索，并创作误会及其后果
+- **THEN** 示例在可见线索处给灯号配站点出处，在回收部分分别给次数和完整复位限制配原档与校订出处，按需单列揭示事实；原创误会和后果与官方断言分开，不为纯创作编造出处
+- **AND** 不因站点卡已写位置而要求伏笔再写位置，也不把保管人、用途或站点背景变成该伏笔的必查条件
+
+#### Scenario: Distinguish a repeated official assertion from a fictional reference
+
+- **WHEN** 伏笔另一处再次断言官方条件，或在原创段落明确写出官方站点位置，而其他句子只回指名称或描写虚构后果
+- **THEN** 示例要求每处实际断言在对应段落、列表项或表格行就地引证，不继承另一卡或相邻段落的链接；不把名称回指当成新增官方断言，也不为引用而默认重抓已有充分依据的来源
+
+### Requirement: Reassign only outstanding planning questions to fresh parallel children
+
+主 Agent SHALL 按作者目标、适用版本、实际交接的证据和现稿决定是否补查。对同批原有问题，先汇总各任务的终态、可用结果与未决点，必要时先定向找回已交原文。确有影响交付的缺口和可行核实路径时，主 Agent SHALL 能以新的显式 `start_task` 并行补派相互独立的问题，说明用途、约束、旧结论、缺口与新入口。仍在调查时可以增加独立的新问题，不能以改名重复派发同一未终止问题来刷新预算。后台 MUST NOT 自动补派，或以固定补查批数、关键词去重、读取失败次数代替主 Agent 判断。
+
+补派任务 SHALL 使用独立上下文和轮次，不继承父或旧子任务的原生历史、私有来源、未显式提供的附件或工具结果；主 Agent 仍能在原 Run 内回读旧条目。转述、索引及旧任务的 `findingId` 不能充当新任务实读原文。派工与收尾指引 SHALL 在已加载 `generate-novel` 和未加载该 Skill 的绑定小说路径均可获得，不因说明本身自动发起调查。
+
+#### Scenario: Start a second parallel batch for real gaps
+
+- **WHEN** 第一批一项已答完，另外两项到限留下互不依赖的同版校订和时间线缺口，两者均有新的明确入口
+- **THEN** 主 Agent 可显式并行发起两个新 ID，只派未决问题；已答原文和第一批已存材料继续可用，新任务从各自首轮开始，不重派已答项、不省略作者要求的复核
+
+#### Scenario: Retrieve instead of restarting
+
+- **WHEN** 充分原文已交但父请求只剩索引，或者先前任务的证据已经能满足作者要求
+- **THEN** 先定向回读或直接采用仍可核对的原文，不把历史投影、缺少可选归因、触限或额外抓页失败当成重新派同题的理由
+
+#### Scenario: No viable lead despite multiple web failures
+
+- **WHEN** 同一问题已经补查仍无可行路径，或搜索返回 202、抓页 404，只有另一个问题得到了可靠依据
+- **THEN** 不因错误次数自动结束或派工；保留可靠部分，区分必要未证和可选背景，不用同一入口反复换 ID，不为达成限轮指标放宽作者的来源或版本要求
+
+### Requirement: Decide the first whole-book draft after planning handoff and write feedback
+
+作者要求交付整书正文且主 Agent 为本次起草委派了规划调查时，主 Agent SHALL 在决定首次正式起草前收齐本次准备所发起的全部相关调查终态（含新增和补派），在实际主模型请求中处理最终结果、仍缺事项及必要原文，决定主体、伏笔、大纲哪些保留、采用、更新或省略。已确认的独立成果无需为收尾重写。最后相关规划写入的分项回执或缺失时针对当前修订的核对结果 SHALL 已交给主 Agent，再由它作出首次起草决定。规划早交、按需取舍和目录分批不变。
+
+判断顺序以产生首次起草调用的主模型请求实际派发为准。MUST NOT 将一次进展、所选子集无运行项、仅有索引、未交接的工具结果或本次模型回复内较早的写入调用视为已取得最终反馈。工具执行顺序、章稿使用最新存盘快照、首字预览或后续成功提交均不能补证此前已经取得反馈。采用和是否需要进一步核实由同一主 Agent 决定，不引入工具校验门槛、写入许可、自动拆批、隐式裁决或人工审批。
+
+#### Scenario: Keep saving ready materials while gathering the rest
+
+- **WHEN** 两个调查尚在运行，主 Agent 已有一份独立主体的充分资料，后续又补派一项必要调查
+- **THEN** 可先真实保存主体并并行推进其他准备；只有相关调查全部进入终态、必要结果送达且最终规划处置及回执已核对，才决定开始本次首章。无需等完全部未来章节目录或把所有背景写进作品
+
+#### Scenario: A late correction must inform the next decision
+
+- **WHEN** 主请求在途期间才收到最后一个终报，其中的同版校订改变先前保存的主体约束
+- **THEN** 在途请求不算收到该终报；主 Agent 在后续请求取得必要证据，决定修正受影响材料并核对实际结果后再决定起草，正文不沿用被推翻的限定。不因改订重新生成无关成果
+
+#### Scenario: A last write and first draft in one response do not count as reviewed
+
+- **WHEN** 同一回复包含最后一批尚待确认的规划写入和首章 `book_generate_chapter(mode=draft)`，或先等待再同批起草
+- **THEN** 即使调用依次执行且都成功，该轨迹也不满足先核对再起草的要求。合格路径中，作决定的主请求已包含相应最终结果或可核对的现稿；不要求再发专用审校请求
+
+#### Scenario: Handle mixed writes and uncertainty without fabricating success
+
+- **WHEN** 最后一批有部分成功、`unchanged`、版本冲突、参数拒绝或缺回执，或已有两张卡而要求的关联伏笔尚未尝试
+- **THEN** 保留实际成功项，仅针对缺口核实并修补，重新核对后再决定。`unchanged` 不算新提交，`pending` 为空不代表全书规划齐备。确实无法满足的关键前提应如实说明，不冒充已满足而起草
+
+#### Scenario: Terminal does not mean all facts were verified
+
+- **WHEN** 任务部分结束、失败或超时，主 Agent 已取得真实结果与可用证据，未证内容仅是可选背景
+- **THEN** 可省略可选内容或明确区分原创，使用已有充分依据继续创作，不无限等待、不要求每条调查成功、不强制读完未使用的明细
+
+#### Scenario: Leave independent and resumed work alone
+
+- **WHEN** 没有规划调查、仅准备资料、只指定一章或局部修改，或作者明确恢复一项中断的整书任务
+- **THEN** 无调查不加空等，资料任务不写正文，局部操作不接管旧整书。恢复时对照当前目标、现稿及可用回执，只收取新 Run 实际派出的本次调查；不开旧任务、不重用已清理的 ID，不在后续每章重复整书收尾
+
+### Requirement: Compare first-payload deadlines on isolated chapter drafts
+
+首载荷时限试点 SHALL 通过项目接口在独立书库、新书和新会话中，针对同一合成题面的空目标章执行一次 `book_generate_chapter(mode=draft)`。仅改变该调用中正文流 `chapterDraftStream` 收到响应头后等待首个有效载荷的时限：A 固定为 60 秒（与生产首载荷默认值一致），B 为 120 秒。两臂整章与片段正文流的响应头、空闲和绝对总时限 SHALL 分别保持 30、60、300 秒，保留原有恢复规则。实验 MUST NOT 改变生产默认值、其他实例、非正文请求、公开接口或持久化设置。
+
+#### Scenario: Compare matched requests without planning drift
+
+- **WHEN** 运行同一对 A、B 试次
+- **THEN** 两臂采用同一构建、模型行、有效思考档、起始材料、章节目标和五篇随包正文指南，整章首发输出上限同为 8,320；可核对实际派发条件及选用的阶段时限。不重新生成整书规划，不继承另一臂的稿件或断点
+
+#### Scenario: Keep the candidate local to the trial
+
+- **WHEN** 先运行 B，再运行 A 或普通会话，或 B 内部发起只读回取、分段规划和拆段正文
+- **THEN** 只有 B 的正文流使用 120 秒首载荷时限，A 和普通写章仍使用 60 秒；非正文请求的原有时限不变，片段仍按原规则计算输出预算
+
+### Requirement: Verify first-payload boundaries and recovery with controlled streams
+
+离线验收 SHALL 使用可控 GenAI 流独立验证响应头、首个有效增量、已有进展后的空闲、绝对截止及取消。仅 HTTP 成功、空 SSE 事件或心跳 MUST NOT 算作有效进展；任何阶段均不得延后绝对截止。离线通过不得当作真实模型对照结果。
+
+#### Scenario: Separate late first payloads from keepalives
+
+- **WHEN** 在相同头部延迟下，头后分别到 59、61、90、119、121 秒才出现首个非空正文，随后可正常完成，或始终只有心跳
+- **THEN** 59 秒两臂原流均成功；61、90、119 秒仅 A 原流为 `first_payload` 超时，B 原流成功；121 秒和仅心跳两臂原流均为 `first_payload` 超时。可等比缩时，不能用首事件代替首载荷
+
+#### Scenario: Progress can precede a visible preview
+
+- **WHEN** 头后 20 秒先收到非空思考，70 秒才有正文并及时结束；另有收到有效增量后停滞超过 60 秒、未收到响应头即到期、持续进展至绝对截止的对照
+- **THEN** 首例两臂均成功，首次预览晚于首载荷；其余原请求分别记录 `idle`、`headers`、`total`，不算首载荷超时
+
+#### Scenario: Keep private fragments and final commits distinct
+
+- **WHEN** 原流超时后按现有规则拆段，或在等待、预览或恢复期间取消或遇到目标修订冲突
+- **THEN** 不完整预览被清理且不计入断点或正式正文；正常恢复的完整片段合并后只提交一次。取消或冲突保留既有有效进度，不提交迟到结果，不继续派发
+
+### Requirement: Bound the opt-in live Gemini deadline pilot
+
+真实试点 SHALL 只在单独显式启用时使用已保存的 `gemini_for_test`、唯一选定的 GenAI 模型行和 `xhigh`。预先固定 12 对的题面与串行顺序，AB、BA 各六对。整批上限为 24 个整章首发、96 次实际模型派发和 2 小时，所有轮次共享。常规测试和默认入口 MUST NOT 发起真实模型请求；不得自动改用其他连接、扩大预算或补抽样本。
+
+#### Scenario: Refuse an ambiguous or changed live setup without fallback
+
+- **WHEN** 没有显式启用、指定连接或模型不唯一、档位不可用，或已派发条件与冻结计划不一致
+- **THEN** 默认入口仅离线运行；已知不可用时不发真实请求。运行中发现失配时保留已发计数、标明原因并停止该批，不让失配样本进入有效配对，不替换模型重跑
+
+#### Scenario: Count actual sends and stop before crossing a cap
+
+- **WHEN** 连接补发、断流重取、分段规划或片段消耗剩余总额，或整批到时或被人工中止
+- **THEN** 每次真实派发只计一次，预备、退避、脚本调度不计。第 24 个首发后不得新增单元；第 96 次可在剩余时间内完成，但不得发出第 97 次。到时或中止即取消在途请求，不再排队；分别保留未启动、不完整配对和已提交结果
+
+#### Scenario: Leave the source workspace untouched
+
+- **WHEN** 试点正常结束、失败、超时或取消
+- **THEN** 原书库和原供应商配置不变；关闭隔离实例，清理临时凭据。报告不含凭据、地址、用户内容、原始请求响应、思考文本、稿件或原始日志
+
+### Requirement: Distinguish late original delivery from eventual chapter recovery
+
+试点报告 SHALL 以同一启动、worker、Run、工具调用和实际请求标识关联整章首发、响应头、首载荷和流终态，按原请求标识追踪补发与恢复。首次预览和正式提交均从整章首发派发计时。首发结果和章级结果 SHALL 分开列示，不能从另一次生成倒推已取消原流的结果。
+
+#### Scenario: Calculate header-relative wait and preserve unknowns
+
+- **WHEN** 同一请求的 `model.finished.firstPayloadMs` 和 `headersMs` 均为 8,801，或另一请求在头后 60 秒超时而没有 `firstPayloadMs`
+- **THEN** 前者头后等待为 0 毫秒，不取首个预览时间；后者仅列 `elapsedMs − headersMs` 为已观察等待下界，真实到达时刻未知。无匹配终态、无法辨别的边界或缺少必要指标单列，不填零或判作成功
+
+#### Scenario: Count a delivered late original only with matching evidence
+
+- **WHEN** B 组整章原请求的 `firstPayloadMs − headersMs` 在 `(60_000, 120_000)` 毫秒内，或原请求在晚到增量后失败再由拆段完成
+- **THEN** 只有原流正常结束、未借助替代生成、写章工具成功且唯一正式提交、回执与非空最终章稿修订一致时，才计作延长区间内原流交付。读数恰为 60,000 或 120,000 毫秒时单列为边界样本，不计入延长区间。晚到后失败另列；恢复成功只计章级交付，片段与回取不是新整章首发
+
+#### Scenario: Report tail cost and insufficient evidence
+
+- **WHEN** 生成比较报告，包含失败、取消、未提交、未配齐或没有慢请求的批次
+- **THEN** 分臂列出已启动数、有效配对数、各阶段结果、首预览与正式提交的中位数及 P90 和样本量、首发后 300 秒内及最终提交率、拆段率、实际模型派发、估算输入和可见用量。单列边界慢样本、断流、重复开头、遗漏及重复提交；缺失用量不以预算代替。样本不足时结论为证据不足，不自动变更默认时限
+
+### Requirement: Compare chapter response-header deadlines independently
+
+响应头试点 SHALL 使用独立实验入口与隔离实例，仅改变正文流响应头时限 A 30 秒、B 60 秒。两组首载荷、空闲及绝对总时限 SHALL 为 60、60、300 秒，不叠加首载荷试点的延长值，不影响普通会话或规划请求。默认与离线验证 MUST NOT 发起计费请求。
+
+#### Scenario: Delayed headers and a distinct post-header stall
+
+- **WHEN** 本地 GenAI 夹具在派发后 29、31、45、59、61 秒分别返回响应头，后续立即完整生成
+- **THEN** 29 秒两组均成功，31、45、59 秒仅 B 成功，61 秒两组均为 `headers` 超时；到达各自截止时不允许迟到写入。若 B 在 45 秒获头后又等待超过 60 秒无有效增量，则原请求为 `first_payload`，不算头前失败
+
+#### Scenario: Isolate and bound a live batch
+
+- **WHEN** 显式启用响应头真实试点
+- **THEN** 通过接口固定唯一 `gemini_for_test` GenAI 模型行、`xhigh`、五篇默认正文指南和 8,320 整章首发输出上限。四个合成题面三轮配对，AB、BA 各六对，逐单元独立书库和会话。跨轮最多 24 个首发、含恢复 96 次实发、2 小时；到限、失配或取消不扩批、不自动重跑、不写回原库或配置
+
+### Requirement: Distinguish late response headers from verified original delivery
+
+试点报告 SHALL 区分头前等待、头后首载荷、首预览和正式提交，独立记录头前超时、晚到后失败、恢复成功和原始首发交付。仅统计同一试次、Run、工具调用和首发请求的证据，不将另一臂或历史试次当作被截断原流的结果。
+
+#### Scenario: A late response is not necessarily a completed chapter
+
+- **WHEN** B 原始首发在 30 至 60 秒之间收到响应头，或在该臂截止时仍未收到头
+- **THEN** 仅 HTTP 200、有效载荷、正常协议结束、一次写章成功且唯一提交和回执匹配最终非空修订、没有替代生成时，记为晚到原流交付。错误响应、断流、拆段和补发不得记入；无头超时仅列已观察下界，缺失证据及恰在边界的读数另列
+
+#### Scenario: Report comparable outcomes without changing defaults
+
+- **WHEN** 核对本次试点结果
+- **THEN** 脱敏报告标明试验阶段、实测响应头分布和样本量、分组超时及提交率、同题结果和可比的延迟差、实际派发和可见用量。无慢请求或证据不足时不宣称等效，不凭试点自动更改默认值

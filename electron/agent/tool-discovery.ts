@@ -13,6 +13,7 @@ const readTools = new Set([
   'book_memory_recall',
   'web_search',
   'web_fetch',
+  'read_task_source',
 ]);
 const defaultControlTools = ['skill_search', 'skill_load'];
 const controlTools = new Set([
