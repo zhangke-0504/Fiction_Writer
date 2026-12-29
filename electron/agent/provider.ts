@@ -143,6 +143,7 @@ async function fetchModel(
   totalMs: number,
   assertTime: () => void,
   dispatched: () => void,
+  send: (url: string, init: RequestInit) => Promise<Response> = fetch,
 ): Promise<Response> {
   const cleanup = new AbortController();
   const requestSignal = AbortSignal.any([signal, cleanup.signal]);
@@ -157,7 +158,7 @@ async function fetchModel(
           )
         : undefined;
     assertTime();
-    pending = fetch(url, {
+    pending = send(url, {
       method: 'POST',
       headers,
       redirect: 'manual',
@@ -244,7 +245,7 @@ const defaultControlDeadlines: StreamDeadlines = {
   totalMs: 240_000,
 };
 const defaultChapterDraftDeadlines: StreamDeadlines = {
-  headersMs: 30_000,
+  headersMs: 60_000,
   firstPayloadMs: 60_000,
   idleMs: 60_000,
   totalMs: 300_000,
@@ -1120,11 +1121,24 @@ export function createProvider(
   );
 }
 
+/** Internal to an isolated pilot; never sourced from model or session settings. */
+export interface ChapterDeadlineTrial {
+  policy: 'baseline' | 'headers' | 'first_payload';
+  send?(
+    url: string,
+    init: RequestInit,
+    spanId: string,
+    policy?: Readonly<StreamDeadlines>,
+  ): Promise<Response>;
+  onUsage?(spanId: string, totalTokens: number): void;
+}
+
 /** The novelist's Session freezes an enabled-only mapping; utilities keep their own policy. */
 export function createHarnessProvider(
   profile: ModelProfile,
   key: string | undefined,
   selection: ThinkingOptionId,
+  trial?: ChapterDeadlineTrial,
 ): ModelProvider {
   const legacy =
     usesLegacyThinking(profile) &&
@@ -1150,6 +1164,7 @@ export function createHarnessProvider(
     undefined,
     undefined,
     thinking,
+    trial,
   );
 }
 
@@ -1171,7 +1186,17 @@ function makeProvider(
   timeoutMs: number | undefined,
   streamDeadlines: StreamDeadlines | undefined,
   thinking?: NonNullable<ReturnType<typeof mapThinking>>,
+  trial?: ChapterDeadlineTrial,
 ): ModelProvider {
+  // Both pilots use the original 30s header baseline, not the current production policy.
+  const chapterDeadlines = trial
+    ? {
+        headersMs: trial.policy === 'headers' ? 60_000 : 30_000,
+        firstPayloadMs: trial.policy === 'first_payload' ? 120_000 : 60_000,
+        idleMs: 60_000,
+        totalMs: 300_000,
+      }
+    : defaultChapterDraftDeadlines;
   const capabilities = savedCapabilities(profile);
   const officialZhipuChat = isOfficialZhipuChat(profile);
   const chapterRetrySupported = officialZhipuChat && /^glm-5\.3(?:-flash)?$/iu.test(profile.model);
@@ -1303,7 +1328,7 @@ function makeProvider(
             ? 180_000
             : defaultRequestTimeoutMs);
         const defaults = request.chapterDraftStream
-          ? defaultChapterDraftDeadlines
+          ? chapterDeadlines
           : request.controlRecovery
             ? defaultControlDeadlines
             : undefined;
@@ -1419,18 +1444,28 @@ function makeProvider(
               request.replayDeadline === undefined
                 ? totalMs
                 : Math.max(0, Math.ceil(absoluteDeadline - performance.now()));
-            response = await fetchModel(url, hdr, body, signal, attemptTimeoutMs, assertTime, () => {
-              failureStage = 'before_headers';
-              budget?.recordDispatch();
-              report('model.budget_dispatched', {
-                ...budgetFields,
-                ...connectionFields(),
-                dispatchCount: budget?.count,
-                totalTimeoutMs: attemptTimeoutMs,
-              });
-              if (connectionAttempt > 1) reportRetry('dispatched', 'network');
-              request.onDispatch?.(spanId);
-            });
+            const send = trial?.send;
+            response = await fetchModel(
+              url,
+              hdr,
+              body,
+              signal,
+              attemptTimeoutMs,
+              assertTime,
+              () => {
+                failureStage = 'before_headers';
+                budget?.recordDispatch();
+                report('model.budget_dispatched', {
+                  ...budgetFields,
+                  ...connectionFields(),
+                  dispatchCount: budget?.count,
+                  totalTimeoutMs: attemptTimeoutMs,
+                });
+                if (connectionAttempt > 1) reportRetry('dispatched', 'network');
+                request.onDispatch?.(spanId);
+              },
+              send && ((url, init) => send(url, init, spanId, deadlines && { ...deadlines })),
+            );
             break;
           } catch (cause) {
             if (!(cause instanceof ProviderConnectionError) || !cause.retryable || !budget) throw cause;
@@ -1538,6 +1573,11 @@ function makeProvider(
               if (advancement && (advancement.text || advancement.reasoning || advancement.args))
                 failureStage = 'stream';
               progress?.observe(advancement);
+              if (trial?.onUsage && genaiStream) {
+                const total = genaiObject(payload.value.usageMetadata)?.totalTokenCount;
+                if (typeof total === 'number' && Number.isSafeInteger(total) && total >= 0)
+                  trial.onUsage(spanId, total);
+              }
             },
             genaiStream,
           );

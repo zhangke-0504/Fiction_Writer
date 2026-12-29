@@ -471,7 +471,16 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
     aigcTool,
   } = await import('./agent/harness-execution.js');
   const skills = (skillCatalog ??= new SkillCatalog(skillsPath, guideStore));
-  const provider = createHarnessProvider(profile, key, thinkingOption);
+  const arm = test && process.env.FW_E2E_CHAPTER_SESSION;
+  const headerTrial = arm
+    ? (await import('./chapter-session-probe.js')).chapterSessionProbe(
+        arm,
+        stateRoot,
+        () => runs.stop(id, report),
+        process.env.FW_E2E_CHAPTER_SESSION_TARGET === '10' ? 10 : 1,
+      )
+    : undefined;
+  const provider = createHarnessProvider(profile, key, thinkingOption, headerTrial?.provider);
   const selectedChapterId =
     view.session.bookId && isId(chapterId)
       ? (
@@ -496,6 +505,7 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
     id,
     prompt,
     async (ctx) => {
+      headerTrial?.attach(ctx, workspace);
       const delegation = !test || process.env.FW_TEST_DISABLE_DELEGATION !== '1';
       let system =
         '你是 Fiction Writer 的本地 Agent。根据当前用户消息和同会话历史理解请求。只读或讨论时不修改；明确指向上文的执行请求可直接处理。需要新能力时用 tool_search 检索，候选不是授权。只在绑定目录工作。根据工具结果核对实际产物；不声称未完成的工作已保存。';
@@ -630,6 +640,8 @@ async function startSession(args: StartRun, report: ReportDiagnostic, requestId?
       } catch (error) {
         await work?.finish(ctx).catch(() => {});
         throw error;
+      } finally {
+        headerTrial?.flush();
       }
       await work?.finish(ctx);
     },

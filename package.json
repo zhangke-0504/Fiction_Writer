@@ -20,7 +20,9 @@
     "test": "tsx --test tests/*.test.ts",
     "test:e2e": "npm run build && playwright test",
     "test:deepseek": "tsx scripts/deepseek-smoke.ts",
-    "test:outline": "tsx scripts/outline-live.ts"
+    "test:outline": "tsx scripts/outline-live.ts",
+    "trial:chapter": "tsx scripts/chapter-deadlines/cli.ts",
+    "trial:whole-headers": "tsx scripts/chapter-deadlines/whole-book.ts"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.1",
