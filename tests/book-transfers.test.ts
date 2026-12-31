@@ -2,6 +2,7 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile, rm, mkdir, access } from 'node:fs/promises';
 import { join } from 'node:path';
+import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -46,7 +47,7 @@ async function setup(t: TestContext, probe?: ReadProbe) {
     },
     async (work, signal, progress, confirm) => {
       signal.throwIfAborted();
-      await prepareTransfer(work, progress, confirm);
+      return prepareTransfer(work, progress, confirm);
     },
   );
   await manager.init();
@@ -275,7 +276,13 @@ test('shutdown cancels pending work and releases the queue without publishing', 
     requestKey: randomUUID(),
     target: 'personal',
   } as const;
+  const opened = t.mock.method(fs, 'open');
+  const read = t.mock.method(fs, 'readFile');
+  const sampled = t.mock.method(fs, 'lstat');
   const accepted = await manager.start(input, zip);
+  assert.equal(sampled.mock.calls.filter((call) => call.arguments[0] === zip).length, 1);
+  assert.ok(!opened.mock.calls.some((call) => call.arguments[0] === zip));
+  assert.ok(!read.mock.calls.some((call) => call.arguments[0] === zip));
   assert.deepEqual(await manager.start(input, zip), accepted);
   assert.equal(last().format, 'zip');
   assert.equal(last().title, 'queued');
@@ -288,4 +295,96 @@ test('shutdown cancels pending work and releases the queue without publishing', 
   );
   assert.deepEqual(await start(), { problem: 'busy' });
   assert.equal((await workspace.listBooks()).books.length, 0);
+});
+
+test('queued ZIP imports reject missing, non-file, replaced and rewritten sources before decoding', async (t) => {
+  const { manager, dir, hold, start, held, last, release, idle, workspace, libraryRoot, published } =
+    await setup(t);
+  hold();
+  await start();
+  await held();
+  const blocker = last().taskId;
+  const paths = ['missing.zip', 'directory.zip', 'replaced.zip', 'rewritten.zip'].map((name) =>
+    join(dir, name),
+  );
+  const time = 1700000000;
+  for (const path of paths) {
+    // Invalid bytes would report 'archive' if the queued task proceeded to decoding.
+    await writeFile(path, 'old');
+    await fs.utimes(path, time, time);
+    const request = {
+      direction: 'import',
+      format: 'zip',
+      target: 'personal',
+      requestKey: randomUUID(),
+    } as const;
+    const reply = await manager.start(request, path);
+    assert.ok(reply && 'taskId' in reply);
+    assert.equal(last().phase, 'queued');
+  }
+  const [missing, directory, replaced, rewritten] = paths;
+  await rm(missing);
+  await rm(directory);
+  await mkdir(directory);
+  const saved = join(dir, 'saved.zip');
+  await fs.rename(replaced, saved);
+  await writeFile(replaced, 'new');
+  await fs.utimes(replaced, time, time);
+  const old = await fs.lstat(saved, { bigint: true });
+  const replacement = await fs.lstat(replaced, { bigint: true });
+  assert.notEqual(replacement.ino, old.ino);
+  assert.equal(replacement.mtimeNs, old.mtimeNs);
+  await writeFile(rewritten, 'new');
+  await fs.utimes(rewritten, time + 10, time + 10);
+  assert.ok(manager.cancel(blocker));
+  release();
+  await idle();
+  const tasks = manager.snapshot().tasks.filter((task) => task.format === 'zip');
+  assert.equal(tasks.length, paths.length);
+  for (const task of tasks) {
+    assert.equal(task.phase, 'failed');
+    assert.equal(task.problem, 'changed', task.title);
+  }
+  assert.deepEqual(published, []);
+  assert.equal((await workspace.listBooks()).books.length, 0);
+  assert.ok(!(await fs.readdir(libraryRoot)).some((name) => name.startsWith('.pending-transfer-')));
+});
+
+test('an active ZIP reserves its file across hard-link aliases, formats and status changes', async (t) => {
+  const { manager, workspace, file, dir, start, hold, held, release, idle, save, last } = await setup(t);
+  const { id } = await workspace.createBook({ title: 'Export', summary: 'Summary' });
+  const zip = join(dir, 'alias.zip');
+  await fs.link(file, zip);
+  const input = {
+    direction: 'import',
+    format: 'zip',
+    target: 'personal',
+    requestKey: randomUUID(),
+  } as const;
+  const { lstat } = fs;
+  t.mock.method(fs, 'lstat', async (...args: Parameters<typeof lstat>) => {
+    const stat = await lstat(...args);
+    if (String(args[0]).endsWith('.zip') && 'ctimeNs' in stat) stat.ctimeNs -= 1n;
+    return stat;
+  });
+  hold();
+  await start();
+  await held();
+  assert.deepEqual(await manager.start(input, zip), { problem: 'busy' });
+  const other = join(dir, 'other.zip');
+  await writeFile(other, 'other');
+  const alias = join(dir, 'other.txt');
+  await fs.link(other, alias);
+  const queued = await manager.start(input, other);
+  assert.ok(queued && 'taskId' in queued);
+  assert.equal(last().phase, 'queued');
+  assert.deepEqual(await manager.start(input, other), queued);
+  assert.deepEqual(await manager.start({ ...input, requestKey: randomUUID() }, other), {
+    problem: 'busy',
+  });
+  assert.deepEqual(await start(alias), { problem: 'busy' });
+  assert.deepEqual(await save(id, alias), { problem: 'busy' });
+  assert.ok(manager.cancel(queued.taskId));
+  release();
+  await idle();
 });

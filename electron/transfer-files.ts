@@ -1,4 +1,4 @@
-import { TransferError, fileStamp, identity } from './transfer-path.js';
+import { TransferError, fileStamp, identity, type ZipVersion } from './transfer-path.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { promises as fs, createReadStream } from 'node:fs';
 import { join, relative } from 'node:path';
@@ -11,6 +11,7 @@ export interface TransferWork {
   task: TransferTask;
   file: string;
   stamp?: string;
+  zipSource?: ZipVersion;
   root: string;
   staging: string;
   folder: string;

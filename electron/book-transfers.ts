@@ -15,7 +15,16 @@ import {
 import { isId } from '../shared/workspace-id.js';
 import type { WorkspaceService } from './workspace.js';
 import type { Progress, TransferWork } from './transfer-files.js';
-import { TransferError, fileStamp } from './transfer-path.js';
+import { documentStamp } from './document-stamp.js';
+import {
+  TransferError,
+  checkZipPath,
+  fileId,
+  fileStamp,
+  transferStat,
+  zipVersion,
+  type ZipVersion,
+} from './transfer-path.js';
 import { Publication, recoverTransfers } from './transfer-publication.js';
 import { fileInfo } from './novel-txt.js';
 
@@ -23,6 +32,8 @@ interface Job {
   task: TransferTask;
   file: string;
   stamp?: string;
+  fileId?: string;
+  zipSource?: ZipVersion;
   key: string;
   pub: Publication;
   stop: AbortController;
@@ -31,6 +42,7 @@ interface Job {
 interface ThreadMessage {
   progress?: Progress;
   ready?: boolean;
+  zipRead?: ZipVersion;
   confirm?: boolean;
   problem?: TransferProblem;
 }
@@ -43,16 +55,15 @@ function runThread(
   confirm: () => Promise<void>,
 ) {
   signal.throwIfAborted();
-  return new Promise<void>((resolve, reject) => {
+  return new Promise<ZipVersion | void>((resolve, reject) => {
     const thread = new Worker(new URL('./transfer-thread.js', import.meta.url), { workerData: work });
-    let ready = false,
-      error: unknown;
+    let ready: ThreadMessage | undefined, error: unknown;
     const stop = () => void thread.terminate();
     signal.addEventListener('abort', stop, { once: true });
     thread.on('message', (msg: ThreadMessage) => {
       if (signal.aborted) return;
       if (msg.progress) progress(msg.progress);
-      if (msg.ready) ready = true;
+      if (msg.ready) ready = msg;
       if (msg.problem) error = new TransferError(msg.problem);
       if (msg.confirm)
         void confirm().then(
@@ -68,7 +79,7 @@ function runThread(
     });
     thread.once('exit', (code) => {
       signal.removeEventListener('abort', stop);
-      if (code === 0 && ready && !error && !signal.aborted) resolve();
+      if (code === 0 && ready && !error && !signal.aborted) resolve(ready.zipRead);
       else reject(error ?? new TransferError('interrupted'));
     });
   });
@@ -126,7 +137,10 @@ export class BookTransferManager {
     if (importing ? !importTarget(input.target) : input.direction !== 'export' || !isId(input.bookId))
       return { problem: 'invalid' };
     try {
-      const stamp = await fileStamp(file);
+      const stat = await transferStat(file);
+      const stamp = stat && documentStamp(stat);
+      const selectedId = stat && fileId(stat);
+      const zipSource = importing && input.format === 'zip' && stat ? zipVersion(stat) : undefined;
       if (selectedStamp !== undefined && selectedStamp !== (stamp ?? null)) return { problem: 'target' };
       const bookId = importing ? randomUUID() : input.bookId;
       const info = importing
@@ -141,7 +155,11 @@ export class BookTransferManager {
       if (previous) return { taskId: previous };
       if (this.closing) return { problem: 'busy' };
       for (const existing of this.jobs.values()) {
-        const same = existing.key === key || (stamp && existing.stamp === stamp);
+        // Hard-link aliases of a ZIP source stay busy even if their status time changed.
+        const same =
+          existing.key === key ||
+          (stamp && existing.stamp === stamp) ||
+          ((zipSource || existing.zipSource) && selectedId && existing.fileId === selectedId);
         if (same || (!importing && existing.task.bookId === bookId)) return { problem: 'busy' };
       }
       const taskId = randomUUID(),
@@ -163,7 +181,16 @@ export class BookTransferManager {
         createdAt,
         destination: importing ? undefined : canonical,
       });
-      const job: Job = { task, file: canonical, key, stamp, pub, stop: new AbortController() };
+      const job: Job = {
+        task,
+        file: canonical,
+        key,
+        stamp,
+        fileId: selectedId,
+        zipSource,
+        pub,
+        stop: new AbortController(),
+      };
       this.jobs.set(taskId, job);
       this.requests.set(input.requestKey, taskId);
       this.changed();
@@ -227,6 +254,7 @@ export class BookTransferManager {
       const importing = task.direction === 'import';
       const version = () => this.workspace.exportVersion(task.bookId);
       const origin = importing ? undefined : await version();
+      let zipRead: ZipVersion | void;
       for (let attempt = 0; ; attempt++) {
         signal.throwIfAborted();
         const before = attempt && origin ? await version() : origin;
@@ -239,10 +267,11 @@ export class BookTransferManager {
           pressure: this.pressure,
           file,
           stamp,
+          zipSource: job.zipSource,
           tempId: pub.record.tempId,
         };
         try {
-          await this.execute(work, signal, update, async () => {
+          zipRead = await this.execute(work, signal, update, async () => {
             const now = await version();
             if (now.location !== before?.location || now.version !== before.version)
               throw new TransferError('changed');
@@ -256,7 +285,10 @@ export class BookTransferManager {
       }
       signal.throwIfAborted();
       await this.hold?.(signal);
-      if (importing && (await fileStamp(file)) !== stamp) throw new TransferError('changed');
+      if (importing && task.format === 'zip') {
+        if (!zipRead) throw new TransferError('interrupted');
+        await checkZipPath(file, zipRead);
+      } else if (importing && (await fileStamp(file)) !== stamp) throw new TransferError('changed');
       signal.throwIfAborted();
       update({ phase: 'publishing' });
       await pub.publish(stamp);

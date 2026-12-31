@@ -1,6 +1,7 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, writeFile, access, rm, readdir, rename } from 'node:fs/promises';
+import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -24,6 +25,7 @@ import {
 import { archivePaths, directories } from '../electron/zip-layout.js';
 import { renderDocument } from '../electron/documents.js';
 import { transferActive } from '../shared/contracts.js';
+import { checkZipVersion, zipVersion, type ZipVersion } from '../electron/transfer-path.js';
 
 async function fixture(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), 'fw-zip-'));
@@ -42,6 +44,7 @@ async function fixture(t: TestContext) {
     beforeConfirm?: () => Promise<void>;
     afterConfirm?: () => Promise<void>;
     beforePublish?: () => Promise<void>;
+    afterPrepare?: (version: ZipVersion | void) => ZipVersion | void;
   } = {};
   const manager = new BookTransferManager(
     service,
@@ -49,7 +52,7 @@ async function fixture(t: TestContext) {
     (id) => published.push(id),
     async () => hooks.beforePublish?.(),
     async (work, signal, progress, confirm) => {
-      await prepareTransfer(
+      const version = await prepareTransfer(
         work,
         (p) => {
           progress(p);
@@ -61,6 +64,7 @@ async function fixture(t: TestContext) {
           await hooks.afterConfirm?.();
         },
       );
+      return hooks.afterPrepare ? hooks.afterPrepare(version) : version;
     },
   );
   t.after(() => manager.shutdown());
@@ -82,7 +86,7 @@ async function fixture(t: TestContext) {
   }
   async function success(bookId?: string, path = file) {
     const task = await send(bookId, path);
-    assert.equal(task.phase, 'completed', task.problem);
+    assert.equal(task.phase, 'completed', task.problem ?? 'transfer did not complete');
     return task;
   }
   return { service, manager, open, file, dir, libraryRoot, published, hooks, send, success };
@@ -383,3 +387,192 @@ test('truncate and disambiguate titles including generated suffixes', () => {
   assert.equal(new Set(paths.map((p) => p.toLowerCase())).size, 3);
   assert.ok(paths.every((path) => path.length < 130));
 });
+
+test('ZIP accepts a status-only change before the first read only on Windows', async (t) => {
+  const { file, send, published, hooks } = await fixture(t);
+  await pack(file, [['正文/1.md', 'A']]);
+  const bytes = await readFile(file);
+  const { lstat } = fs;
+  let accepted: bigint | undefined;
+  let publishing = false;
+  t.mock.method(fs, 'lstat', async (...args: Parameters<typeof lstat>) => {
+    const stat = await lstat(...args);
+    if (args[0] === file && 'ctimeNs' in stat && (accepted === undefined || publishing)) {
+      accepted ??= stat.ctimeNs - 1n;
+      stat.ctimeNs = accepted;
+    }
+    return stat;
+  });
+  const task = await send();
+  assert.notEqual(accepted, undefined);
+  if (process.platform === 'win32') {
+    assert.equal(task.phase, 'completed', task.problem ?? 'ZIP import did not complete');
+    // If the path goes back to A after reading R, the publication check must still use R.
+    accepted = undefined;
+    hooks.beforePublish = async () => {
+      publishing = true;
+    };
+    assert.equal((await send()).problem, 'changed');
+    assert.ok(publishing);
+    assert.deepEqual(published, [task.bookId]);
+  } else {
+    assert.equal(task.problem, 'changed');
+    assert.deepEqual(published, []);
+  }
+  assert.deepEqual(await readFile(file), bytes);
+});
+
+test('ZIP verifies the opened handle before reading and closes a mismatched file', async (t) => {
+  const { file, dir, service, libraryRoot, published, send } = await fixture(t);
+  const other = join(dir, 'other.zip');
+  await pack(file, [['正文/1.md', 'A']]);
+  await pack(other, [['正文/1.md', 'B']]);
+  const { open } = fs;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  let reads = 0;
+  t.mock.method(fs, 'open', async (...args: Parameters<typeof open>) => {
+    if (args[0] !== file) return open(...args);
+    handle = await open(other, 'r');
+    t.mock.method(handle, 'read', () => {
+      reads++;
+      throw new Error('read from mismatched ZIP');
+    });
+    return handle;
+  });
+  const task = await send();
+  assert.equal(task.problem, 'changed');
+  assert.equal(handle?.fd, -1);
+  assert.equal(reads, 0);
+  assert.deepEqual(published, []);
+  assert.equal((await service.listBooks()).books.length, 0);
+  assert.ok(!(await readdir(libraryRoot)).some((name) => name.startsWith('.pending-transfer-')));
+});
+
+test('only Windows pre-read checks can tolerate ctime drift with a reliable file identity', async (t) => {
+  const { file } = await fixture(t);
+  await writeFile(file, 'A');
+  const stat = await fs.lstat(file, { bigint: true });
+  const read = zipVersion(stat);
+  const selected = { ...read, ctimeNs: read.ctimeNs - 1n };
+  const conflict = { problem: 'changed' };
+  checkZipVersion(selected, stat, 'beforeRead', 'win32');
+  checkZipVersion(read, stat, 'strict', 'win32');
+  assert.throws(() => checkZipVersion(selected, stat, 'strict', 'win32'), conflict);
+  assert.throws(() => checkZipVersion(selected, stat, 'beforeRead', 'linux'), conflict);
+  for (const key of ['dev', 'ino', 'birthtimeNs', 'size', 'mtimeNs'] as const) {
+    const changed = { ...selected, [key]: read[key] + 1n };
+    assert.throws(() => checkZipVersion(changed, stat, 'beforeRead', 'win32'), conflict, key);
+  }
+  for (const key of ['dev', 'ino', 'birthtimeNs'] as const) {
+    const unknown = Object.assign(Object.create(stat), { [key]: 0n });
+    assert.throws(
+      () => checkZipVersion({ ...selected, [key]: 0n }, unknown, 'beforeRead', 'win32'),
+      conflict,
+      key,
+    );
+  }
+});
+
+test('ZIP never publishes missing, failed or late preparation results', async (t) => {
+  const { file, send, published, hooks, manager, service, libraryRoot } = await fixture(t);
+  await pack(file, [['正文/1.md', 'A']]);
+  hooks.afterPrepare = () => undefined;
+  assert.equal((await send()).problem, 'interrupted');
+  hooks.afterPrepare = () => {
+    throw new Error('failed executor');
+  };
+  assert.equal((await send()).phase, 'failed');
+  hooks.afterPrepare = (version) => {
+    manager.cancel(manager.snapshot().tasks.at(-1)!.taskId);
+    return version;
+  };
+  assert.equal((await send()).phase, 'cancelled');
+  assert.deepEqual(published, []);
+  assert.equal((await service.listBooks()).books.length, 0);
+  assert.ok(!(await readdir(libraryRoot)).some((name) => name.startsWith('.pending-transfer-')));
+});
+
+for (const point of ['read', 'staged', 'publish'] as const) {
+  test('ZIP rejects a status-only conflict at ' + point, async (t) => {
+    const { file, hooks, published, send, service, libraryRoot } = await fixture(t);
+    await pack(file, [['正文/1.md', 'A']]);
+    let phase: typeof point | undefined;
+    let changed = false;
+    hooks.onProgress = (p) => {
+      if (p.phase === 'extracting' && p.done === p.total) phase = 'read';
+      if (p.phase === 'checking') phase = 'staged';
+    };
+    hooks.beforePublish = async () => {
+      phase = 'publish';
+    };
+    const { open, lstat } = fs;
+    // Change just the observation under test. A later check cannot catch it instead.
+    if (point === 'read') {
+      t.mock.method(fs, 'open', async (...args: Parameters<typeof open>) => {
+        const handle = await open(...args);
+        if (args[0] === file) {
+          const stat = handle.stat.bind(handle);
+          t.mock.method(handle, 'stat', async (...opts: Parameters<typeof stat>) => {
+            const result = await stat(...opts);
+            if (phase === point && 'ctimeNs' in result) {
+              result.ctimeNs += 1n;
+              changed = true;
+            }
+            return result;
+          });
+        }
+        return handle;
+      });
+    } else {
+      t.mock.method(fs, 'lstat', async (...args: Parameters<typeof lstat>) => {
+        const result = await lstat(...args);
+        if (args[0] === file && phase === point && 'ctimeNs' in result) {
+          result.ctimeNs += 1n;
+          changed = true;
+        }
+        return result;
+      });
+    }
+    assert.equal((await send()).problem, 'changed');
+    assert.ok(changed);
+    assert.equal(phase, point);
+    assert.deepEqual(published, []);
+    assert.equal((await service.listBooks()).books.length, 0);
+    assert.ok(!(await readdir(libraryRoot)).some((name) => name.startsWith('.pending-transfer-')));
+  });
+}
+
+for (const change of ['rewrite', 'replace'] as const) {
+  test('ZIP catches a same-size ' + change + ' with restored mtime before publication', async (t) => {
+    const { file, dir, service, libraryRoot, published, hooks, send, success } = await fixture(t);
+    const foreign = join(libraryRoot, '.pending-transfer-' + randomUUID());
+    await fs.mkdir(foreign);
+    const other = join(dir, 'other.zip');
+    await pack(file, [['正文/1.md', 'A']]);
+    await pack(other, [['正文/1.md', 'B']]);
+    const replacement = await readFile(other);
+    const time = 1700000000;
+    await fs.utimes(file, time, time);
+    const before = await fs.lstat(file, { bigint: true });
+    hooks.beforePublish = async () => {
+      if (change === 'rewrite') await writeFile(file, replacement);
+      else await rename(other, file);
+      await fs.utimes(file, time, time);
+    };
+    const task = await send();
+    const after = await fs.lstat(file, { bigint: true });
+    assert.equal(before.ino === after.ino, change === 'rewrite');
+    assert.equal(before.size, after.size);
+    assert.equal(before.mtimeNs, after.mtimeNs);
+    if (change === 'rewrite') assert.notEqual(before.ctimeNs, after.ctimeNs);
+    assert.deepEqual(await readFile(file), replacement);
+    assert.equal(task.problem, 'changed');
+    assert.deepEqual(published, []);
+    assert.equal((await service.listBooks()).books.length, 0);
+    await assert.rejects(access(join(libraryRoot, '.pending-transfer-' + task.taskId)));
+    await access(foreign);
+    hooks.beforePublish = undefined;
+    const next = await success();
+    assert.deepEqual(published, [next.bookId]);
+  });
+}

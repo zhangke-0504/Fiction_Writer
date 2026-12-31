@@ -12,7 +12,7 @@ function report(progress: Progress) {
   port.postMessage({ progress });
 }
 try {
-  await prepareTransfer(
+  const zipRead = await prepareTransfer(
     workerData as TransferWork,
     report,
     () =>
@@ -21,7 +21,7 @@ try {
         port.postMessage({ confirm: true });
       }),
   );
-  port.postMessage({ ready: true });
+  port.postMessage({ ready: true, zipRead });
 } catch (error) {
   port.postMessage({ problem: error instanceof TransferError ? error.problem : 'io' });
 }

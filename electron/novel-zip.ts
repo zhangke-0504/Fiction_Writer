@@ -13,7 +13,7 @@ import {
   WorkspaceError,
 } from './documents.js';
 import { documentStamp, initializeHistory, manuscriptFiles } from './library-history.js';
-import { fileStamp, identity, TransferError } from './transfer-path.js';
+import { checkZipPath, fileStamp, identity, TransferError } from './transfer-path.js';
 import type { Progress, TransferWork } from './transfer-files.js';
 import { archiveLimits, checkSize, readArchive, readEntry, writeArchive } from './zip-archive.js';
 import {
@@ -34,10 +34,9 @@ async function yieldDisk(work: TransferWork, done: number) {
   if (done % 2 === 0 && Atomics.load(work.pressure, 0)) await delay(8);
 }
 async function stage(work: TransferWork, report: Report) {
-  const { task, file, stamp, staging } = work;
-  if (!stamp || (await fileStamp(file)) !== stamp) throw new TransferError('changed');
-  await mkdir(staging);
-  for (const name of Object.values(itemFolders)) await mkdir(join(staging, name));
+  const { task, file, zipSource: accepted, staging } = work;
+  if (!accepted) throw new TransferError('interrupted');
+  await checkZipPath(file, accepted, 'beforeRead');
   const expected = new Map<string, string>();
   const ids = new Set<string>();
   const counts = { chapters: 0, subjects: 0, clues: 0 };
@@ -70,7 +69,9 @@ async function stage(work: TransferWork, report: Report) {
     expected.set(path, digest(text));
     await writeFile(join(staging, path), text, { flag: replace ? 'w' : 'wx' });
   }
-  await readArchive(file, directories, async (entries) => {
+  const version = await readArchive({ file, accepted }, directories, async (entries) => {
+    await mkdir(staging);
+    for (const name of Object.values(itemFolders)) await mkdir(join(staging, name));
     // Validate every destination before writing any document. Sorting by the
     // external name only affects chapters without an explicit order.
     const files = entries.map((entry) => ({ entry, loc: archiveLocation(entry.filename) }));
@@ -146,7 +147,8 @@ async function stage(work: TransferWork, report: Report) {
     [...expected].some(([name, hash]) => history.files[name]?.revision !== hash)
   )
     throw new TransferError('io');
-  if ((await fileStamp(file)) !== stamp) throw new TransferError('changed');
+  await checkZipPath(file, version);
+  return version;
 }
 
 interface SnapshotFile extends DocMetadata {
@@ -243,8 +245,8 @@ async function save(work: TransferWork, report: Report, confirm: () => Promise<v
 
 export async function prepareZip(work: TransferWork, report: Report, confirm: () => Promise<void>) {
   try {
-    if (work.task.direction === 'import') await stage(work, report);
-    else await save(work, report, confirm);
+    if (work.task.direction === 'import') return await stage(work, report);
+    await save(work, report, confirm);
   } catch (error) {
     if (
       error instanceof WorkspaceError ||

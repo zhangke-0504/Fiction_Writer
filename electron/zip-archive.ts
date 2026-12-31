@@ -1,7 +1,14 @@
-import { open, type FileHandle } from 'node:fs/promises';
+import { promises as fs } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
 import { Reader, ZipReader, ZipWriter, Uint8ArrayReader, type FileEntry } from '@zip.js/zip.js';
 import { maxDocBytes } from './documents.js';
-import { TransferError } from './transfer-path.js';
+import {
+  TransferError,
+  checkZipPath,
+  checkZipVersion,
+  zipVersion,
+  type ZipVersion,
+} from './transfer-path.js';
 
 // The transfer already has a dedicated worker. Await each entry and its output
 // before accepting another, including during the read-back of a completed ZIP.
@@ -78,13 +85,21 @@ export async function readEntry(entry: FileEntry) {
 }
 
 export async function readArchive(
-  file: string,
+  source: string | { file: string; accepted: ZipVersion },
   directories: readonly string[],
   consume: (entries: FileEntry[]) => Promise<void>,
 ) {
-  const handle = await open(file, 'r');
+  // Export verification reads our own staged file. Only imports have an accepted source.
+  const { file, accepted } = typeof source === 'string' ? { file: source } : source;
+  const handle = await fs.open(file, 'r');
   try {
-    const reader = new ZipReader(new LocalReader(handle, (await handle.stat()).size), {
+    const stat = await handle.stat({ bigint: true });
+    const version = zipVersion(stat);
+    if (accepted) {
+      checkZipVersion(accepted, stat, 'beforeRead');
+      await checkZipPath(file, version);
+    }
+    const reader = new ZipReader(new LocalReader(handle, Number(stat.size)), {
       ...codec,
       strictness: 'strict',
     });
@@ -123,6 +138,8 @@ export async function readArchive(
     } finally {
       await reader.close();
     }
+    if (accepted) checkZipVersion(version, await handle.stat({ bigint: true }));
+    return version;
   } finally {
     await handle.close();
   }
@@ -134,7 +151,7 @@ export async function writeArchive(
   files: AsyncIterable<{ path: string; bytes: Uint8Array }>,
 ) {
   // Publication exclusively creates an empty destination. Never truncate a replacement.
-  const handle = await open(file, 'r+');
+  const handle = await fs.open(file, 'r+');
   try {
     if ((await handle.stat()).size) throw new TransferError('target');
     const writer = new ZipWriter(
