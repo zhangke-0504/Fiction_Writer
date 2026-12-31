@@ -235,14 +235,31 @@ test('cancelling before the atomic replace reports a cancelled index and recall,
 });
 
 test('index capacity is not evidence of staleness and dispatch details are deduplicated and bounded', async (t) => {
-  const { bookId, directory, filename, diag, recall, report, latest } = await fixture(t);
-  const documents: Manuscript[] = Array.from({ length: 1201 }, (_, n) => ({
+  const { workspace, bookId, directory, filename, diag, recall, report, latest } = await fixture(t);
+  const synthetic: Manuscript[] = Array.from({ length: 1201 }, (_, n) => ({
     type: 'chapter',
     id: `source-${n}`,
     revision: n.toString(16).padStart(64, '0'),
     fields: { order: n + 1, title: 'PRIVATE_CAP_TITLE' },
     body: n < 10 ? `${uniqueClue} `.repeat(40) : 'fixture only',
   }));
+  // Use actual saved members: a manually assembled array has no draft provenance.
+  for (let i = 0; i < synthetic.length; i += 32) {
+    await Promise.all(
+      synthetic
+        .slice(i, i + 32)
+        .map((doc) =>
+          writeFile(
+            join(workspace.bookRoot(bookId), 'chapters', doc.id + '.md'),
+            renderDocument(doc, doc.fields, doc.body),
+          ),
+        ),
+    );
+  }
+  const documents = (await workspace.readAll(bookId)).documents.filter((doc) =>
+    doc.id.startsWith('source-'),
+  );
+  assert.equal(documents.length, 1201);
   await mkdir(directory, { recursive: true });
   const last = documents.at(-1)!;
   await writeFile(

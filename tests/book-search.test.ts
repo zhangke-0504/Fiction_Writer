@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import { renderDocument } from '../electron/documents.js';
+import { observers, transfer } from './manuscript-race-fixture.js';
+import { promises as fs } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
+import { recallBookMemory } from '../electron/agent/book-memory.js';
 import { bookReadTools, bookSearchTool } from '../electron/agent/book-read-tools.js';
 import type { RunContext } from '../electron/agent/runs.js';
 import {
@@ -12,6 +16,7 @@ import {
   type BookSearchPage,
   type DocumentPage,
 } from '../electron/agent/tool-context.js';
+import { ReadProbe } from '../electron/read-probe.js';
 import { WorkspaceService } from '../electron/workspace.js';
 import { collectDiagnostics } from './diagnostic-fixture.js';
 
@@ -27,7 +32,8 @@ async function fixture(t: TestContext, ...chapters: ReturnType<typeof chapter>[]
   const root = await mkdtemp(join(tmpdir(), 'writer-chapter-search-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   let beforeReplace: (() => Promise<void>) | undefined;
-  const ws = new WorkspaceService({ libraryRoot: root, beforeReplace: () => beforeReplace?.() });
+  const probe = new ReadProbe();
+  const ws = new WorkspaceService({ libraryRoot: root, probe, beforeReplace: () => beforeReplace?.() });
   await ws.init();
   const { id } = await ws.createBook({ title: '范围搜索夹具', summary: '独立搜索回归。' });
   const signal = new AbortController().signal;
@@ -42,7 +48,7 @@ async function fixture(t: TestContext, ...chapters: ReturnType<typeof chapter>[]
   const holdWrite = (hold: () => Promise<void>) => {
     beforeReplace = hold;
   };
-  return { ws, id, tool, search, holdWrite };
+  return { ws, id, tool, search, holdWrite, probe };
 }
 
 test('expanded search uses inclusive catalog order, intersecting filters, and literal union', async (t) => {
@@ -52,10 +58,10 @@ test('expanded search uses inclusive catalog order, intersecting filters, and li
   const last = chapter('a-last', 68, '沿着裂缝捡到了一颗宝石。');
   const beyond = chapter('other-after', 69, '手套和宝石也在这里。');
   const { ws, search } = await fixture(t, last, beyond, first, quiet, lead);
-  const read = t.mock.method(ws, 'readDocument');
+  const read = t.mock.method(ws, 'searchBatch');
   const page = await search({ query: '宝石', queries: ['手套', '宝石'], scope: { from: 66, to: 68 } });
   assert.deepEqual(
-    read.mock.calls.map(({ arguments: args }) => args[1].id),
+    read.mock.calls.flatMap(({ arguments: args }) => args[2].map((ref) => ref.id)),
     [first.id, quiet.id, last.id],
   );
   assert.deepEqual(page.search, {
@@ -154,12 +160,17 @@ test('an unreadable selected document leaves scan incomplete even when no hits a
   const first = chapter('readable', 66, '这一章没有目标。');
   const second = chapter('unreadable', 68, '本章含暗号。');
   const { ws, search } = await fixture(t, first, second);
-  const read = ws.readDocument.bind(ws);
-  t.mock.method(ws, 'readDocument', async (...args: Parameters<typeof read>) => {
-    if (args[1].id === second.id) throw new Error('fixture unreadable');
+  const read = fs.readFile;
+  let intercepted = false;
+  t.mock.method(fs, 'readFile', async (...args: Parameters<typeof read>) => {
+    if (String(args[0]).endsWith(second.id + '.md')) {
+      intercepted = true;
+      throw new Error('fixture unreadable');
+    }
     return read(...args);
   });
   const page = await search({ queries: ['暗号'], scope: { from: 66, to: 68 } });
+  assert.ok(intercepted);
   assert.deepEqual(page.matches, []);
   assert.equal(page.nextOffset, null);
   assert.equal(page.search?.complete, false);
@@ -188,7 +199,7 @@ test('a scoped search waiting for an in-flight write cancels before reading a ch
   ]);
   try {
     await entered.promise;
-    const read = t.mock.method(ws, 'readDocument');
+    const read = t.mock.method(ws, 'searchBatch');
     const cancel = new AbortController();
     const checked = assert.rejects(
       search({ queries: ['暗号'], scope: { from: 66, to: 66 } }, cancel.signal),
@@ -364,3 +375,274 @@ test('a document excerpt reports its chapter order after other metadata is proje
   assert.equal(trace.rows[0].fields.rangeEnd, partial.range[1]);
   assert.doesNotMatch(JSON.stringify(trace.rows), /保密标题|岸/);
 });
+
+test('expanded search shares root checks per batch but verifies every selected file', async (t) => {
+  const { ws, probe, search } = await fixture(
+    t,
+    ...Array.from({ length: 12 }, (_, i) => chapter('c' + i, i + 1, '无关正文')),
+  );
+  const root = t.mock.method(ws, 'checkedRoot');
+  const run = () => search({ queries: ['没有命中'], type: 'chapter' });
+  await run();
+  ws.discardIndex(true);
+  const before = probe.inspect();
+  root.mock.resetCalls();
+  assert.equal((await probe.run('warm', run)).search?.scanned, 12);
+  const after = probe.inspect();
+  assert.equal(root.mock.callCount(), 3 + 12 / ws.batches.width);
+  assert.equal(after['index.identity'] - before['index.identity'], 4 + (2 * 12) / ws.batches.width);
+  assert.equal(after['io:warm:full'], 12);
+  assert.equal(after['index.digest'] - before['index.digest'], 12);
+  assert.equal(after['io:warm:parse'] ?? 0, 0);
+  assert.equal(after['io:warm:decode'] ?? 0, 0);
+});
+
+for (const via of observers)
+  for (const reverse of [false, true])
+    for (const onlyFirst of [false, true])
+      test(
+        'coverage includes early zero hits: ' + via + ' reverse=' + reverse + ' onlyFirst=' + onlyFirst,
+        async (t) => {
+          const { ws, book, signal, during, expected } = await transfer(t, 'search', reverse);
+          const read = () =>
+            bookSearchTool(ws, book).execute(
+              { queries: ['金钥匙'], scope: { from: 1, to: onlyFirst ? 5 : 6 } },
+              {
+                signal,
+                session: { bookId: book, cwd: ws.bookRoot(book) },
+              } as RunContext,
+            ) as Promise<BookSearchPage>;
+          assert.equal((await read()).search?.matched, onlyFirst && reverse ? 0 : 1);
+          ws.discardIndex(true);
+          const result = await during(read, via, onlyFirst ? 'onlyFirst' : 'both');
+          const after = await read();
+          const gone = onlyFirst && !reverse;
+          assert.equal(after.search?.matched, gone ? 0 : 1);
+          assert.equal(after.search?.complete, true);
+          assert.equal(after.chapterHits?.[0].id, gone ? undefined : expected);
+          assert.equal(after[bookSearchSources]?.length, onlyFirst ? 5 : 6);
+          if (result.search?.complete) assert.deepEqual(result, after);
+          else {
+            assert.ok(result.incomplete);
+            assert.deepEqual(result.matches, []);
+            assert.deepEqual(result[bookSearchSources], []);
+            assert.equal(result.chapterHits, undefined);
+            assert.equal(result.nextOffset, null);
+          }
+        },
+      );
+
+for (const via of ['strong', 'desktop'] as const)
+  test('a reordered off-page hit cannot leave a complete deep page: ' + via, async (t) => {
+    const chapters = Array.from({ length: 12 }, (_, i) =>
+      chapter('entry-' + i, i + 1, '信标在海面上。'),
+    );
+    const { ws, id, search } = await fixture(t, ...chapters);
+    const args = { queries: ['信标'], scope: { from: 1, to: 12 }, offset: 8 };
+    const prior = await ws.readSavedDocument(id, chapters[0]);
+    assert.equal((await search(args)).matches[0]?.order, 9);
+    ws.discardIndex(true);
+    let verified = false;
+    const read = ws.searchDocument.bind(ws);
+    t.mock.method(ws, 'searchDocument', async (...args: Parameters<typeof read>) => {
+      if (!verified) {
+        const first = chapters[0];
+        const path = join(ws.bookRoot(id), 'chapters', first.id + '.md');
+        await fs.writeFile(path, renderDocument(first, { ...first.fields, order: 18 }, first.body));
+        verified =
+          via === 'strong'
+            ? (await ws.readSavedDocument(id, first)).fields.order === 18
+            : (await ws.writeDesktopDocument(id, { ...prior, body: '旧版请求' })).reason === 'conflict';
+      }
+      return read(...args);
+    });
+    const stale = await search(args);
+    assert.ok(verified);
+    assert.equal(stale.search?.complete, false);
+    assert.deepEqual(stale[bookSearchSources], []);
+    assert.deepEqual(stale.matches, []);
+    assert.equal(stale.chapterHits, undefined);
+    assert.equal(stale.nextOffset, null);
+    const current = await search(args);
+    assert.equal(current.search?.complete, true);
+    assert.equal(current.search?.matched, 11);
+    assert.deepEqual(
+      current.matches.map((row) => row.order),
+      [10, 11, 12],
+    );
+    assert.ok(current.matches.every((row) => row.excerpt?.text === '信标在海面上。'));
+  });
+
+for (const via of ['direct', 'navigation', 'other search'])
+  test('a timestamp-only change keeps coverage and draft evidence: ' + via, async (t) => {
+    const { ws, id, search, probe } = await fixture(
+      t,
+      ...Array.from({ length: 6 }, (_, i) => chapter('entry-' + i, i + 1, i ? '其他' : '金钥匙。')),
+    );
+    const { documents } = await ws.readAll(id);
+    const first = documents.find((d) => d.id === 'entry-0')!;
+    const path = join(ws.bookRoot(id), 'chapters', first.id + '.md');
+    const args = { queries: ['金钥匙'], scope: { from: 1, to: 5 } };
+    const expected = await search(args);
+    const checkpoint = ws.batches.checkpoint.bind(ws.batches);
+    let verified = false,
+      entered = false;
+    t.mock.method(ws.batches, 'checkpoint', async (...args: Parameters<typeof checkpoint>) => {
+      if (!entered && args[0] === 'search' && probe.inspect()['io:touch:full'] === 4) {
+        entered = true;
+        const stat = await fs.stat(path);
+        await fs.utimes(path, stat.atime, new Date(stat.mtimeMs + 3000));
+        if (via === 'navigation') {
+          const nav = await ws.readNavigation(id);
+          assert.ok(nav.documents.some((d) => d.id === first.id));
+        } else if (via === 'other search') {
+          const other = await search({ queries: ['金钥匙'], type: 'chapter', documentId: first.id });
+          assert.equal(other.search?.complete, true);
+          assert.equal(other[bookSearchSources]?.[0].revision, first.revision);
+        }
+        const actual = await ws.readSavedDocument(id, first);
+        assert.equal(actual.revision, first.revision);
+        verified = true;
+      }
+      return checkpoint(...args);
+    });
+    const current = await probe.run('touch', () => search(args));
+    assert.ok(verified);
+    assert.equal(current.search?.scanned, 5);
+    assert.equal(current[bookSearchSources]?.length, 5);
+    assert.deepEqual(current, expected);
+    for (const input of [documents, documents.filter((row) => row.type === 'chapter')]) {
+      const result = await probe.run('supplied', () =>
+        recallBookMemory(ws, id, { query: '金钥匙', chapterId: 'entry-5', documents: input }),
+      );
+      assert.deepEqual(
+        result.earlierStory.map((row) => row.id),
+        [first.id],
+      );
+    }
+    assert.equal(probe.inspect()['io:supplied:full'] ?? 0, 0);
+  });
+
+for (const change of ['subject', 'managed subject', 'outside', 'id filter', 'enter'] as const)
+  test('search dependencies: ' + change, async (t) => {
+    const { ws, id, probe, search } = await fixture(
+      t,
+      ...Array.from({ length: 6 }, (_, i) => chapter('entry-' + i, i + 1, i ? '其他' : '金钥匙')),
+    );
+    const subject = { type: 'subject' as const, id: 'note' };
+    const fields = { name: '说明', kind: 'item' as const };
+    const path = join(ws.bookRoot(id), 'subjects', 'note.md');
+    await fs.writeFile(path, renderDocument(subject, fields, '甲'));
+    const byId = change === 'id filter';
+    const args = {
+      type: 'chapter',
+      queries: ['金钥匙'],
+      scope: { from: 1, to: 5 },
+      ...(byId && { documentId: 'entry-0' }),
+    };
+    const before = await search(args);
+    const checkpoint = ws.batches.checkpoint.bind(ws.batches);
+    let observed = false;
+    t.mock.method(ws.batches, 'checkpoint', async (...args: Parameters<typeof checkpoint>) => {
+      if (!observed && args[0] === 'search' && probe.inspect()['io:scoped:full'] === (byId ? 1 : 4)) {
+        observed = true;
+        if (change === 'subject') {
+          await fs.writeFile(path, renderDocument(subject, fields, '乙'));
+          assert.equal((await ws.readSavedDocument(id, subject)).body, '乙');
+        } else {
+          const ref =
+            change === 'managed subject'
+              ? subject
+              : { type: 'chapter' as const, id: byId ? 'entry-1' : 'entry-5' };
+          const doc = await ws.readSavedDocument(id, ref);
+          if (change === 'enter') doc.fields.order = 4;
+          assert.ok((await ws.writeDesktopDocument(id, { ...doc, body: '金钥匙' })).committedRevision);
+        }
+      }
+      return checkpoint(...args);
+    });
+    const result = await probe.run('scoped', () => search(args));
+    assert.ok(observed);
+    const stable = await search(args);
+    if (change === 'enter') {
+      assert.equal(stable.search?.matched, 2);
+      if (result.search?.complete) assert.deepEqual(result, stable);
+      else assert.equal(result.incomplete, true);
+    } else {
+      assert.equal(result.search?.scanned, byId ? 1 : 5);
+      assert.deepEqual(result, before);
+      assert.deepEqual(stable, before);
+    }
+  });
+
+for (const byId of [true, false])
+  for (const via of ['id', 'inventory', 'planning'] as const)
+    for (const zero of [false, true])
+      test(`deleted search member: byId=${byId} via=${via} zero=${zero}`, async (t) => {
+        const { ws, book, signal, removeDuring } = await transfer(t, 'search', zero);
+        const args = {
+          queries: ['金钥匙'],
+          ...(byId ? { type: 'chapter', documentId: 'ch-1' } : { scope: { from: 1, to: 6 } }),
+        };
+        const read = () =>
+          bookSearchTool(ws, book).execute(args, {
+            signal,
+            session: { bookId: book, cwd: ws.bookRoot(book) },
+          }) as Promise<BookSearchPage>;
+        const warm = await read();
+        assert.equal(warm.search?.matched, byId && zero ? 0 : 1);
+        assert.ok(warm[bookSearchSources]?.some((d) => d.id === 'ch-1'));
+        ws.discardIndex(true);
+        const result = await removeDuring(read, via, { byId });
+        const stable = await read();
+        assert.equal(stable.search?.complete, true);
+        assert.equal(stable.search?.scanned, byId ? 0 : 5);
+        assert.equal(stable.search?.matched, !byId && zero ? 1 : 0);
+        assert.equal(stable.chapterHits?.[0].id, !byId && zero ? 'ch-6' : undefined);
+        assert.ok(!stable[bookSearchSources]?.some((d) => d.id === 'ch-1'));
+        if (result.search?.complete) assert.deepEqual(result, stable);
+        else {
+          assert.ok(result.incomplete);
+          assert.deepEqual(result[bookSearchSources], []);
+          assert.deepEqual(result.matches, []);
+          assert.equal(result.search?.matched, 0);
+          assert.equal(result.chapterHits, undefined);
+          assert.equal(result.nextOffset, null);
+        }
+      });
+
+for (const via of ['id', 'planning'] as const)
+  test('a directory replacing a chapter invalidates search and draft evidence: ' + via, async (t) => {
+    const { ws, book, signal, removeDuring } = await transfer(t, 'search', false);
+    const { documents } = await ws.readAll(book, signal);
+    const byId = via === 'planning';
+    const args = {
+      queries: ['金钥匙'],
+      type: 'chapter',
+      ...(byId ? { documentId: 'ch-1' } : { scope: { from: 1, to: 6 } }),
+    };
+    const read = () =>
+      bookSearchTool(ws, book).execute(args, {
+        signal,
+        session: { bookId: book, cwd: ws.bookRoot(book) },
+      }) as Promise<BookSearchPage>;
+    const result = await removeDuring(read, via, { byId, directory: true });
+    assert.ok(result.incomplete);
+    assert.equal(result.search?.complete, false);
+    assert.deepEqual(result.matches, []);
+    assert.ok(!result[bookSearchSources]?.some((d) => d.id === 'ch-1'));
+    // Check both snapshots before another read can independently observe the replacement.
+    for (const input of [documents, documents.filter((d) => d.id === 'ch-1' || d.id === 'ch-6')])
+      await assert.rejects(
+        recallBookMemory(ws, book, { query: '金钥匙', chapterId: 'ch-6', signal, documents: input }),
+        { diagnosticReason: 'conflict' },
+      );
+    await assert.rejects(fs.stat(join(ws.bookRoot(book), '.fiction-writer', 'memory.json')), {
+      code: 'ENOENT',
+    });
+    const stable = await read();
+    assert.equal(stable.search?.complete, false);
+    assert.equal(stable.search?.matched, 0);
+    const nav = await ws.readNavigation(book, signal);
+    assert.ok(nav.unreadable.some((d) => d.id === 'ch-1'));
+  });

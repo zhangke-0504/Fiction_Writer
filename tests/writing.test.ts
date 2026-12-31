@@ -1,3 +1,4 @@
+import { ToolExecutionFacts } from '../electron/agent/tool-execution.js';
 import { collectDiagnostics } from './diagnostic-fixture.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -1140,17 +1141,20 @@ for (const action of ['complete', 'cancel', 'conflict'] as const) {
     const tool = bookChapterTools(workspace, id, provider, catalog, prompt).find(
       (t) => t.name === 'book_generate_chapter',
     )!;
+    const execution = new ToolExecutionFacts();
     runs.start(
       session.id,
       prompt,
       async (ctx) => {
-        await tool.execute({ chapterId: 'two', mode: 'draft' }, ctx);
+        await tool.execute({ chapterId: 'two', mode: 'draft' }, { ...ctx, execution });
       },
       undefined,
       trace.report,
     );
     await runs.wait(session.id);
     await stop;
+    assert.equal(execution.savedUnits.size, 1);
+    assert.equal([...execution.commits()].length, action === 'complete' ? 1 : 0);
     const done = action === 'complete';
     assert.equal(calls.mock.callCount(), done ? 5 : 4);
     assert.equal(runs.get(session.id).run?.preview, undefined);
@@ -1178,5 +1182,71 @@ for (const action of ['complete', 'cancel', 'conflict'] as const) {
         [first],
       );
     }
+  });
+}
+
+for (const mode of ['suppress', 'duplicate', 'save failure'] as const) {
+  test(`only a confirmed complete private unit supplies progress (${mode})`, async (t) => {
+    const { workspace, id, runs, session, catalog } = await fixture(t);
+    const initial = await workspace.readDocument(id, chapterTwo);
+    assert.equal((await workspace.writeDocument(id, { ...initial, body: '' })).error, undefined);
+    const execution = new ToolExecutionFacts();
+    let attempted = 0;
+    const provider = new ScriptedProvider([
+      () => {
+        throw new ProviderDeadlineError('first_payload');
+      },
+      () => call('beats', 'submit_chapter_beats', { first: '取灯', second: '点灯' }),
+      () => text('她拿到了灯。'),
+      () => {
+        throw new Error('stop before completing the second unit');
+      },
+    ]);
+    const tool = bookChapterTools(workspace, id, provider, catalog, '写第二章').find(
+      (tool) => tool.name === 'book_generate_chapter',
+    )!;
+    runs.start(session.id, '写第二章', async (ctx) => {
+      const drafts = ctx.chapterDrafts!;
+      await tool.execute(
+        { chapterId: 'two', mode: 'draft' },
+        {
+          ...ctx,
+          execution,
+          chapterDrafts: {
+            ...drafts,
+            async save(value) {
+              if (value.fragments.length) {
+                attempted++;
+                if (mode === 'save failure') throw new Error('checkpoint storage unavailable');
+              }
+              await drafts.save(value);
+            },
+          },
+          diagnostic(event, fields) {
+            if (event === 'writing.checkpoint') {
+              if (mode === 'suppress') return;
+              if (mode === 'duplicate') ctx.diagnostic?.(event, fields);
+            }
+            ctx.diagnostic?.(event, fields);
+          },
+        },
+      );
+    });
+    await runs.wait(session.id);
+    assert.equal(runs.get(session.id).run?.status, 'failed');
+    assert.equal(attempted, 1);
+    const saved = await chapterCheckpoints(
+      runs.directory,
+      session.id,
+      id,
+      new AbortController().signal,
+    ).load('two', 'draft');
+    assert.equal(saved?.fragments.length, mode === 'save failure' ? 0 : 1);
+    assert.deepEqual(
+      [...execution.savedUnits],
+      saved?.fragments.map((part) => part.unit.id),
+    );
+    assert.deepEqual([...execution.commits()], []);
+    assert.equal((await workspace.readDocument(id, chapterTwo)).body, '');
   });
 }

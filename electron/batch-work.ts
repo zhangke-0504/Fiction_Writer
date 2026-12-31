@@ -14,12 +14,12 @@ export class DerivedCache<T> {
     private readonly probe?: ReadProbe,
   ) {}
 
-  get(key: string) {
+  get(key: string, counter: 'hits' | 'passageHits' = 'hits') {
     const entry = this.entries.get(key);
     if (!entry) return;
     this.entries.delete(key);
     this.entries.set(key, entry);
-    this.probe?.add('batch.' + this.name + '.hits');
+    this.probe?.add('batch.' + this.name + '.' + counter);
     return entry.value;
   }
 

@@ -1,3 +1,4 @@
+import { CommitBatch } from '../manuscript-commits.js';
 import { randomUUID } from 'node:crypto';
 import type { Fields, Manuscript } from '../../shared/contracts.js';
 import { diagnosticScope } from '../../shared/diagnostics.js';
@@ -443,7 +444,7 @@ async function saveResult(
   if (body === doc.body && JSON.stringify(fields) === JSON.stringify(doc.fields))
     return { ...row, status: 'pending', reason: 'patch_anchor' };
   await job.intent(target, doc.revision, digest(renderDocument(doc, fields, body)), evidence);
-  let revision: string | undefined;
+  const batch = ctx.execution?.beginWrite() ?? new CommitBatch();
   const write = await workspace.writeChanges(
     job.plan.bookId,
     [{ type: doc.type, id: doc.id, expect: doc.revision, fields, body }],
@@ -455,11 +456,10 @@ async function saveResult(
     {
       origin: reviewOrigin(ctx, job.plan.bookId),
       writerSessionId: ctx.session.id,
-      async onCommitted(_ref, value) {
-        revision = value;
-      },
+      batch,
     },
   );
+  const revision = batch.revisionOf(doc);
   if (write.error || !revision)
     throw new ToolFailure(
       write.reason ?? 'io_failure',

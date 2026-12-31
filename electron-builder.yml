@@ -39,6 +39,13 @@ extraResources:
       - LICENSE-Inter.txt
       - LICENSE-NotoSansSC.txt
 win:
+  files:
+    # An exclusion-only platform matcher would add **/* alongside the application allowlist.
+    - package.json
+    # Only Windows x64 ships; filter native dependencies before ASAR placement.
+    - '!node_modules/onnxruntime-node/bin/napi-v6/darwin/**'
+    - '!node_modules/onnxruntime-node/bin/napi-v6/linux/**'
+    - '!node_modules/onnxruntime-node/bin/napi-v6/win32/arm64/**'
   icon: electron/assets/fiction-writer.ico
   target:
     - target: nsis

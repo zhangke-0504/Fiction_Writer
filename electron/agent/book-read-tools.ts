@@ -1,8 +1,9 @@
 import { literalHits, pageText } from './literal-search.js';
+import { documentFacts, type DocumentFacts } from '../book-index.js';
 import { DerivedCache } from '../batch-work.js';
 import type { DocRef, Manuscript, ToolResult } from '../../shared/contracts.js';
 import type { ReportDiagnostic } from '../../shared/diagnostics.js';
-import { digest, docKey, storyBeats } from '../documents.js';
+import { digest, docKey } from '../documents.js';
 import type { BatchSource, WorkspaceService } from '../workspace.js';
 import type { GuideReader } from '../writing-guide-store.js';
 import { indexChapterParagraphs } from './chapter-patch.js';
@@ -85,26 +86,24 @@ export type BookContextArgs = BookQuery & {
 type HumanizationLookup = (chapterId: string) => HumanizationStamp | undefined;
 
 function referenceIndex(
-  documents: Manuscript[],
+  documents: DocumentFacts[],
   index: ReferenceIndex,
   offset: number,
   humanization?: HumanizationLookup,
 ) {
   const rows =
     index === 'beats'
-      ? [...new Set(storyBeats(documents.find((doc) => doc.type === 'outline')?.body ?? ''))].map(
-          (id) => ({ id }),
-        )
+      ? [...(documents.find((doc) => doc.type === 'outline')?.beats.keys() ?? [])].map((id) => ({ id }))
       : documents
           .filter((doc) => doc.type === (index === 'chapters' ? 'chapter' : 'subject'))
-          .map(({ id, fields, body, revision }) => {
+          .map(({ id, fields, hasBody, revision }) => {
             if (index !== 'chapters') return { id, name: fields.name?.slice(0, 120), kind: fields.kind };
             const stamp = humanization?.(id);
             return {
               id,
               title: fields.title?.slice(0, 120),
               order: fields.order,
-              hasBody: !!body.trim(),
+              hasBody,
               ...(stamp && {
                 humanization: stamp.revision === revision ? stamp.status : 'revision_changed',
               }),
@@ -124,7 +123,7 @@ function indexKey(value: ReturnType<typeof referenceIndex>) {
 }
 
 export function bookIndexReadKey(documents: Manuscript[], index: ReferenceIndex, offset: number) {
-  return indexKey(referenceIndex(documents, index, offset));
+  return indexKey(referenceIndex(documents.map(documentFacts), index, offset));
 }
 
 function documentPage(
@@ -186,12 +185,12 @@ export async function readBookContext(
     signal.throwIfAborted();
     return { value: documentPage(doc, args, offset, pageBudget), requestedOffset: offset };
   }
-  const { documents, diagnostics } = await workspace.readIndexed(bookId, signal);
-  signal.throwIfAborted();
   if (args.index === 'summary') {
+    const { documents, diagnostics } = await workspace.readFacts(bookId, signal);
+    signal.throwIfAborted();
     const count = (type: Manuscript['type']) => {
       const group = documents.filter((doc) => doc.type === type);
-      return { total: group.length, withBody: group.filter(({ body }) => body.trim()).length };
+      return { total: group.length, withBody: group.filter(({ hasBody }) => hasBody).length };
     };
     const outline = documents.find((doc) => doc.type === 'outline');
     const chapters = count('chapter');
@@ -205,31 +204,46 @@ export async function readBookContext(
         },
         subjects: count('subject'),
         clues: count('clue'),
-        outline: outline ? documentRef(documentRow(outline, false)) : null,
+        outline: outline ? documentRef(outline) : null,
         diagnosticCount: diagnostics.length,
       },
     };
   }
+  const sortedPage = (documents: DocumentFacts[]) =>
+    documents
+      .filter((doc) => !args.type || doc.type === args.type)
+      .sort((a, b) => types.indexOf(a.type) - types.indexOf(b.type));
+  const select = (documents: DocumentFacts[]) => {
+    if (args.documentId) {
+      const matches = documents.filter((d) => d.id === args.documentId);
+      return matches.length === 1 ? matches : [];
+    }
+    return sortedPage(documents)
+      .slice(offset, offset + 45)
+      .filter((d) => d.type !== 'chapter' && d.bodyLength <= documentPageSize);
+  };
+  const { documents, bodies } = await workspace.readFacts(
+    bookId,
+    signal,
+    !args.index && (args.includeBodies || args.documentId) ? select : undefined,
+  );
+  signal.throwIfAborted();
   if (args.index) {
     const value = referenceIndex(documents, args.index, offset, humanization);
     return { value: fitBookPage('book_get_context', value, pageBudget), indexKey: indexKey(value) };
   }
   if (args.documentId) {
-    const matches = documents.filter((doc) => doc.id === args.documentId);
-    if (matches.length !== 1) throw new Error('文档不存在或 ID 不唯一，请同时指定 type');
-    return { value: documentPage(matches[0], args, offset, pageBudget), requestedOffset: offset };
+    const [doc] = bodies.values();
+    if (!doc) throw new Error('文档不存在或 ID 不唯一，请同时指定 type');
+    return { value: documentPage(doc, args, offset, pageBudget), requestedOffset: offset };
   }
-  const sorted = documents
-    .filter((doc) => !args.type || doc.type === args.type)
-    .sort((a, b) => types.indexOf(a.type) - types.indexOf(b.type));
-  const rows = sorted
-    .slice(offset, offset + 45)
-    .map((doc) =>
-      documentRow(
-        doc,
-        !!args.includeBodies && doc.type !== 'chapter' && doc.body.length <= documentPageSize,
-      ),
-    );
+  const sorted = sortedPage(documents);
+  const rows = sorted.slice(offset, offset + 45).map((doc) => {
+    const body = bodies.get(docKey(doc));
+    if (body) return documentRow(body, true);
+    const { type, id, fields, revision, bodyLength } = doc;
+    return { type, id, fields, revision, bodyLength };
+  });
   const nextOffset = offset + rows.length < sorted.length ? offset + rows.length : null;
   const value: ReadPage<ReadDocument, 'documents'> & { hint: string } = {
     offset,
@@ -360,10 +374,11 @@ async function currentSource(
   const current = await workspace.captureSource(bookId, signal);
   if (current.location !== source.location)
     throw new ToolFailure('conflict', '作品位置已变化，请重新检索。');
-  return current.version === source.version;
+  return workspace.sourceCurrent(bookId, source);
 }
 
-type SearchSummary = { count: number; hits: number; first: HitGroup[] };
+type SearchSummary = { count: number; hits: number; first: HitGroup[]; order?: number };
+type SearchResult = { ref: BookSearchSource; summary: SearchSummary; rows: BookHit[]; payload?: number };
 const searchCaches = new WeakMap<object, DerivedCache<SearchSummary>>();
 
 function searchCache({ batches }: WorkspaceService) {
@@ -379,14 +394,15 @@ async function summarize(
   workspace: WorkspaceService,
   document: Manuscript,
   terms: string[],
-  key: string,
   signal: AbortSignal,
 ) {
   const { batches } = workspace;
-  const cache = searchCache(workspace);
-  const entry = cache.get(key);
-  if (entry) return entry;
-  const summary: SearchSummary = { count: 0, hits: 0, first: [] };
+  const summary: SearchSummary = {
+    count: 0,
+    hits: 0,
+    first: [],
+    order: document.type === 'chapter' ? document.fields.order : undefined,
+  };
   let payload = 64;
   batches.probe?.add('batch.search.scanBytes', document.body.length * 2);
   for (const group of literalGroups(document.body, terms)) {
@@ -401,8 +417,7 @@ async function summarize(
       payload += 160 + group.hits.length * 128;
     }
   }
-  cache.put(key, summary, payload);
-  return summary;
+  return { summary, payload };
 }
 
 // The first r rounds contain sum(min(document groups, r)) rows. Skip whole rounds
@@ -437,8 +452,15 @@ async function searchBookExcerpts(
 ): Promise<BookSearchPage> {
   const queries = searchTerms(query, terms);
   const scope = checkChapterScope(rawScope);
-  const source = await workspace.captureSource(bookId, signal);
-  const navigation = await workspace.readNavigation(bookId, signal, undefined, 'search');
+  const filter =
+    scope || type || documentId
+      ? {
+          type: scope ? ('chapter' as const) : type,
+          ids: documentId ? new Set([documentId]) : undefined,
+        }
+      : undefined;
+  const source = await workspace.captureSource(bookId, signal, undefined, filter);
+  const navigation = await workspace.readNavigation(bookId, signal, undefined, 'search', source);
   signal.throwIfAborted();
   const requested = (doc: DocRef) =>
     (!scope || doc.type === 'chapter') &&
@@ -459,43 +481,59 @@ async function searchBookExcerpts(
   const counts: number[] = [];
   const { batches } = workspace;
   const head: { index: number; round: number; hit: BookHit }[] = [];
+  const cache = searchCache(workspace);
   const prefix = JSON.stringify([source.location, queries, scope, type, documentId]);
+  const keyOf = (ref: DocRef, revision: string) => prefix + docKey(ref) + '/' + revision;
   let matched = 0;
   for (let i = 0; i < candidates.length; i += batches.width) {
     const batch = candidates.slice(i, i + batches.width);
-    const results = await Promise.all(
-      batch.map((candidate) =>
-        workspace.searchDocument(bookId, candidate, signal, async (document) => {
-          const { id, type, revision, fields } = document;
-          if (type === 'chapter' && candidate.fields.order !== fields.order) {
-            complete = false;
-            if (scope && !inChapterScope(fields.order, scope)) return;
-          }
-          const summary = await summarize(
-            workspace,
-            document,
-            queries,
-            prefix + docKey(document) + '/' + revision,
-            signal,
-          );
-          return {
-            ref: { id, type, revision, ...(type === 'chapter' && { order: fields.order }) },
-            count: summary.count,
-            hits: summary.hits,
-            rows:
-              offset === 0 && head[searchPageSize - 1]?.round !== 0
-                ? summary.first.map((group) => searchRow(document, group))
-                : [],
-          };
-        }),
-      ),
+    const needHead = offset === 0 && head[searchPageSize - 1]?.round !== 0;
+    const materialize = new Map<string, SearchSummary>();
+    const { results, cacheable } = await workspace.searchBatch<SearchResult>(
+      bookId,
+      source,
+      batch,
+      signal,
+      (candidate, revision) => {
+        const { type, id, fields } = candidate;
+        const key = keyOf(candidate, revision);
+        const summary = cache.get(key);
+        if (!summary) return;
+        if ((needHead && summary.count) || (type === 'chapter' && summary.order !== fields.order)) {
+          materialize.set(key, summary);
+          return;
+        }
+        return {
+          ref: { id, type, revision, ...(type === 'chapter' && { order: summary.order }) },
+          summary,
+          rows: [],
+        };
+      },
+      async (candidate, document) => {
+        const { id, type, revision, fields } = document;
+        if (type === 'chapter' && candidate.fields.order !== fields.order) {
+          complete = false;
+          if (scope && !inChapterScope(fields.order, scope)) return;
+        }
+        const existing = materialize.get(keyOf(document, revision));
+        const item = existing
+          ? { summary: existing }
+          : await summarize(workspace, document, queries, signal);
+        return {
+          ref: { id, type, revision, ...(type === 'chapter' && { order: fields.order }) },
+          ...item,
+          rows: needHead ? item.summary.first.map((group) => searchRow(document, group)) : [],
+        };
+      },
     );
     for (const result of results) {
       if (!result) {
         complete = false;
         continue;
       }
-      const { ref, count, hits, rows } = result;
+      const { ref, summary, rows, payload } = result;
+      if (cacheable && payload !== undefined) cache.put(keyOf(ref, ref.revision), summary, payload);
+      const { count, hits } = summary;
       const index = sources.push(ref) - 1;
       counts.push(count);
       matched += count;
@@ -525,6 +563,11 @@ async function searchBookExcerpts(
       const ref = sources[index];
       const valid = await workspace.searchDocument(bookId, ref, signal, async (doc) => {
         if (doc.revision !== ref.revision) return false;
+        const cached = cache.get(keyOf(ref, ref.revision));
+        if (cached && [...required.keys()].every((round) => round < cached.first.length)) {
+          for (const [round, pos] of required) rows.set(pos, searchRow(doc, cached.first[round]));
+          return true;
+        }
         batches.probe?.add('batch.search.rescanBytes', doc.body.length * 2);
         let round = 0;
         for (const group of literalGroups(doc.body, queries)) {
@@ -547,7 +590,11 @@ async function searchBookExcerpts(
     }
     for (let i = 0; rows.has(i); i++) matches.push(rows.get(i)!);
   }
-  if (!(await currentSource(workspace, bookId, signal, source))) complete = false;
+  if (!(await currentSource(workspace, bookId, signal, source))) {
+    // An earlier batch, including a zero-hit source, is no longer evidence.
+    complete = false;
+    sources.length = matches.length = chapterStats.length = matched = 0;
+  }
   signal.throwIfAborted();
   const chapterHits = chapterStats
     .sort((a, b) => (a.order ?? Number.MAX_SAFE_INTEGER) - (b.order ?? Number.MAX_SAFE_INTEGER))
@@ -702,23 +749,28 @@ export function bookSearchTool(
       const selectedDoc = (doc: DocRef) =>
         (!type || doc.type === type) && (!documentId || doc.id === documentId);
       const miss = { count: 0, hits: 0, first: [] };
-      const inventory = await workspace.searchInventory(bookId, signal, async (doc) => {
-        if (!selectedDoc(doc)) return true;
-        const key = keyOf(doc);
-        if (cache.get(key)) return false;
-        const release = workspace.batches.track(doc.body);
-        workspace.batches.probe?.add('batch.search.screenBytes', doc.body.length * 2);
-        try {
-          for (const hit of literalHits(doc.body, [query])) {
-            if (hit) return true;
-            await workspace.batches.checkpoint('search', signal);
+      const inventory = await workspace.searchInventory(
+        bookId,
+        signal,
+        async (doc) => {
+          if (!selectedDoc(doc)) return true;
+          const key = keyOf(doc);
+          if (cache.get(key)) return false;
+          const release = workspace.batches.track(doc.body);
+          workspace.batches.probe?.add('batch.search.screenBytes', doc.body.length * 2);
+          try {
+            for (const hit of literalHits(doc.body, [query])) {
+              if (hit) return true;
+              await workspace.batches.checkpoint('search', signal);
+            }
+            cache.put(key, miss, 64);
+            return false;
+          } finally {
+            release?.();
           }
-          cache.put(key, miss, 64);
-          return false;
-        } finally {
-          release?.();
-        }
-      });
+        },
+        source,
+      );
       const selected = inventory.documents.filter(selectedDoc);
       const matches: BookHit[] = [];
       let scanned = 0,

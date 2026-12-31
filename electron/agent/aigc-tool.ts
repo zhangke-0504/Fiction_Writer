@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { Manuscript } from '../../shared/contracts.js';
 import type { WorkspaceService } from '../workspace.js';
 import { AigcDetectionError } from './aigc-scoring.js';
 import { object, ToolFailure, type LocalTool, type ReadToolContext } from './local-tool.js';
@@ -26,7 +27,7 @@ export function aigcScoreFingerprint(scores: readonly ScoreRow[]) {
 }
 
 export function aigcTool(
-  workspace: Pick<WorkspaceService, 'readIndexed'>,
+  workspace: Pick<WorkspaceService, 'readIndexed' | 'readSelectedChapters'>,
   bookId: string,
   backend: () => Promise<AigcBackend>,
 ): LocalTool<ReadToolContext> {
@@ -54,13 +55,12 @@ export function aigcTool(
     ),
     async execute({ scope, chapterIds, first, last }, { signal }) {
       const active = await backend();
-      const { documents } = await workspace.readIndexed(bookId, signal);
-      const chapters = documents.filter(({ type }) => type === 'chapter');
       const result: AigcResult = { mode: active.mode, scores: [], emptyChapters: 0, remaining: 0 };
-      let targets = chapters;
+      let targets: Manuscript[];
       if (scope === 'chapters' && Array.isArray(chapterIds) && chapterIds.length) {
         const ids = new Set<string>(chapterIds);
-        targets = chapters.filter(({ id }) => ids.delete(id));
+        targets = await workspace.readSelectedChapters(bookId, signal, ({ id }) => ids.has(id), ids);
+        for (const doc of targets) ids.delete(doc.id);
         if (ids.size) result.missingChapterIds = [...ids];
       } else if (
         scope === 'range' &&
@@ -68,9 +68,16 @@ export function aigcTool(
         Number.isSafeInteger(last) &&
         first <= last
       ) {
-        targets = chapters.filter(({ fields: { order } }) => order! >= first && order! <= last);
+        targets = await workspace.readSelectedChapters(
+          bookId,
+          signal,
+          ({ fields: { order } }) => order! >= first && order! <= last,
+        );
         if (!targets.length) throw new ToolFailure('missing', '指定范围内没有章节。');
-      } else if (scope !== 'wholeBook') {
+      } else if (scope === 'wholeBook') {
+        const { documents } = await workspace.readIndexed(bookId, signal);
+        targets = documents.filter(({ type }) => type === 'chapter');
+      } else {
         throw new ToolFailure('input_validation', '请指定章节 ID、有效起止章号或整书范围。');
       }
       const empty = targets.filter(({ body }) => !body.trim()).map(({ fields }) => fields.order!);

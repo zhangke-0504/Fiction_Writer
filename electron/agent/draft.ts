@@ -15,6 +15,7 @@ import {
 } from './model.js';
 import type { RunContext } from './runs.js';
 import type { AttachmentExcerpt } from './session-attachments.js';
+import { CommitBatch } from '../manuscript-commits.js';
 import { reviewOrigin } from './review-origin.js';
 import type { WorkspaceService, Guard } from '../workspace.js';
 import { chapterContext, projectChapter } from './chapter-context.js';
@@ -146,7 +147,7 @@ async function generateChapter(
     previewed = false,
     streamed = '',
     acceptedText = '',
-    committed: Manuscript | undefined;
+    publishedRevision: string | undefined;
   let failure: string | undefined;
   let partial = false;
   const clearPreview = () => {
@@ -175,10 +176,14 @@ async function generateChapter(
       throw new DiagnosticFailure('conflict', '章节已改版，请回读当前稿件。');
     const placement = chapterPlacementFingerprint(view.documents);
     const authorLine = options.originalAuthorLine ?? ctx.authorLine;
-    const loaded = isDraftMode(mode) ? await ctx.chapterDrafts?.load(chapterId, mode) : undefined;
+    // A new agent call is not a retry just because it shares the current Run.
+    const loaded =
+      isDraftMode(mode) && (options.resumeCheckpoint || options.whole)
+        ? await ctx.chapterDrafts?.load(chapterId, mode)
+        : undefined;
     let checkpoint =
       loaded &&
-      (loaded.runId === ctx.id ||
+      ((options.whole && loaded.runId === ctx.id) ||
         options.resumeCheckpoint === loaded.id ||
         (options.resumeCheckpoint === true &&
           authorLine !== undefined &&
@@ -209,9 +214,16 @@ async function generateChapter(
           taskId: checkpoint.id,
           priorRunId: checkpoint.runId,
         });
-      ctx.chapterDraftPublished?.(chapterId, checkpoint.mode, doc.revision, options.whole);
+      ctx.chapterDraftPublished?.(
+        chapterId,
+        checkpoint.mode,
+        checkpoint.id,
+        doc.revision,
+        options.whole,
+      );
+      if (ctx.execution) ctx.execution.satisfied = true;
       options.onSatisfied?.(doc.revision);
-      committed = doc;
+      publishedRevision = doc.revision;
       return doc;
     }
     if (checkpoint && checkpoint.base !== doc.revision) {
@@ -532,6 +544,7 @@ async function generateChapter(
         ctx.signal.throwIfAborted();
         throw new DiagnosticFailure('io_failure', '无法保存章节续写进度。', { cause: error });
       }
+      if (action === 'saved' && unitId) ctx.execution?.savedUnits.add(unitId);
       checkpointReport(state, action, revision, unitId);
     };
     let fragment: string;
@@ -783,6 +796,7 @@ async function generateChapter(
         fields: outline.fields,
         body: nextOutline,
       });
+    const batch = ctx.execution?.beginWrite() ?? new CommitBatch();
     const result = await workspace.writeChanges(
       bookId,
       changes,
@@ -792,19 +806,44 @@ async function generateChapter(
       false,
       options.agentDirected ? undefined : placement,
       {
+        batch,
         origin: reviewOrigin(ctx, bookId),
         writerSessionId: ctx.session.id,
         coupled: changes.length > 1,
       },
     );
-    if (result.error) {
-      partial = result.committed.length > 0;
-      throw new DraftCommitFailure(result, scene);
+    publishedRevision = batch.revisionOf(doc);
+    partial = result.committed.length > 0;
+    const incomplete = (reason: string, error: string) =>
+      new DraftCommitFailure(
+        {
+          ...result,
+          reason,
+          error,
+          committed: result.committed.map((ref) => ({ ...ref, revision: batch.revisionOf(ref) })),
+        },
+        scene,
+      );
+    if (result.error) throw new DraftCommitFailure(result, scene);
+    // The readback can already belong to an external editor. Never hand that revision to
+    // another tool as the base of our own write.
+    let committed: Manuscript;
+    try {
+      committed = await workspace.readDocument(bookId, { type: 'chapter', id: chapterId });
+    } catch (error) {
+      throw incomplete(classified(error, ctx.signal), '章节写入后无法核对现稿。');
     }
-    committed = await workspace.readDocument(bookId, { type: 'chapter', id: chapterId });
+    if (committed.revision !== publishedRevision)
+      throw incomplete('conflict', '章节已写入，但读回时已改版。');
     if (checkpoint && checkpoint.publish?.revision === committed.revision) {
       checkpointReport(checkpoint, 'published', committed.revision);
-      ctx.chapterDraftPublished?.(chapterId, checkpoint.mode, committed.revision, options.whole);
+      ctx.chapterDraftPublished?.(
+        chapterId,
+        checkpoint.mode,
+        checkpoint.id,
+        committed.revision,
+        options.whole,
+      );
     }
     if (scene) options.captureInsertion?.(scene);
     return committed;
@@ -826,7 +865,7 @@ async function generateChapter(
             : 'failed',
       reason: failure,
       elapsedMs: elapsed(started),
-      revision: committed?.revision,
+      revision: publishedRevision,
     });
   }
 }

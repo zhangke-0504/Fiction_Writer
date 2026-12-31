@@ -62,14 +62,28 @@ export async function prepareFindingBuild(
     const observer = 'planning-replay-observer';
     await mkdir(join(build, '..', 'replay-private'), { mode: 0o700 });
     await cp('tests/e2e/planning-replay-observer.mjs', join(folder, 'planning-replay-observer.mjs'));
+    // Older comparison builds execute tools in loop.js. Keep both observation
+    // points distinct and require exactly one match in the selected module.
+    const callAnchor = 'const args = params;';
+    const executor = (await readFile(join(folder, 'loop.js'), 'utf8')).includes(callAnchor)
+      ? 'loop.js'
+      : 'tool-executor.js';
     await add(
-      'loop.js',
-      'replayPage, replayCall',
+      executor,
+      'replayCall',
       [
         [
-          'const args = params;',
+          callAnchor,
           "if (tool.name === 'task_report' && call) try { replayCall(args, call.callId); } catch {}",
         ],
+      ],
+      undefined,
+      observer,
+    );
+    await add(
+      'loop.js',
+      'replayPage',
+      [
         [
           'tool?.onResultDispatched?.(actual, sent);',
           'if (task?.researchFeedback) try { replayPage(actualSpanId, candidate.callId, tool?.name, actual); } catch {}',

@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { ToolExecutionFacts } from '../electron/agent/tool-execution.js';
 import { ActiveContext, recentCycleLimit } from '../electron/agent/active-context.js';
 import { ActiveBookEvidence, type ReadHandoff } from '../electron/agent/active-book-evidence.js';
 import { bookChapterTools } from '../electron/agent/book-chapter-tools.js';
@@ -789,4 +790,80 @@ test('context.compacted is not emitted for routine read projection without cycle
   assert.ok(projections.some(({ fields }) => Number(fields.projectedResults) > 0));
   const compacted = trace.rows.filter(({ event }) => event === 'context.compacted');
   assert.equal(compacted.length, 0);
+});
+
+test('every committed revision invalidates evidence even beyond a truncated and omitted receipt', () => {
+  const store = new ActiveBookEvidence();
+  const page = documentPage(first),
+    unaffected = documentPage(second);
+  const entry = { ...first, revision: oldRevision, order: 1 };
+  const scan: BookSearchPage = {
+    offset: 0,
+    nextOffset: null,
+    pageState: 'complete',
+    matches: [],
+    search: {
+      queries: ['风'],
+      scope: { from: 1, to: 1 },
+      scanned: 1,
+      selected: 1,
+      matched: 0,
+      complete: true,
+    },
+    [bookSearchSources]: [entry],
+  };
+  store.observeRead('book_get_context', page);
+  store.observeRead('book_get_context', unaffected);
+  store.observeRead('book_search_text', scan, 'query');
+  store.recordDispatch([
+    read(page),
+    read(unaffected),
+    { tool: 'book_search_text', id: 'query', result: result(scan) },
+  ]);
+  const projected = () => store.project([], readResultBudget.single).text;
+  assert.equal(carriedSearch(projected()).length, 1);
+  assert.equal(carried(projected()).length, 2);
+  const execution = new ToolExecutionFacts();
+  for (let index = 0; index < 25; index++)
+    execution.beginWrite(index).commits.push({
+      changeId: randomUUID(),
+      sequence: 0,
+      bookId: 'book',
+      document: index === 24 ? first : { type: 'subject', id: 'material' + index },
+      operation: 'write',
+      previousRevision: oldRevision,
+      revision: newRevision,
+    });
+  const row: ToolReceipt = {
+    runId: randomUUID(),
+    round: 1,
+    callRef: 'a'.repeat(24),
+    tool: 'book_apply_changes',
+    outcome: 'ok',
+    commits: [],
+    commitCount: 0,
+    resultOmitted: true,
+  };
+  execution.collect(row, (commit) => store.observeCommit(commit));
+  assert.equal(row.commitCount, 25);
+  assert.deepEqual(
+    row.commits.map((c) => c.id),
+    Array.from({ length: 24 }, (_, i) => 'material' + i),
+  );
+  assert.deepEqual(carriedSearch(projected()), []);
+  assert.deepEqual(
+    carried(projected()).map((c) => c.id),
+    [second.id],
+  );
+  store.observeRead('book_get_context', page);
+  store.observeCommit({ ...first, operation: 'delete' });
+  store.recordDispatch([read(page)]);
+  assert.deepEqual(
+    carried(projected()).map((c) => c.id),
+    [second.id],
+  );
+  const next = documentPage(first, newRevision);
+  store.observeRead('book_get_context', next);
+  store.recordDispatch([read(next)]);
+  assert.ok(carried(projected()).some((c) => c.revision === newRevision));
 });

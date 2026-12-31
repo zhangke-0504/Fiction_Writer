@@ -8,7 +8,7 @@ Use Node.js 24 on a clean Windows checkout. Do not copy local `data/`, `design/`
 npm ci
 npm run typecheck
 npm test
-npm run test:e2e -- tests/e2e/local-profile-storage.spec.ts tests/e2e/settings.spec.ts tests/e2e/workspace-data.spec.ts
+npm run test:e2e -- tests/e2e/local-profile-storage.spec.ts tests/e2e/settings.spec.ts tests/e2e/workspace-data.spec.ts tests/e2e/writing-guides.spec.ts
 openspec validate --all --strict
 npm run dist:win
 npm run check:win
@@ -19,6 +19,24 @@ npm run check:win
 ```powershell
 npm run check:win -- 'D:\FictionWriter Acceptance\app'
 ```
+
+### Windows x64 payload verification
+
+Use a fresh checkout with `core.autocrlf=false` to preserve the original Skill and guide bytes. `npm test` exercises small synthetic packages only: it does not run `pack:win`, launch Setup or download model weights. Check both the preflight and the final package. Keep the explicit `package.json` inclusion in `win.files`: with the locked builder, a platform matcher containing only exclusions also collects unrelated repository files.
+
+- Under `onnxruntime-node/bin/`, expect exactly `napi-v6/win32/x64/` with `onnxruntime_binding.node`, `onnxruntime.dll`, `DirectML.dll` and `dxcompiler.dll`. All four must be x64, listed as unpacked in ASAR and present on disk. Electron's root `dxcompiler.dll` is separate. Investigate new layouts before approving dependency upgrades.
+- Follow [B6](optimization-baselines.md#b6-windows-x64-发行显式静态核对) with the final Setup, matching `win-unpacked/`, and either the actual embedded archive or `auto`. Use the baseline checkout's checker for the old release. Compare like-for-like version, lock, x64, compression and signing conditions, not filenames or counts. Check the ASAR contents and container overhead separately. Do not use the installed tree as the archive directory: NSIS adds a marker and uninstaller. Use `--installed` on a separate `app/` snapshot.
+- Run the B6 loopback cases via the production UI, preload and worker. Verify direct edits, rereads, discovery, Skill loading, delegation, fetched text, committed edits, offline fonts, guides and TXT/ZIP round trips. On an isolated root with approved pre-staged weights, score short and multi-segment synthetic chapters offline, restart, and repeat without fallback. Record missing environments as unverified, not passed.
+- Upgrade from an older version that contains foreign ONNX files. Confirm none remain in the replacement `app/`, and the original sibling `data/`, cached weights and preferences survive uninstall and reinstall. A same-version size comparison is not an upgrade test. On regression, revert the file selection and corresponding checker changes, rebuild cleanly and reverify. Never remove DLLs or author data manually or fetch missing runtime files at startup.
+
+## Required before public release: NSIS lifecycle
+
+The 02A functional checks ran the verified production payload in disposable directories. They did **not** run Setup or the uninstaller. Keep the following checks open until a release candidate passes them on an isolated Windows x64 standard account without Node.js. Record the tested versions, final Setup SHA-256, signature status, environment and result for each item. Do not reuse an earlier candidate's results as approval for a different installer.
+
+- [ ] **Clean install.** Run the actual baseline and candidate installers in separate clean environments. Cover both the default root and a path with spaces and Chinese characters. Verify the wizard, shortcuts, registration and absence of automatic startup. Check each installed `app/` snapshot with its own `check:win` and B6 `--installed`; record the actual size and NSIS-generated files separately.
+- [ ] **Installed runtime.** With external networking disconnected, verify Chinese editing, save/reopen, fonts, four Skills, six guides and licenses. Round-trip TXT and ZIP using the native file dialogs. Repeat the [B6 scenarios](optimization-baselines.md#安装验收单独执行) with loopback tools and pre-staged test weights, including offline scoring after restart. Keep the first-open and first-AI observations separate from unpacked runs.
+- [ ] **Upgrade.** Install an older version containing the foreign libraries, then run a higher-version Setup with the same identity. Confirm the original root, installed version, shortcuts and registration, exactly four target ONNX binaries and no stale libraries. A directory swap is not an upgrade test.
+- [ ] **Uninstall and reinstall.** Verify removal of the owned program, shortcuts and registration only. Reinstall to the same root and confirm the synthetic library, sessions, protected fixture profile, cached weights, preferences and unrelated files remain usable.
 
 ## Acceptance on an isolated Windows x64 account
 

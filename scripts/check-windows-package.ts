@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import asar from '@electron/asar';
 import { guideIds } from '../shared/writing-guides.js';
 
-const appResources = [
+export const appResources = [
   'package.json',
   'dist/index.html',
   'dist/cc-switch-vendor-logos-license.txt',
@@ -96,13 +96,84 @@ async function scan(root: string, folder = ''): Promise<string[]> {
   return files;
 }
 
-async function checkWindowsPackage(root: string) {
+const unpacked = 'resources/app.asar.unpacked/';
+const ort = 'node_modules/onnxruntime-node';
+const common = 'node_modules/onnxruntime-common';
+const native = new Set(
+  ['onnxruntime_binding.node', 'onnxruntime.dll', 'DirectML.dll', 'dxcompiler.dll'].map(
+    (file) => `${ort}/bin/napi-v6/win32/x64/${file}`,
+  ),
+);
+// Match the whole bin tree, not just the expected N-API version or extensions.
+const onnxBin = /(?:^|\/)onnxruntime-node\/bin\//i;
+
+export function isWindowsX64(image: Buffer) {
+  if (image.length < 64 || image.readUInt16LE(0) !== 0x5a4d) return false;
+  const offset = image.readUInt32LE(0x3c);
+  return (
+    offset >= 64 &&
+    offset + 26 <= image.length &&
+    image.readUInt32LE(offset) === 0x4550 &&
+    image.readUInt16LE(offset + 4) === 0x8664 &&
+    image.readUInt16LE(offset + 24) === 0x20b
+  );
+}
+
+async function checkOnnx(
+  root: string,
+  archive: string,
+  entries: Map<string, boolean>,
+  files: Set<string>,
+) {
+  for (const [name, outside] of entries) {
+    if (!onnxBin.test(name)) continue;
+    assert.ok(native.has(name), `Unexpected ONNX file in ASAR: ${name}`);
+    assert.ok(outside, `Expected unpacked ONNX file: ${name}`);
+  }
+  for (const name of files) {
+    if (onnxBin.test(name))
+      assert.ok(
+        name.startsWith(unpacked) && native.has(name.slice(unpacked.length)),
+        `Unexpected ONNX file on disk: ${name}`,
+      );
+  }
+  for (const name of native) {
+    assert.ok(
+      entries.has(name) && files.has(unpacked + name),
+      `Missing unpacked ONNX runtime file: ${name}`,
+    );
+    assert.ok(isWindowsX64(await readFile(join(root, unpacked, name))), `Expected x64 PE: ${name}`);
+  }
+  for (const name of [
+    `${ort}/package.json`,
+    `${ort}/dist/index.js`,
+    `${ort}/dist/backend.js`,
+    `${ort}/dist/binding.js`,
+    `${ort}/dist/version.js`,
+    `${common}/package.json`,
+    `${common}/dist/cjs/index.js`,
+  ])
+    assert.ok(entries.has(name), `Missing ONNX loader file: ${name}`);
+  const manifest = (dir: string) =>
+    JSON.parse(asar.extractFile(archive, join(dir, 'package.json')).toString());
+  const node = manifest(ort),
+    shared = manifest(common);
+  assert.equal(node.main, 'dist/index.js', 'Unexpected ONNX entry');
+  assert.equal(shared.main, 'dist/cjs/index.js', 'Unexpected ONNX common entry');
+  if (shared.exports)
+    assert.equal(shared.exports.require, './dist/cjs/index.js', 'Unexpected ONNX common export');
+  assert.equal(node.version, '1.31.1', 'Review ONNX native layout for the new version');
+  assert.equal(shared.version, node.version, 'Mismatched ONNX runtime versions');
+}
+
+export async function checkWindowsPackage(root: string) {
   assert.ok((await lstat(root)).isDirectory(), 'Expected a packaged program directory');
   const archive = join(root, 'resources', 'app.asar');
   const files = new Set(await scan(root));
   assert.ok(files.has('resources/app.asar'), 'Missing app.asar');
   for (const name of [
     'Fiction Writer.exe',
+    'dxcompiler.dll',
     'LICENSE.electron.txt',
     'LICENSES.chromium.html',
     ...licenses.map((l) => `resources/${l}`),
@@ -110,12 +181,15 @@ async function checkWindowsPackage(root: string) {
     assert.ok(files.has(name), `Missing ${name}`);
 
   const entries = new Set<string>();
+  const appFiles = new Map<string, boolean>();
   for (const raw of asar.listPackage(archive, { isPack: false })) {
     const name = raw.replace(/^[\\/]/, '').replaceAll('\\', '/');
     const entry = asar.statFile(archive, join(...name.split('/')), false);
     assert.ok(!('link' in entry), `Unexpected ASAR link: ${name}`);
     validateAppEntry(name, 'files' in entry);
+    assert.ok(!entries.has(name), `Duplicate ASAR entry: ${name}`);
     entries.add(name);
+    if (!('files' in entry)) appFiles.set(name, !!entry.unpacked);
     if (!('files' in entry) && 'unpacked' in entry && entry.unpacked)
       assert.ok(files.has(`resources/app.asar.unpacked/${name}`), `Missing unpacked app file: ${name}`);
   }
@@ -160,12 +234,7 @@ async function checkWindowsPackage(root: string) {
       `Unexpected development package: ${dependency}`,
     );
 
-  const unpacked = 'resources/app.asar.unpacked/';
-  for (const library of ['onnxruntime_binding.node', 'onnxruntime.dll'])
-    assert.ok(
-      files.has(`${unpacked}node_modules/onnxruntime-node/bin/napi-v6/win32/x64/${library}`),
-      `Missing unpacked ONNX runtime file: ${library}`,
-    );
+  await checkOnnx(root, archive, appFiles, files);
   for (const name of files) {
     if (name.startsWith(unpacked)) {
       const entry = asar.statFile(archive, join(...name.slice(unpacked.length).split('/')), false);
@@ -179,10 +248,11 @@ async function checkWindowsPackage(root: string) {
         `Unexpected package file: ${name}`,
       );
   }
-  console.log(
-    `Windows program package verified: ${entries.size} ASAR entries, ${files.size} files on disk.`,
-  );
+  return { entries: entries.size, files: files.size };
 }
 
-const source = process.argv[2] ?? fileURLToPath(new URL('../release/win-unpacked', import.meta.url));
-await checkWindowsPackage(resolve(source));
+if (import.meta.main) {
+  const source = process.argv[2] ?? fileURLToPath(new URL('../release/win-unpacked', import.meta.url));
+  const { entries, files } = await checkWindowsPackage(resolve(source));
+  console.log(`Windows program package verified: ${entries} ASAR entries, ${files} files on disk.`);
+}

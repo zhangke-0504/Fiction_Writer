@@ -27,6 +27,26 @@ import { inputEstimate, planModelBudget } from '../electron/agent/context-budget
 import { buildWritingRequest } from '../electron/agent/writing-request.js';
 import type { ModelProfile, Protocol } from '../shared/contracts.js';
 const key = 'synthetic-only-secret-fixture';
+// Protocol fixtures model a real action and its independent diagnostic observation.
+function fixtureCommit(ctx: RunContext, id: string, revision: string) {
+  const changeId = randomUUID();
+  const batch = ctx.execution!.beginWrite();
+  batch.commits.push({
+    changeId,
+    bookId: ctx.session.bookId ?? 'fixture-book',
+    sequence: 0,
+    document: { type: 'chapter', id },
+    previousRevision: null,
+    operation: 'write',
+    revision,
+  });
+  ctx.diagnostic?.('workspace.document.committed', {
+    documentRef: `chapter/${id}`,
+    operation: 'write',
+    revision,
+    changeId,
+  });
+}
 async function fixture(
   t: import('node:test').TestContext,
   protocol: Protocol,
@@ -1556,11 +1576,7 @@ for (const variant of [
           schema: object({}, []),
           async execute(_args, context) {
             executions++;
-            context.diagnostic?.('workspace.document.committed', {
-              documentRef: 'chapter/synthetic',
-              operation: 'write',
-              revision: 'a'.repeat(64),
-            });
+            fixtureCommit(context, 'synthetic', 'a'.repeat(64));
             return 'saved';
           },
         },
@@ -1696,11 +1712,7 @@ test('a Messages retry keeps the prior valid exchange and executes only its repl
       schema: object({ tag: { type: 'string' } }),
       async execute({ tag }, context) {
         commits.push(tag);
-        context.diagnostic?.('workspace.document.committed', {
-          documentRef: `chapter/${tag}`,
-          operation: 'write',
-          revision: 'a'.repeat(64),
-        });
+        fixtureCommit(context, tag, 'a'.repeat(64));
         return { saved: true };
       },
     },
@@ -2120,11 +2132,7 @@ for (const mode of ['duplicate IDs', 'cancelled'] as const) {
         async execute({ text }, context) {
           executed.push(text);
           await appendFile(path, `${text}\n`, 'utf8');
-          context.diagnostic?.('workspace.document.committed', {
-            documentRef: 'chapter/synthetic',
-            operation: 'write',
-            revision: text === 'first' ? 'a'.repeat(64) : 'b'.repeat(64),
-          });
+          fixtureCommit(context, 'synthetic', text === 'first' ? 'a'.repeat(64) : 'b'.repeat(64));
           return { saved: true };
         },
       },

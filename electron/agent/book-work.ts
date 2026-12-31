@@ -1,9 +1,13 @@
-import type { ChatLine, DocRef, TaskOutcome } from '../../shared/contracts.js';
+import type { ChatLine, DocRef } from '../../shared/contracts.js';
+import type { Delivery } from './delivery-summary.js';
+import type { CommitBatch } from '../manuscript-commits.js';
+import { WritingTargets } from './writing-targets.js';
 import { docKey, isId } from '../documents.js';
 import type { WorkspaceService } from '../workspace.js';
 import { object, str, ToolFailure, type LocalTool } from './local-tool.js';
 import type { RunContext } from './runs.js';
-import { humanizeToolName, observedCommit } from './tool-receipts.js';
+import { ToolExecutionFacts } from './tool-execution.js';
+import { humanizeToolName } from './tool-receipts.js';
 
 /** A private author-direction pointer and a small optional planning hint, not a write permission. */
 export type BookWorkNote = {
@@ -33,10 +37,11 @@ const writes = new Set([
   'book_generate_chapter',
   humanizeToolName,
 ]);
-type ResultItem = DocRef & { status: 'failed' | 'unchanged' | 'committed' };
+type ResultItem = DocRef & { status: 'failed' | 'unchanged' | 'committed'; revision?: string };
 
 export class BookWork {
-  private readonly writes = new Map<string, ResultItem['status']>();
+  private readonly targets = new WritingTargets();
+  private count = 0;
   private plan?: BookWorkNote;
 
   constructor(
@@ -81,14 +86,23 @@ export class BookWork {
         }
         if (ctx.session.bookId !== this.bookId || !ctx.saveBookWorkNote || ctx.authorLine === undefined)
           throw new ToolFailure('invalid_options', '工作笔记须属于本书的当前会话。');
-        this.plan = { authorLine: ctx.authorLine, summary, next, chapters, delivery };
-        await ctx.saveBookWorkNote(this.plan);
+        const note = { authorLine: ctx.authorLine, summary, next, chapters, delivery };
+        await ctx.saveBookWorkNote(note);
+        this.plan = note;
         return { saved: true };
       },
     };
   }
 
   observe(tool: LocalTool): LocalTool {
+    if (tool.name === 'book_get_context')
+      return {
+        ...tool,
+        onResultSent: (result, report) => {
+          tool.onResultSent?.(result, report);
+          this.targets.observeRead(result);
+        },
+      };
     if (!writes.has(tool.name)) return tool;
     return {
       ...tool,
@@ -99,20 +113,11 @@ export class BookWork {
             : tool.name === 'book_patch_asset'
               ? [{ type: args.kind, id: args.id }]
               : [{ type: 'chapter', id: args.chapterId }];
-        const committed = new Set<string>();
+        const execution = ctx.execution ?? new ToolExecutionFacts();
         let value: unknown;
         let failed = false;
         try {
-          value = await tool.execute(args, {
-            ...ctx,
-            diagnostic(event, fields) {
-              if (event === 'workspace.document.committed') {
-                const item = observedCommit(fields);
-                if (item) committed.add(docKey(item));
-              }
-              ctx.diagnostic?.(event, fields);
-            },
-          });
+          value = await tool.execute(args, { ...ctx, execution });
           return value;
         } catch (error) {
           failed = true;
@@ -120,13 +125,50 @@ export class BookWork {
           throw error;
         } finally {
           const items = (value as { results?: ResultItem[] } | undefined)?.results;
-          for (const ref of refs ?? []) {
+          const submitted = new Map<number, string | undefined>();
+          let stoppedByItem: Map<number, NonNullable<CommitBatch['stopped']>> | undefined;
+          for (const { item, fact, stopped } of execution.commits()) {
+            // A successful target result cannot prove the rest of its linked batch.
+            if (stopped && fact.sequence === 0) (stoppedByItem ??= new Map()).set(item, stopped);
+            const target = refs?.[item];
+            if (target && fact.bookId === this.bookId && docKey(target) === docKey(fact.document))
+              submitted.set(item, fact.revision);
+          }
+          for (const [index, ref] of (refs ?? []).entries()) {
+            // A repair earlier in this same call cannot settle a later interruption.
+            const stopped = stoppedByItem?.get(index);
+            if (stopped) this.targets.linked(stopped);
             if (!isId(ref.id)) continue;
-            const key = docKey(ref);
-            const status = items?.find((item) => docKey(item) === key)?.status;
-            this.writes.set(
-              `${tool.name}/${key}`,
-              committed.has(key) ? 'committed' : (status ?? (failed ? 'failed' : 'unchanged')),
+            const result =
+              tool.name === 'book_apply_changes'
+                ? (items?.[index]?.status ?? execution.results[index])
+                : (value as { status?: string } | undefined)?.status;
+            const committed = submitted.has(index);
+            const satisfied = execution.satisfied || result === 'unchanged' || result === 'skipped';
+            if (!committed && !satisfied && !failed && !result) continue;
+            if (tool.name === 'book_apply_changes' && !committed && !result) {
+              this.targets.unresolved();
+              continue;
+            }
+            if (result !== 'unattempted') this.count++;
+            const blocked =
+              result === 'failed' ||
+              (!committed && !satisfied) ||
+              (failed && tool.name !== 'book_apply_changes');
+            const operation = tool.name === 'book_apply_changes' ? args.operations[index] : args;
+            const revision =
+              submitted.get(index) ??
+              (tool.name === 'book_apply_changes'
+                ? items?.[index]?.revision
+                : (value as { revision?: string } | undefined)?.revision);
+            this.targets.record(
+              ref,
+              tool.name,
+              operation,
+              blocked ? (committed ? 'partial' : 'missing') : committed ? 'committed' : 'satisfied',
+              revision,
+              execution.patchedBody,
+              execution.patches,
             );
           }
         }
@@ -135,26 +177,57 @@ export class BookWork {
   }
 
   async finish(ctx: RunContext) {
-    const actions = [...this.writes.values()];
-    const committed = actions.includes('committed');
-    const skipped = actions.includes('unchanged');
-    let missing = actions.includes('failed');
-    if (this.plan?.chapters && this.plan.delivery && !ctx.signal.aborted) {
-      const { documents } = await this.workspace.readIndexed(this.bookId, ctx.signal);
+    let missing = false;
+    const goal =
+      this.plan?.chapters && this.plan.delivery
+        ? { count: this.plan.chapters, delivery: this.plan.delivery }
+        : undefined;
+    let facts: (DocRef & { revision: string })[] | undefined;
+    let revisions: Map<string, string> | undefined;
+    if (goal && !ctx.signal.aborted) {
+      const { documents } = await this.workspace.readFacts(this.bookId, ctx.signal);
+      facts = documents;
       const chapters = documents.filter(
-        ({ type, body }) => type === 'chapter' && (this.plan!.delivery === 'catalog' || !!body.trim()),
+        ({ type, hasBody }) => type === 'chapter' && (goal.delivery === 'catalog' || hasBody),
       );
-      missing ||= chapters.length < this.plan.chapters;
+      missing = chapters.length < goal.count;
     }
-    if ((!actions.length && !missing) || (!missing && !this.plan?.chapters)) return;
-    const outcome: TaskOutcome = missing
-      ? committed || skipped
+    const results = await this.targets.settle(
+      ctx.signal.aborted
+        ? undefined
+        : async (ref, observed) => {
+            if (facts) {
+              revisions ??= new Map(facts.map((doc) => [docKey(doc), doc.revision]));
+              return revisions.get(docKey(ref));
+            }
+            // Neither a duplicate attempt nor missing coverage alone triggers a new read.
+            if (!observed) return undefined;
+            return (
+              await this.workspace.readDocument(this.bookId, ref, ctx.signal).catch(() => undefined)
+            )?.revision;
+          },
+    );
+    missing ||= results.missing;
+    if (!missing && !this.count) return;
+    const outcome: Delivery = missing
+      ? results.delivered
         ? 'partial'
         : 'incomplete'
-      : committed
+      : results.committed
         ? 'fulfilled'
         : 'no_write_needed';
-    ctx.taskOutcome?.(outcome);
-    ctx.diagnostic?.('writing.task_result', { outcome, count: actions.length });
+    const supplemental = !missing && !goal;
+    const combined = ctx.taskOutcome?.(outcome, supplemental ? 'independent' : 'book');
+    if (!supplemental) {
+      // Keep the existing diagnostic vocabulary separate from the task contract.
+      const result = combined ?? outcome;
+      const category = {
+        fulfilled: 'ok',
+        no_write_needed: 'skipped',
+        incomplete: 'missing',
+        partial: 'partial',
+      } as const;
+      ctx.diagnostic?.('writing.task_result', { outcome: category[result], count: this.count });
+    }
   }
 }

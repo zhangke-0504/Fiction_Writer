@@ -12,7 +12,8 @@ import { RunManager, type RunContext } from '../electron/agent/runs.js';
 import { ScriptedProvider, type Script } from '../electron/agent/scripted.js';
 import { SkillCatalog } from '../electron/agent/skills.js';
 import { TaskFindings } from '../electron/agent/task-findings.js';
-import { observedCommit, type CommitReceipt } from '../electron/agent/tool-receipts.js';
+import { ToolExecutionFacts } from '../electron/agent/tool-execution.js';
+import type { CommitReceipt } from '../electron/agent/tool-receipts.js';
 import { DocumentOccupancy } from '../electron/document-occupancy.js';
 import { renderDocument } from '../electron/documents.js';
 import { feedbackOf } from '../electron/feedback.js';
@@ -67,16 +68,22 @@ async function fixture(t: TestContext, findings?: TaskFindings) {
   const { id } = await workspace.createBook({ title: '值班册', summary: '测试资料。' });
   const trace = collectDiagnostics();
   const commits: CommitReceipt[] = [];
-  const runs = new RunManager(join(root, 'state'), new Journal(() => {}), (event, fields) => {
-    if (event === 'workspace.document.committed') {
-      const commit = observedCommit(fields);
-      if (commit) commits.push(commit);
-    }
-    trace.report(event, fields);
-  });
+  const runs = new RunManager(join(root, 'state'), new Journal(() => {}), trace.report);
   await runs.init();
   const session = await runs.create({ cwd: workspace.bookRoot(id), bookId: id }, 'Test');
-  const tool = bookApplyChangesTool(workspace, id, findings);
+  const actual = bookApplyChangesTool(workspace, id, findings);
+  const tool: typeof actual = {
+    ...actual,
+    async execute(args, ctx) {
+      const execution = ctx.execution ?? new ToolExecutionFacts();
+      try {
+        return await actual.execute(args, { ...ctx, execution });
+      } finally {
+        for (const { fact } of execution.commits())
+          commits.push({ ...fact.document, operation: fact.operation, revision: fact.revision });
+      }
+    },
+  };
   const guides = new WritingGuideStore('skills', root);
   const catalog = new SkillCatalog('skills', guides);
   const run = async (work: (ctx: RunContext) => Promise<void>) => {

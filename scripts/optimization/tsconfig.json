@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.electron.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "lib": ["ES2024", "ESNext.Disposable", "DOM", "DOM.Iterable"],
+    "rootDir": "../.."
+  },
+  "include": [
+    "./**/*.ts",
+    "../../tests/optimization/**/*.ts",
+    "../../tests/optimization-baselines.test.ts",
+    "../../tests/windows-package.test.ts",
+    "../../tests/windows-distribution.test.ts",
+    "../../electron/**/*.d.ts"
+  ]
+}

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { DocRef, DocumentBusy, Manuscript, Session, WriteReport } from '../../shared/contracts.js';
+import type { DocMetadata, DocRef, DocumentBusy, Session, WriteReport } from '../../shared/contracts.js';
 import type { WorkspaceService } from '../workspace.js';
 import { docKey } from '../documents.js';
 import { DocumentBusyError } from '../document-occupancy.js';
@@ -152,14 +152,23 @@ export class MaintenanceJob {
   }
   finish(ctx: RunContext) {
     const summary = this.summary();
+    // A consistency pass may save a repair while leaving another issue in the same target pending.
+    const repaired =
+      !summary.done &&
+      summary.counts.pending &&
+      this.plan.targets.some((target) => {
+        const row = this.results.get(targetKey(target));
+        return row?.status === 'pending' && row.base && row.revision && row.base !== row.revision;
+      });
     ctx.taskOutcome?.(
       summary.complete
         ? summary.counts.committed
           ? 'fulfilled'
           : 'no_write_needed'
-        : summary.done
+        : summary.done || repaired
           ? 'partial'
           : 'incomplete',
+      { maintenanceId: this.plan.id },
     );
     return summary;
   }
@@ -278,7 +287,10 @@ export const chapterScope = object(
   [],
 );
 export type ChapterScope = { chapterIds?: string[]; from?: number; to?: number };
-export function chaptersInScope(documents: Manuscript[], { chapterIds, from, to }: ChapterScope = {}) {
+export function chaptersInScope<T extends DocMetadata>(
+  documents: T[],
+  { chapterIds, from, to }: ChapterScope = {},
+) {
   const ids = chapterIds && new Set(chapterIds);
   const all = documents.filter((doc) => doc.type === 'chapter');
   const selected = all.filter(

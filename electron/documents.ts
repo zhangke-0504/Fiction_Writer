@@ -2,7 +2,14 @@ import { createHash } from 'node:crypto';
 import type { FileHandle } from 'node:fs/promises';
 import { parser } from '@lezer/markdown';
 import { parse as yaml, stringify } from 'yaml';
-import type { DocRef, DocType, Fields, InvalidReference, Manuscript } from '../shared/contracts.js';
+import type {
+  DocMetadata,
+  DocRef,
+  DocType,
+  Fields,
+  InvalidReference,
+  Manuscript,
+} from '../shared/contracts.js';
 import type { FeedbackDocumentField, FeedbackMessage } from '../shared/feedback.js';
 import { isId } from '../shared/workspace-id.js';
 import { FeedbackError } from './feedback.js';
@@ -16,12 +23,19 @@ export const docKey = (doc: DocRef) => `${doc.type}/${doc.id}`;
 export const digest = (data: string | Uint8Array) => createHash('sha256').update(data).digest('hex');
 
 /** Chapter order and the current authored/pending distinction affect narrative scope. */
-export function chapterPlacementFingerprint(documents: Manuscript[]) {
+export function chapterPlacementFingerprint(
+  documents: readonly (Manuscript | (DocMetadata & { hasBody: boolean }))[],
+) {
   return digest(
     JSON.stringify(
       documents
         .filter((doc) => doc.type === 'chapter')
-        .map(({ id, fields, body }) => [id, fields.order, fields.beatIds ?? [], !!body.trim()]),
+        .map((doc) => [
+          doc.id,
+          doc.fields.order,
+          doc.fields.beatIds ?? [],
+          'body' in doc ? !!doc.body.trim() : doc.hasBody,
+        ]),
     ),
   );
 }
@@ -208,11 +222,12 @@ export function parseDocumentMetadata(ref: DocRef, header: Uint8Array): Fields {
   return frontmatterFields(ref, match[1]);
 }
 
-export function parseDocument(ref: DocRef, bytes: Uint8Array): Manuscript {
+/** Precomputed revisions must belong to the very bytes being parsed. */
+export function parseDocument(ref: DocRef, bytes: Uint8Array, revision?: string): Manuscript {
   if (bytes.byteLength > maxDocBytes + 24_000)
     throw new WorkspaceError('文档超过大小限制', undefined, { id: 'markdownTooLarge' });
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes),
-    revision = digest(bytes);
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  revision ??= digest(bytes);
   if (ref.type === 'outline') return { ...ref, fields: {}, body: text, revision };
   const match = frontmatter.exec(text);
   if (!match) throw missingFrontmatter();

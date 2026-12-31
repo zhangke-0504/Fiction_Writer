@@ -1,13 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { diagnosticScope, noDiagnostic, type ReportDiagnostic } from '../../shared/diagnostics.js';
-import { classified, DiagnosticFailure, elapsed, safeReporter } from '../diagnostics/trace.js';
+import { classified, DiagnosticFailure, safeReporter } from '../diagnostics/trace.js';
 import type { FeedbackMessage } from '../../shared/feedback.js';
 import { outlineTemplateId } from '../../shared/writing-guides.js';
 import type { GuideSnapshot } from '../writing-guide-store.js';
 import { fitOutlineTemplate } from './guide-context.js';
 import { feedbackOf } from '../feedback.js';
-import { DocumentBusyError } from '../document-occupancy.js';
-import { runAgentLoop, type AgentTool, type StreamFn } from '@earendil-works/pi-agent-core';
+import { runAgentLoop, type StreamFn } from '@earendil-works/pi-agent-core';
 import {
   createAssistantMessageEventStream,
   type AssistantMessage,
@@ -23,7 +22,7 @@ import {
   type ToolSpec,
   type Turn,
 } from './model.js';
-import { ToolFailure, type LocalTool, type ReadToolContext } from './local-tool.js';
+import type { LocalTool, ReadToolContext } from './local-tool.js';
 import {
   EmptyGenaiStreamError,
   MalformedMessagesArguments,
@@ -45,17 +44,15 @@ import {
   planModelBudget,
   prepareSessionHistory,
 } from './context-budget.js';
+import { toolExecutor, safeText } from './tool-executor.js';
 import {
-  callRef,
-  commitReceiptLimit,
-  completedHumanization,
-  humanizeToolName,
-  observedCommit,
-  readUnchangedHumanization,
-  receiptReason,
-  type ToolReceipt,
-} from './tool-receipts.js';
-
+  defaultRoundLimit,
+  RoundLifecycle,
+  reject,
+  type Candidate,
+  type AgentBudget,
+} from './round-lifecycle.js';
+export { defaultRoundLimit } from './round-lifecycle.js';
 export { object, str, ToolFailure, type LocalTool } from './local-tool.js';
 const toToolSpec = ({ name, description, schema }: ToolSpec): ToolSpec => ({
   name,
@@ -82,62 +79,11 @@ const usage = {
   totalTokens: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
-function safeText(thing: unknown) {
-  return (thing instanceof Error ? thing.message : String(thing)).slice(0, 2000);
-}
 function parseArgs(raw: string): JsonObject {
   const value: unknown = JSON.parse(raw);
   if (value === null || Array.isArray(value) || typeof value !== 'object')
     throw new DiagnosticFailure('invalid_arguments', '工具参数不是对象');
   return value as JsonObject;
-}
-interface Candidate {
-  callId: string;
-  report: ReportDiagnostic;
-  context: ReportDiagnostic;
-  selectsOutlineTemplate?: (value: unknown) => boolean;
-  fieldCount?: number;
-  parseFailure?: string;
-  notDispatched?: boolean;
-  rejected?: boolean;
-  executed?: boolean;
-  observeDispatch?: (report: ReportDiagnostic, result: ToolResult) => void;
-  traceDispatch?: (report: ReportDiagnostic, result: ToolResult) => void;
-}
-interface Round {
-  number: number;
-  answer?: AssistantTurn;
-  receipts: ToolReceipt[];
-  started: number;
-  report: ReportDiagnostic;
-  candidates: Map<string, Candidate>;
-  failure?: string;
-  failureFeedback?: FeedbackMessage;
-}
-function reject(candidate: Candidate, reason: string) {
-  if (candidate.rejected || candidate.executed) return;
-  candidate.rejected = true;
-  candidate.report('tool.rejected', { reason });
-}
-function commandOutcome(value: unknown) {
-  const result = value as { code: number | null; timeout: boolean; truncated: boolean };
-  return {
-    outcome: result.timeout
-      ? ('timeout' as const)
-      : result.code === 0
-        ? ('ok' as const)
-        : ('failed' as const),
-    reason: result.timeout ? 'command_timeout' : result.code === 0 ? undefined : 'command_failed',
-    exitCode: result.code ?? undefined,
-    timedOut: result.timeout,
-    truncated: result.truncated,
-    termination: result.timeout ? 'confirmed' : 'none',
-  };
-}
-
-export const defaultRoundLimit = 200;
-interface AgentBudget {
-  roundLimit(): number;
 }
 type Discovery = {
   bootstrap?: string[];
@@ -249,7 +195,6 @@ async function runLoop<Context extends ReadToolContext>(
   );
   let history: Turn[] = [];
   let finalAnswer: AssistantTurn | undefined;
-  let receiptFailure = false;
   let previousRemoved = 0;
   const registered = new Map(registry.map((tool) => [tool.name, tool]));
   const readGuides = parent?.session.bookId
@@ -262,185 +207,28 @@ async function runLoop<Context extends ReadToolContext>(
     answer?: AssistantTurn;
     tool?: LocalTool<Context>;
   }[] = [];
-  let rounds = 0,
-    window = 1,
-    windowRounds = 0,
-    windowProgressStart = 0;
-  let advanceWindow = false,
-    windowExhausted = false;
-  const planningLimit = boundNovelTurn ? task?.planningRoundLimit : undefined;
-  const roundLimit =
-    planningLimit ??
-    (typeof budget === 'number' ? budget : Math.min(defaultRoundLimit, budget.roundLimit()));
-  const limitReason = planningLimit === undefined ? 'iteration_limit' : 'task_budget';
-  const knownProgress = new Set<string>();
-  const markProgress = (key: string) => knownProgress.add(key);
-  const progressCount = () => (task ? (task.researchProgress?.() ?? 0) : knownProgress.size);
-  let active: Round | undefined;
+  const rounds = new RoundLifecycle(
+    trace,
+    traceWindows,
+    budget,
+    task && {
+      planningRoundLimit: boundNovelTurn ? task.planningRoundLimit : undefined,
+      researchProgress: task.researchProgress,
+    },
+  );
+  const executor = toolExecutor(ctx, registry, {
+    runId,
+    parent,
+    context,
+    rounds,
+    readGuides: !!readGuides,
+  });
   let failure: string | undefined;
   let failureFeedback: FeedbackMessage | undefined;
-  const finish = (outcome: string, reason: string, toolCount = 0) => {
-    active?.report('loop.round.finished', {
-      outcome,
-      reason,
-      toolCount,
-      elapsedMs: elapsed(active.started),
-    });
-    active = undefined;
-  };
-  const wrapped: AgentTool[] = registry.map((tool) => ({
-    name: tool.name,
-    label: tool.name,
-    description: tool.description,
-    parameters: tool.schema,
-    replay: 'never',
-    async execute(id, params) {
-      ctx.signal.throwIfAborted();
-      const round = active;
-      const call = round?.candidates.get(id);
-      const started = performance.now();
-      const receipt: ToolReceipt = {
-        runId,
-        round: round?.number ?? rounds,
-        callRef: callRef(id),
-        tool: tool.name,
-        outcome: 'ok',
-        commits: [],
-        commitCount: 0,
-      };
-      const report = call?.context ?? ctx.diagnostic;
-      if (call) {
-        call.executed = true;
-        call.report('tool.started');
-      }
-      try {
-        const args = params as Record<string, unknown>;
-        const value = await tool.execute(args, {
-          ...ctx,
-          ...(parent && {
-            callId: call?.callId,
-            onToolResultDispatch(
-              ...[observe, options]: Parameters<NonNullable<RunContext['onToolResultDispatch']>>
-            ) {
-              if (!call) return;
-              if (options?.diagnosticOnly) call.traceDispatch = observe;
-              else call.observeDispatch = observe;
-            },
-            progress(value: Parameters<RunContext['progress']>[0]) {
-              context.setProgress(value);
-              parent.progress(value);
-            },
-          }),
-          diagnostic(event, fields) {
-            if (event === 'workspace.document.committed') {
-              const commit = observedCommit(fields);
-              if (commit) {
-                receipt.commitCount++;
-                if (receipt.commits.length < commitReceiptLimit) receipt.commits.push(commit);
-                context.observeBookCommit(commit);
-              }
-            }
-            if (event === 'writing.checkpoint' && fields?.action === 'saved' && fields.unitId)
-              markProgress(`checkpoint:${fields.unitId}`);
-            report?.(event, fields);
-          },
-        });
-        if (call && readGuides && tool.selectsOutlineTemplate)
-          call.selectsOutlineTemplate = tool.selectsOutlineTemplate.bind(tool, args);
-        context.observeBookRead(tool.name, value, id);
-        if (tool.name === 'run_command') {
-          const command = commandOutcome(value);
-          receipt.outcome = command.outcome;
-          receipt.reason = command.reason;
-          receipt.exitCode = command.exitCode;
-        }
-        if (tool.name === 'book_memory_remember' || tool.name === 'book_memory_forget')
-          receipt.conventionId = (value as { id?: string } | undefined)?.id;
-        if (
-          tool.name === humanizeToolName &&
-          (value as { status?: unknown } | undefined)?.status === 'unchanged'
-        )
-          receipt.unchangedHumanization = readUnchangedHumanization(value);
-        const payload = JSON.stringify({ ok: true, value } satisfies ToolResult);
-        const oversized = payload.length > 120_000;
-        if (oversized) receipt.resultOmitted = true;
-        call?.report('tool.finished', {
-          transportOk: !oversized,
-          elapsedMs: elapsed(started),
-          ...(oversized
-            ? { outcome: 'failed', reason: 'result_limit', truncated: true }
-            : tool.name === 'run_command'
-              ? commandOutcome(value)
-              : { outcome: 'ok' }),
-        });
-        return {
-          content: [
-            {
-              type: 'text',
-              text:
-                payload.length > 120_000
-                  ? JSON.stringify({ ok: false, error: '工具结果超出上下文范围，请缩小查询' })
-                  : payload,
-            },
-          ],
-          details: undefined,
-          isError: payload.length > 120_000,
-        };
-      } catch (e) {
-        const reason = classified(e, ctx.signal);
-        receipt.outcome = receipt.commitCount
-          ? 'partial'
-          : reason === 'cancelled'
-            ? 'cancelled'
-            : reason === 'timeout'
-              ? 'timeout'
-              : 'failed';
-        receipt.reason = receiptReason(reason);
-        call?.report('tool.finished', {
-          reason: reason === 'unknown' ? 'tool_failed' : reason,
-          outcome: receipt.commitCount ? 'partial' : reason === 'cancelled' ? 'cancelled' : 'failed',
-          elapsedMs: elapsed(started),
-          transportOk: false,
-          termination: reason === 'termination_uncertain' ? 'uncertain' : undefined,
-        });
-        const result: ToolResult = { ok: false, error: safeText(e), reason };
-        const payload = JSON.stringify({
-          ...result,
-          ...(e instanceof ToolFailure && { value: e.value }),
-          ...(e instanceof DocumentBusyError && { value: { documentBusy: e.busy } }),
-        });
-        return {
-          content: [
-            { type: 'text', text: payload.length <= 120_000 ? payload : JSON.stringify(result) },
-          ],
-          details: undefined,
-          isError: true,
-        };
-      } finally {
-        round?.receipts.push(receipt);
-        try {
-          await parent?.recordTool?.(receipt);
-        } catch {
-          // The original action may have committed; do not let the loop retry it.
-          receiptFailure = true;
-        }
-      }
-    },
-  }));
   const stream: StreamFn = () => {
-    if (!ctx.signal.aborted) windowRounds++;
-    const number = ++rounds,
-      spanId = randomUUID();
-    const report = diagnosticScope(trace, { turn: number, spanId, ...(traceWindows && { window }) });
-    const round: Round = {
-      number,
-      started: performance.now(),
-      report,
-      candidates: new Map(),
-      receipts: [],
-    };
-    active = round;
-    report('loop.round.started');
+    const spanId = randomUUID();
+    const round = rounds.start(spanId, ctx.signal.aborted);
+    const { report, number } = round;
     const feed = createAssistantMessageEventStream();
     const base: AssistantMessage = {
       api: model.api,
@@ -792,21 +580,18 @@ async function runLoop<Context extends ReadToolContext>(
   };
   const message: UserMessage = { role: 'user', content: prompt, timestamp: Date.now() };
   let result: Awaited<ReturnType<typeof runAgentLoop>>;
-  const reportWindow = (event: string, fields?: Parameters<ReportDiagnostic>[1]) => {
-    if (traceWindows) trace(event, { window, ...fields });
-  };
   const runWindow = () =>
     runAgentLoop(
       [message],
-      { messages: [], tools: wrapped },
+      { messages: [], tools: executor.tools },
       {
         model,
         toolExecution: 'sequential',
         convertToLlm: (messages) => messages,
         async beforeToolCall({ toolCall }) {
           if (task?.finished()) return { block: true, reason: '子任务已结束' };
-          if (receiptFailure) return { block: true, reason: '回执未保存；本轮不再执行工具' };
-          const candidate = active?.candidates.get(toolCall.id);
+          if (executor.receiptFailure) return { block: true, reason: '回执未保存；本轮不再执行工具' };
+          const candidate = rounds.active?.candidates.get(toolCall.id);
           if (candidate?.notDispatched)
             return { block: true, reason: '此能力未在本轮模型请求中出现，请先检索可用工具' };
           if (candidate?.parseFailure) return { block: true, reason: '工具参数不是完整的 JSON 对象' };
@@ -814,6 +599,7 @@ async function runLoop<Context extends ReadToolContext>(
             candidate?.report('tool.validated', { fieldCount: candidate.fieldCount });
         },
         async finishTurn({ message, toolResults }) {
+          const { active } = rounds;
           const results: Extract<Turn, { role: 'tool' }>[] = [];
           for (const tool of toolResults) {
             const text = tool.content.find((block) => block.type === 'text')?.text ?? '';
@@ -829,15 +615,7 @@ async function runLoop<Context extends ReadToolContext>(
             if (!candidate) continue;
             if (!candidate.executed)
               reject(candidate, ctx.signal.aborted ? 'cancelled' : 'invalid_arguments');
-            if (
-              traceWindows &&
-              !task &&
-              detail.ok &&
-              ['book_get_context', 'book_search_text', 'book_memory_recall', 'web_fetch'].includes(
-                tool.toolName,
-              )
-            )
-              markProgress(callRef(tool.toolName + JSON.stringify(detail.value)));
+            rounds.observeRead(tool.toolName, detail);
             candidate.report('tool.result_ready', { outcome: detail.ok ? 'ok' : 'failed' });
             outbound.push({
               id: tool.toolCallId,
@@ -847,44 +625,25 @@ async function runLoop<Context extends ReadToolContext>(
               tool: registered.get(tool.toolName),
             });
           }
-          for (const receipt of active?.receipts ?? []) {
-            for (const commit of receipt.commits)
-              markProgress(JSON.stringify([commit.type, commit.id, commit.operation, commit.revision]));
-            const humanized = completedHumanization(receipt);
-            if (humanized?.status === 'unchanged')
-              markProgress(`humanized:${humanized.id}:${humanized.revision}`);
-          }
+          rounds.observeReceipts();
           if (ctx.signal.aborted || message.stopReason === 'aborted') {
             for (const candidate of active?.candidates.values() ?? []) reject(candidate, 'cancelled');
-            finish('cancelled', 'cancelled', toolResults.length);
+            rounds.finish('cancelled', 'cancelled', toolResults.length);
           } else if (message.stopReason === 'error') {
             failure = active?.failure ?? 'provider_error';
             failureFeedback = active?.failureFeedback;
-            finish('failed', failure);
-          } else if (receiptFailure) {
-            finish('failed', 'io_failure', toolResults.length);
+            rounds.finish('failed', failure);
+          } else if (executor.receiptFailure) {
+            rounds.finish('failed', 'io_failure', toolResults.length);
             return { action: 'end' };
           } else if (task?.finished()) {
-            finish('ok', 'complete', toolResults.length);
+            rounds.finish('ok', 'complete', toolResults.length);
             return { action: 'end' };
           } else {
             if (active?.answer && results.length)
               context.append(active.answer, results, active.receipts);
-            if (windowRounds >= roundLimit && toolResults.length) {
-              advanceWindow =
-                planningLimit === undefined &&
-                traceWindows &&
-                !ctx.signal.aborted &&
-                progressCount() > windowProgressStart;
-              windowExhausted = !advanceWindow;
-              finish(
-                advanceWindow ? 'ok' : 'failed',
-                advanceWindow ? 'continue_tools' : limitReason,
-                toolResults.length,
-              );
-              return { action: 'end' };
-            }
-            finish('ok', toolResults.length ? 'continue_tools' : 'complete', toolResults.length);
+            if (rounds.atBoundary(toolResults.length, ctx.signal.aborted)) return { action: 'end' };
+            rounds.finish('ok', toolResults.length ? 'continue_tools' : 'complete', toolResults.length);
           }
         },
       },
@@ -913,55 +672,42 @@ async function runLoop<Context extends ReadToolContext>(
       stream,
     );
   try {
-    reportWindow('loop.window.started');
+    rounds.startWindow();
     for (;;) {
       failure = undefined;
       failureFeedback = undefined;
       result = await runWindow();
       ctx.signal.throwIfAborted();
-      if (advanceWindow) {
-        reportWindow('loop.window.finished', {
-          outcome: 'ok',
-          reason: 'continue_tools',
-          count: windowRounds,
-        });
-        advanceWindow = false;
-        window++;
-        windowRounds = 0;
-        windowProgressStart = progressCount();
+      if (rounds.nextWindow()) {
         context.keepRecentCycles();
-        reportWindow('loop.window.started');
+        rounds.startWindow();
       } else break;
     }
   } catch (error) {
     const reason = classified(error, ctx.signal);
     failure = reason;
-    for (const candidate of active?.candidates.values() ?? []) reject(candidate, reason);
-    finish(reason === 'cancelled' ? 'cancelled' : 'failed', reason);
+    for (const candidate of rounds.active?.candidates.values() ?? []) reject(candidate, reason);
+    rounds.finish(reason === 'cancelled' ? 'cancelled' : 'failed', reason);
     throw error;
   } finally {
     for (const { candidate } of outbound.splice(0)) candidate.report('tool.result_omitted');
     const reason = ctx.signal.aborted
       ? classified(ctx.signal.reason, ctx.signal)
-      : receiptFailure
+      : executor.receiptFailure
         ? 'io_failure'
-        : windowExhausted
-          ? limitReason
+        : rounds.exhausted
+          ? rounds.limitReason
           : failure;
-    reportWindow('loop.window.finished', {
-      outcome: !reason ? 'ok' : reason === 'cancelled' ? 'cancelled' : 'failed',
-      reason: reason ?? 'complete',
-      count: windowRounds,
-    });
+    rounds.finishWindow(reason);
   }
   ctx.signal.throwIfAborted();
-  if (receiptFailure)
+  if (executor.receiptFailure)
     throw new DiagnosticFailure('io_failure', '工具可能已执行，但回执无法保存；请先核对已落盘的文件', {
       feedback: { id: 'runToolReceiptUncertain' },
     });
   const last = [...result].reverse().find((message) => message.role === 'assistant');
-  if (windowExhausted)
-    throw new DiagnosticFailure(limitReason, '已达到模型往返上限；已提交的文件仍保留', {
+  if (rounds.exhausted)
+    throw new DiagnosticFailure(rounds.limitReason, '已达到模型往返上限；已提交的文件仍保留', {
       feedback: { id: 'runIterationLimit' },
     });
   if (last?.stopReason === 'error')

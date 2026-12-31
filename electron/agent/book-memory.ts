@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { staleRead } from '../saved-reads.js';
 import { DerivedCache } from '../batch-work.js';
+import type { PlainChapter } from '../book-index.js';
 import type { DocRef, Manuscript } from '../../shared/contracts.js';
-import { docKey, isId } from '../documents.js';
+import { docKey, isId, digest } from '../documents.js';
 import {
   diagnosticScope,
   noDiagnostic,
@@ -9,11 +11,16 @@ import {
   type ReportDiagnostic,
 } from '../../shared/diagnostics.js';
 import { classified, DiagnosticFailure, elapsed, safeReporter } from '../diagnostics/trace.js';
-import type { WorkspaceService } from '../workspace.js';
+import type { BatchSource, WorkspaceService } from '../workspace.js';
 import { object, str, type LocalTool } from './loop.js';
 import { indexOutline } from './outline-index.js';
 import { storyLabel as title, storyPart, type NoteExcerpt } from './story-notes.js';
 import { storyVisibility } from './story-visibility.js';
+
+type CorpusDocument = Manuscript | PlainChapter;
+const hasText = (doc: CorpusDocument): doc is Manuscript => 'body' in doc;
+// Internal fallback only. Never treat missing offsets or words as negative evidence.
+const needText = Symbol('complete corpus required');
 
 type Range = [start: number, end: number];
 type Indexed = { revision: string; passages: Range[] };
@@ -115,20 +122,18 @@ function passages(body: string): Range[] {
   }
   return output;
 }
-function cached(row: Indexed | undefined, doc: Manuscript) {
-  if (row?.revision !== doc.revision || !Array.isArray(row.passages)) return undefined;
-  return row.passages.every(
-    (p) =>
-      Array.isArray(p) &&
-      p.length === 2 &&
-      p.every(Number.isSafeInteger) &&
-      p[0] >= 0 &&
-      p[1] <= doc.body.length &&
-      p[1] > p[0] &&
-      p[1] - p[0] <= passageSize,
-  )
-    ? row.passages
-    : undefined;
+// Matching manuscript revisions do not authenticate disk offsets. Only canonical
+// cuts from the original body can prove completeness, overlap and UTF-16 safety.
+function samePassages(row: Indexed | undefined, revision: string, ranges: Range[]) {
+  return (
+    row?.revision === revision &&
+    Array.isArray(row.passages) &&
+    row.passages.length === ranges.length &&
+    ranges.every(([start, end], i) => {
+      const pair = row.passages[i];
+      return Array.isArray(pair) && pair.length === 2 && pair[0] === start && pair[1] === end;
+    })
+  );
 }
 function terms(text: string): Set<string> {
   const found = new Set<string>();
@@ -150,17 +155,32 @@ function terms(text: string): Set<string> {
   return found;
 }
 
-const termCaches = new WeakMap<object, DerivedCache<string[]>>();
-function extractor(workspace: WorkspaceService) {
+// Remember at most one complex inventory as a hint to start with full reads.
+// A hint never authorizes deferral: the current inventory must prove eligibility.
+const fullReadHint = new WeakMap<object, string>();
+type MemoryEntry = string[] | { ranges: Range[] };
+const termCaches = new WeakMap<object, DerivedCache<MemoryEntry>>();
+function memoryCache(workspace: WorkspaceService) {
   const { batches } = workspace;
   let cache = termCaches.get(batches.cacheOwner);
   if (!cache) {
     cache = new DerivedCache(batches.memoryBytes, 'memory', batches.probe);
     termCaches.set(batches.cacheOwner, cache);
   }
-  return (key: string, text: string, start = 0, end = text.length) => {
+  return cache;
+}
+
+// This key names both the passage and extraction rules, never a target or a query.
+const cachePrefix = (source: BatchSource, doc: CorpusDocument) =>
+  `v1/${source.location}/${docKey(doc)}/${doc.revision}/`;
+
+function extractor(workspace: WorkspaceService) {
+  const { batches } = workspace;
+  const cache = memoryCache(workspace);
+  return (key: string, text: string | undefined, start = 0, end = text?.length ?? 0) => {
     const reused = cache.get(key);
-    if (reused) return reused;
+    if (Array.isArray(reused)) return reused;
+    if (text === undefined) throw needText;
     const finish = batches.probe?.timer('batch.memory.extract');
     const words = [...terms(text.slice(start, end))];
     finish?.();
@@ -174,7 +194,7 @@ function extractor(workspace: WorkspaceService) {
     return words;
   };
 }
-const chapterList = (documents: Manuscript[]) =>
+const chapterList = <T extends CorpusDocument>(documents: T[]) =>
   documents
     .filter((doc) => doc.type === 'chapter')
     .sort((a, b) => (a.fields.order ?? 0) - (b.fields.order ?? 0));
@@ -312,7 +332,7 @@ function chapterRecall(
   return {
     query,
     safe: visibility.safe,
-    visibleTitle(doc: Manuscript) {
+    visibleTitle(doc: CorpusDocument) {
       return (
         visibility.safe(title(doc)) &&
         (doc.type !== 'clue' ||
@@ -424,61 +444,160 @@ async function recall(
   report?: ReportDiagnostic,
   retryLocation?: string,
 ): Promise<BookRecall> {
-  const { signal, chapterId } = options;
+  const { signal } = options;
   signal?.throwIfAborted();
-  const source = await workspace.captureSource(bookId, signal, options.documents);
+  const source = await workspace.captureSource(bookId, signal, options.documents).catch((reason) => {
+    if (reason === staleRead) throw new DiagnosticFailure('conflict', '写章快照已变化，请重新读取。');
+    throw reason;
+  });
+  if (source.snapshot && options.documents) {
+    const { selection, documents } = options;
+    const target =
+      selection?.documents === documents
+        ? source.snapshot[documents.indexOf(selection.target)]
+        : undefined;
+    options = {
+      ...options,
+      documents: source.snapshot,
+      selection: selection && target ? { ...selection, documents: source.snapshot, target } : undefined,
+    };
+  }
   if (retryLocation !== undefined && retryLocation !== source.location)
     throw new DiagnosticFailure('conflict', '作品位置已变化，请重新召回。');
+  const owner = workspace.batches.cacheOwner;
+  const allowDeferred =
+    !options.documents &&
+    retryLocation === undefined &&
+    workspace.batches.memoryBytes > 0 &&
+    termCaches.has(owner) &&
+    (options.chapterId === undefined || fullReadHint.get(owner) !== source.location);
+  let defer = allowDeferred;
+  for (;;) {
+    try {
+      return await recallFromSource(workspace, bookId, options, source, report, defer);
+    } catch (reason) {
+      signal?.throwIfAborted();
+      // A cache miss may expand this preparation, never acquire a newer source
+      // or reset the single whole-corpus retry allowed for independent recall.
+      if (reason === needText && defer && workspace.sourceCurrent(bookId, source)) {
+        workspace.batches.probe?.add('batch.memory.fullFallback');
+        defer = false;
+        continue;
+      }
+      if (reason !== staleRead && reason !== needText) throw reason;
+      if (!options.documents && retryLocation === undefined) {
+        workspace.batches.probe?.add('batch.memory.rerank');
+        return recall(workspace, bookId, options, report, source.location);
+      }
+      throw new DiagnosticFailure('conflict', '作品在召回期间已变化，请重新读取。');
+    }
+  }
+}
+
+async function recallFromSource(
+  workspace: WorkspaceService,
+  bookId: string,
+  options: RecallOptions,
+  source: BatchSource,
+  report: ReportDiagnostic | undefined,
+  allowDeferred: boolean,
+): Promise<BookRecall> {
+  const { signal, chapterId } = options;
+  const prepare = workspace.batches.probe?.timer('batch.memory.prepareFacts');
   const { documents, complete } = options.documents
     ? { documents: options.documents, complete: false }
-    : await workspace.memoryDocuments(bookId, signal);
+    : await workspace.memoryDocuments(
+        bookId,
+        signal,
+        allowDeferred ? { except: chapterId } : undefined,
+        source,
+      );
+  prepare?.();
+  if (!workspace.sourceCurrent(bookId, source)) throw staleRead;
+  // Any clue or nonempty outline can require a literal check across prior prose.
+  // Only an unmasked, untrimmed chapter has exactly its original passage cuts.
+  const loaded = documents.every(hasText) ? documents : documents.filter(hasText);
+  const complex = loaded.some(
+    (doc) => doc.type === 'clue' || (doc.type === 'outline' && doc.body.trim()),
+  );
+  if (!options.documents && complete) {
+    const owner = workspace.batches.cacheOwner;
+    if (complex) fullReadHint.set(owner, source.location);
+    else if (fullReadHint.get(owner) === source.location) fullReadHint.delete(owner);
+  }
+  if (loaded.length !== documents.length) {
+    if (!complete || (chapterId !== undefined && complex)) throw needText;
+    workspace.batches.probe?.add('batch.memory.deferred', documents.length - loaded.length);
+  }
   const chapters = chapterList(documents);
   const target = chapterId === undefined ? 0 : chapters.findIndex((doc) => doc.id === chapterId);
   if (target < 0) throw new DiagnosticFailure('missing', '记忆查询的目标章节不存在');
   const allowed = new Set(chapters.slice(0, target).map((doc) => doc.id));
+  const cache = memoryCache(workspace);
   const indexed = (file: MemoryFile) => {
+    if (!workspace.sourceCurrent(bookId, source)) throw staleRead;
     const sources: MemoryFile['sources'] = {};
-    const remaining = report || !complete ? new Set(Object.keys(file.sources)) : undefined;
+    const storedKeys = Object.keys(file.sources);
     let count = 0,
       sourceCount = 0,
       reusedCount = 0,
       rebuiltCount = 0,
       staleCount = 0;
+    let updated = false;
+    const retain = (key: string, entry: Indexed) => {
+      if (count + entry.passages.length > cacheLimit || sourceCount >= 1200) return false;
+      sources[key] = entry;
+      count += entry.passages.length;
+      sourceCount++;
+      return true;
+    };
+    // Establish coverage before filtering blanks. Only a complete inventory can
+    // prove deletion. Reserve space for unobserved rows before admitting new ones.
+    if (!complete || report) {
+      const remaining = new Set(storedKeys);
+      for (const doc of documents) {
+        const key = docKey(doc);
+        const old = file.sources[key];
+        if (remaining.delete(key) && typeof old?.revision === 'string' && old.revision !== doc.revision)
+          staleCount++;
+      }
+      for (const key of remaining) {
+        const row = file.sources[key];
+        if (typeof row?.revision !== 'string') continue;
+        if (complete) staleCount++;
+        else if (Array.isArray(row.passages)) retain(key, row);
+      }
+    }
     const rows = documents
-      .filter((doc) => doc.body.trim())
+      .filter((doc) => !hasText(doc) || doc.body.trim())
       .map((doc) => {
         const key = docKey(doc);
         const old = file.sources[key];
-        const reused = cached(old, doc);
-        const ranges = reused ?? passages(doc.body);
-        if (reused) reusedCount++;
-        else rebuiltCount++;
-        if (remaining?.delete(key) && typeof old?.revision === 'string' && old.revision !== doc.revision)
-          staleCount++;
-        if (count + ranges.length <= cacheLimit && sourceCount < 1200) {
-          sources[key] = { revision: doc.revision, passages: ranges };
-          count += ranges.length;
-          sourceCount++;
+        const cacheKey = cachePrefix(source, doc) + 'passages';
+        const proof = cache.get(cacheKey, 'passageHits');
+        let ranges: Range[];
+        if (proof && !Array.isArray(proof) && old?.revision === doc.revision) ranges = proof.ranges;
+        else {
+          if (!hasText(doc)) throw needText;
+          ranges = passages(doc.body);
+          // Share the existing byte budget with terms. Eviction only costs work.
+          cache.put(cacheKey, { ranges }, 64 + 96 * ranges.length);
         }
+        const same = samePassages(old, doc.revision, ranges);
+        if (same) reusedCount++;
+        else rebuiltCount++;
+        if (retain(key, { revision: doc.revision, passages: ranges }) && !same) updated = true;
+        // Admission limits the sidecar, never the eligible corpus.
         return { doc, ranges };
       });
-    // A caller-provided selection or a failed directory read cannot prove a source vanished.
-    // Keep its offsets only. No omitted entry participates in this query's ranking.
-    for (const key of remaining ?? []) {
-      const row = file.sources[key];
-      if (typeof row?.revision !== 'string') continue;
-      if (complete) staleCount++;
-      else if (
-        Array.isArray(row.passages) &&
-        count + row.passages.length <= cacheLimit &&
-        sourceCount < 1200
-      ) {
-        sources[key] = row;
-        count += row.passages.length;
-        sourceCount++;
-      }
-    }
-    return { rows, next: { ...file, sources }, stats: { reusedCount, rebuiltCount, staleCount } };
+    // If no admitted value changed, equal cardinality also rules out deletion.
+    // Reordered keys or new entries that didn't fit don't warrant a rewrite.
+    const unchanged = !updated && sourceCount === storedKeys.length;
+    return {
+      rows,
+      next: unchanged ? file : { ...file, sources },
+      stats: { reusedCount, rebuiltCount, staleCount },
+    };
   };
   const started = performance.now();
   let failedStage: 'read_failed' | 'invalid_format' | 'processing_failed' = 'read_failed';
@@ -496,7 +615,7 @@ async function recall(
         failedStage = 'processing_failed';
         const finish = batches.probe?.timer('batch.memory.index');
         const value = indexed(file);
-        const replacement = JSON.stringify(value.next);
+        const replacement = value.next === file ? source : JSON.stringify(value.next);
         finish?.();
         return { value, replacement };
       },
@@ -514,7 +633,8 @@ async function recall(
         });
         return value;
       },
-      () => {
+      (reason) => {
+        if (reason === needText || reason === staleRead) throw reason;
         if (signal?.aborted) {
           indexFinished({ cacheAction: 'cancelled', outcome: 'cancelled' });
           signal.throwIfAborted();
@@ -532,13 +652,19 @@ async function recall(
     );
   signal?.throwIfAborted();
 
-  const scope =
-    chapterId !== undefined ? chapterRecall(documents, chapters, chapters[target], options) : undefined;
+  const visibilityTimer = batches.probe?.timer('batch.memory.visibility');
+  const targetDocument = chapters[target];
+  let scope: ReturnType<typeof chapterRecall> | undefined;
+  if (chapterId !== undefined) {
+    if (!hasText(targetDocument)) throw needText;
+    scope = chapterRecall(loaded, chapterList(loaded), targetDocument, options);
+  }
+  visibilityTimer?.();
   const query = terms((scope?.query ?? options.query).slice(0, 1400));
   const extract = extractor(workspace);
   const frequencies = new Map<string, number>();
   const candidates: {
-    doc: Manuscript;
+    doc: CorpusDocument;
     label: string;
     range: Range;
     hits: string[];
@@ -549,10 +675,11 @@ async function recall(
   let work = 0;
   for (const { doc, ranges: original } of rows) {
     if (!query.size || (doc.type === 'chapter' && !allowed.has(doc.id))) continue;
-    const ranges = scope ? scope.ranges(doc, original) : original;
+    const ranges = scope && hasText(doc) ? scope.ranges(doc, original) : original;
+    if (batches.probe?.observeRanking)
+      batches.probe.observeRanking(digest(JSON.stringify([docKey(doc), doc.revision, ranges])));
     if (!ranges.length) continue;
-    // v1 identifies the passage and extraction rules. Rank and query matches are never cached.
-    const prefix = `v1/${source.location}/${docKey(doc)}/${doc.revision}/`;
+    const prefix = cachePrefix(source, doc);
     const hiddenTitle = scope && !scope.visibleTitle(doc);
     const label = hiddenTitle ? doc.id : title(doc);
     const meta = extract(prefix + (hiddenTitle ? 'id' : 'title'), `${label} ${doc.id}`);
@@ -560,15 +687,18 @@ async function recall(
     population += ranges.length;
     for (const range of ranges) {
       if (++work % 32 === 0) await batches.checkpoint('memory', signal);
-      const hits = extract(prefix + range.join('/'), doc.body, ...range).filter((word) =>
-        query.has(word),
-      );
+      const hits = extract(
+        prefix + range.join('/'),
+        hasText(doc) ? doc.body : undefined,
+        ...range,
+      ).filter((word) => query.has(word));
       for (const word of hits) frequencies.set(word, (frequencies.get(word) ?? 0) + 1);
       // Title-only matches need one excerpt, not all of the document's passages.
       if (hits.length || (cue && range === ranges[0]))
         candidates.push({ doc, label, range, hits, cue, score: 0 });
     }
   }
+  const scoreTimer = batches.probe?.timer('batch.memory.score');
   for (const row of candidates) {
     if (++work % 512 === 0) await batches.checkpoint('memory', signal);
     row.score = row.hits.reduce(
@@ -577,7 +707,26 @@ async function recall(
       Math.min(row.cue, 6),
     );
   }
+  if (batches.probe?.observeRanking)
+    batches.probe.observeRanking(
+      digest(
+        JSON.stringify([
+          population,
+          [...frequencies],
+          candidates.map(({ doc, label, range, hits, cue, score }) => [
+            docKey(doc),
+            label,
+            range,
+            hits,
+            cue,
+            score,
+          ]),
+        ]),
+      ),
+    );
   candidates.sort((a, b) => b.score - a.score);
+  scoreTimer?.();
+  const excerptTimer = batches.probe?.timer('batch.memory.excerpt');
   const dreamNotes = options.includeDreamNotes && !options.storyOnly ? next.dreams?.notes : undefined;
   const result: BookRecall = {
     conventions: scope ? next.conventions.filter(({ text }) => scope.safe(text)) : next.conventions,
@@ -587,6 +736,7 @@ async function recall(
     reference: [],
   };
   const chosen = new Map<string, Range[]>();
+  const originals = new Map<string, Manuscript>();
   let count = 0;
   for (const { doc, label, range } of candidates) {
     if (++work % 512 === 0) await batches.checkpoint('memory', signal);
@@ -597,13 +747,22 @@ async function recall(
       used.some(([start, end]) => Math.min(end, range[1]) - Math.max(start, range[0]) > 70)
     )
       continue;
+    let original = hasText(doc) ? doc : originals.get(key);
+    if (!original) {
+      original = await batches
+        .read('memory', signal, () => workspace.readSavedDocument(bookId, doc, signal))
+        .catch(() => undefined);
+      signal?.throwIfAborted();
+      if (!original || original.revision !== doc.revision) throw staleRead;
+      originals.set(key, original);
+    }
     const evidence: Evidence = {
       type: doc.type,
       id: doc.id,
       revision: doc.revision,
       title: label.slice(0, 120),
-      range,
-      excerpt: doc.body.slice(...range),
+      range: [...range],
+      excerpt: original.body.slice(...range),
       chapterOrder: doc.fields.order,
       setupChapterId: doc.fields.setupChapterId,
       payoffChapterId: doc.fields.payoffChapterId,
@@ -618,29 +777,15 @@ async function recall(
     chosen.set(key, [...used, range]);
     if (++count >= (options.limit ?? 8)) break;
   }
+  excerptTimer?.();
   const current = await workspace.captureSource(bookId, signal);
   if (current.location !== source.location)
     throw new DiagnosticFailure('conflict', '作品位置已变化，请重新召回。');
-  if (current.version !== source.version || current.memoryRevision !== expectedMemory) {
-    // Supplied documents are the drafting request's own snapshot. An overlapping cache
-    // build alone need not invalidate it, but do not attach evidence from a different revision.
-    if (options.documents) {
-      const saved = await workspace.memoryDocuments(bookId, signal);
-      const latest = new Map(saved.documents.map((doc) => [docKey(doc), doc.revision]));
-      const verified = await workspace.captureSource(bookId, signal);
-      if (
-        documents.every((doc) => latest.get(docKey(doc)) === doc.revision) &&
-        verified.location === source.location &&
-        verified.version === current.version &&
-        verified.memoryRevision === current.memoryRevision
-      )
-        return result;
-    } else if (retryLocation === undefined) {
-      // Recompute the entire eligible corpus once. A partial refresh could mix timelines.
-      return recall(workspace, bookId, options, report, source.location);
-    }
-    throw new DiagnosticFailure('conflict', '作品在召回期间已变化，请重新读取。');
-  }
+  if (
+    !workspace.sourceCurrent(bookId, source) ||
+    (!options.documents && current.memoryRevision !== expectedMemory)
+  )
+    throw staleRead;
   return result;
 }
 

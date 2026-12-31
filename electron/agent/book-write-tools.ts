@@ -1,3 +1,4 @@
+import { CommitBatch } from '../manuscript-commits.js';
 import type { Change, DocRef, DocumentBusy, Fields, InvalidReference } from '../../shared/contracts.js';
 import {
   chapterPlacementFingerprint,
@@ -13,6 +14,7 @@ import type { WorkspaceService } from '../workspace.js';
 import { DocumentBusyError } from '../document-occupancy.js';
 import { bookDocumentIdSchema, bookRevisionSchema } from './book-read-tools.js';
 import { object, str, ToolFailure, type LocalTool } from './local-tool.js';
+import { containsOutlineAddition, placementFields } from './material-effects.js';
 import { reviewOrigin } from './review-origin.js';
 import type { RunContext } from './runs.js';
 import { taskFindingsSchema, type TaskFindings } from './task-findings.js';
@@ -41,7 +43,6 @@ type Result = DocRef &
       }
   );
 
-const placementFields = ['setupChapterId', 'payoffChapterId', 'setupBeatId', 'payoffBeatId'];
 const fieldSchema = object(
   {
     name: str('主体名称，创建时非空', 500),
@@ -123,13 +124,20 @@ async function applyBookChanges(
 ) {
   if (ctx.session.bookId !== bookId) throw new ToolFailure('invalid_options', '作品与会话不匹配。');
   const results: Result[] = [];
-  for (const op of operations) {
+  const pending: DocRef[] = [];
+  const attempts = ctx.execution?.results;
+  if (attempts) {
+    attempts.length = operations.length;
+    attempts.fill('unattempted');
+  }
+  for (const [index, op] of operations.entries()) {
     ctx.signal.throwIfAborted();
+    if (attempts) attempts[index] = 'entered';
     const ref = { type: op.type, id: op.id };
     try {
       results.push(
         await workspace.withWriterDocument(bookId, ctx.session.id, ref, () =>
-          applyOne(workspace, bookId, ref, op, ctx, findings),
+          applyOne(workspace, bookId, ref, op, ctx, index, pending, findings),
         ),
       );
     } catch (error) {
@@ -141,13 +149,15 @@ async function applyBookChanges(
         ...(error instanceof DocumentBusyError && { documentBusy: error.busy }),
       });
     }
+    if (results[index].status === 'failed') pending.push(ref);
+    if (attempts) attempts[index] = results[index].status;
   }
   const committed = results.flatMap((r) =>
     r.status === 'committed' ? [{ type: r.type, id: r.id, revision: r.revision }] : [],
   );
   const failed = results.filter((r) => r.status === 'failed');
-  const value = { results, committed, pending: failed.map(({ type, id }) => ({ type, id })) };
-  if (failed.length)
+  const value = { results, committed, pending };
+  if (pending.length)
     throw new ToolFailure(
       committed.length ? 'partial_write' : failed[0].reason,
       failed.length === 1 && failed[0].documentBusy && !committed.length
@@ -186,6 +196,8 @@ async function applyOne(
   ref: DocRef,
   op: Mutation,
   ctx: RunContext,
+  index: number,
+  pending: DocRef[],
   findings?: TaskFindings,
 ): Promise<Result> {
   const { signal } = ctx;
@@ -224,7 +236,7 @@ async function applyOne(
   }
   let placement: string | undefined;
   if (op.type === 'chapter' && !old && fields.order === undefined) {
-    const { documents } = await workspace.readIndexed(bookId, signal);
+    const { documents } = await workspace.readFacts(bookId, signal);
     fields.order =
       documents.reduce(
         (max, doc) => (doc.type === 'chapter' ? Math.max(max, doc.fields.order ?? 0) : max),
@@ -235,7 +247,7 @@ async function applyOne(
   let body = op.type === 'chapter' ? (old?.body ?? '') : (op.body ?? old?.body ?? '');
   const addition = op.append?.trim();
   if (addition) {
-    if (old && `\n\n${body.trimEnd()}\n\n`.includes(`\n\n${addition}\n\n`))
+    if (old && containsOutlineAddition(body, addition))
       return { ...ref, status: 'unchanged', revision: old.revision };
     const separator = !body || body.endsWith('\n\n') ? '' : body.endsWith('\n') ? '\n' : '\n\n';
     body += separator + addition;
@@ -256,7 +268,7 @@ async function applyOne(
     throw error;
   }
   if (old?.revision === revision) return { ...ref, status: 'unchanged', revision };
-  let actualRevision: string | undefined;
+  const batch = ctx.execution?.beginWrite(index) ?? new CommitBatch();
   const report = await workspace.writeChanges(
     bookId,
     [change],
@@ -268,12 +280,14 @@ async function applyOne(
     {
       origin: reviewOrigin(ctx, bookId),
       writerSessionId: ctx.session.id,
-      async onCommitted(doc, committedRevision) {
-        if (docKey(doc) === key && committedRevision) actualRevision = committedRevision;
-      },
+      batch,
     },
   );
+  const actualRevision = batch.revisionOf(ref);
   if (actualRevision && report.committed.some((item) => docKey(item) === key)) {
+    // A committed target can have a failed linked suffix. Keep its real revision
+    // and report the pending files without inventing extra outer operations.
+    if (report.error) pending.push(...report.pending);
     // Optional attribution cannot alter the outcome of a formal write.
     if (findings && actualRevision === revision) {
       try {

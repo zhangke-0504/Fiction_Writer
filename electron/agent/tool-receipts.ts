@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { DocRef } from '../../shared/contracts.js';
 import { isId } from '../documents.js';
-import type { DiagnosticFields } from '../../shared/diagnostics.js';
 
 export type CommitReceipt = DocRef & { operation: 'write' | 'delete'; revision?: string };
 export const humanizeToolName = 'book_humanize_chapter';
@@ -92,19 +91,6 @@ function isCommit(row: CommitReceipt): boolean {
     (row.operation === 'delete' ||
       (row.operation === 'write' && /^[a-f0-9]{64}$/u.test(row.revision ?? '')))
   );
-}
-/** Derived from the workspace's completed-write observation, never from call arguments. */
-export function observedCommit(fields?: DiagnosticFields): CommitReceipt | undefined {
-  if (typeof fields?.documentRef !== 'string') return undefined;
-  const [type, id, extra] = fields.documentRef.split('/');
-  if (extra !== undefined) return undefined;
-  const row: CommitReceipt = {
-    type: type as DocRef['type'],
-    id,
-    operation: fields.operation as CommitReceipt['operation'],
-    revision: typeof fields.revision === 'string' ? fields.revision : undefined,
-  };
-  return isCommit(row) ? row : undefined;
 }
 export function readUnchangedHumanization(value: unknown): HumanizationReceipt | undefined {
   if (!value || typeof value !== 'object') return;

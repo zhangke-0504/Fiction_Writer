@@ -4,6 +4,8 @@ import { Gate } from './agent/scripted.js';
 /** Enabled only in an explicitly instrumented E2E process. No file or request contents. */
 export class ReadProbe {
   suppressWatch = false;
+  /** Opt-in, in-process differential test. Never emit raw passages or query terms. */
+  observeRanking?: (fingerprint: string) => void;
   private counts: Record<string, number> = Object.create(null);
   private holds = new Map<string, Gate>();
   private waiting = new Map<string, Gate>();
@@ -37,7 +39,7 @@ export class ReadProbe {
   }
 
   // Only aggregate counters leave the worker. Keep unrelated reads separate even on a cache miss.
-  file(key: string, bytes: number, parsed: boolean) {
+  file(key: string, bytes: number, parsed = false) {
     const scope = this.operation.getStore() ?? 'other';
     const prefix = 'io:' + scope + ':';
     const keys = this.seen.get(scope) ?? new Set<string>();
@@ -48,16 +50,17 @@ export class ReadProbe {
     }
     this.add(prefix + 'full');
     this.add(prefix + 'bytes', bytes);
-    if (parsed) {
-      this.add(prefix + 'decode');
-      this.add(prefix + 'parse');
-    }
+    if (parsed) this.parsed(key);
+    if (this.target && key !== this.target) this.add(prefix + 'unrelatedFull');
+  }
+
+  parsed(key: string) {
+    const prefix = 'io:' + (this.operation.getStore() ?? 'other') + ':';
+    this.add(prefix + 'decode');
+    this.add(prefix + 'parse');
     if (this.target && key !== this.target) {
-      this.add(prefix + 'unrelatedFull');
-      if (parsed) {
-        this.add(prefix + 'unrelatedDecode');
-        this.add(prefix + 'unrelatedParse');
-      }
+      this.add(prefix + 'unrelatedDecode');
+      this.add(prefix + 'unrelatedParse');
     }
   }
 

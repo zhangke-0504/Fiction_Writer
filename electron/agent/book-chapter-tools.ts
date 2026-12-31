@@ -1,5 +1,6 @@
+import { CommitBatch } from '../manuscript-commits.js';
 import type { DocRef, Manuscript } from '../../shared/contracts.js';
-import { docKey, isId } from '../documents.js';
+import { digest, docKey, isId } from '../documents.js';
 import type { WorkspaceService } from '../workspace.js';
 import { assetPatchFields, patchAssetDescription, type AssetPatch } from './asset-patch.js';
 import { bookDocumentIdSchema as id, bookRevisionSchema as revision } from './book-read-tools.js';
@@ -9,12 +10,11 @@ import {
   patchBody,
   patchBodyByBlocks,
   patchFragmentLimit,
-  type ParagraphBlockEdit,
-  type ProseEdit,
 } from './chapter-patch.js';
 import { draftChapter, DraftCommitFailure } from './draft.js';
 import { object, str, ToolFailure, type LocalTool } from './local-tool.js';
 import type { ModelProvider } from './model.js';
+import { describePatches, type PatchRequest } from './patch-effects.js';
 import { reviewOrigin } from './review-origin.js';
 import { writerDocument } from './writer-document.js';
 import type { RunContext } from './runs.js';
@@ -71,18 +71,37 @@ export function bookChapterTools(
   attachment?: AttachmentLookup,
   findings?: TaskFindings,
 ): LocalTool[] {
-  const read = async (ref: DocRef, expected: string, ctx: RunContext) => {
+  const read = async (ref: DocRef, expected: string, ctx: RunContext, patch?: PatchRequest) => {
     if (ctx.session.bookId !== bookId || !isId(ref.id))
       throw new ToolFailure('invalid_options', '目标无效或与本会话绑定的作品不符。');
     const doc = await workspace.readDocument(bookId, ref, ctx.signal);
-    if (doc.revision !== expected)
+    if (doc.revision !== expected) {
+      // The existing read can locate an explicit target even when the write conflicts.
+      if (ctx.execution && patch) ctx.execution.patches = describePatches(doc.body, patch);
       throw new ToolFailure('conflict', `${docKey(ref)} 已改版，请重新读取。`);
+    }
     return doc;
   };
-  const save = async (doc: Manuscript, body: string, ctx: RunContext) => {
+  const save = async (
+    doc: Manuscript,
+    ctx: RunContext,
+    request: PatchRequest,
+    compose: () => string,
+  ) => {
+    let body: string | undefined;
+    try {
+      body = compose();
+    } finally {
+      // A failed retry may no longer find its old quote. Preserve its intent
+      // without claiming a result or replacing the tool's failure.
+      if (ctx.execution) ctx.execution.patches = describePatches(doc.body, request, body);
+    }
     const { type, id, revision, fields } = doc;
-    if (body === doc.body) return { type, id, revision, status: 'unchanged' };
-    let committedRevision: string | undefined;
+    if (body === doc.body) {
+      if (ctx.execution && type !== 'chapter') ctx.execution.patchedBody = digest(body);
+      return { type, id, revision, status: 'unchanged' };
+    }
+    const batch = ctx.execution?.beginWrite() ?? new CommitBatch();
     const report = await workspace.writeChanges(
       bookId,
       [{ type, id, expect: revision, fields, body }],
@@ -94,13 +113,14 @@ export function bookChapterTools(
       {
         origin: reviewOrigin(ctx, bookId),
         writerSessionId: ctx.session.id,
-        async onCommitted(_doc, next) {
-          committedRevision = next;
-        },
+        batch,
       },
     );
+    const committedRevision = batch.revisionOf(doc);
     if (report.error)
       throw new ToolFailure(report.reason ?? 'io_failure', report.error, report, report.errorFeedback);
+    if (ctx.execution && type !== 'chapter' && committedRevision)
+      ctx.execution.patchedBody = digest(body);
     if (
       type !== 'chapter' &&
       findings &&
@@ -126,12 +146,11 @@ export function bookChapterTools(
       },
       schema: object({ kind: { type: 'string', enum: ['subject', 'clue'] }, id, ...assetPatchFields }),
       async execute({ kind, id, revision, quote, replacement }, ctx) {
-        const doc = await read({ type: kind, id }, revision, ctx);
+        const request = { edits: [{ quote, replacement }] };
+        const doc = await read({ type: kind, id }, revision, ctx, request);
         const patch: AssetPatch = { revision, quote, replacement };
-        return save(
-          doc,
+        return save(doc, ctx, request, () =>
           quote === replacement ? doc.body : patchAssetDescription(doc.body, patch).body,
-          ctx,
         );
       },
     },
@@ -148,23 +167,42 @@ export function bookChapterTools(
         'revision',
       ]),
       async execute({ chapterId, revision, blocks: blockEdits, edits: proposed, paragraphGap }, ctx) {
-        const doc = await read({ type: 'chapter', id: chapterId }, revision, ctx);
         const modes = [Boolean(blockEdits), Boolean(proposed), Boolean(paragraphGap)].filter(
           Boolean,
         ).length;
+        const request: PatchRequest = blockEdits
+          ? { blocks: blockEdits }
+          : proposed
+            ? { edits: proposed }
+            : { gap: paragraphGap };
+        const doc = await read(
+          { type: 'chapter', id: chapterId },
+          revision,
+          ctx,
+          modes === 1 ? request : undefined,
+        );
         if (modes !== 1)
           throw new ToolFailure(
             'invalid_arguments',
             'blocks、edits 与 paragraphGap 须且只能提供其中一个。',
           );
-        if (blockEdits) {
-          return save(doc, patchBodyByBlocks(doc.body, blockEdits as ParagraphBlockEdit[]), ctx);
-        }
-        const selected: ProseEdit[] = paragraphGap
-          ? [expandParagraphGap(doc.body, paragraphGap).edit]
-          : proposed;
-        const changed = selected.filter(({ quote, replacement }) => quote !== replacement);
-        return save(doc, changed.length ? patchBody(doc.body, changed) : doc.body, ctx);
+        return save(doc, ctx, request, () => {
+          if ('blocks' in request) return patchBodyByBlocks(doc.body, request.blocks);
+          const selected =
+            'edits' in request
+              ? request.edits
+              : [
+                  expandParagraphGap(doc.body, {
+                    paragraphGap: {
+                      leftQuote: request.gap.left,
+                      rightQuote: request.gap.right,
+                      blankLines: 1,
+                    },
+                  }).edit,
+                ];
+          const changed = selected.filter(({ quote, replacement }) => quote !== replacement);
+          return changed.length ? patchBody(doc.body, changed) : doc.body;
+        });
       },
     },
     {

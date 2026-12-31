@@ -19,7 +19,16 @@ const defaults: IndexBudgets = {
   bodies: 4 * mib,
 };
 
+/** Without surrounding whitespace or Markdown comments the original passage cuts
+ * are also the visible ones, provided this query has no cross-document masks. */
+export interface PlainChapter extends DocSummary {
+  type: 'chapter';
+  bodyLength: number;
+}
+
 export interface DocumentFacts extends DocSummary {
+  bodyLength: number;
+  hasBody: boolean;
   references: Map<string, Reference>;
   beats: Map<string, number>;
 }
@@ -30,7 +39,16 @@ export function documentFacts(doc: Manuscript): DocumentFacts {
   const beats = new Map<string, number>();
   if (type === 'outline')
     for (const beat of storyBeats(doc.body)) beats.set(beat, (beats.get(beat) ?? 0) + 1);
-  return { type, id, revision, fields, references: documentReferences(doc), beats };
+  return {
+    type,
+    id,
+    revision,
+    fields,
+    bodyLength: doc.body.length,
+    hasBody: !!doc.body.trim(),
+    references: documentReferences(doc),
+    beats,
+  };
 }
 
 type Probe = Pick<ReadProbe, 'add'>;
@@ -72,11 +90,15 @@ class Layer<T> {
     this.probe?.add(`index.${this.name}.bytes`, delta);
   }
 
-  put(key: string, stamp: string, value: T, payload: number) {
+  put(key: string, stamp: string, value: T, payload: number, evict = true) {
     this.remove(key);
     const size = 96 + 2 * (key.length + stamp.length) + payload;
     if (!Number.isFinite(this.budget) || size > this.budget) {
       this.probe?.add(`index.${this.name}.oversize`);
+      return false;
+    }
+    if (!evict && this.bytes + size > this.budget) {
+      this.probe?.add(`index.${this.name}.bypassed`);
       return false;
     }
     while (this.entries.size && this.bytes + size > this.budget)
@@ -118,7 +140,7 @@ function targetsOf(facts: DocumentFacts) {
  */
 export class BookIndex {
   private readonly headers: Layer<DocMetadata>;
-  private readonly versions: Layer<string>;
+  private readonly versions: Layer<{ revision: string; plainLength?: number }>;
   private readonly sources: Layer<Source>;
   private readonly bodies: Layer<Manuscript>;
   private readonly reverse = new Map<string, { sources: Set<Source>; count?: number }>();
@@ -171,7 +193,21 @@ export class BookIndex {
   }
 
   revision(ref: DocRef, stamp: string) {
-    return this.versions.get(docKey(ref), stamp);
+    return this.versions.get(docKey(ref), stamp)?.revision;
+  }
+
+  plainChapter(ref: DocRef, stamp: string): PlainChapter | undefined {
+    if (ref.type !== 'chapter') return;
+    const version = this.versions.get(docKey(ref), stamp);
+    if (!version?.plainLength) return;
+    const metadata = this.metadata(ref, stamp);
+    if (metadata)
+      return {
+        ...metadata,
+        type: 'chapter',
+        revision: version.revision,
+        bodyLength: version.plainLength,
+      };
   }
 
   document(ref: DocRef, stamp: string) {
@@ -190,14 +226,33 @@ export class BookIndex {
     return value && structuredClone(value.facts);
   }
 
-  private remember(doc: DocMetadata, stamp: string, revision?: string) {
+  private knownRevision(key: string) {
+    return (
+      this.versions.peek(key)?.value.revision ??
+      this.bodies.peek(key)?.value.revision ??
+      this.sources.peek(key)?.value.facts.revision
+    );
+  }
+
+  /** A guard checks actual bytes but cannot publish a parse or a new stamp. */
+  checkBytes(ref: DocRef, stamp: string, revision: string) {
+    const key = docKey(ref);
+    const prior = this.knownRevision(key);
+    // Other stamps already miss. Retire even a matching stamp when contradicted.
+    if (
+      prior !== revision &&
+      [this.headers, this.versions, this.bodies, this.sources].some(
+        (layer) => layer.peek(key)?.stamp === stamp,
+      )
+    )
+      this.invalidate(ref);
+  }
+
+  private remember(doc: DocMetadata, stamp: string, revision?: string, plainLength?: number) {
     const key = docKey(doc);
     // A strong disk check may find a new revision even with the same stamp.
     const header = this.headers.peek(key);
-    const prior =
-      this.versions.peek(key)?.value ??
-      this.bodies.peek(key)?.value.revision ??
-      this.sources.peek(key)?.value.facts.revision;
+    const prior = this.knownRevision(key);
     if (
       !stamp ||
       (revision !== undefined && prior !== undefined && prior !== revision) ||
@@ -213,7 +268,7 @@ export class BookIndex {
     // V8 serialization also handles cyclic YAML aliases and unrecognized frontmatter fields.
     const size = serialize(metadata).byteLength;
     this.headers.put(key, stamp, structuredClone(metadata), size);
-    if (revision) this.versions.put(key, stamp, revision, 2 * revision.length);
+    if (revision) this.versions.put(key, stamp, { revision, plainLength }, 48 + 2 * revision.length);
     return size;
   }
 
@@ -221,11 +276,16 @@ export class BookIndex {
     this.remember(doc, stamp);
   }
 
-  putDocument(doc: Manuscript, stamp: string) {
-    const size = this.remember(doc, stamp, doc.revision);
+  // A scan can fill spare capacity, never evict a different document to do so.
+  putDocument(doc: Manuscript, stamp: string, scan = false) {
+    const plainLength =
+      doc.type === 'chapter' && doc.body.trim().length === doc.body.length && !doc.body.includes('<!--')
+        ? doc.body.length
+        : undefined;
+    const size = this.remember(doc, stamp, doc.revision, plainLength);
     if (size === undefined) return;
     const bytes = size + 2 * (doc.body.length + doc.revision.length);
-    this.bodies.put(docKey(doc), stamp, { ...doc, fields: structuredClone(doc.fields) }, bytes);
+    this.bodies.put(docKey(doc), stamp, { ...doc, fields: structuredClone(doc.fields) }, bytes, !scan);
   }
 
   putFacts(facts: DocumentFacts, stamp: string) {
@@ -233,7 +293,7 @@ export class BookIndex {
     const key = docKey(facts);
     // A single stable read commonly publishes the document and then its dependencies.
     const prior = this.versions.peek(key);
-    if (prior?.stamp !== stamp || prior.value !== facts.revision || !this.headers.peek(key)) {
+    if (prior?.stamp !== stamp || prior.value.revision !== facts.revision || !this.headers.peek(key)) {
       if (this.remember(facts, stamp, facts.revision) === undefined) return;
     }
     const copy = structuredClone(facts);

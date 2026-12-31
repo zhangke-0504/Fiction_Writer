@@ -13,6 +13,7 @@ import {
   renderDocument,
 } from '../electron/documents.js';
 import { draftAfterCommit, Drafts, reviewForSave } from '../src/workspace-drafts.js';
+import { CommitBatch } from '../electron/manuscript-commits.js';
 import { WorkspaceError, WorkspaceService } from '../electron/workspace.js';
 
 async function setup() {
@@ -363,9 +364,60 @@ test('deleting a chapter clears explicit references but keeps the clue', async (
     revision: '',
   };
   await service.writeDocument(id, clue);
-  const report = await service.deleteDocument(id, chapter);
+  const original = await service.readDocument(id, chapter);
+  const prior = await service.readDocument(id, clue);
+  const batch = new CommitBatch();
+  const observed: unknown[] = [];
+  const report = await service.deleteDocument(
+    id,
+    chapter,
+    undefined,
+    (event, fields) => {
+      if (event === 'workspace.document.committed')
+        observed.push([
+          fields?.changeId,
+          fields?.documentRef,
+          fields?.operation,
+          fields?.expectedRevision,
+          fields?.revision,
+        ]);
+    },
+    { batch },
+  );
   assert.deepEqual(report.pending, []);
   const after = await service.readDocument(id, clue);
+  const { changeId } = batch.commits[0];
+  assert.ok(changeId);
+  assert.deepEqual(batch.commits, [
+    {
+      changeId,
+      bookId: id,
+      sequence: 0,
+      document: { type: 'clue', id: 'clue1' },
+      previousRevision: prior.revision,
+      operation: 'write',
+      revision: after.revision,
+    },
+    {
+      changeId,
+      bookId: id,
+      sequence: 1,
+      document: { type: 'chapter', id: 'c1' },
+      previousRevision: original.revision,
+      operation: 'delete',
+    },
+  ]);
+  assert.deepEqual(
+    observed,
+    batch.commits.map((c) => [
+      c.changeId,
+      c.document.type + '/' + c.document.id,
+      c.operation,
+      c.previousRevision,
+      c.revision,
+    ]),
+  );
+  assert.deepEqual(Object.keys(report).sort(), ['committed', 'pending']);
   assert.equal(after.fields.setupChapterId, undefined);
   assert.equal(after.body, '第一章');
   await assert.rejects(service.readDocument(id, chapter));

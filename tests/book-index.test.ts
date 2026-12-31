@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BookIndex, documentFacts, type IndexBudgets } from '../electron/book-index.js';
 import {
+  chapterPlacementFingerprint,
+  digest,
   docKey,
   documentReferences,
   parseDocument,
@@ -246,4 +248,60 @@ test('evicted edges and oversized entries use the current scan, including newly 
   assert.equal(index.facts(many, many.revision), undefined);
   index.invalidate();
   compareWithScan(index, [...reports, hero]);
+});
+
+test('body facts belong to a parsed revision and survive independent body eviction', () => {
+  const { index } = fixture({ bodies: 1 });
+  for (const body of ['', '  \r\n\t\u3000', '\r\n🔑', '字'.repeat(5000)]) {
+    const doc = chapter('one', body);
+    index.putDocument(doc, 's');
+    index.putFacts(documentFacts(doc), 's');
+    assert.equal(index.document(doc, 's'), undefined);
+    const facts = index.facts(doc, 's')!;
+    assert.equal(facts.bodyLength, body.length);
+    assert.equal(facts.hasBody, !!body.trim());
+    assert.equal(facts.revision, doc.revision);
+    assert.ok(!('body' in facts));
+    facts.hasBody = !facts.hasBody;
+    assert.deepEqual(index.facts(doc, 's'), documentFacts(doc));
+    assert.equal(index.facts(doc, 'changed'), undefined);
+  }
+});
+
+test('catalog placement uses exactly the full-plan order, beats and prose state', () => {
+  const docs = [subject('a'), chapter('first', ' \r\n', ['one', 'two']), chapter('last', '正文')];
+  const facts = docs.map(documentFacts);
+  const expected = digest(
+    JSON.stringify([
+      ['first', 1, ['one', 'two'], false],
+      ['last', 1, [], true],
+    ]),
+  );
+  assert.equal(chapterPlacementFingerprint(docs), expected);
+  assert.equal(chapterPlacementFingerprint(facts), expected);
+  assert.notEqual(chapterPlacementFingerprint(facts.toReversed()), expected);
+  for (const update of [{ order: 2 }, { beatIds: ['two', 'one'] }]) {
+    const changed = structuredClone(facts);
+    Object.assign(changed[1].fields, update);
+    assert.notEqual(chapterPlacementFingerprint(changed), expected);
+  }
+  facts[1].hasBody = true;
+  assert.notEqual(chapterPlacementFingerprint(facts), expected);
+});
+
+test('bulk admission uses spare space without evicting a recently read body', () => {
+  const recent = chapter('one'),
+    cold = chapter('two'),
+    extra = chapter('new');
+  const size = new BookIndex();
+  size.putDocument(recent, 's');
+  const { index, counts } = fixture({ bodies: size.bytes().bodies * 2 });
+  index.putDocument(recent, 's');
+  index.putDocument(cold, 's', true);
+  index.putDocument(extra, 's', true);
+  assert.deepEqual(index.document(recent, 's'), recent);
+  assert.deepEqual(index.document(cold, 's'), cold);
+  assert.equal(index.document(extra, 's'), undefined);
+  assert.equal(index.revision(extra, 's'), extra.revision);
+  assert.equal(counts['index.bodies.bypassed'], 1);
 });

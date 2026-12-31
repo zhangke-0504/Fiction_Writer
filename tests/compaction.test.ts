@@ -226,6 +226,9 @@ for (const [scenario, priorCheckpoint, noisyLast] of [
               task.signal,
               [],
               task.diagnostic,
+              false,
+              undefined,
+              { batch: task.execution?.beginWrite() },
             ),
         },
         {
@@ -465,7 +468,16 @@ test('persist only observed tool execution and actual commit revisions, includin
         description: 'test write',
         schema: object({ raw: { type: 'string' } }),
         execute: async (_, task) => {
-          const result = await workspace.writeChanges(bookId, changes, task.signal, [], task.diagnostic);
+          const result = await workspace.writeChanges(
+            bookId,
+            changes,
+            task.signal,
+            [],
+            task.diagnostic,
+            false,
+            undefined,
+            { batch: task.execution?.beginWrite() },
+          );
           if (result.error) throw new ToolFailure(result.reason ?? 'io_failure', result.error, result);
           return result;
         },

@@ -7,7 +7,8 @@ import type { ReadProbe } from './read-probe.js';
 const pendingKey = (ref: DocRef) =>
   process.platform === 'win32' ? docKey(ref).toLowerCase() : docKey(ref);
 
-export async function directoryIdentity(root: string) {
+export async function directoryIdentity(root: string, probe?: ReadProbe) {
+  probe?.add('index.identity');
   const info = await fs.lstat(root, { bigint: true });
   if (!info.isDirectory()) throw new Error('Invalid book directory');
   return [info.dev, info.ino, info.birthtimeNs].join('/');

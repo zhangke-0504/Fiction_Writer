@@ -141,10 +141,10 @@ export function chapterCheckpoints(
   const folder = draftDirectory(directory, sessionId);
   const file = (chapterId: string, mode: DraftMode) =>
     join(folder, `${digest(JSON.stringify([bookId, chapterId, mode]))}.json`);
-  const read = async (path: string) => {
+  const read = async (path: string, cancel?: AbortSignal) => {
     const stat = await lstat(path);
     if (!stat.isFile() || stat.size > recordLimit) return;
-    return readFile(path, { encoding: 'utf8', signal });
+    return readFile(path, { encoding: 'utf8', signal: cancel });
   };
   return {
     async load(chapterId: string, mode: DraftMode) {
@@ -152,7 +152,7 @@ export function chapterCheckpoints(
       try {
         if (!(await checkDirectory(folder))) return;
         const path = file(chapterId, mode);
-        const raw = await read(path);
+        const raw = await read(path, signal);
         if (raw) return readCheckpoint(raw, bookId, chapterId, mode);
       } catch (error) {
         if (!missing(error)) throw error;
@@ -166,7 +166,7 @@ export function chapterCheckpoints(
         .filter((entry) => /^[0-9a-f]{64}\.json$/u.test(entry))
         .slice(0, 20)) {
         const path = join(folder, name);
-        const raw = await read(path);
+        const raw = await read(path, signal);
         if (!raw) continue;
         let data: ChapterCheckpoint;
         try {
@@ -216,8 +216,22 @@ export function chapterCheckpoints(
         await removeFile(temporary);
       }
     },
-    async remove(chapterId: string, mode: DraftMode) {
-      if (await checkDirectory(folder)) await removeFile(file(chapterId, mode));
+    async remove(chapterId: string, mode: DraftMode, publication?: { id: string; revision: string }) {
+      if (!(await checkDirectory(folder))) return;
+      const path = file(chapterId, mode);
+      if (publication) {
+        // This slot can now contain another attempt. Cleanup belongs to the admitted
+        // publication, even while draining after a stop.
+        const raw = await read(path);
+        const current = raw && readCheckpoint(raw, bookId, chapterId, mode);
+        if (
+          !current ||
+          current.id !== publication.id ||
+          current.publish?.revision !== publication.revision
+        )
+          return;
+      }
+      await removeFile(path);
     },
   };
 }

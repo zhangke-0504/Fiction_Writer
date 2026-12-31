@@ -1,3 +1,4 @@
+import { CommitBatch } from '../manuscript-commits.js';
 import { randomUUID } from 'node:crypto';
 import { GFM, parser } from '@lezer/markdown';
 import { diagnosticScope, noDiagnostic } from '../../shared/diagnostics.js';
@@ -297,7 +298,7 @@ export function bookHumanizerTool(
         doc.revision,
         digest(renderDocument(ref, doc.fields, body)),
       );
-      let committed: string | undefined;
+      const batch = ctx.execution?.beginWrite() ?? new CommitBatch();
       const write = await workspace.writeChanges(
         bookId,
         [{ ...ref, fields: doc.fields, expect: doc.revision, body }],
@@ -309,11 +310,10 @@ export function bookHumanizerTool(
         {
           origin: reviewOrigin(ctx, bookId),
           writerSessionId: ctx.session.id,
-          async onCommitted(_doc, next) {
-            committed = next;
-          },
+          batch,
         },
       );
+      const committed = batch.revisionOf(ref);
       if (write.error)
         throw new ToolFailure(write.reason ?? 'io_failure', write.error, write, write.errorFeedback);
       if (!committed) throw new ToolFailure('io_failure', '未取得润色稿的实际提交修订。');
@@ -365,7 +365,7 @@ export function bookBatchHumanizerTool(
       } else {
         if (!scope)
           throw new ToolFailure('invalid_arguments', '请提供指定章节范围；明确要求整书时传 scope={}。');
-        const { documents } = await workspace.readIndexed(bookId, ctx.signal);
+        const { documents } = await workspace.readFacts(bookId, ctx.signal);
         const targets = chaptersInScope(documents, scope).map(({ type, id }): MaintenanceTarget => ({
           type,
           id,

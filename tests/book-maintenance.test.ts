@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { ChatLine, Change, DocRef } from '../shared/contracts.js';
+import { BookWork } from '../electron/agent/book-work.js';
+import { bookApplyChangesTool } from '../electron/agent/book-write-tools.js';
 import { BookMaintenance, targetKey } from '../electron/agent/book-maintenance.js';
 import { bookConsistencyTool } from '../electron/agent/book-consistency.js';
 import { bookBatchHumanizerTool, bookHumanizerTool } from '../electron/agent/book-humanizer.js';
@@ -321,4 +323,114 @@ test('pasted history supplies Humanizer voice and attachment restores the exact 
   assert.equal(attempts, 4);
   await unlink(filename);
   await assert.rejects(tool.execute({ taskId: job.plan.id }, f.makeContext()), /样文附件不可读取/u);
+});
+
+for (const maintenanceFirst of [true, false]) {
+  test(`independent maintenance conflict survives catalog delivery (maintenance first: ${maintenanceFirst})`, async (t) => {
+    const f = await fixture(t, 2);
+    const runs = new RunManager(f.state, new Journal(() => {}));
+    await runs.init();
+    const { id } = f.ctx.session;
+    const outcomes: string[] = [];
+    runs.start(id, '核对前两章，创建第三章目录。', async (ctx) => {
+      const book = new BookWork(f.workspace, f.bookId);
+      await book.tool().execute({ summary: '准备三章目录', delivery: 'catalog', chapters: 3 }, ctx);
+      await book
+        .observe(bookApplyChangesTool(f.workspace, f.bookId))
+        .execute(
+          { operations: [{ ...chapter(3), action: 'create', fields: { order: 3, title: 'End' } }] },
+          ctx,
+        );
+      const targets = [chapter(1), chapter(2)].map((doc) => ({ ...doc, part: 'body' as const }));
+      const job = await f.maintenance.create(ctx, { kind: 'consistency', targets });
+      await job.record(
+        ctx,
+        { ...targets[0], status: 'checked', revision: (await f.read(targets[0])).revision },
+        { ...targets[1], status: 'failed', reason: 'conflict' },
+      );
+      if (maintenanceFirst) job.finish(ctx);
+      await book.finish(ctx);
+      if (!maintenanceFirst) job.finish(ctx);
+      outcomes.push(runs.get(id).run!.taskOutcome!);
+      await job.record(ctx, {
+        ...targets[1],
+        status: 'checked',
+        revision: (await f.read(targets[1])).revision,
+      });
+      job.finish(ctx);
+      outcomes.push(runs.get(id).run!.taskOutcome!);
+    });
+    await runs.wait(id);
+    assert.equal(
+      runs.get(id).run?.status,
+      'completed',
+      runs.get(id).run?.error ?? 'Run did not complete',
+    );
+    const reopened = new RunManager(f.state, new Journal(() => {}));
+    await reopened.init();
+    assert.deepEqual(
+      [...outcomes, reopened.get(id).run?.taskOutcome],
+      ['partial', 'fulfilled', 'fulfilled'],
+    );
+  });
+}
+
+for (const order of ['write first', 'maintenance first'] as const) {
+  test(`a successful independent write without a work note is not lost (${order})`, async (t) => {
+    const f = await fixture(t, 1);
+    const runs = new RunManager(f.state, new Journal(() => {}));
+    await runs.init();
+    const { id } = f.ctx.session;
+    runs.start(id, '再建一章目录，并检查第一章。', async (ctx) => {
+      const work = new BookWork(f.workspace, f.bookId);
+      const target = { ...chapter(1), part: 'body' as const };
+      const job = await f.maintenance.create(ctx, { kind: 'consistency', targets: [target] });
+      await job.record(ctx, { ...target, status: 'failed', reason: 'conflict' });
+      if (order === 'maintenance first') job.finish(ctx);
+      await work
+        .observe(bookApplyChangesTool(f.workspace, f.bookId))
+        .execute(
+          { operations: [{ ...chapter(2), action: 'create', fields: { title: 'Next', order: 2 } }] },
+          ctx,
+        );
+      await work.finish(ctx);
+      if (order === 'write first') {
+        assert.equal(runs.get(id).run?.taskOutcome, undefined);
+        job.finish(ctx);
+      }
+    });
+    await runs.wait(id);
+    assert.equal(
+      runs.get(id).run?.status,
+      'completed',
+      runs.get(id).run?.error ?? 'Run did not complete',
+    );
+    assert.equal((await f.read(chapter(2))).fields.order, 2);
+    assert.equal(runs.get(id).run?.taskOutcome, 'partial');
+  });
+}
+
+test('a repaired revision with a separate pending issue is partial, not a complete target', async (t) => {
+  const f = await fixture(t, 1);
+  const target = { ...chapter(1), part: 'body' as const };
+  const job = await f.maintenance.create(f.ctx, { kind: 'consistency', targets: [target] });
+  const before = await f.read(target);
+  await f.write([{ ...before, expect: before.revision, body: 'updated' }]);
+  const after = await f.read(target);
+  await job.record(f.ctx, {
+    ...target,
+    base: before.revision,
+    revision: after.revision,
+    status: 'pending',
+  });
+  let outcome: string | undefined;
+  const result = job.finish({
+    ...f.ctx,
+    taskOutcome: (value) => {
+      outcome = value;
+    },
+  });
+  assert.equal(result.counts.pending, 1);
+  assert.equal(result.done, 0);
+  assert.equal(outcome, 'partial');
 });

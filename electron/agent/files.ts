@@ -184,6 +184,7 @@ export class FileTools {
         expect,
         ctx.diagnostic,
         {
+          batch: ctx.execution?.beginWrite(),
           origin: reviewOrigin(ctx, managed.bookId),
           writerSessionId: ctx.session.bookId === managed.bookId ? ctx.session.id : undefined,
         },
@@ -368,7 +369,10 @@ export class FileTools {
               managed.doc,
               ctx.signal,
               ctx.diagnostic,
-              { writerSessionId: ctx.session.bookId === managed.bookId ? ctx.session.id : undefined },
+              {
+                batch: ctx.execution?.beginWrite(),
+                writerSessionId: ctx.session.bookId === managed.bookId ? ctx.session.id : undefined,
+              },
             );
             if (report.error)
               throw new DiagnosticFailure(report.reason ?? 'unknown', JSON.stringify(report));
